@@ -335,8 +335,9 @@ mkp_boot_high:
     isb
     mov x0, x19
     mov x1, x20
-    cbnz x22, {apple_main}
-    bl {main}
+    cbz x22, 9f
+    b {apple_main}
+9:  bl {main}
 .Lbad_boot_address:
 10: wfi
     b 10b

@@ -14,6 +14,7 @@
 //!
 //! Cost: a message is one ring copy and one 64-bit endpoint message; draining the receive ring
 //! is O(bytes queued).
+#![forbid(unsafe_code)]
 
 use alloc::collections::VecDeque;
 use alloc::vec;
@@ -28,26 +29,29 @@ pub const EP_DCPEXPERT: u8 = 0x37;
 /// Endpoint message type, bits 63:48.
 pub const MSG_TYPE_SHIFT: u32 = 48;
 pub const AFK_INIT: u16 = 0x80;
+pub const AFK_INIT_VERSION: u64 = 0x100;
 pub const AFK_INIT_ACK: u16 = 0xa0;
 /// GETBUF: the coprocessor asks for the shared buffer, size in 0x40-byte blocks in bits 31:16.
 pub const AFK_GETBUF: u16 = 0x89;
 /// GETBUF_ACK: the buffer's IOVA in bits 47:0.
 pub const AFK_GETBUF_ACK: u16 = 0xa1;
-/// INIT_TX / INIT_RX: a ring at block offset bits 31:16, size in blocks bits 47:32. TX is the
-/// ring the coprocessor transmits on (the AP receives), RX the one it receives on.
+/// INIT_TX / INIT_RX describe the AP's transmit and receive rings respectively.
+/// Both encode a block offset in bits 47:32 and a block count in bits 31:16.
 pub const AFK_INIT_TX: u16 = 0x8a;
 pub const AFK_INIT_RX: u16 = 0x8b;
 pub const AFK_START: u16 = 0xa3;
 pub const AFK_START_ACK: u16 = 0x86;
-/// SEND (AP) / RECV (coprocessor): the sender's new write pointer, bits 31:0.
+/// Both SEND and RECV from the IOP notify a non-empty receive ring.
 pub const AFK_SEND: u16 = 0xa2;
 pub const AFK_RECV: u16 = 0x85;
 pub const AFK_SHUTDOWN: u16 = 0xc0;
 pub const AFK_SHUTDOWN_ACK: u16 = 0xc1;
 
 pub const BLOCK: usize = 0x40;
-/// Ring header: buffer size, read pointer and write pointer, each on its own 64-byte line.
+/// Ring header: buffer size, flags, read pointer and write pointer, each on its own 64-byte line.
 pub const RING_BUFSZ: usize = 0x00;
+pub const RING_FLAGS: usize = 0x04;
+pub const RING_FLAGS_CLASSIC_QE: u32 = 0x0007_0000;
 pub const RING_RPTR: usize = 0x40;
 pub const RING_WPTR: usize = 0x80;
 pub const RING_HEADER: usize = 0xc0;
@@ -70,6 +74,31 @@ pub const CAT_REPLY: u8 = 0x20;
 pub const CAT_COMMAND: u8 = 0x30;
 /// A notification announcing a service on a channel; the payload starts with its name.
 pub const EPIC_TYPE_ANNOUNCE: u16 = 0x30;
+/// AFKEPV2 report type byte at offset 16 inside a v2 packet announcing a service name at 24..56.
+pub const AFK_V2_PUBLISH_REPORT: u8 = 0x11;
+/// AFKEPV2 internal control opcodes (channel 0, 4-byte LE payload at offset 8).
+pub const AFK_V2_OP_AP_READY: u32 = 4;
+pub const AFK_V2_OP_INIT_DONE: u8 = 5;
+
+/// Decodes an AFKEPV2 `PublishReport` packet (`[seq, flags, ch:u16, len:u32, ts:u64, 0x11, ..., name[32]]`).
+pub fn decode_v2_publish(payload: &[u8]) -> Option<(u32, Vec<u8>)> {
+    if payload.len() < 56 { return None; }
+    let ch = u16::from_le_bytes([payload[2], payload[3]]);
+    let body_len = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+    if ch == 0 || body_len != payload.len() - 8 || payload[16] != AFK_V2_PUBLISH_REPORT { return None; }
+    let raw_name = &payload[24..56];
+    let end = raw_name.iter().position(|&c| c == 0).unwrap_or(raw_name.len());
+    if end == 0 || !raw_name[..end].iter().all(|&c| (0x20..=0x7e).contains(&c)) { return None; }
+    Some((u32::from(ch), raw_name[..end].to_vec()))
+}
+
+/// Returns `Some(op)` for an AFKEPV2 channel-0 internal control packet.
+pub fn decode_v2_internal(payload: &[u8]) -> Option<u8> {
+    if payload.len() < 12 { return None; }
+    let ch = u16::from_le_bytes([payload[2], payload[3]]);
+    let body_len = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+    (ch == 0 && body_len >= 4 && body_len == payload.len() - 8).then_some(payload[8])
+}
 
 pub const fn msg(ty: u16, payload: u64) -> u64 {
     (ty as u64) << MSG_TYPE_SHIFT | (payload & ((1 << MSG_TYPE_SHIFT) - 1))
@@ -78,11 +107,11 @@ pub const fn msg_type(m: u64) -> u16 {
     (m >> MSG_TYPE_SHIFT) as u16
 }
 pub const fn ring_msg(ty: u16, offset_blocks: u16, size_blocks: u16) -> u64 {
-    msg(ty, (size_blocks as u64) << 32 | (offset_blocks as u64) << 16)
+    msg(ty, (offset_blocks as u64) << 32 | (size_blocks as u64) << 16)
 }
 
-const fn align_block(n: usize) -> usize {
-    (n + BLOCK - 1) & !(BLOCK - 1)
+const fn align_to(n: usize, align: usize) -> usize {
+    (n + align - 1) & !(align - 1)
 }
 
 /// The shared buffer, as the AP sees it.
@@ -105,6 +134,9 @@ pub trait AfkLink: SharedMem {
     fn recv(&mut self) -> Option<u64>;
     /// Allocates the shared buffer (mapped in DCP's DART) and returns its IOVA.
     fn alloc_shared(&mut self, bytes: usize) -> Result<u64, HalError>;
+    /// Relinquishes the endpoint's buffer on SHUTDOWN_ACK or endpoint destruction. A link
+    /// dropped before ACK must quiesce the device or retain memory still accessible to DMA.
+    fn release_shared(&mut self) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,11 +169,30 @@ impl Ring {
     pub const fn capacity(&self) -> usize {
         self.size - RING_HEADER
     }
-    fn data(&self) -> usize {
-        self.base + RING_HEADER
+
+    /// Detects the ring's cache-line stride (`0x40` or `0x80` on M4) from its header `bufsz`.
+    pub fn stride_and_cap(&self, mem: &impl SharedMem) -> Result<(usize, usize), AfkError> {
+        let bufsz = mem.r32(self.base + RING_BUFSZ) as usize;
+        let hdr = self.size.checked_sub(bufsz).ok_or(AfkError::Corrupt)?;
+        let stride = hdr / 3;
+        if (hdr == 3 * BLOCK || hdr == 3 * 0x80) && bufsz >= 2 * stride && bufsz % stride == 0 {
+            Ok((stride, bufsz))
+        } else {
+            Err(AfkError::Corrupt)
+        }
     }
 
-    /// Writes the header of a fresh ring (the side that owns the ring does this).
+    pub fn header_words(&self, mem: &impl SharedMem) -> [u32; 4] {
+        let stride = self.stride_and_cap(mem).map_or(BLOCK, |(s, _)| s);
+        [
+            mem.r32(self.base + RING_BUFSZ),
+            mem.r32(self.base + RING_FLAGS),
+            mem.r32(self.base + stride),
+            mem.r32(self.base + 2 * stride),
+        ]
+    }
+
+    /// Writes the header of a fresh 64-byte-stride ring (the side that owns the ring does this).
     pub fn init(&self, mem: &mut impl SharedMem) {
         mem.w32(self.base + RING_BUFSZ, self.capacity() as u32);
         mem.w32(self.base + RING_RPTR, 0);
@@ -151,17 +202,17 @@ impl Ring {
     /// Appends a QE; returns the new write pointer. A QE that does not fit before the end
     /// leaves a QE header there (so the reader knows) and starts again at 0.
     pub fn push(&self, mem: &mut impl SharedMem, channel: u32, ty: u32, payload: &[u8]) -> Result<u32, AfkError> {
-        let cap = self.capacity();
-        let need = align_block(QE_HEADER + payload.len());
-        let (rptr, wptr) = (mem.r32(self.base + RING_RPTR) as usize, mem.r32(self.base + RING_WPTR) as usize);
-        if rptr >= cap || wptr >= cap {
+        let (stride, cap) = self.stride_and_cap(mem)?;
+        let need = align_to(QE_HEADER + payload.len(), stride);
+        let (rptr, wptr) = (mem.r32(self.base + stride) as usize, mem.r32(self.base + 2 * stride) as usize);
+        if rptr >= cap || wptr >= cap || rptr % stride != 0 || wptr % stride != 0 {
             return Err(AfkError::Corrupt);
         }
         let used = (wptr + cap - rptr) % cap;
-        let free = cap - used - BLOCK; // one block stays empty: full and empty differ
+        let free = (cap - used).checked_sub(stride).ok_or(AfkError::RingFull)?; // one block stays empty: full and empty differ
         let wraps = wptr + need > cap;
         let cost = if wraps { cap - wptr + need } else { need };
-        if need > cap - BLOCK || cost > free {
+        if need > cap - stride || cost > free {
             return Err(AfkError::RingFull);
         }
         let header = |size: usize| {
@@ -172,25 +223,72 @@ impl Ring {
             h[12..16].copy_from_slice(&ty.to_le_bytes());
             h
         };
+        let data = self.base + 3 * stride;
         let at = if wraps {
             if cap - wptr >= QE_HEADER {
-                mem.write(self.data() + wptr, &header(payload.len()));
+                mem.write(data + wptr, &header(payload.len()));
             }
             0
         } else {
             wptr
         };
-        mem.write(self.data() + at, &header(payload.len()));
-        mem.write(self.data() + at + QE_HEADER, payload);
+        mem.write(data + at, &header(payload.len()));
+        mem.write(data + at + QE_HEADER, payload);
         let new_wptr = ((at + need) % cap) as u32;
-        mem.w32(self.base + RING_WPTR, new_wptr);
+        mem.w32(self.base + 2 * stride, new_wptr);
         Ok(new_wptr)
+    }
+
+    /// Appends a flags-aware QE (supporting 64B and 128B M4 ring strides) and returns
+    /// `(old_wptr, new_wptr, rptr)` for `_buffer_signal_standard`.
+    pub fn push_v2(&self, mem: &mut impl SharedMem, payload: &[u8]) -> Result<(u32, u32, u32), AfkError> {
+        let (stride, cap) = self.stride_and_cap(mem)?;
+        let need = align_to(QE_HEADER + payload.len(), stride);
+        let flags = mem.r32(self.base + RING_FLAGS);
+        let classic = (flags & 0xffff_0000) == RING_FLAGS_CLASSIC_QE;
+        let (rptr, wptr) = (mem.r32(self.base + stride) as usize, mem.r32(self.base + 2 * stride) as usize);
+        if rptr >= cap || wptr >= cap || rptr % stride != 0 || wptr % stride != 0 { return Err(AfkError::Corrupt); }
+        let used = (wptr + cap - rptr) % cap;
+        let free = (cap - used).checked_sub(stride).ok_or(AfkError::RingFull)?;
+        let wraps = wptr + need > cap;
+        let cost = if wraps { cap - wptr + need } else { need };
+        if need > cap - stride || cost > free { return Err(AfkError::RingFull); }
+        let header = |size: usize| {
+            let mut h = [0u8; QE_HEADER];
+            if classic {
+                h[0..4].copy_from_slice(&QE_MAGIC.to_le_bytes());
+                h[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+            } else {
+                h[0..4].copy_from_slice(&(size as u32).to_le_bytes());
+                h[12..16].copy_from_slice(&QE_MAGIC.to_le_bytes());
+            }
+            h
+        };
+        let data = self.base + 3 * stride;
+        let at = if wraps {
+            if cap - wptr >= QE_HEADER { mem.write(data + wptr, &header(payload.len())); }
+            0
+        } else {
+            wptr
+        };
+        mem.write(data + at, &header(payload.len()));
+        mem.write(data + at + QE_HEADER, payload);
+        let new_wptr = ((at + need) % cap) as u32;
+        mem.w32(self.base + 2 * stride, new_wptr);
+        Ok((wptr as u32, new_wptr, rptr as u32))
     }
 
     /// Takes the next QE, if any, and advances the read pointer.
     pub fn pop(&self, mem: &mut impl SharedMem) -> Result<Option<Qe>, AfkError> {
-        let cap = self.capacity();
-        let (mut rptr, wptr) = (mem.r32(self.base + RING_RPTR) as usize, mem.r32(self.base + RING_WPTR) as usize);
+        let (stride, _) = self.stride_and_cap(mem)?;
+        let wptr = mem.r32(self.base + 2 * stride);
+        self.pop_until(mem, wptr)
+    }
+
+    fn pop_until(&self, mem: &mut impl SharedMem, published: u32) -> Result<Option<Qe>, AfkError> {
+        let (stride, cap) = self.stride_and_cap(mem)?;
+        let mut rptr = mem.r32(self.base + stride) as usize;
+        let wptr = published as usize;
         if rptr >= cap || wptr >= cap {
             return Err(AfkError::Corrupt);
         }
@@ -201,28 +299,34 @@ impl Ring {
             let mut h = [0u8; QE_HEADER];
             mem(at, &mut h);
             let w = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
-            (w(0), w(4) as usize, w(8), w(12))
+            let (w0, w1, w2, w3) = (w(0), w(4), w(8), w(12));
+            if w0 == QE_MAGIC { (QE_MAGIC, w1 as usize, w2, w3) }
+            else if w3 == QE_MAGIC { (QE_MAGIC, w0 as usize, w1, w2) }
+            else { (w0, w1 as usize, w2, w3) }
         };
-        let data = self.data();
+        let data = self.base + 3 * stride;
         let mut rd = |at: usize, dst: &mut [u8]| mem.read(data + at, dst);
         let mut h = if cap - rptr >= QE_HEADER { read_header(&mut rd, rptr) } else { (QE_MAGIC, cap, 0, 0) };
         if h.0 != QE_MAGIC {
             return Err(AfkError::Corrupt);
         }
-        if rptr + QE_HEADER + h.1 > cap {
+        if h.1 > (cap - rptr).saturating_sub(QE_HEADER) || cap - rptr < QE_HEADER {
+            if wptr >= rptr || wptr < QE_HEADER { return Err(AfkError::Corrupt); }
             rptr = 0;
             h = read_header(&mut rd, 0);
-            if h.0 != QE_MAGIC {
-                return Err(AfkError::Corrupt);
-            }
         }
-        if QE_HEADER + h.1 > cap - rptr {
+        // Only consume blocks committed by the producer. This also guarantees forward
+        // progress when the payload is opaque and the drain cannot validate EPIC framing.
+        let available = if wptr >= rptr { wptr - rptr } else { cap - rptr };
+        if h.0 != QE_MAGIC || available < QE_HEADER || h.1 > available - QE_HEADER {
             return Err(AfkError::Corrupt);
         }
+        let need = align_to(QE_HEADER + h.1, stride);
+        if need > available { return Err(AfkError::Corrupt); }
         let mut payload = vec![0u8; h.1];
         rd(rptr + QE_HEADER, &mut payload);
-        let next = (rptr + align_block(QE_HEADER + h.1)) % cap;
-        mem.w32(self.base + RING_RPTR, next as u32);
+        let next = (rptr + need) % cap;
+        mem.w32(self.base + stride, next as u32);
         Ok(Some(Qe { channel: h.2, ty: h.3, payload }))
     }
 }
@@ -235,6 +339,25 @@ pub struct Epic {
     pub ty: u16,
     pub tag: u16,
     pub payload: Vec<u8>,
+}
+
+/// EPIC fields at known offsets, including the firmware's actual version bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawEpic {
+    pub version: u8,
+    pub seq: u16,
+    pub sub_version: u8,
+    pub category: u8,
+    pub ty: u16,
+    pub tag: u16,
+    pub payload: Vec<u8>,
+}
+
+impl RawEpic {
+    fn known_version(&self) -> bool { self.version == EPIC_VERSION && self.sub_version == EPIC_SUB_VERSION }
+    fn into_epic(self) -> Epic {
+        Epic { seq: self.seq, category: self.category, ty: self.ty, tag: self.tag, payload: self.payload }
+    }
 }
 
 impl Epic {
@@ -253,21 +376,21 @@ impl Epic {
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, AfkError> {
-        if b.len() < EPIC_HEADER + EPIC_SUB_HEADER || b[0] != EPIC_VERSION || b[EPIC_HEADER + 4] != EPIC_SUB_VERSION {
-            return Err(AfkError::Corrupt);
-        }
+        Self::decode_lenient(b).filter(RawEpic::known_version).map(RawEpic::into_epic).ok_or(AfkError::Corrupt)
+    }
+
+    pub fn decode_lenient(b: &[u8]) -> Option<RawEpic> {
         let s = EPIC_HEADER;
-        let len = u32::from_le_bytes([b[s], b[s + 1], b[s + 2], b[s + 3]]) as usize;
-        let body = &b[EPIC_HEADER + EPIC_SUB_HEADER..];
-        if len > body.len() {
-            return Err(AfkError::Corrupt);
-        }
-        Ok(Self {
+        let body = b.get(EPIC_HEADER + EPIC_SUB_HEADER..)?;
+        let len = u32::from_le_bytes(b[s..s + 4].try_into().ok()?) as usize;
+        Some(RawEpic {
+            version: b[0],
             seq: u16::from_le_bytes([b[1], b[2]]),
+            sub_version: b[s + 4],
             category: b[s + 5],
             ty: u16::from_le_bytes([b[s + 6], b[s + 7]]),
             tag: u16::from_le_bytes([b[s + 16], b[s + 17]]),
-            payload: body[..len].to_vec(),
+            payload: body.get(..len)?.to_vec(),
         })
     }
 }
@@ -326,10 +449,11 @@ pub enum AfkState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AfkEvent {
     Handshake,
+    Unknown(u64),
     Ready,
     /// A service announced itself on `channel`.
     Service { channel: u32, name: Vec<u8> },
-    /// EPIC messages arrived and wait in `take`.
+    /// Entries arrived and wait in `take` or `take_raw`.
     Messages(usize),
     Stopped,
 }
@@ -343,11 +467,15 @@ pub struct AfkEndpoint<L: AfkLink> {
     seq: u16,
     tag: u16,
     inbox: VecDeque<(u32, Epic)>,
+    raw_inbox: VecDeque<Qe>,
+    services: VecDeque<AfkEvent>,
+    more_rx: bool,
 }
 
 impl<L: AfkLink> AfkEndpoint<L> {
     pub fn new(link: L) -> Self {
-        Self { link, state: AfkState::Off, shared: None, rx: None, tx: None, seq: 0, tag: 0, inbox: VecDeque::new() }
+        Self { link, state: AfkState::Off, shared: None, rx: None, tx: None, seq: 0, tag: 0,
+            inbox: VecDeque::new(), raw_inbox: VecDeque::new(), services: VecDeque::new(), more_rx: false }
     }
     pub fn state(&self) -> AfkState {
         self.state
@@ -361,17 +489,18 @@ impl<L: AfkLink> AfkEndpoint<L> {
     pub fn shared(&self) -> Option<(u64, usize)> {
         self.shared
     }
+    pub fn rings(&self) -> (Option<Ring>, Option<Ring>) { (self.tx, self.rx) }
 
     /// Starts the handshake (the RTKit endpoint is already started).
     pub fn start(&mut self) -> Result<(), AfkError> {
-        self.link.send(msg(AFK_INIT, 0)).map_err(AfkError::Link)?;
+        self.link.send(msg(AFK_INIT, AFK_INIT_VERSION)).map_err(AfkError::Link)?;
         self.state = AfkState::WaitGetbuf;
         Ok(())
     }
 
     fn ring(&self, m: u64) -> Result<Ring, AfkError> {
         let (_, len) = self.shared.ok_or(AfkError::Protocol)?;
-        let ring = Ring { base: ((m >> 16) & 0xffff) as usize * BLOCK, size: ((m >> 32) & 0xffff) as usize * BLOCK };
+        let ring = Ring { base: ((m >> 32) & 0xffff) as usize * BLOCK, size: ((m >> 16) & 0xffff) as usize * BLOCK };
         if ring.size <= RING_HEADER + BLOCK || ring.base + ring.size > len {
             return Err(AfkError::Protocol);
         }
@@ -380,13 +509,23 @@ impl<L: AfkLink> AfkEndpoint<L> {
 
     /// Handles at most one endpoint message.
     pub fn poll(&mut self) -> Result<Option<AfkEvent>, AfkError> {
-        let Some(m) = self.link.recv() else { return Ok(None) };
+        if let Some(service) = self.services.pop_front() { return Ok(Some(service)); }
+        let Some(m) = self.link.recv() else {
+            return if self.more_rx { self.drain().map(Some) } else { Ok(None) };
+        };
         let ev = match msg_type(m) {
             AFK_INIT_ACK => AfkEvent::Handshake,
             AFK_GETBUF => {
                 let bytes = ((m >> 16) & 0xffff) as usize * BLOCK;
-                let iova = self.link.alloc_shared(bytes).map_err(AfkError::Link)?;
-                self.shared = Some((iova, bytes));
+                let iova = match self.shared {
+                    Some((iova, size)) if size == bytes => iova,
+                    Some(_) => return Err(AfkError::Protocol),
+                    None => {
+                        let iova = self.link.alloc_shared(bytes).map_err(AfkError::Link)?;
+                        self.shared = Some((iova, bytes));
+                        iova
+                    }
+                };
                 self.link.send(msg(AFK_GETBUF_ACK, iova)).map_err(AfkError::Link)?;
                 self.state = AfkState::WaitRings;
                 AfkEvent::Handshake
@@ -394,9 +533,9 @@ impl<L: AfkLink> AfkEndpoint<L> {
             AFK_INIT_TX | AFK_INIT_RX => {
                 let ring = self.ring(m)?;
                 if msg_type(m) == AFK_INIT_TX {
-                    self.rx = Some(ring);
-                } else {
                     self.tx = Some(ring);
+                } else {
+                    self.rx = Some(ring);
                 }
                 if self.rx.is_some() && self.tx.is_some() {
                     self.link.send(msg(AFK_START, 0)).map_err(AfkError::Link)?;
@@ -408,33 +547,77 @@ impl<L: AfkLink> AfkEndpoint<L> {
                 self.state = AfkState::Ready;
                 AfkEvent::Ready
             }
-            AFK_RECV => return self.drain().map(Some),
+            AFK_RECV | AFK_SEND => return self.drain().map(Some),
             AFK_SHUTDOWN_ACK => {
+                self.release_shared();
                 self.state = AfkState::Off;
                 AfkEvent::Stopped
             }
-            _ => AfkEvent::Handshake,
+            _ => AfkEvent::Unknown(m),
         };
         Ok(Some(ev))
     }
 
-    /// Reads every QE the coprocessor queued; announcements come back as `Service` (one per
-    /// call; the rest stay queued as messages).
+    /// Multiple service announcements can share a single mailbox notification.
     fn drain(&mut self) -> Result<AfkEvent, AfkError> {
         let ring = self.rx.ok_or(AfkError::Protocol)?;
-        let mut service = None;
         let mut n = 0;
-        while let Some(qe) = ring.pop(&mut self.link)? {
-            let epic = Epic::decode(&qe.payload)?;
-            if epic.category == CAT_NOTIFY && epic.ty == EPIC_TYPE_ANNOUNCE && service.is_none() {
-                let end = epic.payload.iter().position(|&c| c == 0).unwrap_or(epic.payload.len());
-                service = Some(AfkEvent::Service { channel: qe.channel, name: epic.payload[..end].to_vec() });
+        // A continually publishing IOP must give the caller a turn to check its deadline.
+        // Finish this batch at the observed write pointer, even if another batch arrives.
+        self.more_rx = false;
+        let (stride, cap) = ring.stride_and_cap(&self.link)?;
+        let published = self.link.r32(ring.base + 2 * stride);
+        let budget = (cap / stride).max(1);
+        let mut popped = 0;
+        while popped < budget {
+            let Some(qe) = ring.pop_until(&mut self.link, published)? else { break };
+            popped += 1;
+            if let Some((ch, name)) = decode_v2_publish(&qe.payload) {
+                self.services.push_back(AfkEvent::Service { channel: ch, name });
                 continue;
             }
-            self.inbox.push_back((qe.channel, epic));
+            if let Some(raw) = Epic::decode_lenient(&qe.payload) {
+                let announce = matches!(raw.category, CAT_REPORT | CAT_NOTIFY) && raw.ty == EPIC_TYPE_ANNOUNCE;
+                let first_service = announce && self.services.is_empty();
+                if announce {
+                    let end = raw.payload.iter().position(|&c| c == 0).unwrap_or(raw.payload.len());
+                    self.services.push_back(AfkEvent::Service { channel: qe.channel, name: raw.payload[..end].to_vec() });
+                }
+                if raw.known_version() {
+                    if !first_service {
+                        self.inbox.push_back((qe.channel, raw.into_epic()));
+                        n += 1;
+                    }
+                    continue;
+                }
+            }
+            self.raw_inbox.push_back(qe);
             n += 1;
         }
-        Ok(service.unwrap_or(AfkEvent::Messages(n)))
+        self.more_rx = self.link.r32(ring.base + stride) != published || self.link.r32(ring.base + 2 * stride) != published;
+        Ok(self.services.pop_front().unwrap_or(AfkEvent::Messages(n)))
+    }
+
+    /// Sends an AFKEPV2 internal control packet (`op`, e.g. `4` = AP ready) on channel 0 and
+    /// signals the coprocessor with `_buffer_signal_standard` (`0x85`).
+    pub fn send_v2_internal(&mut self, op: u32) -> Result<(), AfkError> {
+        if self.state != AfkState::Ready { return Err(AfkError::Protocol); }
+        let ring = self.tx.ok_or(AfkError::Protocol)?;
+        let mut pkt = [0u8; 12];
+        pkt[0] = self.seq as u8;
+        pkt[8..12].copy_from_slice(&op.to_le_bytes());
+        self.seq = self.seq.wrapping_add(1);
+        let (old_wptr, new_wptr, rptr) = ring.push_v2(&mut self.link, &pkt)?;
+        let payload = ((u64::from(rptr) & 0xffff) << 32) | ((u64::from(new_wptr) & 0xffff) << 16) | (u64::from(old_wptr) & 0xffff);
+        self.link.send(msg(AFK_RECV, payload)).map_err(AfkError::Link)
+    }
+
+    /// Drains any QEs currently present in the RX ring even without a new mailbox doorbell.
+    pub fn drain_rx(&mut self) -> Result<Option<AfkEvent>, AfkError> {
+        let Some(ring) = self.rx else { return Ok(None) };
+        let (stride, _) = ring.stride_and_cap(&self.link)?;
+        if self.link.r32(ring.base + stride) == self.link.r32(ring.base + 2 * stride) { return Ok(None); }
+        self.drain().map(Some)
     }
 
     /// Sends an EPIC message of QE type `qe_type` on `channel`.
@@ -461,9 +644,23 @@ impl<L: AfkLink> AfkEndpoint<L> {
         self.inbox.pop_front()
     }
 
+    /// The original channel, QE type and all payload bytes, including any unknown headers.
+    pub fn take_raw(&mut self) -> Option<Qe> { self.raw_inbox.pop_front() }
+
+    fn release_shared(&mut self) {
+        self.more_rx = false;
+        self.rx = None;
+        self.tx = None;
+        if self.shared.take().is_some() { self.link.release_shared(); }
+    }
+
     pub fn shutdown(&mut self) -> Result<(), AfkError> {
         self.link.send(msg(AFK_SHUTDOWN, 0)).map_err(AfkError::Link)
     }
+}
+
+impl<L: AfkLink> Drop for AfkEndpoint<L> {
+    fn drop(&mut self) { self.release_shared(); }
 }
 
 #[cfg(test)]
@@ -511,6 +708,12 @@ mod tests {
         let rptr = mem.r32(0x40 + RING_RPTR) as usize;
         mem.0[0x40 + RING_HEADER + rptr] ^= 0xff;
         assert_eq!(ring.pop(&mut mem), Err(AfkError::Corrupt), "a QE without its magic");
+
+        ring.init(&mut mem);
+        ring.push(&mut mem, 1, QE_NOTIFY, &[0; BLOCK]).unwrap();
+        mem.w32(ring.base + RING_WPTR, BLOCK as u32);
+        assert_eq!(ring.pop(&mut mem), Err(AfkError::Corrupt), "only the first of two QE blocks was published");
+        assert_eq!(mem.r32(ring.base + RING_RPTR), 0);
     }
 
     #[test]
@@ -528,7 +731,7 @@ mod tests {
         let mode = DisplayMode { width: 3024, height: 1964, refresh_mhz: 120_000, format: u32::from_le_bytes(*b"l10r") };
         assert_eq!(DisplayMode::decode(&mode.encode()), Some(mode));
         assert_eq!(msg(AFK_GETBUF, 0x100 << 16), 0x0089_0000_0100_0000);
-        assert_eq!(ring_msg(AFK_INIT_TX, 0x10, 0x80), 0x008a_0080_0010_0000);
+        assert_eq!(ring_msg(AFK_INIT_TX, 0x10, 0x80), 0x008a_0010_0080_0000);
     }
 
     /// A scripted DCP endpoint: it owns the shared buffer's rings once the AP gave it.
@@ -539,7 +742,9 @@ mod tests {
         from_ap: Vec<u64>,
         iop_tx: Option<Ring>,
         iop_rx: Option<Ring>,
+        publish_during_drain: Option<Qe>,
         commands: Vec<Epic>,
+        releases: alloc::rc::Rc<core::cell::Cell<usize>>,
     }
 
     const SHARED_IOVA: u64 = 0x5_0000_0000;
@@ -550,6 +755,11 @@ mod tests {
         }
         fn write(&mut self, off: usize, src: &[u8]) {
             self.mem[off..off + src.len()].copy_from_slice(src);
+            if let Some(ring) = self.iop_tx.filter(|r| r.base + RING_RPTR == off) {
+                if let Some(qe) = self.publish_during_drain.take() {
+                    ring.push(self, qe.channel, qe.ty, &qe.payload).unwrap();
+                }
+            }
         }
     }
 
@@ -566,6 +776,7 @@ mod tests {
             self.from_ap.push(m);
             match msg_type(m) {
                 AFK_INIT => {
+                    assert_eq!(m, 0x0080_0000_0000_0100);
                     self.to_ap.push_back(msg(AFK_INIT_ACK, 0));
                     self.to_ap.push_back(msg(AFK_GETBUF, 0x100 << 16));
                 }
@@ -574,10 +785,10 @@ mod tests {
                     let (tx, rx) = (Ring { base: 0, size: 0x80 * BLOCK }, Ring { base: 0x80 * BLOCK, size: 0x80 * BLOCK });
                     tx.init(self);
                     rx.init(self);
-                    self.iop_tx = Some(tx);
-                    self.iop_rx = Some(rx);
-                    self.to_ap.push_back(ring_msg(AFK_INIT_TX, 0, 0x80));
-                    self.to_ap.push_back(ring_msg(AFK_INIT_RX, 0x80, 0x80));
+                    self.iop_rx = Some(tx);
+                    self.iop_tx = Some(rx);
+                    self.to_ap.push_back(0x008a_0000_0080_0000);
+                    self.to_ap.push_back(0x008b_0080_0080_0000);
                 }
                 AFK_START => {
                     self.to_ap.push_back(msg(AFK_START_ACK, 0));
@@ -605,6 +816,10 @@ mod tests {
         fn recv(&mut self) -> Option<u64> {
             self.to_ap.pop_front()
         }
+        fn release_shared(&mut self) {
+            self.releases.set(self.releases.get() + 1);
+            self.mem.clear();
+        }
         fn alloc_shared(&mut self, bytes: usize) -> Result<u64, HalError> {
             self.mem = vec![0; bytes];
             Ok(SHARED_IOVA)
@@ -621,6 +836,7 @@ mod tests {
             events.push(ev);
         }
         assert_eq!(ep.state(), AfkState::Ready);
+        assert_eq!(ep.rings(), (ep.link().iop_rx, ep.link().iop_tx));
         assert_eq!(ep.shared(), Some((SHARED_IOVA, 0x4000)), "GETBUF of 0x100 blocks = 16 KiB");
         assert!(events.contains(&AfkEvent::Ready));
         assert!(events.contains(&AfkEvent::Service { channel: 9, name: b"dcpav-service-epic".to_vec() }), "the announcement names the service and its channel: {events:?}");
@@ -635,7 +851,95 @@ mod tests {
         let (channel, reply) = ep.take().unwrap();
         assert_eq!((channel, reply.category, reply.tag), (9, CAT_REPLY, tag), "the reply comes back on the channel with the command's tag");
         assert_eq!(DisplayMode::decode(&reply.payload).map(|m| (m.width, m.height, m.refresh_mhz)), Some((3456, 2234, 120_000)));
+        let releases = ep.link().releases.clone();
         ep.shutdown().unwrap();
+        assert_eq!(releases.get(), 0, "the DCP can use shared memory until its ACK");
         assert_eq!(ep.poll().unwrap(), Some(AfkEvent::Stopped));
+        assert_eq!(ep.shared(), None);
+        drop(ep);
+        assert_eq!(releases.get(), 1, "ACK followed by drop releases exactly once");
+    }
+
+    #[test]
+    fn unknown_mailbox_and_raw_entries_survive_discovery() {
+        let mut ep = AfkEndpoint::new(Dcp::default());
+        ep.start().unwrap();
+        while ep.poll().unwrap().is_some() {}
+        let unknown = msg(0xd1, 0xabcd_1234_5678);
+        ep.link_mut().to_ap.push_back(unknown);
+        assert_eq!(ep.poll(), Ok(Some(AfkEvent::Unknown(unknown))));
+
+        let reply = DisplayOp::GetMode.encode(3, 5);
+        let mut announce = Epic { category: CAT_REPORT, ty: EPIC_TYPE_ANNOUNCE, payload: b"service-name\0".to_vec(), ..reply.clone() }.encode();
+        announce[0] = 3;
+        announce[EPIC_HEADER + 4] = 9;
+        announce.extend([0xf1, 0xf2]); // unknown trailer is outside the declared EPIC body
+        assert_eq!(Epic::decode(&announce), Err(AfkError::Corrupt));
+        let raw = Epic::decode_lenient(&announce).unwrap();
+        assert_eq!((raw.version, raw.sub_version, raw.seq, raw.tag), (3, 9, 3, 5));
+        let ring = ep.link().iop_tx.unwrap();
+        ring.push(ep.link_mut(), 7, QE_NOTIFY, &[0xde, 0xad]).unwrap();
+        ring.push(ep.link_mut(), 8, QE_NOTIFY, &announce).unwrap();
+        ring.push(ep.link_mut(), 9, QE_REPLY, &reply.encode()).unwrap();
+        let next = Epic { category: CAT_NOTIFY, ty: EPIC_TYPE_ANNOUNCE, payload: b"another\0".to_vec(), ..reply.clone() };
+        ring.push(ep.link_mut(), 10, QE_NOTIFY, &next.encode()).unwrap();
+        ep.link_mut().to_ap.push_back(msg(AFK_SEND, 0));
+        assert_eq!(ep.poll(), Ok(Some(AfkEvent::Service { channel: 8, name: b"service-name".to_vec() })));
+        assert_eq!(ep.take_raw(), Some(Qe { channel: 7, ty: QE_NOTIFY, payload: vec![0xde, 0xad] }));
+        assert_eq!(ep.take_raw(), Some(Qe { channel: 8, ty: QE_NOTIFY, payload: announce }));
+        assert_eq!(ep.take(), Some((9, reply)));
+        assert_eq!(ep.poll(), Ok(Some(AfkEvent::Service { channel: 10, name: b"another".to_vec() })));
+        assert_eq!(ep.take(), Some((10, next)));
+        ring.push(ep.link_mut(), 11, QE_NOTIFY, &[1]).unwrap();
+        let later = Qe { channel: 12, ty: QE_NOTIFY, payload: vec![2] };
+        ep.link_mut().publish_during_drain = Some(later.clone());
+        ep.link_mut().to_ap.push_back(msg(AFK_RECV, 0));
+        assert_eq!(ep.poll(), Ok(Some(AfkEvent::Messages(1))), "stop at the published pointer");
+        assert_eq!(ep.take_raw().unwrap().channel, 11);
+        assert_eq!(ep.poll(), Ok(Some(AfkEvent::Messages(1))), "resume without a second doorbell");
+        assert_eq!(ep.take_raw(), Some(later));
+        let releases = ep.link().releases.clone();
+        drop(ep);
+        assert_eq!(releases.get(), 1);
+    }
+
+    #[test]
+    fn m4_128b_ring_and_v2_publish_round_trip() {
+        let mut dcp = Dcp::default();
+        dcp.mem = vec![0; 0x8000];
+        let (tx, rx) = (Ring { base: 0, size: 0x4000 }, Ring { base: 0x4000, size: 0x4000 });
+        for r in [tx, rx] {
+            dcp.w32(r.base + RING_BUFSZ, 0x3e80);
+            dcp.w32(r.base + RING_FLAGS, RING_FLAGS_CLASSIC_QE | 6);
+        }
+        assert_eq!(tx.stride_and_cap(&dcp), Ok((0x80, 0x3e80)));
+        assert_eq!(tx.header_words(&dcp), [0x3e80, 0x0007_0006, 0, 0]);
+        let mut ep = AfkEndpoint::new(dcp);
+        ep.shared = Some((SHARED_IOVA, 0x8000));
+        ep.tx = Some(tx);
+        ep.rx = Some(rx);
+        ep.state = AfkState::Ready;
+        ep.send_v2_internal(AFK_V2_OP_AP_READY).unwrap();
+        assert_eq!(ep.link().from_ap, [msg(AFK_RECV, 0x0000_0080_0000)]);
+        assert_eq!(ep.link().r32(tx.base + 0x100), 0x80, "128B-stride wptr at +0x100");
+        assert_eq!(ep.link().r32(tx.base + 0x180), QE_MAGIC);
+        assert_eq!(ep.link().r32(tx.base + 0x180 + QE_HEADER + 8), AFK_V2_OP_AP_READY);
+
+        let mut pub_pkt = vec![0u8; 56];
+        pub_pkt[2..4].copy_from_slice(&9u16.to_le_bytes());
+        pub_pkt[4..8].copy_from_slice(&48u32.to_le_bytes());
+        pub_pkt[16] = AFK_V2_PUBLISH_REPORT;
+        let name = b"dispextE:dcpdptx-port-epic:0";
+        pub_pkt[24..24 + name.len()].copy_from_slice(name);
+        let mut done_pkt = [0u8; 12];
+        done_pkt[4..8].copy_from_slice(&4u32.to_le_bytes());
+        done_pkt[8] = AFK_V2_OP_INIT_DONE;
+        rx.push_v2(ep.link_mut(), &pub_pkt).unwrap();
+        rx.push_v2(ep.link_mut(), &done_pkt).unwrap();
+        assert_eq!(ep.drain_rx(), Ok(Some(AfkEvent::Service { channel: 9, name: name.to_vec() })));
+        let done = ep.take_raw().expect("INIT_DONE queued as raw QE");
+        assert_eq!(decode_v2_internal(&done.payload), Some(AFK_V2_OP_INIT_DONE));
+        assert_eq!(ep.drain_rx(), Ok(None));
+        assert_eq!(ep.link().r32(rx.base + 0x80), 0x100, "128B-stride rptr at +0x80");
     }
 }

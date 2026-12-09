@@ -50,6 +50,7 @@ struct LayoutKey {
     focus: Option<NodeId>,
     caret: usize,
     pictures_ready: usize,
+    cross_origin_to_parent: bool,
 }
 
 pub(crate) struct FrameRenderState {
@@ -67,6 +68,8 @@ pub(crate) struct FrameRenderState {
     pub owners: HashMap<LayoutNodeId, NodeId>,
     /// The DOM generation the sheets and hints were read at.
     pub generation: Option<u64>,
+    /// The effective document base URL last used to rebase inline stylesheet URLs.
+    last_base: Option<String>,
     pub dirty_style: bool,
     pub dirty_layout: bool,
     /// The frame viewport's scroll, kept across layouts.
@@ -82,7 +85,7 @@ impl Default for FrameRenderState {
         Self {
             sheets: Sheets::default(), sheet_specs: Vec::new(), sheet_cors: HashMap::new(), sheet_cache: HashMap::new(),
             requested_css: HashSet::new(), hints: Stylesheet::default(), style_engine: StyleEngine::new(),
-            styles: Styles::default(), paint_tree: Arc::default(), owners: HashMap::new(), generation: None,
+            styles: Styles::default(), paint_tree: Arc::default(), owners: HashMap::new(), generation: None, last_base: None,
             dirty_style: true, dirty_layout: true, scroll: Point::ZERO, dirty_engine: true, sheets_version: 0,
             styled_size: None, key: None,
         }
@@ -198,6 +201,14 @@ impl WebHost {
         Some(&self.frames.by_iframe.get(&parent)?.render.paint_tree)
     }
 
+    /// The computed styles of the document holding `n` (top-level or a frame's).
+    pub(crate) fn holder_styles(&self, n: NodeId) -> Option<&Styles> {
+        let doc = self.owner_document(n);
+        if doc == self.page.doc { return Some(&self.styles); }
+        let parent = self.frames.frame_of_doc(doc)?;
+        Some(&self.frames.by_iframe.get(&parent)?.render.styles)
+    }
+
     /// Reconciles stylesheets/images, computes styles, and lays out all active `<iframe>`
     /// documents at their laid-out `content_box` size (recursively up to `MAX_IFRAME_DEPTH`),
     /// attaching each `Arc<PaintableTree>` into its parent `PaintableTree::subframes`.
@@ -238,6 +249,16 @@ impl WebHost {
         }
     }
 
+    fn cross_origin_to_parent(&self, iframe: NodeId, url: &Url) -> bool {
+        if self.page.dom.get_attr(iframe, "sandbox").is_some_and(|tokens|
+            !tokens.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-same-origin"))) {
+            return true;
+        }
+        if url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc") { return false; }
+        let parent_doc = self.parent_frame_of(iframe).map_or(self.page.doc, |id| self.frames.by_iframe[&id].doc);
+        !url.origin().same_origin(&self.document_origin(parent_doc))
+    }
+
     fn render_frame(&mut self, iframe: NodeId, size: Size, measurer: &mut dyn TextMeasurer) {
         let Some(frame) = self.frames.by_iframe.get_mut(&iframe) else { return };
         let mut render = std::mem::take(&mut frame.render);
@@ -247,16 +268,27 @@ impl WebHost {
         if render.generation != Some(generation) {
             let (specs, images) = scan_frame_doc(self, doc, &base);
             for (img, src, cors) in images {
-                if !self.media.node_image.contains_key(&img) {
+                if !self.media.node_image.contains_key(&img) && !crate::lazy_images::defer(self, img) {
                     let index = self.request_image_for(doc, src, cors);
                     self.media.node_image.insert(img, index);
                 }
             }
-            if specs != render.sheet_specs { render.sheet_specs = specs; render.dirty_engine = true; }
+            let base_str = base.to_string();
+            if specs != render.sheet_specs || render.last_base.as_deref() != Some(base_str.as_str()) {
+                render.sheet_specs = specs;
+                render.last_base = Some(base_str);
+                render.dirty_engine = true;
+            }
             let hints = presentational_hints(&self.page.dom, doc);
-            render.hints = hints;
+            if hints != render.hints {
+                render.hints = hints;
+                if !render.dirty_engine {
+                    render.style_engine.set_presentational_hints(render.hints.clone());
+                    render.dirty_style = true;
+                }
+            }
             render.generation = Some(generation);
-            render.dirty_engine = true;
+            render.dirty_style = true;
         }
         if std::mem::take(&mut render.dirty_engine) {
             self.rebuild_frame_engine(&mut render, iframe, load_id, &base);
@@ -268,7 +300,11 @@ impl WebHost {
             render.styles = compute_styles(&self.page.dom, doc, &render.style_engine, &self.shadow, vp, &HashMap::new());
             render.styled_size = styled_for;
             render.dirty_style = false;
-            self.register_frame_backgrounds(doc, &render.styles);
+            let styles = &mut render.styles;
+            for style in styles.elements.values_mut().chain(styles.before.values_mut()).chain(styles.after.values_mut()).chain(styles.marker.values_mut()) {
+                crate::page::css_urls::tag_style_absolute(style, &base);
+            }
+            self.register_frame_backgrounds(doc, &base, styles);
         }
         // `<img>` entries of the frame, which the top-level reconciliation does not list.
         let frame_images: Vec<(NodeId, usize)> = self.page.dom.descendants(doc)
@@ -278,6 +314,7 @@ impl WebHost {
         let key = LayoutKey {
             size: (size.width.to_bits(), size.height.to_bits()), generation, sheets: render.sheets_version,
             focus: self.input.focus, caret: self.input.caret, pictures_ready,
+            cross_origin_to_parent: self.cross_origin_to_parent(iframe, &url),
         };
         if render.key != Some(key) || render.dirty_layout || render.paint_tree.nodes.is_empty() {
             for (n, i) in frame_images { self.page.pictures.images.insert(n, i); }
@@ -298,6 +335,7 @@ impl WebHost {
                 if let Some(id) = n.id { tree.set_scroll_offset(id, n.scroll_offset); }
             }
             render.scroll = tree.set_viewport_scroll(render.scroll);
+            tree.cross_origin_to_parent = key.cross_origin_to_parent;
             render.paint_tree = Arc::new(tree);
             render.owners = built.owners;
             render.key = Some(key);
@@ -334,8 +372,8 @@ impl WebHost {
     }
 
     /// Asks for the background and mask images a frame's styles name (already absolute).
-    fn register_frame_backgrounds(&mut self, doc: NodeId, styles: &Styles) {
-        let all = styles.elements.values().chain(styles.before.values()).chain(styles.after.values())
+    fn register_frame_backgrounds(&mut self, doc: NodeId, base: &Url, styles: &Styles) {
+        let all = styles.elements.values().chain(styles.before.values()).chain(styles.after.values()).chain(styles.marker.values())
             .flat_map(|s| std::iter::once(s).chain(s.box_style.first_letter.as_deref())
                 .chain(s.box_style.ext.as_deref().and_then(|e| e.first_line.as_deref())));
         for style in all {
@@ -347,10 +385,11 @@ impl WebHost {
                 .filter_map(|image| if let BackgroundImage::Url(raw) = image { Some(raw) } else { None });
             for raw in urls.chain(extra.iter()) {
                 if raw.trim().is_empty() || self.page.pictures.background_urls.contains_key(raw) { continue; }
-                if let Ok(url) = Url::parse(raw) {
-                    let index = self.request_image_for(doc, url, CorsSetting::NoCors);
-                    self.page.pictures.background_urls.insert(raw.clone(), index);
-                }
+                let (text, spec) = crate::page::css_urls::untag(raw);
+                if text.is_empty() || text.starts_with('#') { continue; }
+                let Ok(url) = Url::parse_with_base(&text, base) else { continue };
+                let index = self.request_css_image_in(doc, url, spec.as_ref());
+                self.page.pictures.background_urls.insert(raw.clone(), index);
             }
         }
         self.page.pictures.wants_unoriented |= styles.elements.values().chain(styles.before.values()).chain(styles.after.values())
@@ -395,4 +434,37 @@ impl WebHost {
         self.dirty.paint = true;
         result
     }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_tree_origin_tracks_sandbox_and_parent_origin() {
+    use crate::{PageSession, RuntimeConfig};
+    use makepad_web_types::{FixedTextMeasurer, PageCommand};
+    let size = Size::new(160., 120.);
+    let mut p = PageSession::new(size, RuntimeConfig { enable_js: false, ..Default::default() });
+    p.handle_command(PageCommand::LoadHtml { base_url: "https://a.test/".into(),
+        html: "<iframe id=f srcdoc='<p>frame</p>'></iframe>".into() }, &mut FixedTextMeasurer);
+    let h = &mut p.host;
+    let f = h.page.dom.get_element_by_id(h.page.doc, "f").unwrap();
+    let tree = |h: &WebHost| h.frames.by_iframe[&f].render.paint_tree.clone();
+    h.render_frame(f, size, &mut FixedTextMeasurer);
+    let original = tree(h);
+    assert!(!original.cross_origin_to_parent);
+    h.render_frame(f, size, &mut FixedTextMeasurer);
+    assert!(Arc::ptr_eq(&original, &tree(h)), "equal inputs reuse the frame tree");
+    h.page.dom.set_attr(f, "sandbox", "allow-scripts");
+    h.render_frame(f, size, &mut FixedTextMeasurer);
+    assert!(tree(h).cross_origin_to_parent);
+    h.page.dom.set_attr(f, "sandbox", "allow-scripts ALLOW-SAME-ORIGIN");
+    h.render_frame(f, size, &mut FixedTextMeasurer);
+    assert!(!tree(h).cross_origin_to_parent);
+    let url = Url::parse("https://b.test/frame").unwrap();
+    h.frames.by_iframe.get_mut(&f).unwrap().url = url.clone();
+    h.render_frame(f, size, &mut FixedTextMeasurer);
+    assert!(tree(h).cross_origin_to_parent, "origin changes invalidate an otherwise equal key");
+    h.page.origin = url.origin();
+    h.page.url = url;
+    h.render_frame(f, size, &mut FixedTextMeasurer);
+    assert!(!tree(h).cross_origin_to_parent, "a changed embedding origin invalidates the key");
 }

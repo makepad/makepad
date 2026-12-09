@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `margin-trim` on block containers (CSS Box 4 §3.3).
 //!
 //! `block-start` trims the block-start margins that adjoin the container's
@@ -46,12 +48,38 @@ pub(crate) fn trim_edge(mut e: BoxEdges, trim: BlockTrim, at_top: bool) -> BoxEd
 /// Drops the margins a laid-out child carries through its start edge (and,
 /// when it collapses through itself, through its end edge too) while it
 /// still adjoins the trimmed start edge.
-pub(crate) fn trim_frag(f: &mut Frag<'_>, trim: BlockTrim, at_top: bool) {
+pub(crate) fn trim_frag(f: &mut Frag<'_>, trim: BlockTrim, at_top: bool, original_top: f32) {
     if trim.start && at_top {
-        f.mt = Collapse::default();
-        f.margin.top = 0.0;
-        if f.collapse_through {
-            f.mb = Collapse::default();
+        f.margin.top = original_top;
+        trim_leading(f);
+    }
+}
+
+fn open_flow(f: &Frag<'_>) -> bool {
+    let bs = &f.style.box_style;
+    f.lines.is_empty() && matches!(bs.display, Display::Block | Display::ListItem)
+        && !bs.is_scroll_container() && !bs.is_query_container()
+        && !bs.has_layout_containment() && !bs.has_paint_containment()
+        && crate::bfc::effective_clamp(bs).is_none()
+        && bs.ext.as_deref().and_then(|e| e.display_css).is_none_or(|d| !d.contains("flow-root"))
+}
+
+// An ancestor can trim a margin already trimmed by a descendant container.
+fn record(margin: &mut f32, trimmed: &mut f32) {
+    if *margin != 0.0 { *trimmed = std::mem::take(margin); }
+}
+
+fn trim_leading(f: &mut Frag<'_>) {
+    f.mt = Collapse::default();
+    record(&mut f.margin.top, &mut f.trimmed_margins.top);
+    if f.collapse_through {
+        f.mb = Collapse::default();
+        record(&mut f.margin.bottom, &mut f.trimmed_margins.bottom);
+    }
+    if f.border.top == 0.0 && f.padding.top == 0.0 && open_flow(f) {
+        for child in f.children.iter_mut().filter(|c| c.style.box_style.float == Float::None) {
+            trim_leading(child);
+            if !child.collapse_through { break }
         }
     }
 }
@@ -84,24 +112,15 @@ fn trim_trailing(children: &mut [Frag<'_>], end_y: f32) {
             f.pos.y = end_y;
             f.mt = Collapse::default();
             f.mb = Collapse::default();
-            f.margin.top = 0.0;
-            f.margin.bottom = 0.0;
+            record(&mut f.margin.top, &mut f.trimmed_margins.top);
+            record(&mut f.margin.bottom, &mut f.trimmed_margins.bottom);
             trim_trailing(&mut f.children, 0.0);
             continue;
         }
         f.mb = Collapse::default();
-        f.margin.bottom = 0.0;
-        let bs = &f.style.box_style;
-        let open_end = f.border.bottom == 0.0
-            && f.padding.bottom == 0.0
-            && !f.definite_height
-            && !f.mb_has_clearance
-            && !bs.is_query_container()
-            && crate::bfc::effective_clamp(bs).is_none()
-            && f.lines.is_empty()
-            && matches!(bs.display, Display::Block | Display::ListItem)
-            && !bs.is_scroll_container()
-            && bs.ext.as_deref().and_then(|e| e.display_css).is_none_or(|d| !d.contains("flow-root"));
+        record(&mut f.margin.bottom, &mut f.trimmed_margins.bottom);
+        let open_end = f.border.bottom == 0.0 && f.padding.bottom == 0.0
+            && !f.definite_height && !f.mb_has_clearance && open_flow(f);
         let h = f.size.height;
         let last_bottom = f.children.iter().rev().find(|c| c.style.box_style.float == Float::None && !c.collapse_through).map(|c| c.pos.y + c.size.height);
         if open_end && last_bottom.is_none_or(|b| (b - h).abs() < crate::bfc::EPS) {

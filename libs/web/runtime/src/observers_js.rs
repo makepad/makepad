@@ -4,7 +4,7 @@ use crate::js_host::{accessor, arg, field, method, prop, with_host, HostClass, W
 use crate::session::{Events, PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectKind};
+use makepad_js::{GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId};
 use makepad_web_dom::{MutationKind, MutationObserverInit, MutationRecord, NodeId, ObserverId};
 use makepad_web_types::{Point,Rect};
 use makepad_web_layout::PaintableTree;
@@ -17,7 +17,10 @@ use resize_obs::{new_resize_observer, resize_target};
 
 #[path = "remembered_size.rs"]
 mod remembered_size;
-pub(crate) use remembered_size::{apply_remembered, forget_disconnected_and_non_auto, frame_axis, frame_natural_size, request_resize_for_frame};
+pub(crate) use remembered_size::{
+    apply_remembered, forget_disconnected_and_non_auto, frame_axis, frame_natural_size, request_resize_for_frame,
+    style_uses_auto_sizing,
+};
 
 pub(crate) struct ExtraAttrMutation {
     pub target: NodeId,
@@ -140,13 +143,7 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             }
             let target = h.alloc(vm, HostClass::ComputedStyle, u64::from(n.0.get()) | pseudo << 32, vec![el]);
             vm.temp_roots.push(target);
-            vm.has_proxies = true;
-            let proxy = vm.alloc_object(None, ObjectKind::Proxy {
-                target: target.as_obj(),
-                handler: Some(h.intrinsics.unwrap().computed_style_handler),
-                callable: false,
-                constructable: false,
-            });
+            let proxy = vm.alloc_proxy(target.as_obj(), Some(h.intrinsics.unwrap().computed_style_handler), false, false);
             vm.temp_roots.pop();
             Ok(JsValue::from_obj(proxy))
         })
@@ -217,7 +214,7 @@ fn observe(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     })
 }
 fn record(vm: &mut Vm, h: &mut WebHost, r: MutationRecord) -> JsValue {
-    let obj = vm.alloc_object(Some(h.protos["MutationRecord"]), ObjectKind::Ordinary);
+    let obj = vm.alloc_ordinary(Some(h.protos["MutationRecord"]));
     let kind = match r.kind {
         MutationKind::Attributes => "attributes",
         MutationKind::CharacterData => "characterData",
@@ -248,7 +245,7 @@ fn record(vm: &mut Vm, h: &mut WebHost, r: MutationRecord) -> JsValue {
     JsValue::from_obj(obj)
 }
 fn extra_record(vm: &mut Vm, h: &mut WebHost, r: ExtraAttrMutation) -> JsValue {
-    let obj = vm.alloc_object(Some(h.protos["MutationRecord"]), ObjectKind::Ordinary);
+    let obj = vm.alloc_ordinary(Some(h.protos["MutationRecord"]));
     let kind = vm.new_string("attributes");
     field(vm, obj, "type", kind);
     let tgt = h.wrap_node(vm, r.target);
@@ -435,7 +432,9 @@ impl PageSession {
             });
         if !bad { return; }
         self.host.input.focus = None;
-        self.host.page.dom.set_pseudo_state(focused, makepad_web_dom::PseudoState::FOCUS, false);
+        self.host.input.focus_nav_start = None;
+        self.host.input.carousel.focused_pseudo = None;
+        crate::hover_fast::clear_focus_pseudo(&mut self.host, focused);
         self.host.dirty.style = true;
         self.fire(Some(focused), "blur", "Event", false, false, Default::default(), events);
         self.fire(Some(focused), "focusout", "Event", true, false, Default::default(), events);

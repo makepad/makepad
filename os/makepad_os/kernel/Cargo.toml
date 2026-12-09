@@ -25,7 +25,7 @@ test = false
 bench = false
 
 [dependencies]
-makepad-os-core = { path = "../core", features = ["phys-mmio"] }
+makepad-os-core = { path = "../core", features = ["phys-mmio", "alloc"] }
 makepad-os-driver-usb-hid = { path = "../drivers/usb_hid" }
 makepad-os-driver-usb-midi = { path = "../drivers/usb_midi" }
 makepad-os-driver-usb-cdc-acm = { path = "../drivers/usb_cdc_acm" }

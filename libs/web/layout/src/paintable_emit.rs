@@ -1,25 +1,145 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use super::shaping::{line_items, text_fragment};
 
 fn map_rect(m: [f32; 6], r: Rect) -> Rect {
     bounds(corners(r).map(|p| map_point(m, p)))
 }
 
-fn text_fragment(t: FragText, owner: usize, by: Point) -> TextFragment {
-    TextFragment {
-        node: t.node,
-        owner,
-        rect: shift(t.rect, by),
-        text: t.text,
-        font_id: t.font_id,
-        color: t.color,
-        decoration: t.decoration,
+/// The overflow clip edge of `n` on each clipping axis (CSS Overflow 3 §2.2): for
+/// `overflow: clip` the `overflow-clip-margin` edge (CSS Overflow 4 §3.2), else the border box.
+fn clip_window(n: &PaintNode) -> [Option<(f32, f32)>; 2] {
+    use makepad_web_css::{Overflow, VisualBox};
+    let bs = &n.style.box_style;
+    let (clip_x, clip_y) = bs.clip_axes();
+    if !clip_x && !clip_y {
+        return [None, None];
+    }
+    let (margin_x, margin_y) = (bs.overflow_x == Overflow::Clip, bs.overflow_y == Overflow::Clip);
+    let (visual, margin) = if margin_x || margin_y { bs.overflow_clip_margin() } else { (VisualBox::PaddingBox, 0.0) };
+    let edge = match visual {
+        VisualBox::BorderBox => n.border_box,
+        VisualBox::PaddingBox => n.padding_box,
+        VisualBox::ContentBox => n.content_box,
+    };
+    let own = n.border_box;
+    let x = if margin_x { (edge.x - margin, edge.right() + margin) } else { (own.x, own.right()) };
+    let y = if margin_y { (edge.y - margin, edge.bottom() + margin) } else { (own.y, own.bottom()) };
+    [clip_x.then_some(x), clip_y.then_some(y)]
+}
+
+/// The part of a child's overflow its parent sees. On a clipping axis the descendants' ink
+/// stops at the clip edge; a margin alone adds no ink, so the result always holds the
+/// child's own border box and nothing beyond `covered`.
+fn propagated_clip_bounds(n: &PaintNode, covered: Rect) -> Rect {
+    let own = n.border_box;
+    let [x, y] = clip_window(n);
+    let mut out = covered;
+    if let Some((lo, hi)) = x {
+        let (l, r) = (covered.x.max(lo).min(own.x), covered.right().min(hi).max(own.right()));
+        (out.x, out.width) = (l, r - l);
+    }
+    if let Some((lo, hi)) = y {
+        let (t, b) = (covered.y.max(lo).min(own.y), covered.bottom().min(hi).max(own.bottom()));
+        (out.y, out.height) = (t, b - t);
+    }
+    out
+}
+
+/// A descendant's transformed overflow as an ancestor sees it: a rectangle under an exact matrix,
+/// so opposite rotations still cancel, or the filled convex polygon a clip window left of one.
+enum Xform {
+    Rect([f32; 6], Rect),
+    Poly(Vec<Point>),
+}
+
+impl Xform {
+    /// The same overflow under the ancestor transform `m`.
+    fn under(self, m: [f32; 6]) -> Xform {
+        match self {
+            Xform::Rect(cm, r) => Xform::Rect(mul_affine(m, cm), r),
+            Xform::Poly(ps) => Xform::Poly(ps.into_iter().map(|p| map_point(m, p)).collect()),
+        }
+    }
+
+    fn bounds(&self) -> Rect {
+        match self {
+            Xform::Rect(m, r) => map_rect(*m, *r),
+            Xform::Poly(ps) => {
+                let (lo, hi) = ps.iter().fold((ps[0], ps[0]), |(lo, hi), p| {
+                    (Point::new(lo.x.min(p.x), lo.y.min(p.y)), Point::new(hi.x.max(p.x), hi.y.max(p.y)))
+                });
+                Rect::new(lo.x, lo.y, hi.x - lo.x, hi.y - lo.y)
+            }
+        }
     }
 }
 
+/// Clips the transformed overflow of `n`'s descendants to its clip window in its own local
+/// coordinates, before an ancestor composes a transform with it (CSS Overflow 3 §2.2). A
+/// rectangle the window does not trim keeps its exact matrix. A trimmed one becomes the convex
+/// polygon that survives, filled, so a later window or transform keeps its true vertices and its
+/// interior rather than the corners of its bounds; one clipped away entirely is dropped.
+fn clip_xforms(n: &PaintNode, items: Vec<Xform>) -> Vec<Xform> {
+    let [x, y] = clip_window(n);
+    if x.is_none() && y.is_none() {
+        return items;
+    }
+    let within = |p: &Point| [(x, p.x), (y, p.y)].iter().all(|&(w, v)| w.is_none_or(|(lo, hi)| (lo..=hi).contains(&v)));
+    items.into_iter().filter_map(|item| {
+        let mut poly = match item {
+            Xform::Rect(m, r) => {
+                let [tl, tr, bl, br] = corners(r).map(|p| map_point(m, p));
+                if [tl, tr, bl, br].iter().all(within) {
+                    return Some(Xform::Rect(m, r));
+                }
+                vec![tl, tr, br, bl]
+            }
+            Xform::Poly(ps) => ps,
+        };
+        for (window, horizontal) in [(x, true), (y, false)] {
+            let Some((lo, hi)) = window else { continue };
+            poly = clip_side(&poly, horizontal, lo, true);
+            poly = clip_side(&poly, horizontal, hi, false);
+        }
+        (!poly.is_empty()).then_some(Xform::Poly(poly))
+    }).collect()
+}
+
+/// One Sutherland-Hodgman step: the part of `poly` on the kept side of the line `x = bound`
+/// (`y = bound` when not `horizontal`), which is above it when `low` and below it otherwise.
+fn clip_side(poly: &[Point], horizontal: bool, bound: f32, low: bool) -> Vec<Point> {
+    let v = |p: Point| if horizontal { p.x } else { p.y };
+    let inside = |p: Point| if low { v(p) >= bound } else { v(p) <= bound };
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    for (i, &p) in poly.iter().enumerate() {
+        let q = poly[(i + 1) % poly.len()];
+        if inside(p) { out.push(p); }
+        if inside(p) != inside(q) {
+            let t = (bound - v(p)) / (v(q) - v(p));
+            out.push(Point::new(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t));
+        }
+    }
+    out
+}
+
+/// The id of the nearest inline box with one that encloses sibling `k`, skipping anonymous
+/// ones (they carry no style of their own to paint). Stops on a broken or cyclic link.
+fn id_bearing_inline_parent(links: &[(Option<LayoutNodeId>, Option<usize>)], k: usize) -> Option<LayoutNodeId> {
+    let mut at = links[k].1;
+    for _ in 0..links.len() {
+        let (id, up) = *links.get(at?)?;
+        if id.is_some() {
+            return id;
+        }
+        at = up;
+    }
+    None
+}
+
 fn emit(frag: Frag<'_>, origin: Point, parent: Option<usize>, tree: &mut PaintableTree,
-        stacking_parents: &mut Vec<(usize, u32)>) -> (usize, Vec<([f32; 6], Rect)>) {
+        stacking_parents: &mut Vec<(usize, u32)>) -> (usize, Vec<Xform>) {
     let at = Point::new(origin.x + frag.pos.x, origin.y + frag.pos.y);
     let (b, p) = (frag.border, frag.padding);
     let border_box = Rect::new(at.x, at.y, frag.size.width, frag.size.height);
@@ -60,6 +180,7 @@ fn emit(frag: Frag<'_>, origin: Point, parent: Option<usize>, tree: &mut Paintab
         column_boxes: frag.column_boxes.into_iter().map(|r| shift(r, content_origin)).collect(),
         id: frag.id,
         parent,
+        inline_parent_id: None,
         children: Vec::new(),
         tree_order: frag.order,
         style: frag.style,
@@ -70,7 +191,7 @@ fn emit(frag: Frag<'_>, origin: Point, parent: Option<usize>, tree: &mut Paintab
         scroll_offset: Point::ZERO,
         lines: Vec::new(),
         content: frag.content,
-        marker: frag.marker.map(|m| text_fragment(m, index, at)),
+        marker: frag.marker.map(|m| text_fragment(m, index, at, None, 0)),
         stacking_parent: None,
         intrinsic_size: frag.intrinsic_size,
         grid_tracks: frag.grid_tracks,
@@ -83,13 +204,20 @@ fn emit(frag: Frag<'_>, origin: Point, parent: Option<usize>, tree: &mut Paintab
     let mut child_hung_cap = Vec::with_capacity(frag.children.len());
     let mut child_collapse_through = Vec::with_capacity(frag.children.len());
     let mut child_xforms = Vec::with_capacity(frag.children.len());
+    let mut child_flow = Vec::with_capacity(frag.children.len());
+    let inline_links: Vec<(Option<LayoutNodeId>, Option<usize>)> =
+        frag.children.iter().map(|c| (c.id, c.inline_parent)).collect();
     for child in frag.children {
         child_margins.push(child.margin);
+        child_flow.push((child.relative_shift, child.mb.value()));
         child_hung_cap.push(child.hung_inline_max_right.map(|x| at.x + x));
         child_collapse_through.push(child.collapse_through);
         let (ci, xforms) = emit(child, at, Some(index), tree, stacking_parents);
         map.push(ci);
         child_xforms.push(xforms);
+    }
+    for (k, &ci) in map.iter().enumerate() {
+        tree.nodes[ci].inline_parent_id = id_bearing_inline_parent(&inline_links, k);
     }
     let self_scroll = tree.nodes[index].style.box_style.is_scroll_container();
     let (neg_x, neg_y) = if self_scroll { scroll_overflow_neg(&tree.nodes[index].style) } else { (false, false) };
@@ -103,7 +231,7 @@ fn emit(frag: Frag<'_>, origin: Point, parent: Option<usize>, tree: &mut Paintab
     let mut any_transformed = false;
     let mut overflow = padding_box;
     let mut plain_overflow = padding_box;
-    let mut propagated_xforms: Vec<([f32; 6], Rect)> = Vec::new();
+    let mut propagated_xforms: Vec<Xform> = Vec::new();
     let mut lines = Vec::with_capacity(frag.lines.len());
     for line in frag.lines {
         let rect = shift(line.rect, at);
@@ -116,20 +244,7 @@ fn emit(frag: Frag<'_>, origin: Point, parent: Option<usize>, tree: &mut Paintab
             inflow_t = inflow_t.min(rect.y);
             inflow_b = inflow_b.max(rect.bottom());
         }
-        let items = line
-            .items
-            .into_iter()
-            .map(|item| match item {
-                FragItem::Text(t) => {
-                    let owner = t.owner.map_or(index, |o| map[o]);
-                    LineItem::Text(text_fragment(t, owner, at))
-                }
-                FragItem::InlineBox { child, rect } => {
-                    LineItem::InlineBox { node: map[child], rect: shift(rect, at) }
-                }
-                FragItem::Atomic { child } => LineItem::Atomic { node: map[child] },
-            })
-            .collect();
+        let items = line_items(line.items, line.shaping.as_deref(), line.projection.as_ref(), &map, index, at);
         lines.push(LineBox { rect, baseline: line.baseline + at.y, items });
     }
     for (idx, (&c, cm)) in map.iter().zip(child_margins.iter()).enumerate() {
@@ -147,33 +262,39 @@ fn emit(frag: Frag<'_>, origin: Point, parent: Option<usize>, tree: &mut Paintab
             continue;
         }
         let (clip_x, clip_y) = bs.clip_axes();
-        let mut covered = union(n.border_box, n.overflow_rect);
+        let (rel, collapsed_end) = child_flow[idx];
+        let transformed = !cxforms.is_empty();
+        // A clip on either axis keeps the true vertices of the transformed descendants (`clip_xforms`);
+        // with the box itself and the plain overflow that travels with them, they are all it covers.
+        let cxforms = clip_xforms(n, cxforms);
+        let mut covered = if (clip_x || clip_y) && transformed {
+            cxforms.iter().fold(n.border_box, |a, x| union(a, x.bounds()))
+        } else {
+            union(n.border_box, n.overflow_rect)
+        };
         if let Some(cap_r) = hung_cap {
             if covered.right() > *cap_r {
                 covered.width = (*cap_r - covered.x).max(0.0);
             }
         }
-        if clip_x {
-            covered.x = n.border_box.x;
-            covered.width = n.border_box.width;
-        }
-        if clip_y {
-            covered.y = n.border_box.y;
-            covered.height = n.border_box.height;
-        }
+        covered = propagated_clip_bounds(n, covered);
+        let clipped = covered;
+        // CSS Position 3 §3.3: a relative offset moves the box's ink but keeps its
+        // normal-flow space, which is what the parent's alignment bounds hold.
+        let flow_box = Rect::new(n.border_box.x - rel.x, n.border_box.y - rel.y, n.border_box.width, n.border_box.height);
         let is_inflow = !n.style.is_out_of_flow();
         let matrix = tree.node_transform(c);
-        if matrix.is_some() || !cxforms.is_empty() {
+        if matrix.is_some() || transformed {
             any_transformed = true;
         }
         let add_float_margin = is_inflow && bs.float != makepad_web_css::Float::None;
-        let add_scroll_margin = is_inflow
-            && self_scroll
-            && matrix.is_none()
-            && (covered.width > 0.0 || covered.height > 0.0);
-        let (mut layout_l, mut layout_r) = (n.border_box.x, n.border_box.right());
-        let (mut layout_t, mut layout_b) = (n.border_box.y, n.border_box.bottom());
-        if add_float_margin || add_scroll_margin {
+        // CSS Overflow 3 §2.2: a scroll container's in-flow child joins its alignment bounds
+        // with its normal-flow margin box, wherever a relative offset moves its ink. A
+        // transformed child contributes its transformed box instead (csswg-drafts #12113).
+        let flow_bounds = is_inflow && self_scroll && matrix.is_none() && (covered.width > 0.0 || covered.height > 0.0);
+        let (mut layout_l, mut layout_r) = (flow_box.x, flow_box.right());
+        let (mut layout_t, mut layout_b) = (flow_box.y, flow_box.bottom());
+        if add_float_margin || flow_bounds {
             // Use authored inline-end margin in block containers so CSS 2.1 §10.3.3
             // overconstrained margin expansion does not inflate scrollWidth.
             let end_r = if self_flex_or_grid || add_float_margin {
@@ -189,45 +310,51 @@ fn emit(frag: Frag<'_>, origin: Point, parent: Option<usize>, tree: &mut Paintab
             let end_t = cm.top.max(0.0);
             // Self-collapsing block children already contributed their collapsed
             // end margin to `frag.flow_height`; adding raw `cm.bottom` double-counts.
+            // A block-level child in a horizontal block flow ends at its collapsed
+            // block-end margin, joined with the adjoining margins of its last child.
+            let block_end_collapsed = !self_flex_or_grid && !add_float_margin
+                && !tree.nodes[index].style.inherited.writing_mode().is_vertical()
+                && !bs.display.is_inline_level();
             let end_b = if !self_flex_or_grid && !add_float_margin && collapse_through {
                 0.0
+            } else if block_end_collapsed {
+                collapsed_end.max(0.0)
             } else {
                 cm.bottom.max(0.0)
             };
-            layout_l = n.border_box.x - if neg_x && self_scroll { end_l } else { 0.0 };
-            layout_r = n.border_box.right() + if !neg_x || !self_scroll { end_r } else { 0.0 };
-            layout_t = n.border_box.y - if neg_y && self_scroll { end_t } else { 0.0 };
-            layout_b = n.border_box.bottom() + if !neg_y || !self_scroll { end_b } else { 0.0 };
-            let left = if neg_x && self_scroll { layout_l.min(covered.x) } else { covered.x };
-            let right = if !neg_x || !self_scroll { layout_r.max(covered.right()) } else { covered.right() };
-            let top = if neg_y && self_scroll { layout_t.min(covered.y) } else { covered.y };
-            let bottom = if !neg_y || !self_scroll { layout_b.max(covered.bottom()) } else { covered.bottom() };
+            layout_l = flow_box.x - if neg_x && self_scroll { end_l } else { 0.0 };
+            layout_r = flow_box.right() + if !neg_x || !self_scroll { end_r } else { 0.0 };
+            layout_t = flow_box.y - if neg_y && self_scroll { end_t } else { 0.0 };
+            layout_b = flow_box.bottom() + if !neg_y || !self_scroll { end_b } else { 0.0 };
+            // The margins still surround the displaced box's own coverage.
+            let left = if neg_x && self_scroll { (layout_l + rel.x).min(covered.x) } else { covered.x };
+            let right = if !neg_x || !self_scroll { (layout_r + rel.x).max(covered.right()) } else { covered.right() };
+            let top = if neg_y && self_scroll { (layout_t + rel.y).min(covered.y) } else { covered.y };
+            let bottom = if !neg_y || !self_scroll { (layout_b + rel.y).max(covered.bottom()) } else { covered.bottom() };
             covered = Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0));
         }
         let mut own_covered = covered;
-        let mut xform_items: Vec<([f32; 6], Rect)> = Vec::new();
+        let mut xform_items: Vec<Xform> = Vec::new();
         if let Some(m) = matrix {
-            if clip_x && clip_y {
-                xform_items.push((m, n.border_box));
-            } else {
-                // `cxforms` hold exact pre-AABB descendant transformed rects; compose
-                // directly with `m` so e.g. rotate(-45deg) * rotate(45deg) cancels out.
-                xform_items.push((m, if cxforms.is_empty() { covered } else { n.border_box }));
-                for (cm, cr) in cxforms {
-                    xform_items.push((mul_affine(m, cm), cr));
-                }
-            }
-            let mut tb = map_rect(xform_items[0].0, xform_items[0].1);
-            for &(xm, xr) in &xform_items[1..] {
-                tb = union(tb, map_rect(xm, xr));
-            }
+            // `cxforms` hold the descendants' exact transformed overflow, clipped to this box's
+            // window; compose it with `m` so e.g. rotate(-45deg) * rotate(45deg) cancels out.
+            let own = if !cxforms.is_empty() { n.border_box } else if clip_x && clip_y { clipped } else { covered };
+            xform_items.push(Xform::Rect(m, own));
+            xform_items.extend(cxforms.into_iter().map(|x| x.under(m)));
+            let tb = xform_items[1..].iter().fold(xform_items[0].bounds(), |a, x| union(a, x.bounds()));
             covered = tb;
             own_covered = tb;
-        } else if !cxforms.is_empty() {
-            if !(clip_x && clip_y) {
-                xform_items = cxforms;
-            }
+        } else if transformed {
+            xform_items = cxforms;
             own_covered = n.border_box;
+        }
+        if flow_bounds {
+            // Even when the moved ink lies beyond the scroll origin.
+            has_inflow = true;
+            inflow_l = inflow_l.min(layout_l);
+            inflow_r = inflow_r.max(layout_r);
+            inflow_t = inflow_t.min(layout_t);
+            inflow_b = inflow_b.max(layout_b);
         }
         if self_scroll {
             let outside_x = if !neg_x {
@@ -245,17 +372,12 @@ fn emit(frag: Frag<'_>, origin: Point, parent: Option<usize>, tree: &mut Paintab
             }
             // CSS Overflow 3 §2.2: scroll-container end padding inflates direct in-flow
             // layout bounds (border+margin box), not overflowing descendant rectangles.
-            if is_inflow && (covered.width > 0.0 || covered.height > 0.0) {
+            if is_inflow && matrix.is_some() && (covered.width > 0.0 || covered.height > 0.0) {
                 has_inflow = true;
-                let (xl, xr, yt, yb) = if matrix.is_some() {
-                    (covered.x, covered.right(), covered.y, covered.bottom())
-                } else {
-                    (layout_l, layout_r, layout_t, layout_b)
-                };
-                inflow_l = inflow_l.min(xl);
-                inflow_r = inflow_r.max(xr);
-                inflow_t = inflow_t.min(yt);
-                inflow_b = inflow_b.max(yb);
+                inflow_l = inflow_l.min(covered.x);
+                inflow_r = inflow_r.max(covered.right());
+                inflow_t = inflow_t.min(covered.y);
+                inflow_b = inflow_b.max(covered.bottom());
             }
         } else {
             if matrix.is_none() {
@@ -297,7 +419,9 @@ fn emit(frag: Frag<'_>, origin: Point, parent: Option<usize>, tree: &mut Paintab
     let out_xforms = if self_scroll {
         Vec::new()
     } else if !propagated_xforms.is_empty() {
-        let _ = plain_overflow;
+        // The parent composes this box's border box with the exact items, so the overflow that
+        // no transform moved travels with them: a clip window above may keep part of it.
+        propagated_xforms.push(Xform::Rect([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], plain_overflow));
         propagated_xforms
     } else {
         Vec::new()
@@ -320,6 +444,11 @@ pub(crate) fn flatten(root: Frag<'_>, viewport: Size, font_table: Vec<FontSpec>)
         }
         for (i, order) in stacking_parents {
             tree.nodes[i].stacking_parent = order_to_idx.get(&order).copied();
+        }
+    }
+    for (i, node) in tree.nodes.iter().enumerate() {
+        if matches!(node.style.box_style.position, makepad_web_css::Position::Absolute | makepad_web_css::Position::Fixed) {
+            tree.out_of_flow_nodes.push(i);
         }
     }
     if let Some(root) = tree.nodes.first() {

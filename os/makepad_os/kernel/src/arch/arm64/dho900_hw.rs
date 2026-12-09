@@ -29,7 +29,7 @@ use makepad_os_core::{
     sync::RankedIrqSpinLock,
 };
 use makepad_os_rk3399_soc::{
-    cru_grf::{hiword, Grf, PinFunc, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0, CRU_SOFTRST_CON0, GRF_BASE, PMU_BASE},
+    cru_grf::{configure_pcie_clocks, hiword, Cru, Grf, PinFunc, PllId, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0, CRU_SOFTRST_CON0, GRF_BASE, PMU_BASE},
     gpio::{Gpio, Pin as SocPin},
     i2c::{I2c, I2cBus as SocI2cBus, CLKDIV as I2C_CLKDIV, I2C2_BASE},
     mmio::MmioSpace,
@@ -538,10 +538,14 @@ fn init_touchscreen() {
     let g10 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 10 * 4);
     let g22 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 22 * 4);
     let g23 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 23 * 4);
-    let cs61 = io.read32(CRU_BASE + CRU_CLKSEL_CON0 + 61 * 4);
-    // Ungate I2C2 pclk (CON22 bit 9) and sclk (CON10 bit 2, already ungated; also ungate CON22 bits 8..13 & CON23).
+    // Ungate I2C2 and GPIO4 (touch IRQ and reset).
     io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 22 * 4, hiword(0x3f00, 0));
     io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 10 * 4, hiword(0xffff, 0));
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 31 * 4, hiword(1 << 5, 0));
+    let i2c2_clk = CRU_BASE + CRU_CLKSEL_CON0 + 62 * 4;
+    io.write32(i2c2_clk, hiword(0x007f, 3));
+    io.write32(i2c2_clk, hiword(0x0080, 0x0080)); // GPLL / 4 = 200 MHz
+    let cs62 = io.read32(i2c2_clk);
 
     // Pinmux: GPIO2_A0 (0) = i2c2_sda (func 2), GPIO2_A1 (1) = i2c2_scl (func 2).
     // GPIO4_A6 (6) = TOUCH_IRQ (input, func 0), GPIO4_A7 (7) = TOUCH_RESET (output, func 0).
@@ -553,11 +557,9 @@ fn init_touchscreen() {
     let gpio = Gpio::new(io);
     gpio.set_input(SocPin { bank: 4, index: 6 });
 
-    let clkdiv_before = io.read32(I2C2_BASE + I2C_CLKDIV);
     let mut i2c = I2c::new(io, I2C2_BASE);
-    if clkdiv_before == 0 {
-        let _ = i2c.init(200_000_000, 100_000);
-    }
+    let _ = i2c.init(200_000_000, 100_000);
+    let clkdiv = io.read32(I2C2_BASE + I2C_CLKDIV);
     let mut ft = Ft5422::new(SocI2c2Adapter(i2c), Transform::IDENTITY);
     // Try direct read first (controller may already be awake from Linux); reset if NACK/zero.
     let mut probe_direct = || -> Result<(u8, u8, u8), I2cError> {
@@ -580,8 +582,8 @@ fn init_touchscreen() {
     match info {
         Ok((chip, fw, vend, did_reset)) => {
             kprintln!(
-                "[touch] FT5422 I2C2@0x38 LIVE: chip={:#x} fw={:#x} vendor={:#x} reset={} clkdiv={:#x} cs61={:#x}",
-                chip, fw, vend, did_reset, clkdiv_before, cs61
+                "[touch] FT5422 I2C2@0x38 LIVE: chip={:#x} fw={:#x} vendor={:#x} reset={} clkdiv={:#x} cs62={:#x}",
+                chip, fw, vend, did_reset, clkdiv, cs62
             );
             {
                 let mut st = UI_STATE.lock();
@@ -592,8 +594,8 @@ fn init_touchscreen() {
         }
         Err(e) => {
             kprintln!(
-                "[touch] FT5422 probe failed: {:?} (clkdiv={:#x} cs61={:#x} g10={:#x} g22={:#x} g23={:#x})",
-                e, clkdiv_before, cs61, g10, g22, g23
+                "[touch] FT5422 probe failed: {:?} (clkdiv={:#x} cs62={:#x} g10={:#x} g22={:#x} g23={:#x})",
+                e, clkdiv, cs62, g10, g22, g23
             );
         }
     }
@@ -759,14 +761,22 @@ fn init_pcie_fpga_inner(start_kernel_acq: bool) {
     let io = soc_mmio();
     let pwrdn = io.read32(PMU_BASE + 0x18);
     let idle = io.read32(PMU_BASE + 0x64);
-    let g12 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 12 * 4);
-    let g20 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 20 * 4);
+    let cs17 = CRU_BASE + CRU_CLKSEL_CON0 + 17 * 4;
+    let cs18 = CRU_BASE + CRU_CLKSEL_CON0 + 18 * 4;
+    let g12 = CRU_BASE + CRU_CLKGATE_CON0 + 12 * 4;
+    let g20 = CRU_BASE + CRU_CLKGATE_CON0 + 20 * 4;
+    let npll_hz = Cru::new(&io).pll_status(PllId::Npll).hz;
+    let cs17_before = io.read32(cs17);
+    let cs18_before = io.read32(cs18);
+    configure_pcie_clocks(&io);
     let rst8 = io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 8 * 4);
-    kprintln!("[pcie] pre-probe: pmu_pwrdn={:#x} idle={:#x} g12={:#x} g20={:#x} rst8={:#x}", pwrdn, idle, g12, g20, rst8);
-
-    // Ungate PCIe clocks: CON12 bits 1..3 (pciephy_ref / pcie_pm) and CON20 bits 0..3 (aclk/perf/hclk/pm).
-    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 12 * 4, hiword(0x000e, 0));
-    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 20 * 4, hiword(0x000f, 0));
+    kprintln!(
+        "[pcie] pre-probe: npll_hz={} cs17={:#x}->{:#x} cs18={:#x}->{:#x} pmu_pwrdn={:#x} idle={:#x} g12={:#x} g20={:#x} rst8={:#x}",
+        npll_hz, cs17_before, io.read32(cs17), cs18_before, io.read32(cs18), pwrdn, idle, io.read32(g12), io.read32(g20), rst8
+    );
+    if !(594_000_000..=606_000_000).contains(&npll_hz) {
+        kprintln!("[pcie] WARNING: NPLL={} Hz (expected 600 MHz for 100 MHz PHY refclk)", npll_hz);
+    }
 
     let apb = KernelMmio::new(APB_BASE);
     let axi = KernelMmio::new(AXI_BASE);
@@ -787,7 +797,11 @@ fn init_pcie_fpga_inner(start_kernel_acq: bool) {
             kprintln!("[pcie] link UP: Gen{} x{}", info.gen, info.lanes);
         }
         Err(e) => {
-            kprintln!("[pcie] bring_up failed: {:?}", e);
+            kprintln!(
+                "[pcie] bring_up failed: {:?} grf_st1={:#x} cs17={:#x} cs18={:#x} g12={:#x} g20={:#x} rst8={:#x}",
+                e, io.read32(PCIE_GRF_BASE + 0xe2a4), io.read32(cs17), io.read32(cs18),
+                io.read32(g12), io.read32(g20), io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 8 * 4)
+            );
         }
     }
     if link_info.is_none() {

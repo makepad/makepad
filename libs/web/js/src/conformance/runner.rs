@@ -179,6 +179,7 @@ fn run_mode(case: &Test262Case, strict: bool, ctx: &RunCtx<'_>, templates: &mut 
         harness::install_test262_host_for(&mut r, is_async, true);
         r
     };
+    rt.set_jit_backend(config.jit_backend.clone());
     rt.set_can_block(can_block);
     let agent = if uses_agent {
         let st = super::agent::AgentState::new(budget, config.max_microtasks);

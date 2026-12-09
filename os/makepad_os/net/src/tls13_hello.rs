@@ -1,10 +1,10 @@
 //! TLS ClientHello profiles and RFC 8879 Certificate decoding.
 #![forbid(unsafe_code)]
 
-use super::{extension, handshake, prefixed, Reader, TlsClientConfig, TlsError};
+use super::*;
 use crate::{crypto::sha256, tls13_verify::CLIENT_SIG_SCHEMES};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum TlsHelloProfile {
     #[default]
     Safari,
@@ -66,7 +66,7 @@ fn codes(out: &mut Vec<u8>, width: usize, list: &[u16]) {
 
 pub(crate) fn build_client_hello(
     random: &[u8; 32], session_id: &[u8], cfg: &TlsClientConfig,
-    group: u16, public_share: &[u8], cookie: Option<&[u8]>,
+    group: u16, public_share: &[u8], cookie: Option<&[u8]>, prefix: Option<&TranscriptHash>,
 ) -> Vec<u8> {
     let [cipher_grease, ext1, ext2, group_grease, version_grease] = grease(random);
     let mut order = [
@@ -87,7 +87,8 @@ pub(crate) fn build_client_hello(
             CHROMIUM_SUITES
         }
     };
-    handshake(HS_CLIENT_HELLO, |m| {
+    let psk = cfg.resumption_ticket.as_ref().map(build_psk_extension).unwrap_or_default();
+    let mut ch = handshake(HS_CLIENT_HELLO, |m| {
         m.extend_from_slice(&[3, 3]);
         m.extend_from_slice(random);
         prefixed(m, 1, |m| m.extend_from_slice(session_id));
@@ -135,12 +136,16 @@ pub(crate) fn build_client_hello(
                 }
             }
             extension(m, ext2, |m| m.push(0));
-            if (256..=511).contains(&m.len()) {
-                let n = 512usize.saturating_sub(m.len() + 4);
+            let unpadded = m.len() + psk.len();
+            if (256..=511).contains(&unpadded) {
+                let n = 512usize.saturating_sub(unpadded + 4);
                 extension(m, EXT_PADDING, |m| m.resize(m.len() + n, 0));
             }
+            m.extend_from_slice(&psk);
         });
-    })
+    });
+    if let Some(ticket) = &cfg.resumption_ticket { fill_psk_binder(&mut ch, ticket, prefix); }
+    ch
 }
 
 pub(super) fn parse_certificate_chain(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
@@ -172,6 +177,300 @@ pub fn decompress_certificate(body: &[u8], cfg: &TlsClientConfig, max_len: usize
     decode(alg, compressed, len).filter(|out| out.len() == len).ok_or(TlsError::BadCertificate)
 }
 
+impl TlsConn {
+    pub(super) fn client_hello(&self, group: u16, cookie: Option<&[u8]>) -> Vec<u8> {
+        hello::build_client_hello(&self.random, &self.session_id, &self.client_cfg, group, &self.public_share(group), cookie, self.retried.then_some(&self.transcript))
+    }
+
+    pub(super) fn client_on_server_hello(&mut self, msg: &[u8]) -> Result<(), TlsError> {
+        let mut r = Reader(&msg[4..]);
+        if r.u16()? != 0x0303 {
+            return Err(TlsError::ProtocolVersion);
+        }
+        let random: [u8; 32] = r.take(32)?.try_into().unwrap();
+        let session_id = r.vec8()?;
+        let suite = r.u16()?;
+        let compression = r.u8()?;
+        if r.done() { return Err(TlsError::ProtocolVersion); }
+        let mut exts = Reader(r.vec16()?);
+        r.end()?;
+        let (mut version, mut share, mut cookie, mut identity) = (None, None, None, None);
+        while !exts.done() {
+            let kind = exts.u16()?;
+            let mut data = Reader(exts.vec16()?);
+            match kind {
+                EXT_SUPPORTED_VERSIONS if version.is_none() => version = Some(data.u16()?),
+                EXT_KEY_SHARE if share.is_none() => {
+                    share = Some(data.0);
+                    continue;
+                }
+                EXT_COOKIE if cookie.is_none() => cookie = Some(data.vec16()?.to_vec()),
+                EXT_PRE_SHARED_KEY if identity.is_none() => identity = Some(data.u16()?),
+                EXT_PRE_SHARED_KEY | EXT_KEY_SHARE | EXT_SUPPORTED_VERSIONS | EXT_COOKIE => return Err(TlsError::IllegalParameter),
+                _ => continue,
+            }
+            data.end()?;
+        }
+        if version != Some(0x0304) {
+            return Err(TlsError::ProtocolVersion);
+        }
+        let chosen_suite = TlsCipherSuite::from_u16(suite).ok_or(TlsError::IllegalParameter)?;
+        if compression != 0 || session_id != self.session_id.as_slice() {
+            return Err(TlsError::IllegalParameter);
+        }
+        if self.retried && chosen_suite != self.suite {
+            return Err(TlsError::IllegalParameter);
+        }
+        self.suite = chosen_suite;
+        let mut share = Reader(share.ok_or(TlsError::IllegalParameter)?);
+        let group = share.u16().map_err(|_| TlsError::IllegalParameter)?;
+        if random == HRR_RANDOM {
+            // A HelloRetryRequest: the server wants a share for another group.
+            if !share.done() || identity.is_some() || self.retried || group == self.group
+                || !matches!(group, GROUP_X25519 | GROUP_P256 | GROUP_P384) {
+                return Err(TlsError::IllegalParameter);
+            }
+            self.client_cfg.resumption_ticket = self.client_cfg.resumption_ticket.take()
+                .filter(|t| t.suite.hash_len() == chosen_suite.hash_len());
+            self.retried = true;
+            self.group = group;
+            self.transcript.reset_for_hrr(chosen_suite);
+            self.transcript.update(msg);
+            let hello = self.client_hello(group, cookie.as_deref());
+            self.transcript.update(&hello);
+            plain_record(&mut self.tx, CT_HANDSHAKE, 0x0303, &hello);
+            return Ok(());
+        }
+        let key = share.vec16().map_err(|_| TlsError::IllegalParameter)?;
+        if !share.done() || group != self.group {
+            return Err(TlsError::IllegalParameter);
+        }
+        let offered = self.client_cfg.resumption_ticket.take();
+        let psk = match (identity, offered) {
+            (Some(0), Some(t)) if t.suite.hash_len() == chosen_suite.hash_len() => Some(t.psk),
+            (Some(_), _) => return Err(TlsError::IllegalParameter),
+            (None, _) => None,
+        };
+        self.resumed = psk.is_some();
+        self.transcript.select_suite(chosen_suite);
+        self.peer_random = random;
+        self.transcript.update(msg);
+        let shared = self.key_exchange(group, key)?;
+        self.hs_secret = self.derive_handshake_secrets(&shared, psk);
+        self.key_change_aligned()?;
+        self.read = Some(Protect::tls13(self.suite, &self.hs_secrets.1));
+        // RFC 8446 §6: from here an alert (a certificate this client refuses) goes out under the
+        // client handshake key, which the server now reads with.
+        self.write = Some(Protect::tls13(self.suite, &self.hs_secrets.0));
+        self.version = Some(NegotiatedVersion::Tls13);
+        self.state = State::ClientWaitEncryptedExtensions;
+        Ok(())
+    }
+
+    pub(super) fn parse_client_hello(body: &[u8]) -> Result<ClientHello, TlsError> {
+        let mut r = Reader(body);
+        let legacy_version = r.u16()?;
+        let random: [u8; 32] = r.take(32)?.try_into().unwrap();
+        let session_id = r.vec8()?.to_vec();
+        if session_id.len() > 32 {
+            return Err(TlsError::DecodeError);
+        }
+        let suites = u16_list(r.vec16()?)?;
+        let compression = r.vec8()?;
+        if !compression.contains(&0) {
+            return Err(TlsError::IllegalParameter);
+        }
+        let mut hello = ClientHello { legacy_version, random, session_id, suites, versions: Vec::new(), groups: Vec::new(), shares: Vec::new(), sig_algs: Vec::new(), ems: false, renegotiation: false, point_formats: false, alpn: Vec::new(),
+            #[cfg(test)] psk: None,
+            #[cfg(test)] psk_dhe: false,
+        };
+        hello.renegotiation = hello.suites.contains(&SCSV_RENEGOTIATION);
+        if r.done() {
+            return Ok(hello);
+        }
+        let mut exts = Reader(r.vec16()?);
+        r.end()?;
+        while !exts.done() {
+            let kind = exts.u16()?;
+            let data = exts.vec16()?;
+            if kind == EXT_PRE_SHARED_KEY && !exts.done() { return Err(TlsError::IllegalParameter); }
+            let mut d = Reader(data);
+            match kind {
+                #[cfg(test)]
+                EXT_PRE_SHARED_KEY => hello.psk = Some(data.to_vec()),
+                #[cfg(test)]
+                EXT_PSK_KEY_EXCHANGE_MODES => { hello.psk_dhe = d.vec8()?.contains(&1); d.end()?; }
+                EXT_SUPPORTED_VERSIONS => hello.versions = u16_list(d.vec8()?)?,
+                EXT_SUPPORTED_GROUPS => hello.groups = u16_list(d.vec16()?)?,
+                EXT_SIGNATURE_ALGORITHMS => hello.sig_algs = u16_list(d.vec16()?)?,
+                EXT_KEY_SHARE => {
+                    let mut list = Reader(d.vec16()?);
+                    while !list.done() {
+                        let group = list.u16()?;
+                        hello.shares.push((group, list.vec16()?.to_vec()));
+                    }
+                }
+                EXT_EXTENDED_MASTER_SECRET => hello.ems = true,
+                EXT_RENEGOTIATION_INFO => {
+                    if d.vec8()?.is_empty() {
+                        hello.renegotiation = true;
+                    } else {
+                        return Err(TlsError::HandshakeFailure);
+                    }
+                }
+                EXT_EC_POINT_FORMATS => hello.point_formats = true,
+                EXT_ALPN => {
+                    let mut list = Reader(d.vec16()?);
+                    while !list.done() {
+                        hello.alpn.push(list.vec8()?.to_vec());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(hello)
+    }
+
+    pub(super) fn server_on_client_hello(&mut self, msg: &[u8]) -> Result<(), TlsError> {
+        let hello = TlsConn::parse_client_hello(&msg[4..])?;
+        if hello.versions.contains(&0x0304) {
+            let suite = if let Some(pref) = self.prefer_suite {
+                hello.suites.contains(&(pref as u16)).then_some(pref)
+            } else {
+                [TlsCipherSuite::Aes128GcmSha256, TlsCipherSuite::Aes256GcmSha384, TlsCipherSuite::ChaCha20Poly1305Sha256]
+                    .into_iter()
+                    .find(|&s| hello.suites.contains(&(s as u16)))
+            };
+            if let Some(suite) = suite {
+                return self.server13_on_client_hello(msg, hello, suite);
+            }
+        }
+        if self.retried {
+            return Err(TlsError::IllegalParameter); // the second hello must offer what the first did
+        }
+        if hello.legacy_version >= 0x0303 && hello.suites.contains(&TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256) {
+            return self.server12_on_client_hello(msg, hello);
+        }
+        Err(if hello.versions.is_empty() && hello.legacy_version < 0x0303 { TlsError::ProtocolVersion } else { TlsError::HandshakeFailure })
+    }
+
+    fn server13_on_client_hello(&mut self, msg: &[u8], hello: ClientHello, suite: TlsCipherSuite) -> Result<(), TlsError> {
+        if !hello.sig_algs.contains(&SIG_ECDSA_P256_SHA256) {
+            return Err(TlsError::HandshakeFailure);
+        }
+        if self.retried && suite != self.suite {
+            return Err(TlsError::IllegalParameter);
+        }
+        self.suite = suite;
+        let preference = self.prefer_group.into_iter().chain([GROUP_X25519, GROUP_P256, GROUP_P384]);
+        let group = preference.into_iter().find(|g| hello.groups.contains(g)).ok_or(TlsError::HandshakeFailure)?;
+        let share = hello.shares.iter().find(|(g, _)| *g == group).map(|(_, key)| key.clone());
+        let Some(share) = share else {
+            if self.retried {
+                return Err(TlsError::IllegalParameter);
+            }
+            // HelloRetryRequest: ask for a share of the group this server picked.
+            self.retried = true;
+            self.group = group;
+            self.transcript.update(msg);
+            self.transcript.reset_for_hrr(suite);
+            let hrr = self.server_hello(&HRR_RANDOM, &hello.session_id, |m| m.extend_from_slice(&group.to_be_bytes()));
+            self.transcript.update(&hrr);
+            plain_record(&mut self.tx, CT_HANDSHAKE, 0x0303, &hrr);
+            return Ok(());
+        };
+        if self.retried && group != self.group {
+            return Err(TlsError::IllegalParameter);
+        }
+        #[cfg(test)]
+        let psk = match (&self.server_ticket, &hello.psk) {
+            (Some(t), Some(data)) if hello.psk_dhe && t.suite.hash_len() == suite.hash_len()
+                && verify_psk_offer(t, self.retried.then_some(&self.transcript), msg, data)? => Some(t.psk),
+            _ => None,
+        };
+        #[cfg(not(test))]
+        let psk = None;
+        self.resumed = psk.is_some();
+        self.transcript.select_suite(suite);
+        self.group = group;
+        self.peer_random = hello.random;
+        self.version = Some(NegotiatedVersion::Tls13);
+        self.transcript.update(msg);
+        let shared = self.key_exchange(group, &share)?;
+        let public = self.public_share(group);
+        let random = self.random;
+        let sh = self.server_hello(&random, &hello.session_id, |m| {
+            m.extend_from_slice(&group.to_be_bytes());
+            prefixed(m, 2, |m| m.extend_from_slice(&public));
+        });
+        self.transcript.update(&sh);
+        plain_record(&mut self.tx, CT_HANDSHAKE, 0x0303, &sh);
+        let hs = self.derive_handshake_secrets(&shared, psk);
+        self.key_change_aligned()?;
+        self.write = Some(Protect::tls13(self.suite, &self.hs_secrets.1));
+        self.read = Some(Protect::tls13(self.suite, &self.hs_secrets.0));
+
+        // RFC 7301 §3.2: the server's most preferred protocol the client offered.
+        self.negotiated_alpn = self.server_alpn.iter().find(|p| hello.alpn.contains(p)).cloned();
+        let alpn = self.negotiated_alpn.clone();
+        let ee = handshake(HS_ENCRYPTED_EXTENSIONS, |m| {
+            prefixed(m, 2, |m| {
+                if let Some(proto) = &alpn {
+                    extension(m, EXT_ALPN, |m| prefixed(m, 2, |m| prefixed(m, 1, |m| m.extend_from_slice(proto))));
+                }
+            })
+        });
+        self.transcript.update(&ee);
+        let mut flight = ee;
+        if !self.resumed {
+            let cfg = self.server_cfg.as_ref().ok_or(TlsError::InternalError)?;
+            let cert = handshake(HS_CERTIFICATE, |m| {
+                m.push(0);
+                prefixed(m, 3, |m| {
+                    prefixed(m, 3, |m| m.extend_from_slice(&cfg.cert_der));
+                    m.extend_from_slice(&[0, 0]);
+                });
+            });
+            self.transcript.update(&cert);
+            let d: &[u8; 32] = cfg.key_x963[65..].try_into().unwrap();
+            let cv_content = tls13_verify::certificate_verify_content(self.transcript_hash().as_slice());
+            let sig = crypto::p256_sign_rfc6979(d, &cv_content).ok_or(TlsError::InternalError)?;
+            let cv = handshake(HS_CERTIFICATE_VERIFY, |m| {
+                m.extend_from_slice(&SIG_ECDSA_P256_SHA256.to_be_bytes());
+                prefixed(m, 2, |m| m.extend_from_slice(&crypto::ecdsa_der_from_raw(&sig)));
+            });
+            self.transcript.update(&cv);
+            flight.extend(cert);
+            flight.extend(cv);
+        }
+        let verify = self.suite.finished_mac(&self.hs_secrets.1, &self.transcript_hash());
+        let fin = handshake(HS_FINISHED, |m| m.extend_from_slice(verify.as_slice()));
+        self.transcript.update(&fin);
+        flight.extend(fin);
+        self.send_handshake(&flight)?;
+        self.derive_application_secrets(&hs);
+        self.write_secret = self.ap_secrets.1;
+        self.write = Some(Protect::tls13(self.suite, &self.write_secret));
+        self.state = State::ServerWaitFinished;
+        Ok(())
+    }
+
+    fn server_hello(&self, random: &[u8; 32], session_id: &[u8], key_share: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        handshake(HS_SERVER_HELLO, |m| {
+            m.extend_from_slice(&[3, 3]);
+            m.extend_from_slice(random);
+            prefixed(m, 1, |m| m.extend_from_slice(session_id));
+            m.extend_from_slice(&(self.suite as u16).to_be_bytes());
+            m.push(0);
+            prefixed(m, 2, |m| {
+                extension(m, EXT_SUPPORTED_VERSIONS, |m| m.extend_from_slice(&[3, 4]));
+                extension(m, EXT_KEY_SHARE, key_share);
+                if self.resumed { extension(m, EXT_PRE_SHARED_KEY, |m| m.extend([0, 0])); }
+            });
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,7 +492,7 @@ mod tests {
     #[test]
     fn tls13_client_hello_grease_invariants_and_rfc7685_padding() {
         let mut cfg = TlsClientConfig::insecure(Some("localhost".into()));
-        let hello = |cfg: &TlsClientConfig, seed| build_client_hello(&[seed; 32], &[1; 32], cfg, 29, &[7; 32], None);
+        let hello = |cfg: &TlsClientConfig, seed| build_client_hello(&[seed; 32], &[1; 32], cfg, 29, &[7; 32], None, None);
         let compression = |cfg: &TlsClientConfig| {
             let msg = hello(cfg, 7);
             extensions(&msg).into_iter().find(|e| e.0 == EXT_COMPRESS_CERTIFICATE).map(|e| e.1.to_vec())
@@ -226,7 +525,7 @@ mod tests {
         let mut checked = Vec::new();
         for n in 1usize..=310 {
             cfg.alpn = vec![vec![b'a'; n.min(200)], vec![b'b'; n.saturating_sub(200) + 1]];
-            let msg = build_client_hello(&[0; 32], &[], &cfg, 29, &[7; 32], None);
+            let msg = build_client_hello(&[0; 32], &[], &cfg, 29, &[7; 32], None, None);
             let exts = extensions(&msg);
             let pad = exts.iter().find(|e| e.0 == EXT_PADDING);
             let unpadded = msg.len() - pad.map_or(0, |e| 4 + e.1.len());

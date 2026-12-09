@@ -48,7 +48,7 @@ fn columns_run_along_y_and_rows_along_x_in_flow_order() {
     let items = [("", ""); 3];
     for (mode, dir, first, second, third) in [
         ("vertical-lr", "ltr", (0., 0.), (0., 30.), (50., 0.)),
-        ("vertical-rl", "ltr", (150., 0.), (150., 30.), (90., 0.)),
+        ("vertical-rl", "ltr", (350., 0.), (350., 30.), (290., 0.)),
         ("vertical-lr", "rtl", (0., 120.), (0., 80.), (50., 120.)),
         ("sideways-lr", "ltr", (0., 120.), (0., 80.), (50., 120.)),
     ] {
@@ -68,13 +68,13 @@ fn self_and_content_alignment_follow_the_logical_axes() {
     let grid = "display:grid;grid-template-columns:100px;grid-template-rows:80px;width:200px;height:150px;writing-mode:vertical-rl";
     // justify-* aligns along the inline (y) axis, align-* along the block (x) axis from the right.
     let tree = scene(grid, &[("width:10px;height:20px;justify-self:end;align-self:start", "")]);
-    assert_eq!(rect(&tree, 1), Rect::new(190., 80., 10., 20.), "end is the bottom, block-start the right");
+    assert_eq!(rect(&tree, 1), Rect::new(390., 80., 10., 20.), "end is the bottom, block-start the right");
     let tree = scene(grid, &[("width:10px;height:20px;justify-self:center;align-self:end", "")]);
-    assert_eq!(rect(&tree, 1), Rect::new(120., 40., 10., 20.), "block-end of the row is its left edge");
+    assert_eq!(rect(&tree, 1), Rect::new(320., 40., 10., 20.), "block-end of the row is its left edge");
     let tree = scene(grid, &[("width:10px;height:20px;margin-top:auto;margin-left:auto", "")]);
-    assert_eq!(rect(&tree, 1), Rect::new(190., 80., 10., 20.), "auto margins absorb the free space physically");
+    assert_eq!(rect(&tree, 1), Rect::new(390., 80., 10., 20.), "auto margins absorb the free space physically");
     let tree = scene(&format!("{grid};justify-content:center;align-content:end"), &[("", "")]);
-    assert_eq!(rect(&tree, 1), Rect::new(0., 25., 80., 100.), "content alignment moves the tracks");
+    assert_eq!(rect(&tree, 1), Rect::new(200., 25., 80., 100.), "content alignment moves the tracks");
     let tree = scene(&format!("{grid};direction:rtl;justify-content:start"), &[("", "")]);
     assert_eq!(rect(&tree, 1).y, 50., "rtl: inline-start is the bottom");
 }
@@ -101,7 +101,7 @@ fn absolutely_positioned_items_use_vertical_grid_areas() {
     let grid = "display:grid;position:relative;grid-template-columns:30px 40px;grid-template-rows:50px 60px;\
                 width:200px;height:150px;writing-mode:vertical-rl";
     let tree = scene(grid, &[("position:absolute;grid-column:2 / 3;grid-row:2 / 3;inset:0", "")]);
-    assert_eq!(rect(&tree, 1), Rect::new(90., 30., 60., 40.), "column 2 is y 30..70, row 2 is x 90..150");
+    assert_eq!(rect(&tree, 1), Rect::new(290., 30., 60., 40.), "column 2 is y 30..70, row 2 is x 290..350");
     let tree = scene(grid, &[("position:absolute;grid-column:2 / 3;grid-row:auto;width:10px;height:10px", "")]);
-    assert_eq!(rect(&tree, 1), Rect::new(190., 30., 10., 10.), "an auto row line is the padding edge; start is the right");
+    assert_eq!(rect(&tree, 1), Rect::new(390., 30., 10., 10.), "an auto row line is the padding edge; start is the right");
 }

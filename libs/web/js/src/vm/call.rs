@@ -23,8 +23,7 @@ impl JsContext<'_> {
     ) -> JsResult<JsValue> {
         // Each call from native code nests the interpreter on the native
         // stack: script that recurses through them overflows as a RangeError.
-        let marker = 0u8;
-        if self.vm.native_stack_base.saturating_sub(std::ptr::addr_of!(marker) as usize) > MAX_NATIVE_STACK_BYTES {
+        if self.vm.native_stack_remaining() == 0 {
             return Err(self.vm.range_error("Maximum call stack size exceeded"));
         }
         let entry = self.vm.frames.len();
@@ -49,13 +48,13 @@ impl JsContext<'_> {
         loop {
             self.vm.tick()?;
             match self.vm.heap.obj(obj).kind {
-                ObjectKind::BoundFn { target, .. } => obj = target,
+                ObjectKind::BoundFn(ref b) => obj = b.target,
                 ObjectKind::WrappedFunction { realm, .. } => return Ok(realm),
                 ObjectKind::Proxy { target, handler, .. } => {
-                    if handler.is_none() {
+                    if handler == ObjId::NONE {
                         return Err(self.vm.type_error("Cannot perform 'GetFunctionRealm' on a proxy that has been revoked"));
                     }
-                    obj = target.unwrap();
+                    obj = target;
                 }
                 _ => return Ok(self.vm.fn_realm(obj)),
             }
@@ -134,8 +133,8 @@ impl JsContext<'_> {
                 return Ok(());
             };
             match &self.vm.heap.obj(oid).kind {
-                ObjectKind::BoundFn { target, bound_this, bound_args } => {
-                    let (target, bound_this, bound_args) = (*target, *bound_this, bound_args.clone());
+                ObjectKind::BoundFn(b) => {
+                    let (target, bound_this, bound_args) = (b.target, b.bound_this, b.bound_args.to_vec());
                     let vm = &mut *self.vm;
                     vm.stack[func_slot] = JsValue::from_obj(target);
                     vm.stack[func_slot + 1] = bound_this;
@@ -144,9 +143,12 @@ impl JsContext<'_> {
                 }
                 ObjectKind::Closure { func, .. } => {
                     let func = *func;
+                    if self.vm.heap.func(func).ops.is_empty() {
+                        self.vm.compile_lazy(func)?;
+                    }
                     let (strict, is_arrow, fn_kind, is_async, is_generator, uses_arguments, param_count, local_count) = {
                         let c = self.vm.heap.func(func);
-                        (c.strict, c.is_arrow, c.kind, c.is_async, c.is_generator, c.uses_arguments, c.param_count, c.local_count)
+                        (c.strict(), c.is_arrow(), c.kind, c.is_async(), c.is_generator(), c.uses_arguments(), c.param_count, c.local_count)
                     };
                     if matches!(fn_kind, FuncKind::ClassConstructor | FuncKind::DerivedConstructor) {
                         self.call_op(argc, false)?;
@@ -213,6 +215,7 @@ impl JsContext<'_> {
                         FrameKind::Normal
                     };
                     let try_base = vm.try_stack.len() as u32;
+                    vm.heap.ensure_ic_table(func);
                     vm.frames.push(CallFrame {
                         kind,
                         func,
@@ -257,7 +260,7 @@ impl JsContext<'_> {
             .vm
             .frames
             .last()
-            .and_then(|f| self.vm.heap.func(f.func).callee_at(f.pc.saturating_sub(1) as usize))
+            .and_then(|f| self.vm.heap.func(f.func).callee_at(f.pc.saturating_sub(1) as usize, &self.vm.heap))
             .map(str::to_string)
         else {
             return e;
@@ -290,8 +293,8 @@ impl JsContext<'_> {
                 return Err(self.not_callable(callee, "a function"));
             };
             match &self.vm.heap.obj(oid).kind {
-                ObjectKind::Proxy { callable, constructable, .. } => {
-                    let (callable, constructable) = (*callable, *constructable);
+                &ObjectKind::Proxy { flags, .. } => {
+                    let (callable, constructable) = (flags & crate::object_data::PROXY_CALLABLE != 0, flags & crate::object_data::PROXY_CONSTRUCTABLE != 0);
                     let this = self.vm.stack[func_slot + 1];
                     let mut inline_buf = [JsValue::UNDEFINED; INLINE_NATIVE_ARGS];
                     let heap_buf: Vec<JsValue>;
@@ -345,9 +348,10 @@ impl JsContext<'_> {
                 }
                 ObjectKind::Closure { func, .. } => {
                     let func = *func;
-                    let (strict, is_arrow, fn_kind, is_async, is_generator, is_ctor, uses_arguments, param_count, local_count) = {
+                    // A stub carries the kind, flags and counts of its code.
+                    let (strict, is_arrow, fn_kind, is_async, is_generator, is_ctor, uses_arguments, param_count, local_count, is_stub) = {
                         let c = self.vm.heap.func(func);
-                        (c.strict, c.is_arrow, c.kind, c.is_async, c.is_generator, c.is_constructor(), c.uses_arguments, c.param_count, c.local_count)
+                        (c.strict(), c.is_arrow(), c.kind, c.is_async(), c.is_generator(), c.is_constructor(), c.uses_arguments(), c.param_count, c.local_count, c.ops.is_empty())
                     };
                     let is_class = matches!(fn_kind, FuncKind::ClassConstructor | FuncKind::DerivedConstructor);
                     if new_target.is_some() && !is_ctor {
@@ -372,6 +376,16 @@ impl JsContext<'_> {
                             self.vm.switch_realm(caller_realm);
                         }
                         return Err(err);
+                    }
+                    if is_stub {
+                        // A stub's first call compiles its body (`lazy.rs`),
+                        // once the call is known to go ahead.
+                        if let Err(err) = self.vm.compile_lazy(func) {
+                            if multi_realm {
+                                self.vm.switch_realm(caller_realm);
+                            }
+                            return Err(err);
+                        }
                     }
                     let this_res: JsResult<JsValue> = if let Some(nt) = new_target {
                         if fn_kind == FuncKind::DerivedConstructor {
@@ -432,6 +446,7 @@ impl JsContext<'_> {
                         FrameKind::Normal
                     };
                     let try_base = vm.try_stack.len() as u32;
+                    vm.heap.ensure_ic_table(func);
                     vm.frames.push(CallFrame {
                         kind,
                         func,
@@ -509,8 +524,8 @@ impl JsContext<'_> {
                     self.vm.stack.push(v);
                     return Ok(false);
                 }
-                ObjectKind::BoundFn { target, bound_this, bound_args } => {
-                    let (target, bound_this, bound_args) = (*target, *bound_this, bound_args.clone());
+                ObjectKind::BoundFn(b) => {
+                    let (target, bound_this, bound_args) = (b.target, b.bound_this, b.bound_args.to_vec());
                     let vm = &mut *self.vm;
                     vm.stack[func_slot] = JsValue::from_obj(target);
                     match new_target {
@@ -593,14 +608,7 @@ impl JsContext<'_> {
             let id = if d.is_local { vm.capture_upvalue(base + d.index as usize) } else { vm.upvalue_id(d.index) };
             upvalues.push(id);
         }
-        let home_object = if code.is_arrow {
-            match &vm.heap.obj(parent).kind {
-                ObjectKind::Closure { home_object, .. } => *home_object,
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let home_object = if code.is_arrow() { vm.heap.closure_home(parent) } else { None };
         self.closure_object(func, upvalues, home_object)
     }
 
@@ -613,7 +621,7 @@ impl JsContext<'_> {
         let vm = &mut *self.vm;
         let (is_async, is_generator, is_arrow, kind, formal_length, name_str) = {
             let c = vm.heap.func(func);
-            (c.is_async, c.is_generator, c.is_arrow, c.kind, c.formal_length, c.name_str)
+            (c.is_async(), c.is_generator(), c.is_arrow(), c.kind, c.formal_length, c.name_str)
         };
         let fn_proto = match (is_async, is_generator) {
             (true, true) => vm.realm.async_gen_fn_proto,
@@ -621,10 +629,8 @@ impl JsContext<'_> {
             (false, true) => vm.realm.gen_fn_proto,
             (false, false) => vm.realm.function_proto,
         };
-        let obj = vm.alloc_object(
-            Some(fn_proto),
-            ObjectKind::Closure { func, upvalues, home_object, field_init: None, is_arrow },
-        );
+        let extra = vm.heap.alloc_closure_data(upvalues, home_object);
+        let obj = vm.alloc_object(Some(fn_proto), ObjectKind::Closure { func, extra, is_arrow });
         let length = JsValue::from_i32(formal_length as i32);
         let name = JsValue::from_str_id(name_str);
         if is_generator {
@@ -658,7 +664,7 @@ impl JsContext<'_> {
             let (text, surrogates) = crate::wtf16::encode_source_utf16(&units);
             return self.compile_eval_with_surrogates(&text, &surrogates, strict, in_method, mode);
         }
-        let text = self.vm.heap.str(source).clone();
+        let text = self.vm.heap.str_buf(source);
         self.compile_eval_with_surrogates(&text, &[], strict, in_method, mode)
     }
 
@@ -701,12 +707,9 @@ impl JsContext<'_> {
         let frame = vm.frames.last().unwrap();
         let caller_code = vm.heap.func(frame.func).clone();
         let (strict, base, this_val, new_target) =
-            (caller_code.strict, frame.base as usize, frame.this_val, frame.new_target);
-        let home = match vm.heap.obj(frame.closure).kind {
-            ObjectKind::Closure { home_object, .. } => home_object,
-            _ => None,
-        };
-        let site = &caller_code.eval_sites[site_index as usize];
+            (caller_code.strict(), frame.base as usize, frame.this_val, frame.new_target);
+        let home = vm.heap.closure_home(frame.closure);
+        let site = &caller_code.eval_sites()[site_index as usize];
         if vm.frames.len() >= vm.budget.max_call_depth {
             return Err(vm.range_error("Maximum call stack size exceeded"));
         }
@@ -729,6 +732,7 @@ impl JsContext<'_> {
         let base = vm.stack.len();
         vm.stack.resize(base + code.local_count as usize, JsValue::UNDEFINED);
         let try_base = vm.try_stack.len() as u32;
+        vm.heap.ensure_ic_table(func);
         vm.frames.push(CallFrame {
             kind: FrameKind::Normal,
             func,

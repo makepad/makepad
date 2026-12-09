@@ -16,7 +16,7 @@ impl Handler {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum EventTargetKey {
+pub(crate) enum EventTargetKey {
     TopWindow,
     FrameWindow(NodeId),
     Node(NodeId),
@@ -183,6 +183,11 @@ impl EventState {
         }
         false
     }
+    /// Where non-passive `wheel`/`mousewheel` listeners may cancel a wheel ([`crate::scroll_fast::wheel_targets`]).
+    pub(crate) fn non_passive_wheel_targets(&self, h: &WebHost) -> crate::scroll_fast::NonPassiveWheelTargets {
+        crate::scroll_fast::wheel_targets(h, self.entries.values()
+            .filter(|e| !e.options.passive && matches!(e.kind.as_str(), "wheel" | "mousewheel")).map(|e| e.target))
+    }
 }
 pub(crate) struct LiveEvent {
     pub(crate) event: Event,
@@ -218,9 +223,10 @@ impl LiveEvent {
 }
 
 fn target(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<EventTargetKey> {
-    if t.is_nullish() || t.as_obj() == Some(h.frames.root_global_or(vm)) {
+    let win = t.as_obj().or_else(|| t.is_nullish().then_some(vm.global));
+    if win.is_none() || win == Some(h.frames.root_global_or(vm)) {
         Ok(EventTargetKey::TopWindow)
-    } else if let Some(iframe) = t.as_obj().and_then(|o| h.frames.by_window.get(&o).copied()) {
+    } else if let Some(iframe) = win.and_then(|o| h.frames.by_window.get(&o).copied()) {
         Ok(EventTargetKey::FrameWindow(iframe))
     } else {
         h.node(vm, t, HostClass::Node).map(EventTargetKey::Node)
@@ -653,6 +659,7 @@ pub(crate) fn invoke(cx: &mut JsContext,id: ListenerId,event: JsValue,eid: u64,c
     let _ = with_host(cx, |_, h| {
         if let Some(p) = prev_ev { h.events.current_events.insert(cb_win, p); }
         else { h.events.current_events.remove(&cb_win); }
+        if let Some(e) = h.live_events.get_mut(&eid) { e.in_passive = false; }
         Ok(())
     });
     handled

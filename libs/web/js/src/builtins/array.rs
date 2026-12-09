@@ -91,9 +91,8 @@ fn array_ctor(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> JsRes
             if len < 0.0 || len.fract() != 0.0 || len > 4294967295.0 {
                 return Err(cx.vm.range_error("Invalid array length"));
             }
-            let arr = cx.vm.new_array(Vec::new());
-            cx.vm.set_array_length(arr, len as u32);
-            arr
+            let len = cx.to_uint32(*n)?;
+            cx.vm.new_array_with_len(len)
         }
         _ => cx.vm.new_array(args.to_vec()),
     };
@@ -184,20 +183,23 @@ pub(super) fn new_rooted_array(cx: &mut JsContext<'_>) -> ObjId {
 
 /// Appends to an array this module created (dense, ordinary).
 pub(super) fn append(vm: &mut Vm, arr: ObjId, v: JsValue) {
-    if let ObjectKind::Array { elements, len, .. } = &mut vm.heap.obj_mut(arr).kind {
-        elements.push(v);
-        *len = elements.len() as u32;
+    if let Some(array) = vm.array_data_mut(arr) {
+        array.elements.push(v);
+        array.len = u32::try_from(array.elements.len()).expect("an array's length fits u32");
+        if v.is_hole() {
+            vm.heap.obj_mut(arr).shape_flags &= !crate::object_slots::OBJ_FLAG_DENSE_PACKED;
+        }
     }
     vm.heap.note_alloc(8);
 }
 
 /// The longest array, and the largest `length` of an array-like.
 pub(super) const MAX_ARRAY_LENGTH: usize = u32::MAX as usize;
-const MAX_LENGTH: usize = 9_007_199_254_740_991;
+const MAX_LENGTH: u64 = 9_007_199_254_740_991;
 
 /// The TypeError of a method that would make `this` longer than 2^53 - 1.
 fn check_grown_length(cx: &mut JsContext<'_>, len: usize) -> JsResult<()> {
-    if len > MAX_LENGTH {
+    if (len as u64) > MAX_LENGTH {
         return Err(cx.vm.type_error("The array-like would be longer than 2^53 - 1"));
     }
     Ok(())
@@ -877,7 +879,7 @@ impl JsContext<'_> {
     /// u32 it names, or a RangeError (`ArraySetLength`, which converts the
     /// value twice).
     pub fn array_length_value(&mut self, obj: ObjId, key: Atom, val: JsValue) -> JsResult<JsValue> {
-        if key != Atom::LENGTH || !matches!(self.vm.heap.obj(obj).kind, ObjectKind::Array { .. }) {
+        if key != Atom::LENGTH || !matches!(self.vm.heap.obj(obj).kind, ObjectKind::Array(_)) {
             return Ok(val);
         }
         if val.is_object() {

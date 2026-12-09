@@ -215,7 +215,7 @@ pub(super) fn normalize(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue])
         }
         return Ok(b.finish_value(cx.vm));
     }
-    let s = cx.vm.str_of(id).clone();
+    let s = cx.vm.heap.str_buf(id);
     // A decomposition is at most 18 code points of at most 4 bytes.
     cx.vm.charge_fuel(s.len() as u64 / 8 + 1)?;
     match normalized(&s, compatibility, composed) {

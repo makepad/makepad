@@ -12,6 +12,31 @@ use crate::mmio::{poll_until, MmioSpace};
 use crate::{SocError, SocResult};
 
 pub const XIN24M_HZ: u64 = 24_000_000;
+pub const CRU_SDMMC_CON0: u64 = 0x580;
+pub const CRU_SDMMC_CON1: u64 = 0x584;
+pub const SDMMC_SCLK_HS_TARGET_HZ: u64 = 100_000_000;
+pub const SDMMC_HS_DRV_DEGREE: u16 = 2; // 180 degrees at the DHO900 U-Boot handoff.
+pub const SDMMC_SCLK_TARGET_HZ: u64 = 50_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SdmmcClock {
+    pub mux: u8,
+    pub div: u8,
+    pub sclk_hz: u64,
+    pub ciu_hz: u64,
+}
+
+pub fn sdmmc_clock_from_gpll(gpll_hz: u64, target_sclk_hz: u64) -> Option<SdmmcClock> {
+    if gpll_hz == 0 || gpll_hz > 1_600_000_000 || target_sclk_hz == 0 { return None; }
+    let n = gpll_hz.div_ceil(target_sclk_hz).clamp(1, 128);
+    let sclk_hz = gpll_hz / n;
+    Some(SdmmcClock { mux: 1, div: (n - 1) as u8, sclk_hz, ciu_hz: sclk_hz / 2 })
+}
+
+pub const fn sdmmc_clock_xin24m() -> SdmmcClock {
+    SdmmcClock { mux: 5, div: 0, sclk_hz: XIN24M_HZ, ciu_hz: XIN24M_HZ / 2 }
+}
+
 /// Auxiliary `PLL_CON3` bits `[7:1] \ {3}` (never written by software; checked against live GPLL).
 pub const PLL_CON3_AUX_MASK: u16 = 0x00F6;
 pub const PLL_CON3_PWRDOWN: u16 = 1 << 0;
@@ -62,6 +87,23 @@ pub const PMUGRF_SOC_CON0: u64 = 0x0180;
 /// `(mask << 16) | value`: the hiword-mask write of `value` to the bits in `mask`.
 pub const fn hiword(mask: u16, value: u16) -> u32 {
     ((mask as u32) << 16) | (value & mask) as u32
+}
+
+/// Supply the PCIe PM clock from xin24m and the PHY/core from the 600 MHz NPLL.
+pub fn configure_pcie_clocks<M: MmioSpace>(io: &M) {
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 12 * 4, hiword(0x00e0, 0)); // core_cru, PM, PHY ref
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 20 * 4, hiword(0x000f, 0)); // PCIe bus clocks
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 31 * 4, hiword(1 << 3, 0)); // pclk_gpio2 for PERST#
+    let cs17 = CRU_BASE + CRU_CLKSEL_CON0 + 17 * 4;
+    io.write32(cs17, hiword(0x007f, 0));
+    io.write32(cs17, hiword(0x0300, 0x0300));
+
+    // Install /6 and /8 before selecting NPLL. Both writes preserve reserved bit 9.
+    let cs18 = CRU_BASE + CRU_CLKSEL_CON0 + 18 * 4;
+    io.write32(cs18, hiword(0xf87f, (5 << 11) | 7));
+    io.delay_us(1);
+    io.write32(cs18, hiword(0x0580, (1 << 10) | (1 << 7)));
+    io.delay_us(1);
 }
 
 /// Which clock-and-reset unit a gate or reset bit lives in.
@@ -283,6 +325,24 @@ impl<M: MmioSpace> Cru<M> {
     /// Reads a raw CRU `CLKSEL_CON<con>` register.
     pub fn clksel(&self, con: u16) -> SocResult<u32> {
         Ok(self.mmio.read32(self.reg(CruUnit::Cru, 0, con)?))
+    }
+
+    pub fn set_sdmmc_clock(&self, c: SdmmcClock) -> SocResult<()> {
+        for (con, mask) in [(12, 1 << 13), (33, 3 << 8), (6, 1 << 1)] {
+            self.clkgate_write_hiword(CruUnit::Cru, con, mask, 0)?;
+        }
+        // Switch parent and divisor together so fallback never feeds undivided GPLL to SDMMC.
+        self.clksel_write_hiword(CruUnit::Cru, 16, 0x077F, (u16::from(c.mux) << 8) | u16::from(c.div))
+    }
+
+    pub fn set_sdmmc_hs_phases(&self) {
+        self.mmio.write32(self.cru + CRU_SDMMC_CON0, hiword(0x0FFE, SDMMC_HS_DRV_DEGREE << 1));
+        self.mmio.write32(self.cru + CRU_SDMMC_CON1, hiword(0x0FFE, 0));
+    }
+
+    pub fn set_sdmmc_default_phases(&self) {
+        self.mmio.write32(self.cru + CRU_SDMMC_CON0, hiword(0x0FFE, 1 << 1));
+        self.mmio.write32(self.cru + CRU_SDMMC_CON1, hiword(0x0FFE, 0));
     }
 
     /// Reads a raw CRU `CLKGATE_CON<con>` register.
@@ -509,6 +569,75 @@ mod tests {
         m.hiword_range(GRF_BASE, 0x1_0000);
         m.hiword_range(PMUGRF_BASE, 0x1000);
         m
+    }
+
+    #[test]
+    fn sdmmc_clock_from_gpll_picks_at_most_50mhz() {
+        for hz in [24_000_000, 800_000_000, 594_000_000, 1_600_000_000] {
+            let c = sdmmc_clock_from_gpll(hz, SDMMC_SCLK_TARGET_HZ).unwrap();
+            assert!(c.sclk_hz <= SDMMC_SCLK_TARGET_HZ);
+            assert_eq!(c.sclk_hz, hz / (u64::from(c.div) + 1));
+            assert_eq!(c.ciu_hz, c.sclk_hz / 2);
+            assert_eq!(c.mux, 1);
+        }
+        assert_eq!(sdmmc_clock_from_gpll(800_000_000, SDMMC_SCLK_TARGET_HZ).unwrap().ciu_hz, 25_000_000);
+        for (hz, target) in [(0, 50_000_000), (1_600_000_001, 50_000_000), (800_000_000, 0)] {
+            assert_eq!(sdmmc_clock_from_gpll(hz, target), None);
+        }
+        assert_eq!(sdmmc_clock_xin24m().ciu_hz, 12_000_000);
+    }
+
+    #[test]
+    fn sdmmc_hs_clock_and_phases_match_uboot_handoff() {
+        let m = mock();
+        let cru = Cru::new(&m);
+        let clk = sdmmc_clock_from_gpll(800_000_000, SDMMC_SCLK_HS_TARGET_HZ).unwrap();
+        assert_eq!((clk.sclk_hz, clk.ciu_hz), (100_000_000, 50_000_000));
+        cru.set_sdmmc_clock(clk).unwrap();
+        cru.set_sdmmc_hs_phases();
+        assert_eq!(m.writes_to(CRU_BASE + CRU_CLKSEL_CON0 + 16 * 4), [0x077F_0107]);
+        assert_eq!(m.writes_to(CRU_BASE + CRU_SDMMC_CON0), [0x0FFE_0004]);
+        assert_eq!(m.writes_to(CRU_BASE + CRU_SDMMC_CON1), [0x0FFE_0000]);
+    }
+
+    #[test]
+    fn set_sdmmc_clock_writes_gates_atomic_mux_and_div_and_phases() {
+        let m = MockMmio::new();
+        let cru = Cru::new(&m);
+        let gate = CRU_BASE + CRU_CLKGATE_CON0;
+        let con16 = CRU_BASE + CRU_CLKSEL_CON0 + 16 * 4;
+        m.hiword_range(con16, 4);
+        m.set(con16, 0xF880);
+        cru.set_sdmmc_clock(sdmmc_clock_from_gpll(800_000_000, SDMMC_SCLK_TARGET_HZ).unwrap()).unwrap();
+        cru.set_sdmmc_default_phases();
+        assert_eq!(m.writes(), [
+            (gate + 12 * 4, 0x2000_0000), (gate + 33 * 4, 0x0300_0000), (gate + 6 * 4, 0x0002_0000),
+            (con16, 0x077F_010F),
+            (CRU_BASE + CRU_SDMMC_CON0, 0x0FFE_0002), (CRU_BASE + CRU_SDMMC_CON1, 0x0FFE_0000),
+        ]);
+        assert_eq!(m.get(con16), 0xF98F);
+        m.clear_writes();
+        cru.set_sdmmc_clock(sdmmc_clock_xin24m()).unwrap();
+        assert_eq!(m.writes_to(con16), [0x077F_0500]);
+        assert_eq!(m.get(con16), 0xFD80);
+    }
+
+    #[test]
+    fn pcie_cold_boot_clocks_match_android_and_preserve_con18_bit9() {
+        let m = mock();
+        let gate = |n: u64| CRU_BASE + CRU_CLKGATE_CON0 + 4 * n;
+        for n in [12, 20, 31] {
+            m.set(gate(n), 0xffff);
+        }
+        let cs17 = CRU_BASE + CRU_CLKSEL_CON0 + 17 * 4;
+        let cs18 = CRU_BASE + CRU_CLKSEL_CON0 + 18 * 4;
+        m.set(cs17, 0);
+        m.set(cs18, 0x0200);
+        configure_pcie_clocks(&m);
+        assert_eq!((m.get(gate(12)), m.get(gate(20)), m.get(gate(31))), (0xff1f, 0xfff0, 0xfff7));
+        assert_eq!((m.get(cs17), m.get(cs18)), (0x0300, 0x2e87));
+        assert_eq!(m.writes_to(cs17), [hiword(0x007f, 0), hiword(0x0300, 0x0300)]);
+        assert_eq!(m.writes_to(cs18), [hiword(0xf87f, 0x2807), hiword(0x0580, 0x0480)]);
     }
 
     #[test]

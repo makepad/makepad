@@ -20,7 +20,6 @@ use crate::tree_build::layout_id;
 use crate::RuntimeEvent;
 use makepad_web_css::Overflow;
 use makepad_web_dom::NodeId;
-use makepad_web_paint::PaintIndex;
 use makepad_web_types::{
     AiActionError, AiActionResult, AiBatchItemResult, AiBatchResult, AiBrowserAction,
     AiContentLimits, AiLocator, AiScrollAlign, Point, Rect, TextMeasurer, WebA11yFilter,
@@ -93,7 +92,7 @@ impl PageSession {
         &mut self, actions: &[AiBrowserAction], stop_on_error: bool, stop_on_navigation: bool,
         return_diff: bool, measurer: &mut dyn TextMeasurer,
     ) -> (AiBatchResult, Vec<RuntimeEvent>) {
-        let base_snap = self.a11y.history.back().map(|r| r.snapshot.clone());
+        let base_snap = return_diff.then(|| self.a11y.history.back().map(|r| r.snapshot.clone())).flatten();
         let mut events = Vec::new();
         let mut results = Vec::with_capacity(actions.len());
         let (mut completed, mut stopped_early, mut navigated) = (0usize, false, false);
@@ -249,12 +248,15 @@ impl PageSession {
             return Ok(Point::new(clipped.x + clipped.width * 0.5, clipped.y + clipped.height * 0.5));
         }
 
-        let paint_index = PaintIndex::build(&self.host.paint_tree);
         let fl = target.iframe_el.map(|ifr| {
             let (ib, ic) = node_bounds_and_clip(&self.host.paint_tree, &self.host.page.dom, ifr, self.host.viewport, Point::ZERO, None);
             layout_iframe_doc(&self.host, ifr, target.frame_doc, ib, ic, measurer)
         });
-        probe_hit_point(&self.host, &paint_index, target.frame_doc, target.iframe_el, fl.as_ref(), target.dom_node, clipped)
+        let _ = self.host.paint_cache.index_for(&self.host.paint_tree);
+        let paint_index = self.host.paint_cache.take_index().expect("paint index built");
+        let probed = probe_hit_point(&self.host, &paint_index, target.frame_doc, target.iframe_el, fl.as_ref(), target.dom_node, clipped);
+        self.host.paint_cache.restore_index(paint_index);
+        probed
             .map_err(|occluder_tag| AiActionError::ElementOccluded {
                 detail: format!("target {} is covered by another element", target_label(target.ref_id, target.role)),
                 occluder_tag,

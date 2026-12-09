@@ -11,7 +11,7 @@ use crate::js_host::{accessor, arg, field, method, own, prop, with_host, WebHost
 use crate::platform_js::{interface, strings};
 use crate::WireProfile;
 use makepad_js::error::JsResult;
-use makepad_js::object::{ObjectKind, PropFlags};
+use makepad_js::object::PropFlags;
 use makepad_js::vm::Vm;
 use makepad_js::{Atom, JsContext, JsValue, ObjId};
 use makepad_web_net::{RequestMode, Url};
@@ -24,7 +24,7 @@ const PDF_TYPES: [&str; 2] = ["application/pdf", "text/pdf"];
 /// An array-like `PluginArray` / `MimeTypeArray` / `Plugin`: indexed and named entries,
 /// `length`, `item()` and `namedItem()`.
 fn array_like(vm: &mut Vm, proto: ObjId, entries: &[(String, JsValue)]) -> ObjId {
-    let obj = vm.alloc_object(Some(proto), ObjectKind::Ordinary);
+    let obj = vm.alloc_ordinary(Some(proto));
     for (i, (name, value)) in entries.iter().enumerate() {
         let key = vm.atoms.intern(&i.to_string());
         vm.define_value(obj, key, *value, PropFlags::DEFAULT);
@@ -64,7 +64,7 @@ fn install_pdf_plugins(vm: &mut Vm, h: &mut WebHost) {
         (collection_proto(vm, "PluginArray"), collection_proto(vm, "Plugin"), collection_proto(vm, "MimeTypeArray"), interface(vm, "MimeType"));
     method(vm, plugin_array, "refresh", 0, |_, _, _| Ok(JsValue::UNDEFINED));
     let mime_objs: Vec<ObjId> = PDF_TYPES.iter().map(|&ty| {
-        let m = vm.alloc_object(Some(mime), ObjectKind::Ordinary);
+        let m = vm.alloc_ordinary(Some(mime));
         vm.temp_roots.push(JsValue::from_obj(m));
         strings(vm, m, &[("type", ty), ("suffixes", "pdf"), ("description", "Portable Document Format")]);
         m
@@ -90,7 +90,7 @@ fn install_pdf_plugins(vm: &mut Vm, h: &mut WebHost) {
 /// `navigator.connection` (Network Information): a fast wired link that saves no data.
 fn install_connection(vm: &mut Vm, h: &mut WebHost) {
     let proto = interface(vm, "NetworkInformation");
-    let connection = vm.alloc_object(Some(proto), ObjectKind::Ordinary);
+    let connection = vm.alloc_ordinary(Some(proto));
     strings(vm, connection, &[("effectiveType", "4g"), ("type", "wifi")]);
     for (key, value) in [("downlink", 10.0), ("rtt", 50.0), ("downlinkMax", f64::INFINITY)] {
         field(vm, connection, key, JsValue::number(value));
@@ -105,21 +105,20 @@ fn install_connection(vm: &mut Vm, h: &mut WebHost) {
 fn install_timing(vm: &mut Vm, h: &WebHost) {
     let Some(&perf) = h.protos.get("Performance") else { return };
     accessor(vm, perf, "timing", Some(|cx, _, _| {
-        let (epoch, marks) = with_host(cx, |_, h| {
-            Ok(((h.clock.date_now() - h.clock.now()).round(), h.page.timing))
+        let (start, marks) = with_host(cx, |_, h| {
+            Ok((h.clock.time_origin_ms().round(), h.page.timing))
         })?;
         let timing = cx.vm.new_object();
         let nt = marks.net_timing.unwrap_or_default();
         let ms = |us: u32| f64::from(us) / 1000.0;
-        let phases = ms(nt.dns_us) + ms(nt.tcp_us) + ms(nt.tls_us) + ms(nt.ttfb_us) + ms(nt.download_us);
-        let start = (epoch - ms(nt.total_us).max(phases)).round();
+        let net_total = crate::perf_observer_js::net_lead_ms(&nt);
         let next = |at: f64, duration: f64| (at + duration).round().max(at);
         let dns_end = next(start, ms(nt.dns_us));
         let secure = if nt.connection_reused || nt.tls_us == 0 { 0.0 } else { next(dns_end, ms(nt.tcp_us)) };
         let connect_end = next(dns_end, ms(nt.tcp_us) + ms(nt.tls_us));
         let response = next(connect_end, ms(nt.ttfb_us));
         let response_end = next(response, ms(nt.download_us));
-        let loading = epoch.max(response_end);
+        let loading = (start + net_total).round().max(response_end);
         let redirect = if marks.redirect_count == 0 { 0.0 } else { start };
         for (key, at) in [
             ("navigationStart", start), ("unloadEventStart", 0.0), ("unloadEventEnd", 0.0),
@@ -137,7 +136,7 @@ fn install_timing(vm: &mut Vm, h: &WebHost) {
             ("loadEventStart", marks.load_start_ms), ("loadEventEnd", marks.load_end_ms),
         ] {
             let at = offset.map_or(0.0, |offset| {
-                previous = (epoch + offset).round().max(previous);
+                previous = (start + offset).round().max(previous);
                 previous
             });
             field(cx.vm, timing, key, JsValue::number(at));
@@ -202,7 +201,7 @@ pub(crate) fn navigator_getter(vm: &mut Vm, h: &mut WebHost, name: &str, value: 
 fn install_navigator(vm: &mut Vm, h: &mut WebHost) {
     let proto = interface(vm, "Navigator");
     h.protos.insert("Navigator", proto);
-    let navigator = vm.alloc_object(Some(proto), ObjectKind::Ordinary);
+    let navigator = vm.alloc_ordinary(Some(proto));
     h.navigator_obj = Some(navigator);
     field(vm, vm.global, "navigator", JsValue::from_obj(navigator));
     let ua = h.config.effective_user_agent().to_owned();
@@ -288,7 +287,7 @@ fn install_intl(vm: &mut Vm) {
         let intl = prop(cx, JsValue::from_obj(cx.vm.global), "Intl")?;
         let ctor = prop(cx, intl, "DateTimeFormat")?;
         let proto = prop(cx, ctor, "prototype")?.as_obj().ok_or_else(|| cx.vm.type_error("DateTimeFormat.prototype"))?;
-        let format = cx.vm.alloc_object(Some(proto), ObjectKind::Ordinary);
+        let format = cx.vm.alloc_ordinary(Some(proto));
         let locale = match locale {
             Some(l) => l,
             None => with_host(cx, |_, h| Ok(languages(&h.config.accept_language).first().unwrap_or(&"en-US").to_string()))?,
@@ -314,8 +313,8 @@ fn install_intl(vm: &mut Vm) {
     });
     method(vm, proto, "format", 1, |cx, _, a| {
         let date = arg(a, 0);
-        let ms = match date.as_obj().map(|o| &cx.vm.heap.obj(o).kind) {
-            Some(ObjectKind::Date(ms)) => *ms,
+        let ms = match date.as_obj().and_then(|o| cx.vm.date_value(o)) {
+            Some(ms) => ms,
             _ if date.is_undefined() => with_host(cx, |_, h| Ok(h.clock.date_now()))?,
             _ => cx.to_number(date)?,
         };

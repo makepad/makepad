@@ -14,6 +14,26 @@ fn is_ascii_whitespace_text(b: &Built<'_>) -> bool {
     matches!(b, Built::Text { text, .. } if text.bytes().all(|c| c.is_ascii_whitespace()))
 }
 
+/// CSS 2.1 §17.2.1: discard anonymous whitespace between table-internal
+/// siblings even when their parent preserves spaces. An element that happens
+/// to contain whitespace is still a box separating the two runs.
+pub(crate) fn table_siblings<'a>(kids: Vec<Built<'a>>) -> impl Iterator<Item = Built<'a>> {
+    let mut kids = kids.into_iter();
+    let mut after_internal = false;
+    std::iter::from_fn(move || {
+        let kid = kids.next()?;
+        if after_internal && is_ascii_whitespace_text(&kid) {
+            let tail = kids.as_slice();
+            let blanks = tail.iter().take_while(|item| is_ascii_whitespace_text(item)).count();
+            if tail.get(blanks).is_some_and(is_table_internal) {
+                return kids.nth(blanks);
+            }
+        }
+        after_internal = is_table_internal(&kid);
+        Some(kid)
+    })
+}
+
 impl TreeBuilder {
     /// Insert the missing table, row group, row or cell around each
     /// consecutive run of improper children (CSS 2.1 §17.2.1).
@@ -52,7 +72,7 @@ impl TreeBuilder {
         let is_proper_table_descendant = |k: &Built<'_>| {
             matches!(k, Built::Box(n) if (1..=3).contains(&rank(&n.kind)) && !n.is_out_of_flow())
         };
-        let mut kids = kids.into_iter().peekable();
+        let mut kids = table_siblings(kids).peekable();
         let mut prev_improper = false;
         while let Some(kid) = kids.next() {
             let child = match &kid { Built::Box(x) => rank(&x.kind), _ => 4 };
@@ -78,10 +98,6 @@ impl TreeBuilder {
                     run.extend(blanks);
                 }
                 continue;
-            }
-            if level >= 3 && is_blank(&kid) && !run.is_empty() {
-                while kids.peek().is_some_and(is_blank) { kids.next(); }
-                if matches!(kids.peek(), Some(Built::Box(n)) if (1..=3).contains(&rank(&n.kind))) { continue }
             }
             let proper = if level < 3 { child == level + 1 } else { child == 0 || child == 4 };
             if proper || matches!(&kid, Built::Box(x) if x.is_out_of_flow()) {
@@ -281,6 +297,39 @@ mod tests {
     use crate::{compute_layout, LayoutInputNode, LayoutNodeId};
     use makepad_web_css::{ComputedStyle, Float, LengthOrAuto, Position};
     use makepad_web_types::{FixedTextMeasurer, Size};
+
+    #[test]
+    fn table_anonymous_objects_ignore_inter_table_whitespace() {
+        use makepad_web_css::{Display, WhiteSpace};
+        use std::sync::Arc;
+
+        for parent_display in [Display::Block, Display::Inline] {
+            let mut parent = ComputedStyle::default().anonymous_block();
+            Arc::make_mut(&mut parent.inherited).white_space = WhiteSpace::Pre;
+            parent.box_style.display = parent_display;
+            let mut cell = parent.clone();
+            cell.box_style.display = Display::TableCell;
+            cell.box_style.width = LengthOrAuto::px(10.);
+            cell.box_style.height = LengthOrAuto::px(10.);
+            let mut inline = parent.clone();
+            inline.box_style.display = Display::Inline;
+            Arc::make_mut(&mut inline.inherited).white_space = WhiteSpace::Normal;
+            let cell = |id| LayoutInputNode::element(id, "span", cell.clone(), vec![]);
+            let separator =
+                LayoutInputNode::element(6, "span", inline, vec![LayoutInputNode::text(7, " ")]);
+            let kids = vec![
+                cell(2), LayoutInputNode::text(3, " "), LayoutInputNode::text(4, "\n"),
+                cell(5), separator, cell(8),
+            ];
+            let root = LayoutInputNode::element(
+                0, "div", parent.anonymous_block(), vec![LayoutInputNode::element(1, "div", parent, kids)],
+            );
+            let tree = compute_layout(&root, Size::new(200., 100.), &mut FixedTextMeasurer);
+            let row = |id| tree.find(LayoutNodeId(id)).unwrap().parent.unwrap();
+            assert_eq!(row(2), row(5), "anonymous whitespace must not split the row");
+            assert_ne!(row(5), row(8), "an explicit inline separates the two tables");
+        }
+    }
 
     #[test]
     fn float_and_abspos_block_without_inflow_content_use_block_static_position() {

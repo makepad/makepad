@@ -148,6 +148,7 @@ fn make_depth_stencil_blend_pipeline(
 ) -> GpuRenderPipelineDesc {
     GpuRenderPipelineDesc {
         shader,
+        fragment_shader: None,
         vertex_entry: "vertex_main".into(),
         fragment_entry: Some("fragment_main".into()),
         vertex_constants: Vec::new(),

@@ -1,15 +1,17 @@
+#![forbid(unsafe_code)]
 //! Hit testing: the paint-order list walked with the point, so the hit is
 //! the last thing painted under it.
 
 use crate::effects::{node_paint_transform, sticky_offset, transform_reference_box};
 use crate::painter::{effective_scroll_offset, line_clamp_float_clip, overflow_clip};
 use crate::spatial::{node_clips_overflow, PaintIndex, StackingEntry, FLAG_FIXED_SUBTREE, FLAG_FLOAT_SUBTREE, FLAG_STICKY};
+use crate::inline_tree::{assign_members, group_of, merge_later, own_decor, split_nested, Ancestry, Chains, Later};
 use crate::stacking::{
     build_ops, has_inline_effects, is_context, is_flex_or_grid, is_float, is_hoisted,
-    is_hoisted_inline, is_viewport_fixed, line_clamp_float_owner, Op,
+    is_hoisted_inline, is_viewport_fixed, line_clamp_float_owner, z_of, Op,
 };
 use makepad_web_css::{ComputedStyle, Cursor, PointerEvents, Visibility};
-use makepad_web_layout::{LayoutNodeId, LineItem, PaintContent, PaintableTree};
+use makepad_web_layout::{LayoutNodeId, LineItem, PaintContent, PaintNode, PaintableTree};
 use makepad_web_types::{CursorKind, DisplayItem, Point, Rect};
 use std::collections::HashMap;
 
@@ -28,6 +30,14 @@ pub struct HitResult {
 
 fn hittable(style: &ComputedStyle) -> bool {
     style.inherited.pointer_events != PointerEvents::None && style.inherited.visibility == Visibility::Visible
+}
+
+/// CSS Backgrounds 3 §5.3: outside the border edge's corner curve, a box takes no pointer events.
+fn border_box_hit(n: &PaintNode, p: Point) -> bool {
+    if !n.border_box.contains(p) { return false; }
+    let r = crate::background::radii(&n.style, n.border_box);
+    (r.tl <= 0.0 && r.tr <= 0.0 && r.br <= 0.0 && r.bl <= 0.0)
+        || crate::rounded_rect_sdf(p, n.border_box, r) <= 0.0
 }
 
 /// True when a hit at `depth` paints over one at `old`: always, unless both are planes of the
@@ -140,7 +150,7 @@ pub fn hit_test(tree: &PaintableTree, point: Point) -> Option<HitResult> {
             }
             Op::Decor(i) | Op::Content(i) => {
                 let n = &tree.nodes[i];
-                if inside && hittable(&n.style) && n.border_box.contains(p) {
+                if inside && hittable(&n.style) && border_box_hit(n, p) {
                     if nearer(depth, hit_depth) {
                         hit = Some((i, None, p));
                         hit_depth = depth;
@@ -167,7 +177,7 @@ pub fn hit_test(tree: &PaintableTree, point: Point) -> Option<HitResult> {
                     }
                 }
             }
-            Op::Marker(_) | Op::Outline { .. } | Op::TableEdges(_) => {}
+            Op::Marker(_) | Op::Outline { .. } | Op::TableEdges(_) | Op::ExtendInlineMask { .. } => {}
         }
     }
     let (mut index, text_node, at) = hit?;
@@ -294,7 +304,7 @@ impl<'a> HitWalker<'a> {
                 return;
             }
             let cn = &s.tree.nodes[c];
-            if hittable(&cn.style) && cn.border_box.contains(p) {
+            if hittable(&cn.style) && border_box_hit(cn, p) {
                 s.hit = Some((c, None, p));
             }
             if let Some(cp) = s.clip_pass(c, p) {
@@ -349,71 +359,106 @@ impl<'a> HitWalker<'a> {
         }
     }
 
-    fn hit_inline_group(&mut self, block: usize, u: usize, list: &[(usize, usize)], with_sticky: bool, mut p: Point) {
+    /// The effect chains (outermost first) of `block`'s line items, as paint groups them.
+    fn effect_chains(&self, block: usize) -> Chains {
+        let tree = self.tree;
+        let keep = |u: usize| has_inline_effects(&tree.nodes[u].style.box_style) || is_hoisted_inline(tree, u);
+        Ancestry::new(tree, block).chains(&keep)
+    }
+
+    /// Hits `list`, members of `u`'s group, in paint order: each nested group through its own
+    /// sticky offset and clip, as paint nests it; one at or above zero goes to `later`, when
+    /// given, to be hit in one z order with the boxes reparented into `u`.
+    fn hit_members(&mut self, block: usize, u: usize, list: &[(usize, usize)], chains: &Chains, p: Point,
+                   mut later: Option<&mut Vec<(usize, Vec<(usize, usize)>)>>) {
+        let tree = self.tree;
+        for (v, items) in split_nested(chains, u, list, |v| is_hoisted_inline(tree, v).then(|| z_of(tree, v)), |it| own_decor(tree, block, u, it)) {
+            match (v, later.as_deref_mut()) {
+                (None, _) => items.iter().for_each(|&(gl, gi)| self.hit_line_item(block, gl, gi, p)),
+                (Some(v), Some(later)) if is_hoisted_inline(tree, v) && z_of(tree, v) >= 0 => later.push((v, items)),
+                (Some(v), _) => self.hit_inline_group(block, v, &items, is_hoisted_inline(tree, v), chains, p),
+            }
+        }
+    }
+
+    /// Hits `u`'s group as paint draws it: inside `u`'s clip, its own decoration, the boxes
+    /// reparented into it below zero, its members, then those at or above zero in one z order
+    /// with its nested sticky boxes. Where paint splits a sliced mask's members by fragment, they
+    /// are hit apart too, so a group nested in it meets each fragment's own members and its clip
+    /// on that fragment.
+    fn hit_inline_group(&mut self, block: usize, u: usize, list: &[(usize, usize)], with_sticky: bool, chains: &Chains, mut p: Point) {
         if with_sticky {
             let s = sticky_offset(self.tree, u);
             p = Point::new(p.x - s.x, p.y - s.y);
         }
-        let bs = &self.tree.nodes[u].style.box_style;
-        if crate::software::svg_defs_bridge::has_clip(bs) {
-            let n = &self.tree.nodes[block];
-            let rect = list
-                .iter()
-                .find_map(|&(gl, gi)| match n.lines[gl].items[gi] {
-                    LineItem::InlineBox { node, rect } if node == u => Some(rect),
-                    _ => None,
-                })
-                .unwrap_or(self.tree.nodes[u].border_box);
+        let tree = self.tree;
+        let n = &tree.nodes[block];
+        if crate::software::svg_defs_bridge::has_clip(&tree.nodes[u].style.box_style) {
+            let rect = list.iter().find(|&&it| own_decor(tree, block, u, it)).and_then(|&(gl, gi)| match n.lines[gl].items[gi] {
+                LineItem::InlineBox { rect, .. } => Some(rect),
+                _ => None,
+            }).unwrap_or(tree.nodes[u].border_box);
             if !self.clip_path_contains(u, rect, p) {
                 return;
             }
         }
-        for &(gl, gi) in list {
-            self.hit_line_item(block, gl, gi, p);
+        let entry = self.index.stacking.get(&u);
+        let mut list = list.to_vec();
+        if let Some(entry) = entry.filter(|e| e.split > 0) {
+            for &(gl, gi) in list.iter().filter(|&&it| own_decor(tree, block, u, it)) {
+                self.hit_line_item(block, gl, gi, p);
+            }
+            list.retain(|&it| !own_decor(tree, block, u, it));
+            self.visit_hoisted_slice(u, entry, true, true, &[], p);
+        }
+        let slice_mask = tree.nodes[u].style.box_style.mask().is_some() && chains.fragments(tree, u).len() > 1;
+        let per_fragment = slice_mask && !self.index.reparented.contains_key(&u);
+        let parts = if slice_mask { assign_members(tree, block, chains.fragments_over(tree, u, &list).1, &list) } else { vec![list] };
+        let mut later = Vec::new();
+        for members in parts.into_iter().filter(|m| !m.is_empty()) {
+            self.hit_members(block, u, &members, chains, p, (!per_fragment).then_some(&mut later));
+        }
+        let positive = entry.map_or(&[][..], |e| &e.hoisted[e.split..]);
+        if later.is_empty() {
+            if let Some(entry) = entry {
+                self.visit_hoisted_slice(u, entry, false, true, &[], p);
+            }
+        } else {
+            for x in merge_later(tree, later, positive) {
+                match x {
+                    Later::Nested(v, items) => self.hit_inline_group(block, v, &items, true, chains, p),
+                    Later::Reparented(k) => {
+                        let e = entry.expect("reparented");
+                        if e.hoisted_bounds[e.split + k].contains_point(p) {
+                            self.paint_hoisted(u, positive[k], true, &[], p);
+                        }
+                    }
+                }
+            }
         }
     }
 
     fn hit_hoisted_inline(&mut self, u: usize, p: Point) {
         let Some(block) = self.tree.nodes[u].parent else { return };
-        let n = &self.tree.nodes[block];
+        let chains = self.effect_chains(block);
+        let tree = self.tree;
         let mut list = Vec::new();
-        for (line, l) in n.lines.iter().enumerate() {
-            let mut active: Vec<(usize, Rect)> = Vec::new();
-            for (item, it) in l.items.iter().enumerate() {
-                let (r, owner_hint) = match it {
-                    LineItem::InlineBox { node, rect } => (*rect, Some(*node)),
-                    LineItem::Text(t) => (t.rect, Some(t.owner)),
-                    LineItem::Atomic { node } => (self.tree.nodes[*node].border_box, None),
-                };
-                while let Some(&(a, ur)) = active.last() {
-                    if owner_hint == Some(a) {
-                        break;
-                    }
-                    if r.width > 0.0 && ur.right() <= r.x + 0.5 {
-                        active.pop();
-                    } else {
-                        break;
-                    }
-                }
-                if let LineItem::InlineBox { node, rect } = it {
-                    if is_hoisted_inline(self.tree, *node) {
-                        active.push((*node, *rect));
-                    }
-                }
-                if active.last().is_some_and(|&(a, _)| a == u) {
+        for (line, l) in chains.iter().enumerate() {
+            for (item, c) in l.iter().enumerate() {
+                if group_of(tree, c) == Some(u) {
                     list.push((line, item));
                 }
             }
         }
-        if !list.is_empty() {
-            self.hit_inline_group(block, u, &list, true, p);
+        if !list.is_empty() || self.index.reparented.contains_key(&u) {
+            self.hit_inline_group(block, u, &list, true, &chains, p);
         }
     }
 
     fn inline_content(&mut self, i: usize, p: Point) {
         let n = &self.tree.nodes[i];
         if !matches!(n.content, PaintContent::Box | PaintContent::Inline) {
-            if hittable(&n.style) && n.border_box.contains(p) {
+            if hittable(&n.style) && border_box_hit(n, p) {
                 self.hit = Some((i, None, p));
             }
         }
@@ -442,43 +487,19 @@ impl<'a> HitWalker<'a> {
                     }
                 }
             } else {
-                let mut item_group: Vec<Vec<Option<usize>>> = Vec::with_capacity(n.lines.len());
+                // Each line item's group by inline ancestry, as paint groups it.
+                let chains = self.effect_chains(i);
+                let tree = self.tree;
+                let mut item_group: Vec<Vec<Option<usize>>> = Vec::with_capacity(chains.len());
                 let mut group_items: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-                for (line, l) in n.lines.iter().enumerate() {
-                    let mut active: Vec<(usize, Rect)> = Vec::new();
-                    let mut groups = Vec::with_capacity(l.items.len());
-                    for (item, it) in l.items.iter().enumerate() {
-                        let (r, owner_hint) = match it {
-                            LineItem::InlineBox { node, rect } => (*rect, Some(*node)),
-                            LineItem::Text(t) => (t.rect, Some(t.owner)),
-                            LineItem::Atomic { node } => (self.tree.nodes[*node].border_box, None),
-                        };
-                        while let Some(&(u, ur)) = active.last() {
-                            if owner_hint == Some(u) {
-                                break;
-                            }
-                            if r.width > 0.0 && ur.right() <= r.x + 0.5 {
-                                active.pop();
-                            } else {
-                                break;
-                            }
+                for (line, l) in chains.iter().enumerate() {
+                    let groups = l.iter().enumerate().map(|(item, c)| {
+                        let g = group_of(tree, c);
+                        if let Some(u) = g.filter(|&u| !is_hoisted_inline(tree, u)) {
+                            group_items.entry(u).or_default().push((line, item));
                         }
-                        if let LineItem::InlineBox { node, rect } = it {
-                            if has_inline_effects(&self.tree.nodes[*node].style.box_style)
-                                || is_hoisted_inline(self.tree, *node)
-                            {
-                                active.push((*node, *rect));
-                            }
-                        }
-                        let hoisted = active.iter().rev().find(|&&(u, _)| is_hoisted_inline(self.tree, u)).map(|&(u, _)| u);
-                        let g = hoisted.or_else(|| active.first().map(|&(u, _)| u));
-                        if let Some(u) = g {
-                            if !is_hoisted_inline(self.tree, u) {
-                                group_items.entry(u).or_default().push((line, item));
-                            }
-                        }
-                        groups.push(g);
-                    }
+                        g
+                    }).collect();
                     item_group.push(groups);
                 }
                 let mut emitted = HashMap::<usize, bool>::new();
@@ -490,7 +511,7 @@ impl<'a> HitWalker<'a> {
                             Some(u) => {
                                 if emitted.insert(u, true).is_none() {
                                     let list = group_items.get(&u).map(Vec::as_slice).unwrap_or(&[]);
-                                    self.hit_inline_group(i, u, list, false, p);
+                                    self.hit_inline_group(i, u, list, false, &chains, p);
                                 }
                             }
                         }
@@ -631,7 +652,7 @@ impl<'a> HitWalker<'a> {
             }
         }
         if let Some(dp) = self.apply_ancestor_clips(usize::MAX, extra_clips, p) {
-            if hittable(&n.style) && n.border_box.contains(dp) {
+            if hittable(&n.style) && border_box_hit(n, dp) {
                 self.hit = Some((i, None, dp));
             }
         }

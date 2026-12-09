@@ -1,10 +1,10 @@
+#![forbid(unsafe_code)]
 //! CSSOM support: the camelCase property table, declaration validation for
 //! `el.style` and `CSS.supports`, `@supports` condition text, computed value
 //! serialization for `getComputedStyle` and `CSS.escape`.
 //!
 //! Each expanded longhand is validated by the cascade's own parser,
 //! which reports success even when the value equals the current style.
-#![forbid(unsafe_code)]
 
 use crate::parser::parse_inline_style;
 use crate::selector::parse_selector_list;
@@ -25,7 +25,7 @@ pub const CSS_PROP_TABLE: &[(&str, &str)] = &[
     ("textIndent", "text-indent"), ("overflowWrap", "overflow-wrap"), ("wordBreak", "word-break"),
     ("visibility", "visibility"), ("cursor", "cursor"), ("pointerEvents", "pointer-events"),
     ("listStyleType", "list-style-type"), ("borderCollapse", "border-collapse"), ("direction", "direction"),
-    ("display", "display"), ("position", "position"), ("float", "float"), ("clear", "clear"),
+    ("display", "display"), ("position", "position"), ("interactivity", "interactivity"), ("clear", "clear"),
     ("boxSizing", "box-sizing"), ("width", "width"), ("height", "height"), ("minWidth", "min-width"),
     ("minHeight", "min-height"), ("maxWidth", "max-width"), ("maxHeight", "max-height"),
     ("marginTop", "margin-top"), ("marginRight", "margin-right"), ("marginBottom", "margin-bottom"),
@@ -73,7 +73,7 @@ pub const CSS_PROP_TABLE: &[(&str, &str)] = &[
     ("gridRow", "grid-row"), ("gridArea", "grid-area"), ("borderSpacing", "border-spacing"),
     ("placeItems", "place-items"), ("placeSelf", "place-self"), ("marginInline", "margin-inline"),
     ("marginBlock", "margin-block"), ("paddingInline", "padding-inline"), ("paddingBlock", "padding-block"),
-    ("insetInline", "inset-inline"), ("insetBlock", "inset-block"), ("wordWrap", "word-wrap"),
+    ("insetInline", "inset-inline"), ("insetBlock", "inset-block"), ("scrollSnapAlign", "scroll-snap-align"),
     ("gridGap", "grid-gap"), ("gridRowGap", "grid-row-gap"), ("gridColumnGap", "grid-column-gap"),
     ("inlineSize", "inline-size"), ("blockSize", "block-size"), ("minInlineSize", "min-inline-size"),
     ("minBlockSize", "min-block-size"), ("maxInlineSize", "max-inline-size"),
@@ -124,6 +124,7 @@ pub const CSS_PROP_TABLE: &[(&str, &str)] = &[
 /// The CSS property name for a camelCase (or already dashed) IDL name: a table row, any
 /// longhand or shorthand the engine supports, or a `webkit`-prefixed one (`webkitTextFillColor`).
 pub fn css_property_for_idl(idl: &str) -> Option<&'static str> {
+    if matches!(idl, "wordWrap" | "word-wrap") { return Some("word-wrap"); }
     if let Some((_, css)) = CSS_PROP_TABLE.iter().find(|(camel, _)| *camel == idl) {
         return Some(css);
     }
@@ -158,6 +159,7 @@ fn is_css_wide(v: &[Token]) -> bool {
 /// A value for every longhand that differs from its initial value.
 #[cfg(test)]
 const SAMPLES: &[(&str, &str)] = &[
+    ("text-size-adjust", "150%"),
     ("empty-cells", "hide"), ("block-ellipsis", "ellipsis"), ("scrollbar-width", "none"),
     ("continue", "discard"), ("flex-line-count", "3"), ("frame-sizing", "content-height"), ("max-lines", "3"),
     ("color", "rgb(1, 2, 3)"), ("font-family", "sample-family"), ("font-size", "7.25px"),
@@ -223,7 +225,8 @@ const SAMPLES: &[(&str, &str)] = &[
     ("perspective-origin", "7px 9px"), ("text-justify", "inter-word"), ("transform-box", "border-box"),
     ("clip-rule", "evenodd"), ("mask-type", "alpha"), ("flood-color", "rgb(1, 2, 3)"),
     ("lighting-color", "rgb(1, 2, 3)"), ("color-interpolation-filters", "srgb"), ("image-rendering", "pixelated"),
-    ("writing-mode", "vertical-rl"), ("text-orientation", "upright"), ("hanging-punctuation", "first last"),
+    ("scroll-snap-align", "end center"), ("interactivity", "inert"), ("writing-mode", "vertical-rl"), ("text-orientation", "upright"), ("hanging-punctuation", "first last"),
+    ("text-combine-upright", "digits 3"),
     ("word-space-transform", "space"), ("hyphenate-character", "\"=\""), ("hyphenate-limit-chars", "5 2"),
     ("hyphenate-limit-lines", "3"), ("line-break", "strict"), ("text-align-last", "center"), ("text-align-all", "end"),
     ("text-spacing-trim", "trim-all"), ("text-autospace", "punctuation"), ("text-fit", "grow"),
@@ -237,6 +240,8 @@ const SAMPLES: &[(&str, &str)] = &[
     ("view-transition-name", "sample"), ("view-transition-class", "a b"),
     ("list-style-image", "url(m.png)"), ("list-style-position", "inside"), ("-webkit-text-fill-color", "rgb(1, 2, 3)"),
     ("orphans", "3"), ("widows", "3"), ("text-autospace-size", "-0.25"), ("math-depth", "add(2)"), ("border-image-source", "linear-gradient(red, blue)"), ("shape-outside", "circle(50%) margin-box"), ("unicode-bidi", "isolate"), ("background-blend-mode", "multiply, screen"),
+    ("border-image-outset", "1 2px"), ("border-image-repeat", "round space"),
+    ("border-image-slice", "10% 20 fill"), ("border-image-width", "auto 2"),
     ("column-count", "3"), ("column-width", "7px"), ("column-span", "all"), ("column-fill", "auto"),
     ("column-rule-width", "7px"), ("column-rule-style", "dotted"), ("column-rule-color", "rgb(1, 2, 3)"),
     ("break-before", "column"), ("break-after", "avoid-page"), ("break-inside", "avoid"),
@@ -501,7 +506,7 @@ pub fn get_inline_property(style_attr: &str, prop: &str) -> String {
             .rev()
             .find(|(_, d)| d.name == key)
             .map(|(_, d)| {
-                let s = serialize(&d.value);
+                let s = d.declaration_value_text();
                 let t = s.trim();
                 if t.is_empty() { " ".to_owned() } else { t.to_owned() }
             })
@@ -538,7 +543,7 @@ pub fn get_inline_property(style_attr: &str, prop: &str) -> String {
         if crate::attr::contains_subst(trimmed) {
             if let Some(id) = PropId::from_name(d_canon) {
                 if let Some(i) = ids.iter().position(|x| *x == id) {
-                    last[i] = Some((ord, d.important, Some(serialize(trimmed).trim().to_owned())));
+                    last[i] = Some((ord, d.important, Some(d.declaration_value_text().trim().to_owned())));
                 }
             } else if let Some(sh_ids) = shorthand_longhands(d_canon) {
                 for &id in sh_ids {
@@ -566,6 +571,7 @@ pub fn get_inline_property(style_attr: &str, prop: &str) -> String {
         }
     }
     let raw = |ord: usize| {
+        if let Some(raw) = &ordered[ord].1.raw { return raw.to_string(); }
         let toks = trim(&ordered[ord].1.value);
         if let Some(s) = crate::cssom_specified::serialize_specified_property(canon, toks) {
             return s;

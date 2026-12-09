@@ -88,7 +88,7 @@ impl Dom {
         for &n in &added_nodes {
             self.link(parent, n, reference);
         }
-        self.bump(crate::DomDirtyFlags::TREE);
+        self.bump_flags(crate::DomDirtyFlags::TREE);
         if observed && (!removed_nodes.is_empty() || !added_nodes.is_empty()) {
             self.queue_mutation(MutationRecord {
                 added_nodes,
@@ -179,7 +179,7 @@ impl Dom {
         for &n in &added_nodes {
             self.link(parent, n, None);
         }
-        self.bump(crate::DomDirtyFlags::TREE);
+        self.bump_flags(crate::DomDirtyFlags::TREE);
         if observed && (!removed_nodes.is_empty() || !added_nodes.is_empty()) {
             self.queue_mutation(MutationRecord {
                 added_nodes,
@@ -235,7 +235,7 @@ impl Dom {
         for &n in &moved {
             self.link(parent, n, reference);
         }
-        self.bump(crate::DomDirtyFlags::TREE);
+        self.bump_flags(crate::DomDirtyFlags::TREE);
         if observed && !moved.is_empty() {
             self.queue_mutation(MutationRecord {
                 added_nodes: moved,
@@ -342,7 +342,7 @@ impl Dom {
             None => self.last_child(parent),
         };
         self.link(parent, node, reference);
-        self.bump(crate::DomDirtyFlags::TREE);
+        self.bump_flags(crate::DomDirtyFlags::TREE);
 
         if observed {
             if let Some(op) = old_parent {

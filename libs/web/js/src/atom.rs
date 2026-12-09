@@ -264,7 +264,7 @@ impl AtomTable {
         let rc: Rc<[u16]> = Rc::from(units);
         let bytes = rc.len() * 2;
         self.text_bytes += bytes;
-        self.unbilled_bytes += bytes + std::mem::size_of::<Option<AtomEntry>>();
+        self.unbilled_bytes += bytes + std::mem::size_of::<Option<AtomEntry>>() + std::mem::size_of::<(Rc<[u16]>, u32)>();
         let atom = self.alloc_slot(AtomEntry::Utf16(rc.clone()));
         self.map_utf16.insert(rc, atom.0);
         atom
@@ -352,6 +352,7 @@ impl AtomTable {
         self.text_bytes
             + self.len() * std::mem::size_of::<Option<AtomEntry>>()
             + (self.map.len() + self.registry.len()) * std::mem::size_of::<(Rc<str>, u32)>()
+            + self.map_utf16.len() * std::mem::size_of::<(Rc<[u16]>, u32)>()
     }
 
     pub(crate) fn sweep(&mut self, is_live: &dyn Fn(usize) -> bool) {
@@ -382,7 +383,19 @@ impl AtomTable {
         if self.map.capacity() > (self.map.len() * 4).max(512) { self.map.shrink_to_fit(); }
         if self.free.capacity() > (self.free.len() * 4).max(256) { self.free.shrink_to_fit(); }
         if self.registry.capacity() > (self.registry.len() * 4).max(64) { self.registry.shrink_to_fit(); }
+        if self.map_utf16.capacity() > (self.map_utf16.len() * 4).max(64) { self.map_utf16.shrink_to_fit(); }
         self.unbilled_bytes = 0;
+    }
+
+    /// `(len, capacity)` of `entries`, `map`, `free` and `map_utf16`.
+    #[cfg(test)]
+    pub(crate) fn table_sizes(&self) -> [(usize, usize); 4] {
+        [
+            (self.entries.len(), self.entries.capacity()),
+            (self.map.len(), self.map.capacity()),
+            (self.free.len(), self.free.capacity()),
+            (self.map_utf16.len(), self.map_utf16.capacity()),
+        ]
     }
 
     fn alloc_slot(&mut self, entry: AtomEntry) -> Atom {

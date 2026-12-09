@@ -185,12 +185,24 @@ static ACQ_PAL: AtomicPtr<KernelPalTable> = AtomicPtr::new(core::ptr::null_mut()
 static PENDING_CFG: PendingAcqConfig = PendingAcqConfig::new();
 static PANEL_UART: Mutex<Option<Dw8250<PalMmio>>> = Mutex::new(None);
 
-/// Probe Xilinx XDMA (`10ee:7022`) BAR0/BAR1, initialize the Zynq FPGA acquisition bridge and
-/// Front-Panel MCU UART0, and register all four `__mkp_dho900_*` C-ABI symbols with `std_shim`.
+/// Confirmation word for the stock-boot request across the JIT C ABI.
+pub const DHO900_REBOOT_STOCK_MAGIC: u64 = 0x5249_474F_4C5F_5354;
+
+#[no_mangle]
+pub extern "C" fn __mkp_dho900_reboot_to_stock(confirm_magic: u64) -> i32 {
+    if confirm_magic != DHO900_REBOOT_STOCK_MAGIC { return -EINVAL; }
+    // SAFETY: init publishes a static kernel PAL with Release ordering.
+    let Some(pal) = (unsafe { ACQ_PAL.load(Ordering::Acquire).as_ref() }) else { return -ENODEV };
+    if pal.version < 11 { return -38; }
+    (pal.reboot_mode)(makepad_os_core::abi::REBOOT_STOCK_ANDROID)
+}
+
+/// Register the host symbols, initialize the front panel and probe the FPGA acquisition bridge.
 pub fn init(pal: &'static KernelPalTable) {
-    // Always register the 4 host symbols so JITted code links cleanly even if PCIe is absent.
+    // Always register the host symbols so JITted code links cleanly even if PCIe is absent.
     for (name, addr) in [
         ("__mkp_dho900_configure", __mkp_dho900_configure as *const () as usize),
+        ("__mkp_dho900_reboot_to_stock", __mkp_dho900_reboot_to_stock as *const () as usize),
         ("__mkp_dho900_capture", __mkp_dho900_capture as *const () as usize),
         ("__mkp_dho900_panel_read", __mkp_dho900_panel_read as *const () as usize),
         ("__mkp_dho900_panel_write", __mkp_dho900_panel_write as *const () as usize),

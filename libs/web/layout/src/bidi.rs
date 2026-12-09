@@ -25,24 +25,25 @@ fn is_neutral_or_isolate(c: BidiClass) -> bool {
     matches!(c, B | S | WS | ON | FSI | LRI | RLI | PDI)
 }
 
-/// Finds the first strong character direction inside an FSI..PDI span (UAX #9 P2–P3).
-fn fsi_direction(classes: &[BidiClass], start: usize) -> bool {
+/// Finds the first strong direction outside nested isolates (UAX #9 P2 and X5c).
+fn fsi_direction(classes: &[BidiClass], start: usize, stop_at_pdi: bool) -> Option<bool> {
     let mut depth = 0usize;
     for &c in &classes[start..] {
         match c {
             LRI | RLI | FSI => depth += 1,
             PDI => {
                 if depth == 0 {
-                    return false;
+                    if stop_at_pdi { return None; }
+                } else {
+                    depth -= 1;
                 }
-                depth -= 1;
             }
-            L if depth == 0 => return false,
-            R | AL if depth == 0 => return true,
+            L if depth == 0 => return Some(false),
+            R | AL if depth == 0 => return Some(true),
             _ => {}
         }
     }
-    false
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,7 +109,7 @@ pub(crate) fn resolve_paragraph(chars: &[char], para_level: u8) -> (Vec<u8>, Vec
                 let is_rtl = match c {
                     RLI => true,
                     LRI => false,
-                    _ => fsi_direction(&orig, i + 1),
+                    _ => fsi_direction(&orig, i + 1, true).unwrap_or(false),
                 };
                 let want = if is_rtl { next_odd(cur.level) } else { next_even(cur.level) };
                 if want <= MAX_DEPTH && overflow_isolate == 0 && overflow_embedding == 0 {
@@ -555,7 +556,7 @@ pub(crate) fn reorder_string(s: &str, para_level: u8) -> String {
 
 /// Paragraph-resolved UAX #9 bidi data for a block container's `Segs`.
 pub(crate) struct BidiData {
-    pub(crate) para_level: u8,
+    pub(crate) para_levels: Vec<u8>,
     pub(crate) box_fragments: Vec<usize>,
     /// Resolved level per starting byte offset in `Segs::buf`.
     pub(crate) byte_levels: Vec<u8>,
@@ -565,10 +566,29 @@ pub(crate) struct BidiData {
     pub(crate) seg_levels: Vec<u8>,
 }
 
+pub(crate) fn unicode_bidi(style: &makepad_web_css::ComputedStyle) -> &str {
+    style.box_style.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::UnicodeBidi)).unwrap_or("normal")
+}
+
+fn inline_controls(style: &makepad_web_css::ComputedStyle) -> (&'static str, &'static str) {
+    let rtl = style.inherited.direction == makepad_web_css::Direction::Rtl;
+    match unicode_bidi(style) {
+        "embed" => (if rtl { "\u{202B}" } else { "\u{202A}" }, "\u{202C}"),
+        "bidi-override" => (if rtl { "\u{202E}" } else { "\u{202D}" }, "\u{202C}"),
+        "isolate" => (if rtl { "\u{2067}" } else { "\u{2066}" }, "\u{2069}"),
+        "isolate-override" => (if rtl { "\u{2067}\u{202E}" } else { "\u{2066}\u{202D}" }, "\u{202C}\u{2069}"),
+        "plaintext" => ("\u{2068}", "\u{2069}"),
+        _ => ("", ""),
+    }
+}
+
 /// Resolves UAX #9 paragraph levels across all bidi paragraphs of `segs`.
 /// Returns `None` on the fast path when `ltr` and no bidi controls or RTL chars exist.
-pub(crate) fn resolve_segs_bidi(segs: &Segs, ltr: bool) -> Option<BidiData> {
-    if ltr && !segs.has_bidi {
+pub(crate) fn resolve_segs_bidi(segs: &Segs, block: &crate::box_tree::BoxNode<'_>) -> Option<BidiData> {
+    use crate::box_tree::InlineItem;
+    let ltr = block.style.inherited.direction == makepad_web_css::Direction::Ltr;
+    let mode = unicode_bidi(&block.style);
+    if ltr && !segs.has_bidi && mode == "normal" {
         return None;
     }
     let para_level = if ltr { 0u8 } else { 1u8 };
@@ -584,18 +604,21 @@ pub(crate) fn resolve_segs_bidi(segs: &Segs, ltr: bool) -> Option<BidiData> {
 
     let mut chars: Vec<char> = Vec::new();
     let mut targets: Vec<Target> = Vec::new();
-    let mut has_tab = false;
-    let mut has_explicit_ctrl = false;
-    let mut flush = |chars: &mut Vec<char>, targets: &mut Vec<Target>, has_tab: &mut bool, has_explicit_ctrl: &mut bool| {
-        if chars.is_empty() {
-            return;
-        }
-        let skip_rtl_tab = !ltr && *has_tab && !*has_explicit_ctrl;
-        let (levels, orig) = if skip_rtl_tab {
-            (vec![0u8; chars.len()], chars.iter().map(|&c| bidi_class(c)).collect())
-        } else {
-            resolve_paragraph(chars, para_level)
-        };
+    let mut para_levels = Vec::new();
+    let mut scopes: Vec<(&str, &str)> = Vec::new();
+    let block_override = matches!(mode, "bidi-override" | "isolate-override");
+    let opener = if ltr { '\u{202D}' } else { '\u{202E}' };
+    if block_override {
+        chars.push(opener);
+        targets.push(Target::Ctrl);
+    }
+    let mut flush = |chars: &mut Vec<char>, targets: &mut Vec<Target>| {
+        let level = if mode == "plaintext" {
+            let classes = chars.iter().map(|&ch| bidi_class(ch)).collect::<Vec<_>>();
+            fsi_direction(&classes, 0, false).map(u8::from).unwrap_or_else(|| para_levels.last().copied().unwrap_or(para_level))
+        } else { para_level };
+        para_levels.push(level);
+        let (levels, orig) = resolve_paragraph(chars, level);
         for (i, t) in targets.drain(..).enumerate() {
             match t {
                 Target::Byte(b) => {
@@ -609,21 +632,31 @@ pub(crate) fn resolve_segs_bidi(segs: &Segs, ltr: bool) -> Option<BidiData> {
             }
         }
         chars.clear();
-        *has_tab = false;
-        *has_explicit_ctrl = false;
     };
 
+    let push_controls = |chars: &mut Vec<char>, targets: &mut Vec<Target>, controls: &str| {
+        for c in controls.chars() { chars.push(c); targets.push(Target::Ctrl); }
+    };
     for (si, seg) in segs.segs.iter().enumerate() {
         match seg.kind {
+            SegKind::Break if seg.continues_bidi_paragraph => {
+                chars.push('\u{2028}');
+                targets.push(Target::Ctrl);
+            }
             SegKind::Break => {
-                flush(&mut chars, &mut targets, &mut has_tab, &mut has_explicit_ctrl);
+                // CSS directional scopes close at a paragraph break and resume
+                // inside-out / outside-in across it (Writing Modes §2.4).
+                for &(_, close) in scopes.iter().rev() {
+                    push_controls(&mut chars, &mut targets, close);
+                }
+                if block_override { chars.push('\u{202C}'); targets.push(Target::Ctrl); }
+                flush(&mut chars, &mut targets);
+                if block_override { chars.push(opener); targets.push(Target::Ctrl); }
+                for &(open, _) in &scopes { push_controls(&mut chars, &mut targets, open); }
             }
             SegKind::Word | SegKind::Space => {
                 let slice = &segs.buf[seg.start..seg.end];
                 let is_tab = seg.split == crate::inline_segs::SPLIT_TAB;
-                if is_tab {
-                    has_tab = true;
-                }
                 for (rel, ch) in slice.char_indices() {
                     chars.push(if is_tab { '\t' } else { ch });
                     targets.push(Target::Byte(seg.start + rel));
@@ -632,9 +665,6 @@ pub(crate) fn resolve_segs_bidi(segs: &Segs, ltr: bool) -> Option<BidiData> {
             }
             SegKind::Bidi => {
                 if let Some(ch) = char::from_u32(seg.start as u32) {
-                    if is_bidi_explicit_format(ch) {
-                        has_explicit_ctrl = true;
-                    }
                     chars.push(ch);
                     targets.push(Target::Ctrl);
                 }
@@ -644,29 +674,38 @@ pub(crate) fn resolve_segs_bidi(segs: &Segs, ltr: bool) -> Option<BidiData> {
                 targets.push(Target::Seg(si));
             }
             SegKind::Open | SegKind::Close | SegKind::OutOfFlow | SegKind::Float => {
+                if let (SegKind::Open, InlineItem::Open { style, .. }) = (seg.kind, &block.inline[seg.item]) {
+                    let scope = inline_controls(style);
+                    push_controls(&mut chars, &mut targets, scope.0);
+                    scopes.push(scope);
+                }
                 // Record the embedding level active at this marker's position.
                 chars.push('\u{200B}'); // BN — transparent to W/N/I, receives current X6 level.
                 targets.push(Target::Seg(si));
+                if seg.kind == SegKind::Close {
+                    if let Some((_, close)) = scopes.pop() { push_controls(&mut chars, &mut targets, close); }
+                }
             }
         }
     }
-    flush(&mut chars, &mut targets, &mut has_tab, &mut has_explicit_ctrl);
+    if block_override { chars.push('\u{202C}'); targets.push(Target::Ctrl); }
+    flush(&mut chars, &mut targets);
 
     // Copy preceding char's resolved level onto soft-hyphen bytes.
     for seg in &segs.segs {
-        if seg.hyphen_end > seg.end && seg.end > seg.start {
+        if seg.hyphen_end > seg.hyphen_start && seg.end > seg.start {
             let last_b = segs.buf[seg.start..seg.end]
                 .char_indices()
                 .next_back()
                 .map_or(seg.start, |(r, _)| seg.start + r);
             let lv = byte_levels[last_b];
-            for (rel, ch) in segs.buf[seg.end..seg.hyphen_end].char_indices() {
-                byte_levels[seg.end + rel] = lv;
-                byte_classes[seg.end + rel] = bidi_class(ch);
+            for (rel, ch) in segs.buf[seg.hyphen_start..seg.hyphen_end].char_indices() {
+                byte_levels[seg.hyphen_start + rel] = lv;
+                byte_classes[seg.hyphen_start + rel] = bidi_class(ch);
             }
         }
     }
 
     let box_fragments = crate::bidi_line::paragraph_fragments(segs, &byte_levels, &seg_levels);
-    Some(BidiData { para_level, byte_levels, byte_classes, seg_levels, box_fragments })
+    Some(BidiData { para_levels, byte_levels, byte_classes, seg_levels, box_fragments })
 }

@@ -17,6 +17,17 @@ use makepad_os_rk3399_soc::{
 use rk3399_net_usb::gmac::{bits, mii};
 
 const MAC: u64 = 0xfe30_0000;
+const GPIO3A_IOMUX: u64 = GRF_BASE + 0xe010;
+const GPIO3B_IOMUX: u64 = GRF_BASE + 0xe014;
+const GPIO3A_P: u64 = GRF_BASE + 0xe050;
+const GPIO3B_P: u64 = GRF_BASE + 0xe054;
+const IO_VSEL: u64 = GRF_BASE + 0xe640; // Telemetry only; GPIO3A/B has no voltage-select bit.
+const RMII_GPIO3A_MASK: u16 = 0xff00; // A4..A7: TXD0/1 and RXD0/1
+const RMII_GPIO3A_IOMUX: u16 = 0x5500;
+const RMII_GPIO3A_PULL: u16 = 0;
+const RMII_GPIO3B_MASK: u16 = 0xcfff; // B0..B5: RMII; B7: GPIO PHY reset; preserve B6
+const RMII_GPIO3B_IOMUX: u16 = 0x0555;
+const RMII_GPIO3B_PULL: u16 = 0x4000; // Pull up PHY reset only.
 const CON5: u64 = GRF_BASE + 0xc214;
 const CON6: u64 = GRF_BASE + 0xc218;
 const BUS: u64 = MAC + 0x1000;
@@ -35,6 +46,9 @@ const RMII_100M: u16 = (4 << 9) | (1 << 6) | RMII_SPEED;
 const OP_IDLE: u32 = bits::OP_RSF | bits::OP_TSF;
 const OP_FTF: u32 = 1 << 20;
 const DMA_PROCESS_STATES: u32 = (7 << 20) | (7 << 17);
+const BMCR_PDOWN: u16 = 1 << 11;
+const BMCR_ISOLATE: u16 = 1 << 10;
+const BMCR_WAKE_MASK: u16 = BMCR_PDOWN | BMCR_ISOLATE;
 const EXT_ADDR: u8 = 0x1e;
 const EXT_DATA: u8 = 0x1f;
 const YT8512_STATUS: u8 = 0x11;
@@ -84,6 +98,14 @@ fn enable_clocks(io: &PhysMmio) {
     }
 }
 
+fn configure_rmii_pins(io: &PhysMmio) {
+    io.write32(GPIO3A_IOMUX, hiword(RMII_GPIO3A_MASK, RMII_GPIO3A_IOMUX));
+    io.write32(GPIO3B_IOMUX, hiword(RMII_GPIO3B_MASK, RMII_GPIO3B_IOMUX));
+    io.write32(GPIO3A_P, hiword(RMII_GPIO3A_MASK, RMII_GPIO3A_PULL));
+    io.write32(GPIO3B_P, hiword(RMII_GPIO3B_MASK, RMII_GPIO3B_PULL));
+    fence();
+}
+
 fn configure_rmii(io: &PhysMmio) {
     io.write32(CLKSEL19, hiword(1 << 4, 1 << 4)); // external clkin_gmac
     io.write32(CON5, hiword(RMII_MASK, RMII_100M));
@@ -99,6 +121,7 @@ fn enable(io: &PhysMmio) -> Result<(), &'static str> {
         return Err("GMAC power domain or bus idle");
     }
     io.write32(SRST8, hiword(1 << 9, 0));
+    configure_rmii_pins(io);
     configure_rmii(io);
     Ok(())
 }
@@ -131,6 +154,12 @@ fn configure_yt8512(io: &PhysMmio, phy: u8) -> Result<(), &'static str> {
     mdio_ext_write(io, phy, YT8512_SLEEP_CTRL, sleep & !YT8512_SLEEP_EN).ok_or("YT8512 sleep control write")
 }
 
+fn is_yt8512(io: &PhysMmio, phy: u8) -> Result<bool, &'static str> {
+    let id1 = mdio(io, phy, mii::PHYID1, None).ok_or("PHY ID1 read")?;
+    let id2 = mdio(io, phy, mii::PHYID2, None).ok_or("PHY ID2 read")?;
+    Ok(id1 == 0x0000 && (id2 & 0xffc0) == 0x0100)
+}
+
 fn restart_an(io: &PhysMmio, phy: u8, yt8512: bool) -> Result<(), &'static str> {
     if yt8512 {
         configure_yt8512(io, phy)?;
@@ -150,6 +179,18 @@ fn reset_phy(io: &PhysMmio) {
 
 fn probe(io: &PhysMmio) -> Option<u8> {
     (0..32).find(|&phy| matches!(mdio(io, phy, mii::BMSR, None), Some(bits) if bits != 0 && bits != 0xffff))
+}
+
+fn wake_phy_for_refclk(io: &PhysMmio) {
+    let Some(phy) = probe(io) else { return };
+    if is_yt8512(io, phy) == Ok(true) {
+        let _ = configure_yt8512(io, phy);
+    }
+    let Some(bmcr) = mdio(io, phy, mii::BMCR, None) else { return };
+    if bmcr & BMCR_WAKE_MASK != 0 {
+        let _ = mdio(io, phy, mii::BMCR, Some(bmcr & !BMCR_WAKE_MASK));
+        io.delay_us(25_000);
+    }
 }
 
 fn link(io: &PhysMmio, phy: u8, yt8512: bool) -> Option<(bool, bool)> {
@@ -212,7 +253,9 @@ impl Gmac {
     fn reset_and_probe(io: &PhysMmio) -> Result<(u8, bool), alloc::string::String> {
         use alloc::format;
         // The PHY supplies the 50 MHz reference clock needed to complete the DMA reset.
+        configure_rmii_pins(io);
         reset_phy(io);
+        wake_phy_for_refclk(io);
         io.write32(SRST8, hiword(1 << 9, 1 << 9));
         io.delay_us(50);
         io.write32(SRST8, hiword(1 << 9, 0));
@@ -230,13 +273,12 @@ impl Gmac {
             let p1 = mdio(io, 0, 1, None);
             let p2 = mdio(io, 0, 2, None);
             return Err(format!(
-                "SWR timeout bus={bus:#x} ver={ver:#x} con5={c5:#x} g5={g5:#x} g6={g6:#x} g32={g32:#x} cs19={cs19:#x} phy0={p0:?}/{p1:?}/{p2:?}"
+                "SWR timeout bus={bus:#x} ver={ver:#x} con5={c5:#x} g5={g5:#x} g6={g6:#x} g32={g32:#x} cs19={cs19:#x} phy0={p0:?}/{p1:?}/{p2:?} g3a={:#x} g3b={:#x} p3a={:#x} p3b={:#x} vsel={:#x}",
+                io.read32(GPIO3A_IOMUX), io.read32(GPIO3B_IOMUX), io.read32(GPIO3A_P), io.read32(GPIO3B_P), io.read32(IO_VSEL),
             ));
         }
         let phy = probe(io).ok_or("no Clause 22 PHY")?;
-        let id1 = mdio(io, phy, mii::PHYID1, None).ok_or("PHY ID1 read")?;
-        let id2 = mdio(io, phy, mii::PHYID2, None).ok_or("PHY ID2 read")?;
-        let yt8512 = id1 == 0x0000 && (id2 & 0xffc0) == 0x0100;
+        let yt8512 = is_yt8512(io, phy)?;
         restart_an(io, phy, yt8512)?;
         Ok((phy, yt8512))
     }
@@ -301,12 +343,14 @@ impl Gmac {
              phy11={phy11:x?} ext2027={ext2027:x?} bus={bus:#x} st={st:#x} mac={mac:#x} op={op:#x} \
              cur_rx={cur_rx:#x} rdes0={r0:#x} rdes1={r1:#x} con5={:#x} con6={:#x} g5={:#x} g6={:#x} \
              g31={:#x} g32={:#x} cs19={:#x} srst8={:#x} mac_dbg={:#x} flt={:#x} addr0={:#x}/{:#x} \
-             missed={:#x} mmc_rx={:#x} mmc_crc={:#x}",
+             missed={:#x} mmc_rx={:#x} mmc_crc={:#x} g3a={:#x} g3b={:#x} p3a={:#x} p3b={:#x} vsel={:#x}",
             self.phy, self.mode, self.rx_count, self.recoveries,
             self.io.read32(CON5), self.io.read32(CON6), gate(5), gate(6), gate(31), gate(32),
             self.io.read32(CLKSEL19), self.io.read32(SRST8), self.io.read32(MAC + 0x24),
             self.io.read32(MAC + 4), self.io.read32(MAC + 0x40), self.io.read32(MAC + 0x44),
             self.io.read32(MAC + 0x1020), self.io.read32(MAC + 0x180), self.io.read32(MAC + 0x194),
+            self.io.read32(GPIO3A_IOMUX), self.io.read32(GPIO3B_IOMUX), self.io.read32(GPIO3A_P),
+            self.io.read32(GPIO3B_P), self.io.read32(IO_VSEL),
         )
     }
 
@@ -345,12 +389,15 @@ impl Gmac {
         self.mode = None;
         self.program_link(None)?;
         enable_clocks(&self.io);
+        configure_rmii_pins(&self.io);
         configure_rmii(&self.io);
         fence();
         if self.io.read32(CON5) & u32::from(RMII_MASK) != u32::from(RMII_100M) || self.io.read32(CLKSEL19) & (1 << 4) == 0
+            || self.io.read32(GPIO3A_IOMUX) & u32::from(RMII_GPIO3A_MASK) != u32::from(RMII_GPIO3A_IOMUX)
+            || self.io.read32(GPIO3B_IOMUX) & u32::from(RMII_GPIO3B_MASK) != u32::from(RMII_GPIO3B_IOMUX)
             || CLOCK_GATES.iter().any(|&(n, mask)| self.io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * n) & u32::from(mask) != 0)
         {
-            return Err("RMII mode or clocks did not latch");
+            return Err("RMII pins, mode or clocks did not latch");
         }
         restart_an(&self.io, self.phy, self.yt8512)
     }
@@ -483,7 +530,9 @@ mod tests {
     impl MockDevice for MacPhy {
         fn read(&mut self, regs: &mut MockRegs, addr: u64) -> Option<u32> {
             if addr == BUS && regs.get(BUS) == bits::BUS_SWR {
-                regs.set(BUS, 0);
+                if self.phy[usize::from(mii::BMCR)] & BMCR_PDOWN == 0 {
+                    regs.set(BUS, 0);
+                }
                 return Some(bits::BUS_SWR);
             }
             None
@@ -522,6 +571,9 @@ mod tests {
         phy[usize::from(mii::PHYID2)] = id2;
         let io = MockMmio::with_device(MacPhy { phy, sleep: 0x8234, flush_stuck: false });
         io.hiword_range(CON5, 8);
+        io.hiword_range(GPIO3A_IOMUX, 8);
+        io.hiword_range(GPIO3A_P, 8);
+        io.hiword_range(SRST8, 4);
         io.hiword_range(CLKSEL19, 4);
         io.hiword_range(CRU_BASE + CRU_CLKGATE_CON0, 33 * 4);
         io
@@ -538,6 +590,64 @@ mod tests {
         nic.io.dev.borrow_mut().phy[usize::from(YT8512_STATUS)] = 0x6c00; // 100/full, resolved and up
         nic.io.delay_us(250_000);
         nic.refresh_link();
+    }
+
+    #[test]
+    fn gmac_safe_configures_rmii_iomux_and_pulls_before_phy_reset_and_mdio() {
+        use makepad_os_rk3399_soc::gpio::{SWPORTA_DR, SWPORTA_DDR};
+        let io = mock(0x011a);
+        io.set(GPIO3A_IOMUX, 0x00aa);
+        io.set(GPIO3B_IOMUX, 0x3000);
+        io.set(GPIO3A_P, 0xff5a);
+        io.set(GPIO3B_P, 0x1fff);
+        io.set(IO_VSEL, 0);
+        assert_eq!(Gmac::reset_and_probe(&io), Ok((0, true)));
+        assert_eq!((io.get(GPIO3A_IOMUX), io.get(GPIO3B_IOMUX)), (0x55aa, 0x3555));
+        assert_eq!((io.get(GPIO3A_P), io.get(GPIO3B_P)), (0x005a, 0x5000));
+        assert!(io.writes_to(IO_VSEL).is_empty());
+        let writes = io.writes();
+        let first = |reg| writes.iter().position(|&(addr, _)| addr == reg).unwrap();
+        let dr = GMAC_PHY_RESET.base() + SWPORTA_DR;
+        let ddr = GMAC_PHY_RESET.base() + SWPORTA_DDR;
+        for reg in [GPIO3A_IOMUX, GPIO3B_IOMUX, GPIO3A_P, GPIO3B_P] {
+            assert!(first(reg) < first(dr), "pins must latch before driving PHY reset");
+        }
+        let release = writes.iter().position(|&(addr, value)| addr == dr && value & GMAC_PHY_RESET.mask() != 0).unwrap();
+        assert!(first(dr) < first(ddr) && first(ddr) < release && release < first(MDIO));
+        assert!(first(MDIO) < first(SRST8) && first(SRST8) < first(BUS));
+        assert_eq!(io.writes_to(SRST8), [hiword(1 << 9, 1 << 9), hiword(1 << 9, 0)]);
+        assert_eq!(io.writes_to(BUS), [bits::BUS_SWR]);
+    }
+
+    #[test]
+    fn gmac_safe_recover_rx_reasserts_rmii_pinmux() {
+        let mut rings = vec![0; SIZE / 4];
+        let mut nic = nic(&mut rings);
+        nic.io.set(GPIO3A_IOMUX, 0);
+        nic.io.set(GPIO3B_IOMUX, 0);
+        assert_eq!(nic.recover_rx(), Ok(()));
+        assert_eq!((nic.io.get(GPIO3A_IOMUX), nic.io.get(GPIO3B_IOMUX)), (0x5500, 0x0555));
+    }
+
+    #[test]
+    fn gmac_safe_wakes_powered_down_phy_before_dma_swr() {
+        let wrote_phy = |writes: &[(u64, u32)], reg: u8, data: u32| {
+            let cmd = u32::from(reg) << 6 | 5 << 2 | 3;
+            writes.windows(2).any(|pair| pair == [(DATA, data), (MDIO, cmd)])
+        };
+        for bmcr in [0x1800, 0x1400] { // Auto-negotiation enabled, powered down or isolated.
+            let io = mock(0x011a);
+            io.dev.borrow_mut().phy[usize::from(mii::BMCR)] = bmcr;
+            assert_eq!(Gmac::reset_and_probe(&io), Ok((0, true)));
+            let writes = io.writes();
+            let srst = writes.iter().position(|w| *w == (SRST8, hiword(1 << 9, 1 << 9))).unwrap();
+            let swr = writes.iter().position(|w| *w == (BUS, bits::BUS_SWR)).unwrap();
+            assert!(srst < swr);
+            assert!(wrote_phy(&writes[..srst], EXT_DATA, 0x0234), "disable auto-sleep before reset");
+            assert!(wrote_phy(&writes[..srst], mii::BMCR, 0x1000), "wake PHY before reset");
+            assert!(wrote_phy(&writes[swr + 1..], mii::ANAR, 0x01e1));
+            assert!(wrote_phy(&writes[swr + 1..], mii::BMCR, 0x1200));
+        }
     }
 
     #[test]

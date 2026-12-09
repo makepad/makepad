@@ -48,6 +48,40 @@ pub struct TextFragment {
     pub font_id: u32,
     pub color: Color,
     pub decoration: TextDecoration,
+    /// What a shaping backend draws for this run, when it differs from `text`: the
+    /// logical (unreversed) cursive text with a ZWJ on each edge a neighbour joins.
+    /// `text` keeps the source scalars in visual order for selection and copy.
+    pub shaping_text: Option<Arc<str>>,
+    /// The writing mode of the column layout projected this run's line into; `None`
+    /// for a horizontal line, whatever the computed writing mode. A projected run's
+    /// `rect` is its physical cell: the used advance runs down (in `sideways-lr` up) it.
+    pub projected_mode: Option<makepad_web_css::WritingMode>,
+    /// Distance from the line's over edge to its baseline before projection.
+    pub baseline_from_over: f32,
+    /// The run's natural horizontal advance as layout measured it, before any projection
+    /// and before justification, tabs or trimming changed its used advance.
+    pub natural_horizontal_advance: f32,
+    /// For the run that draws a lam-alef ligature split between two runs of one line: where
+    /// the pair's joint extent starts, from this run's own start along the run's inline
+    /// direction (its local x before any turn), and its length there. Zero `shaping_advance`
+    /// for every other run, which draws in its own `rect`. Each run's `rect` stays its own
+    /// hit box; the other run of the pair has an empty `shaping_text`.
+    pub shaping_offset: f32,
+    pub shaping_advance: f32,
+}
+
+impl TextFragment {
+    /// Calls `visit(byte, scalar, joined_before, joined_after)` for each scalar of a
+    /// logical cursive string (Unicode §9.2 joining types), in source order.
+    pub fn visit_arabic_joins(logical: &str, visit: impl FnMut(usize, char, bool, bool)) {
+        crate::inline_segs::visit_joins(logical, visit)
+    }
+
+    /// Whether cursive joins pass across `c` (joining type `T`: marks and most format
+    /// characters), so a lam and an alef on either side of it still ligate.
+    pub fn joins_transparently(c: char) -> bool {
+        crate::inline_segs::joins_transparently(c)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +136,10 @@ pub struct PaintNode {
     /// containing block (the root for a fixed one), so overflow clips and
     /// scroll offsets of the ancestors on this chain are the ones that apply.
     pub parent: Option<usize>,
+    /// The nearest inline box with an id that encloses this box on its container's lines; `None`
+    /// for a box directly in its block container. Paint nests line items by this ancestry, never
+    /// by where they sit on the line.
+    pub inline_parent_id: Option<LayoutNodeId>,
     pub children: Vec<usize>,
     /// Position of the box in document order.
     pub tree_order: u32,
@@ -153,7 +191,8 @@ pub(crate) fn scroll_overflow_neg(style: &ComputedStyle) -> (bool, bool) {
 }
 
 fn clamp_scroll(value: f32, extent: f32, negative: bool) -> f32 {
-    if negative { value.clamp(-extent, 0.0) } else { value.clamp(0.0, extent) }
+    let clamped = if negative { value.clamp(-extent, 0.0) } else { value.clamp(0.0, extent) };
+    if clamped == 0.0 { 0.0 } else { clamped }
 }
 
 impl PaintNode {
@@ -182,6 +221,41 @@ impl PaintNode {
         )
     }
 
+    /// An empty inert placeholder slot used when an in-place local subtree splice
+    /// releases old descendant slots.
+    pub fn blank() -> Self {
+        Self {
+            trimmed_margins: EdgeSizes::default(),
+            marker_image: None,
+            column_rules: Vec::new(),
+            column_boxes: Vec::new(),
+            fragment_index: 0,
+            fragment_count: 0,
+            id: None,
+            parent: None,
+            inline_parent_id: None,
+            children: Vec::new(),
+            tree_order: 0,
+            style: Arc::new(ComputedStyle::default()),
+            border_box: Rect::default(),
+            padding_box: Rect::default(),
+            content_box: Rect::default(),
+            overflow_rect: Rect::default(),
+            scroll_offset: Point::ZERO,
+            lines: Vec::new(),
+            content: PaintContent::Box,
+            marker: None,
+            stacking_parent: None,
+            intrinsic_size: None,
+            grid_tracks: None,
+            grid_all_tracks: None,
+            grid_explicit_range: None,
+            collapsed_edges: Vec::new(),
+            is_ib_wrapper: false,
+            non_viewport_fixed: false,
+        }
+    }
+
     pub fn is_ib_wrapper(&self) -> bool {
         self.is_ib_wrapper
     }
@@ -201,9 +275,15 @@ pub struct PaintableTree {
     pub canvas_background_node: Option<usize>,
     /// Every distinct font of the tree's text, once; a [`TextFragment`] names its own by id.
     pub font_table: Vec<FontSpec>,
+    /// Whether this document has a different origin from its embedding document.
+    pub cross_origin_to_parent: bool,
     /// Laid-out child browsing contexts keyed by the parent's `<iframe>` `LayoutNodeId`.
     /// Painted at the iframe's exact stacking-order `Op::Content` slot inside its `content_box`.
     pub subframes: HashMap<LayoutNodeId, Arc<PaintableTree>>,
+    /// Indices of `Position::Absolute | Position::Fixed` nodes in `nodes`, so local relayout
+    /// can check in O(#OOF) whether an edited DOM subtree removed or hid an out-of-flow box
+    /// whose containing block sits outside the spliced candidate.
+    pub out_of_flow_nodes: Vec<usize>,
     index: HashMap<LayoutNodeId, usize>,
 }
 
@@ -224,6 +304,18 @@ impl PaintableTree {
     /// Index of the first box generated by `id` (text nodes generate none).
     pub fn index_of(&self, id: LayoutNodeId) -> Option<usize> {
         self.index.get(&id).copied()
+    }
+
+    /// Updates the index entry for `id` after an in-place local subtree splice.
+    pub fn set_index(&mut self, id: LayoutNodeId, idx: usize) {
+        self.index.insert(id, idx);
+    }
+
+    /// Removes the index entry for `id` when it still points at `expected`.
+    pub fn remove_index_if(&mut self, id: LayoutNodeId, expected: usize) {
+        if self.index.get(&id) == Some(&expected) {
+            self.index.remove(&id);
+        }
     }
 
     pub fn find(&self, id: LayoutNodeId) -> Option<&PaintNode> {
@@ -328,8 +420,11 @@ impl PaintableTree {
     /// Scrolls a box; the offset is clamped to its scrollable range and returned.
     pub fn set_scroll_offset(&mut self, id: LayoutNodeId, offset: Point) -> Option<Point> {
         let index = self.index_of(id)?;
-        let max = self.nodes[index].max_scroll();
-        let (neg_x, neg_y) = scroll_overflow_neg(&self.nodes[index].style);
+        let n = &self.nodes[index];
+        let mut max = n.max_scroll();
+        if n.style.box_style.overflow_x == makepad_web_css::Overflow::Clip { max.x = 0.0; }
+        if n.style.box_style.overflow_y == makepad_web_css::Overflow::Clip { max.y = 0.0; }
+        let (neg_x, neg_y) = scroll_overflow_neg(&n.style);
         let clamped = Point::new(clamp_scroll(offset.x, max.x, neg_x), clamp_scroll(offset.y, max.y, neg_y));
         self.nodes[index].scroll_offset = clamped;
         Some(clamped)
@@ -438,6 +533,10 @@ pub(crate) struct FragLine {
     pub items: Vec<FragItem>,
     /// Unused soft-hyphen break points on this line: `(item_idx, byte_offset, hyphen_char)`.
     pub soft_hyphens: Vec<(usize, usize, char)>,
+    /// Logical cursive text of the line's shaping units, by their `logical_idx`.
+    pub shaping: Option<Box<LineShaping>>,
+    /// Set by a layout path that projected this line into a physical column.
+    pub projection: Option<ProjectedLine>,
 }
 
 /// A laid-out box while layout runs. Positions are relative to the parent
@@ -508,6 +607,20 @@ pub(crate) struct Frag<'a> {
     pub hung_inline_max_right: Option<f32>,
     /// Unclamped in-flow content height (including trailing collapsed margins) for scroll containers.
     pub flow_height: f32,
+    /// The relative-position displacement applied to this box (CSS Position 3 §3.3): its
+    /// normal-flow border box is `pos - relative_shift`.
+    pub relative_shift: Point,
+    /// A vertical box's first and last visible line baselines, when its own lines are
+    /// physical columns.
+    pub vertical_baselines: Option<VerticalBaselines>,
+}
+
+/// The alignment baselines of a vertical box's first and last visible columns, in
+/// physical border-box x (Box Alignment 3 §9).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VerticalBaselines {
+    pub first: f32,
+    pub last: f32,
 }
 
 impl<'a> Frag<'a> {
@@ -559,6 +672,8 @@ impl<'a> Frag<'a> {
             is_fieldset: false,
             hung_inline_max_right: None,
             flow_height: 0.0,
+            relative_shift: Point::ZERO,
+            vertical_baselines: None,
         }
     }
 }
@@ -608,3 +723,37 @@ fn mul_affine(m1: [f32; 6], m2: [f32; 6]) -> [f32; 6] {
 #[path = "paintable_emit.rs"]
 mod emit;
 pub(crate) use emit::flatten;
+#[path = "paintable_shaping.rs"]
+mod shaping;
+pub(crate) use shaping::{before_cuts, marker_logical, rerecord_cuts, LineShaping, ProjectedLine, ShapingSource};
+
+#[cfg(test)]
+#[test]
+fn clip_axis_is_not_programmatically_scrollable() {
+    use crate::{compute_layout, LayoutInputNode};
+    use makepad_web_css::{LengthOrAuto, Overflow};
+    let mut style = ComputedStyle::default().anonymous_block();
+    style.box_style.width = LengthOrAuto::px(100.);
+    style.box_style.height = LengthOrAuto::px(100.);
+    style.box_style.overflow_x = Overflow::Clip;
+    style.box_style.overflow_y = Overflow::Auto;
+    let mut content = ComputedStyle::default().anonymous_block();
+    content.box_style.width = LengthOrAuto::px(400.);
+    content.box_style.height = LengthOrAuto::px(400.);
+    let port = LayoutInputNode::element(1, "div", style, vec![LayoutInputNode::element(2,"div",content, vec![])]);
+    let root = LayoutInputNode::element(0, "div", ComputedStyle::default().anonymous_block(), vec![port]);
+    let mut tree = compute_layout(&root, Size::new(500.,500.), &mut makepad_web_types::FixedTextMeasurer);
+    let id = LayoutNodeId(1);
+    let idx = tree.index_of(id).unwrap();
+    let both = Point::new(40.,40.);
+    assert_eq!(tree.set_scroll_offset(id, both), Some(Point::new(0.,40.)));
+    Arc::make_mut(&mut tree.nodes[idx].style).box_style.overflow_x = Overflow::Hidden;
+    assert_eq!(tree.set_scroll_offset(id, both), Some(both));
+    let saved = tree.nodes[idx].scroll_offset;
+    Arc::make_mut(&mut tree.nodes[idx].style).box_style.overflow_x = Overflow::Clip;
+    assert_eq!(tree.set_scroll_offset(id, saved), Some(Point::new(0.,40.)));
+    Arc::make_mut(&mut Arc::make_mut(&mut tree.nodes[idx].style).inherited).direction = makepad_web_css::Direction::Rtl;
+    let rtl = tree.set_scroll_offset(id, Point::new(-40., 40.)).unwrap();
+    assert_eq!(rtl, Point::new(0., 40.));
+    assert!(!rtl.x.is_sign_negative());
+}

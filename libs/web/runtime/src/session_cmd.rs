@@ -27,6 +27,7 @@ impl PageSession {
             self.cancel_js_fetches(self.host.pending_fetches.keys().copied().collect(),"Navigation canceled the request");
         }
         self.pending = None;
+        self.next_nav_meta = None;
         self.outstanding = 0;
         self.pending_stylesheets = 0;
     }
@@ -154,13 +155,13 @@ impl PageSession {
 
     // ----- answers -----
 
-    pub(super) fn complete(&mut self, done: FetchCompleted, doc_timing: Option<(makepad_web_net::NetTiming, u8)>, events: &mut Events) {
+    pub(super) fn complete(&mut self, done: FetchCompleted, document_net: Option<(makepad_web_net::NetTiming, u8, u64)>, events: &mut Events) {
         if done.nav_id != self.nav_id {
             return;
         }
         self.record_net_complete(&done);
         match done.kind {
-            ResourceKind::Document => self.document_arrived(done.result, doc_timing, events),
+            ResourceKind::Document => self.document_arrived(done.result, document_net, events),
             ResourceKind::Stylesheet { .. } => self.stylesheet_arrived(done.requested_url, done.result, events),
             ResourceKind::Script { script_id } => {
                 self.outstanding = self.outstanding.saturating_sub(1);
@@ -181,6 +182,10 @@ impl PageSession {
                 self.outstanding = self.outstanding.saturating_sub(1);
                 self.font_arrived(face_id, done.result, events);
             }
+            // The browser's own icon load: never one of the page's outstanding loads.
+            ResourceKind::Image { key } if key & crate::favicon::FAVICON_KEY_BIT != 0 => {
+                self.favicon_arrived(key, done.requested_url, done.result, events);
+            }
             ResourceKind::Image { key } => self.image_arrived(key, done.requested_url, done.result, events),
             ResourceKind::Media { media_id } => {
                 self.outstanding = self.outstanding.saturating_sub(1);
@@ -189,7 +194,7 @@ impl PageSession {
         }
     }
 
-    pub(super) fn document_arrived(&mut self, result: Result<DecodedPayload, String>, doc_timing: Option<(makepad_web_net::NetTiming, u8)>, events: &mut Events) {
+    pub(super) fn document_arrived(&mut self, result: Result<DecodedPayload, String>, document_net: Option<(makepad_web_net::NetTiming, u8, u64)>, events: &mut Events) {
         let Some(Pending { url, intent, restore, referrer, referrer_policy }) = self.pending.take() else { return };
         let address = url.to_string();
         let (bytes, headers, content_type, final_url, status) = match result {
@@ -233,7 +238,12 @@ impl PageSession {
             page_event(events, PageEvent::UrlChanged(shown));
         }
         let mut meta = DocMeta::from_response(&headers, &bytes, content_type, referrer.as_ref(), referrer_policy, &final_url);
-        meta.nav_timing = doc_timing;
+        meta.nav_timing = document_net.map(|(nt, redirects, _)| (nt, redirects));
+        self.next_nav_meta = Some(super::NavDocMeta {
+            initial_url: final_url.to_string(), nav_type: super::nav_type_for_intent(intent), status,
+            encoded_body_size: document_net.map_or(bytes.len() as u64, |(_, _, encoded)| encoded),
+            decoded_body_size: bytes.len() as u64,
+        });
         self.next_doc = Some(meta);
         self.install(&html, final_url, intent, None, restore, events);
     }

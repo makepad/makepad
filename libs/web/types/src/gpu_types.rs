@@ -642,6 +642,9 @@ pub struct WgslModuleReflection {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuRenderPipelineDesc {
     pub shader: GpuShaderId,
+    /// The fragment stage's module when it differs from `shader` (WebGPU pipelines whose
+    /// `fragment.module` is a separate `GPUShaderModule`); `None` uses `shader` for both.
+    pub fragment_shader: Option<GpuShaderId>,
     pub vertex_entry: String,
     pub fragment_entry: Option<String>,
     pub vertex_constants: Vec<(String, f64)>,

@@ -1,17 +1,17 @@
+#![forbid(unsafe_code)]
 //! Inline ellipsis placement for `text-overflow` (CSS Overflow 4 §4.1) and
 //! `block-ellipsis` on clamped lines (CSS Overflow 4 §5.2).
-#![forbid(unsafe_code)]
 
 use crate::bfc::Ctx;
 use crate::inline_segs::FontInfo;
 use crate::line_break::grapheme_indices;
 use crate::paintable::{Frag, FragItem, FragText};
-use makepad_web_css::{ComputedStyle, Direction, TextOverflow};
+use makepad_web_css::{ComputedStyle, Overflow, TextOverflow};
 use makepad_web_types::Rect;
 
 #[path = "line_ellipsis_block.rs"]
 mod block_ell;
-pub(crate) use block_ell::{block_ellipsize, pull_ellipsis_beside_floats};
+pub(crate) use block_ell::{block_ellipsize, block_ellipsize_tabbed, pull_ellipsis_beside_floats};
 
 #[derive(Clone, PartialEq)]
 enum EdgeOverflow<'a> {
@@ -34,7 +34,7 @@ impl EdgeOverflow<'_> {
 }
 
 /// Physical left and right edges. A single CSS value applies to the inline end.
-fn resolve_text_overflow_edges(style: &ComputedStyle) -> (EdgeOverflow<'_>, EdgeOverflow<'_>) {
+fn resolve_text_overflow_edges(style: &ComputedStyle, ltr: bool) -> (EdgeOverflow<'_>, EdgeOverflow<'_>) {
     let bs = &style.box_style;
     if let Some(pair) = bs.ext.as_deref().and_then(|ext| ext.extra(makepad_web_css::PropId::TextOverflow)) {
         use makepad_web_css::tokenizer::{tokenize, Token};
@@ -52,7 +52,28 @@ fn resolve_text_overflow_edges(style: &ComputedStyle) -> (EdgeOverflow<'_>, Edge
         TextOverflow::Ellipsis => bs.ext.as_deref().and_then(|e| e.text_overflow_str.as_deref())
             .map_or(EdgeOverflow::Ellipsis, |s| EdgeOverflow::String(s.into())),
     };
-    if style.inherited.direction == Direction::Rtl { (end, EdgeOverflow::Clip) } else { (EdgeOverflow::Clip, end) }
+    if !ltr { (end, EdgeOverflow::Clip) } else { (EdgeOverflow::Clip, end) }
+}
+
+pub(crate) fn clips_inline_axis(style: &ComputedStyle) -> bool {
+    let bs = &style.box_style;
+    let overflow = if style.inherited.writing_mode().is_vertical() { bs.overflow_y } else { bs.overflow_x };
+    bs.text_overflow == TextOverflow::Ellipsis && overflow != Overflow::Visible
+}
+
+/// The advance marker `visual` draws at in a line of `block`. Paint shapes a marker's cursive
+/// runs back in logical order ([`crate::paintable::marker_logical`]), so `"لا"` shown as `"ال"`
+/// draws one lam-alef glyph: that is the width the line reserves and the marker fragment takes.
+/// Upright in a column, each cluster stands alone in a cell of its own width, joined to nothing,
+/// as projection measures it.
+fn marker_width(ctx: &mut Ctx, font: &FontInfo, block: &ComputedStyle, visual: &str) -> f32 {
+    if crate::inline_segs::stands_upright(block.inherited.writing_mode(), block) {
+        grapheme_indices(visual).map(|(_, g)| ctx.measurer.measure_width(&font.font, g)).sum()
+    } else if visual.chars().any(crate::inline_segs::shapes_cursively) {
+        ctx.measurer.measure_width(&font.font, &crate::paintable::marker_logical(visual))
+    } else {
+        ctx.measurer.measure_width(&font.font, visual)
+    }
 }
 
 /// Keep the longest fitting visual prefix or suffix, measured in the run's font.
@@ -95,14 +116,17 @@ fn ellipsize(
     (left, avail): (f32, f32),
     font: &FontInfo,
     color: makepad_web_types::Color,
+    block: &ComputedStyle,
     children: &[Frag<'_>],
     ellipsis: &str,
     from_left: bool,
 ) -> f32 {
-    let width = ctx.measurer.measure_width(&font.font, ellipsis);
+    let width = marker_width(ctx, font, block, ellipsis);
     let limit = if from_left { left + width } else { left + avail - width };
     let mut edge = if from_left { left + avail } else { left };
     let mut had_content = false;
+    let mut target_node = None;
+    let mut target_owner = None;
     let mut keep_count = 0;
     let count = items.len();
     for step in 0..count {
@@ -112,11 +136,13 @@ fn ellipsize(
         if outside {
             match item {
                 FragItem::Text(t) => {
+                    target_node = t.node;
+                    target_owner = t.owner;
                     let room = if from_left { t.rect.right() - limit } else { limit - t.rect.x };
                     trim_text(ctx, t, room, from_left, !had_content);
                     if t.text.is_empty() { break; }
                 }
-                FragItem::Atomic { .. } if had_content => break,
+                FragItem::Atomic { child } if had_content => { target_node = children[*child].id; target_owner = Some(*child); break; },
                 // Inline boxes enclose runs; their marker can precede text on
                 // either side of the cut. Clip their paint rectangles below.
                 FragItem::InlineBox { .. } => continue,
@@ -147,8 +173,13 @@ fn ellipsize(
     });
     let x = if from_left { edge - width } else { edge };
     items.push(FragItem::Text(FragText {
-        node: None,
-        owner: None,
+        node: target_node,
+        // Visibility and text shadows belong to the block's generated marker.
+        // Use the elided inline for hit testing when it paints the same way.
+        owner: target_owner.filter(|&o| {
+            let paint = &children[o].style.inherited;
+            paint.visibility == block.inherited.visibility && paint.text_shadow == block.inherited.text_shadow
+        }),
         rect: Rect::new(x, baseline - font.ascent, width, font.ascent + font.descent),
         text: ellipsis.into(),
         font_id: font.font_id,
@@ -169,6 +200,8 @@ pub(crate) fn apply_line_ellipsis(
     style: &ComputedStyle,
     ltr: bool,
     ellipsize_overflow: bool,
+    color: makepad_web_types::Color,
+    scroll_x: f32,
     (left, avail, offset, non_hung_pen, end_ls): (f32, f32, f32, f32, f32),
     baseline: f32,
     font: &FontInfo,
@@ -186,8 +219,8 @@ pub(crate) fn apply_line_ellipsis(
         }
     }
     if !ellipsize_overflow { return; }
-    apply_overflow_edges(ctx, items, children, font, style.inherited.color,
-        resolve_text_overflow_edges(style), !ltr, left, avail, 0.0, offset, non_hung_pen - end_ls, baseline);
+    apply_overflow_edges(ctx, items, children, font, style, color,
+        resolve_text_overflow_edges(style, ltr), !ltr, left, avail, scroll_x, offset, non_hung_pen - end_ls, baseline);
 }
 
 // The viewport moves in line coordinates as the box scrolls. Preserve the
@@ -195,7 +228,7 @@ pub(crate) fn apply_line_ellipsis(
 #[allow(clippy::too_many_arguments)]
 fn apply_overflow_edges(
     ctx: &mut Ctx, items: &mut Vec<FragItem>, children: &[Frag<'_>], font: &FontInfo,
-    color: makepad_web_types::Color, (left_edge, right_edge): (EdgeOverflow<'_>, EdgeOverflow<'_>),
+    style: &ComputedStyle, color: makepad_web_types::Color, (left_edge, right_edge): (EdgeOverflow<'_>, EdgeOverflow<'_>),
     rtl: bool, line_left: f32, avail: f32, scroll_x: f32, ink_left: f32, ink_right: f32, baseline: f32,
 ) {
     let left = line_left + scroll_x;
@@ -210,12 +243,12 @@ fn apply_overflow_edges(
         let edge = if from_left { &left_edge } else { &right_edge };
         let Some(marker) = edge.marker(rtl) else { continue };
         if let Some(FragItem::Text(first)) = &first_marker {
-            let width = ctx.measurer.measure_width(&font.font, &marker);
+            let width = marker_width(ctx, font, style, &marker);
             if (from_left && left + width > first.rect.x) || (!from_left && right - width < first.rect.right()) {
                 break;
             }
         }
-        ellipsize(ctx, items, baseline, (left, avail), font, color, children, &marker, from_left);
+        ellipsize(ctx, items, baseline, (left, avail), font, color, style, children, &marker, from_left);
         if left_needed && right_needed && first_marker.is_none() {
             first_marker = items.pop();
         }

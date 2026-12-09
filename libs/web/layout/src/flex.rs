@@ -23,29 +23,55 @@ use crate::writing_flex_pos::{item_cross_baseline, layout_item, FlexAxes};
 use makepad_web_css::{AlignContent, FlexWrap, Visibility};
 use makepad_web_types::{Point, Rect};
 
-/// Lays out the items of a flex container whose content box is `content_w`
-/// wide. `min_h` and `max_h` bound the content height when it is not definite.
+/// The physical content-box space of a flex container (Flexbox §9.2, §9.8). The used
+/// width places the items; a percentage resolves only against a size that is definite
+/// on its own physical axis. A content-derived automatic block size is not, even
+/// though layout has a number for it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FlexSpace {
+    pub used_width: f32,
+    pub percent_width: Option<f32>,
+    pub percent_height: Option<f32>,
+    /// The content-box minimum and maximum widths the used width was clamped to.
+    pub width_limits: (f32, f32),
+}
+
+impl FlexSpace {
+    /// The percentage bases on the main and cross axes.
+    pub(crate) fn percent_bases(self, main_x: bool) -> (Option<f32>, Option<f32>) {
+        if main_x { (self.percent_width, self.percent_height) } else { (self.percent_height, self.percent_width) }
+    }
+}
+
+/// Lays out the items of a flex container in `space`. `min_h` and `max_h` bound the
+/// content height when it is not definite. With `measure_only` the caller reads only
+/// the content height: the lines are sized but the items are not stretched or placed
+/// (a column's items are not laid out at all), and no children or baselines come back.
 pub(crate) fn layout_flex<'a>(
     ctx: &mut Ctx,
     b: &'a BoxNode<'a>,
-    content_w: f32,
-    definite_h: Option<f32>,
+    space: FlexSpace,
     min_h: f32,
     max_h: f32,
+    measure_only: bool,
 ) -> Inner<'a> {
+    let (content_w, definite_h) = (space.used_width, space.percent_height);
     let bs = &b.style.box_style;
     let axes = FlexAxes::new(&b.style);
     let main_x = axes.main_x;
     let cb_inline = if axes.ws.inline_is_y() { definite_h.unwrap_or(0.0) } else { content_w };
     let wrap = bs.flex_wrap != FlexWrap::NoWrap;
+    // The used width is the main size of a row on x even when it gives no percentage basis.
     let (main_basis, cross_basis) = if main_x { (Some(content_w), definite_h) } else { (definite_h, Some(content_w)) };
     let (main_gap, cross_gap) = if bs.flex_direction.is_row() {
         (&bs.column_gap, &bs.row_gap)
     } else {
         (&bs.row_gap, &bs.column_gap)
     };
-    let main_gap = main_gap.resolve(main_basis.unwrap_or(0.0)).max(0.0);
-    let cross_gap = cross_gap.resolve(cross_basis.unwrap_or(0.0)).max(0.0);
+    // Box Alignment 3 §8.3: a cyclic percentage gap resolves against zero.
+    let (main_percent, cross_percent) = space.percent_bases(main_x);
+    let main_gap = main_gap.resolve(main_percent.unwrap_or(0.0)).max(0.0);
+    let cross_gap = cross_gap.resolve(cross_percent.unwrap_or(0.0)).max(0.0);
 
     let mut inner = Inner::empty();
     inner.collapse_through = false;
@@ -65,7 +91,7 @@ pub(crate) fn layout_flex<'a>(
         ((size - cross_gap * (lines_for_measure - 1) as f32) / lines_for_measure as f32).max(0.0));
     let mut items: Vec<Item<'a>> = order
         .into_iter()
-        .map(|child| make_item(ctx, child, axes, bs, content_w, definite_h, wrap, measure_cross))
+        .map(|child| make_item(ctx, child, axes, bs, space, wrap, measure_cross))
         .collect();
 
     // Collect the items into lines; a column wraps at its definite height
@@ -120,20 +146,30 @@ pub(crate) fn layout_flex<'a>(
         }
         out
     };
+    let natural_main = |items: &[Item<'a>], lines: &[(usize, usize)]| -> f32 {
+        lines
+            .iter()
+            .map(|&(s, e)| {
+                let active = items[s..e].iter().filter(|it| it.collapsed_strut.is_none()).count();
+                items[s..e].iter().map(|it| it.outer_main(it.hypothetical())).sum::<f32>()
+                    + main_gap * active.saturating_sub(1) as f32
+            })
+            .fold(0.0, f32::max)
+    };
     let compute_main_size = |items: &[Item<'a>], lines: &[(usize, usize)]| -> f32 {
         match main_definite {
             Some(v) => v,
-            None => {
-                let natural = lines
-                    .iter()
-                    .map(|&(s, e)| {
-                        let active = items[s..e].iter().filter(|it| it.collapsed_strut.is_none()).count();
-                        items[s..e].iter().map(|it| it.outer_main(it.hypothetical())).sum::<f32>()
-                            + main_gap * active.saturating_sub(1) as f32
-                    })
-                    .fold(0.0, f32::max);
-                clamp(natural, min_h, max_h)
-            }
+            None => clamp(natural_main(items, lines), min_h, max_h),
+        }
+    };
+    // A row of a vertical box flexes on x. When its width came from its contents, the
+    // items flex against their hypothetical sizes and gaps within the physical width
+    // limits (Flexbox §9.2 step 3, §9.3); placement still spans the used width.
+    let flex_main_size = |items: &[Item<'a>], lines: &[(usize, usize)], main_size: f32| -> f32 {
+        if main_x && space.percent_width.is_none() {
+            clamp(natural_main(items, lines), space.width_limits.0, space.width_limits.1)
+        } else {
+            main_size
         }
     };
     // Collect lines with the available main size first. A content-dependent
@@ -149,7 +185,7 @@ pub(crate) fn layout_flex<'a>(
         let cs = &it.b.style.box_style;
         let (pref, min, max) = if main_x { (&cs.height, &cs.min_height, &cs.max_height) }
             else { (&cs.width, &cs.min_width, &cs.max_width) };
-        let cb = if main_x { definite_h } else { Some(content_w) };
+        let cb = space.percent_bases(main_x).1;
         let (lo, hi) = min_max(min, max, cb, it.pb_cross, cs.box_sizing);
         let target = |v| crate::sizing_l4::stretch_size(v, Some(line_cross), it.m_cross, it.pb_cross);
         let preferred = if it.stretches { None } else {
@@ -172,6 +208,9 @@ pub(crate) fn layout_flex<'a>(
         || axes.ws.inline_is_y() || it.b.style.inherited.writing_mode().is_vertical()
         // A grid distributes extra space to its tracks during final layout.
         || (matches!(it.b.kind, BoxKind::Grid) && it.target > it.hypothetical() + EPS);
+    // Flexbox §9.8: a post-flex main size on x is definite when the container's is, or when
+    // the item's flex basis is; a stretched cross size is definite once its line is sized.
+    let post_flex_x = |it: &Item| space.percent_width.is_some() || it.definite_basis;
     let lay_items = |ctx: &mut Ctx, items: &mut [Item<'a>]| {
         for it in items.iter_mut() {
             if it.collapsed_strut.is_some() {
@@ -187,7 +226,7 @@ pub(crate) fn layout_flex<'a>(
                     forced_height: it.cross_stretch.or_else(|| known.map(|cross| stretched_cross(it, cross))),
                     independent: true,
                 };
-                it.frag = Some(layout_item(ctx, it, c, cb_inline, false));
+                it.frag = Some(layout_item(ctx, it, c, cb_inline, false, post_flex_x(it)));
             } else {
                 let item_definite = layout_at_target_height(it);
                 let c = Constraint {
@@ -198,7 +237,7 @@ pub(crate) fn layout_flex<'a>(
                     independent: true,
                 };
                 let intrinsic = !item_definite && !it.b.style.box_style.flex_basis.is_auto();
-                let mut f = layout_item(ctx, it, c, cb_inline, intrinsic);
+                let mut f = layout_item(ctx, it, c, cb_inline, intrinsic, true);
                 if !item_definite {
                     f.size.height = it.target + it.pb_main;
                 }
@@ -209,8 +248,9 @@ pub(crate) fn layout_flex<'a>(
     if has_collapsed {
         let init_lines = collect_lines(&items);
         let init_main = used_main_size(compute_main_size(&items, &init_lines));
+        let init_flex = flex_main_size(&items, &init_lines, init_main);
         for &(s, e) in &init_lines {
-            resolve_flexible(&mut items[s..e], init_main, main_gap);
+            resolve_flexible(&mut items[s..e], init_flex, main_gap);
         }
         lay_items(ctx, &mut items);
         let mut init_cross: Vec<f32> = init_lines
@@ -251,8 +291,24 @@ pub(crate) fn layout_flex<'a>(
     let lines = collect_lines(&items);
     let main_basis_size = compute_main_size(&items, &lines);
     let main_size = used_main_size(main_basis_size);
+    let flex_size = flex_main_size(&items, &lines, main_size);
     for &(s, e) in &lines {
-        resolve_flexible(&mut items[s..e], main_size, main_gap);
+        resolve_flexible(&mut items[s..e], flex_size, main_gap);
+    }
+    let natural_main_extent = lines
+        .iter()
+        .map(|&(s, e)| {
+            let active = items[s..e].iter().filter(|it| it.collapsed_strut.is_none()).count();
+            items[s..e].iter().map(|it| it.outer_main(it.target)).sum::<f32>()
+                + main_gap * active.saturating_sub(1) as f32
+        })
+        .fold(0.0, f32::max);
+    // Collapsed items size their struts from a first layout of every item.
+    let measure_only = measure_only && !has_collapsed;
+    if measure_only && !main_x {
+        inner.height = main_basis_size;
+        inner.content_min_height = natural_main_extent;
+        return inner;
     }
     lay_items(ctx, &mut items);
 
@@ -265,14 +321,6 @@ pub(crate) fn layout_flex<'a>(
         metrics.push(line);
     }
     let natural_cross_total = line_cross.iter().sum::<f32>() + cross_gap * lines.len().saturating_sub(1) as f32;
-    let natural_main_extent = lines
-        .iter()
-        .map(|&(s, e)| {
-            let active = items[s..e].iter().filter(|it| it.collapsed_strut.is_none()).count();
-            items[s..e].iter().map(|it| it.outer_main(it.target)).sum::<f32>()
-                + main_gap * active.saturating_sub(1) as f32
-        })
-        .fold(0.0, f32::max);
     if !wrap && !lines.is_empty() {
         line_cross[0] = match cross_definite {
             Some(v) => v,
@@ -284,6 +332,11 @@ pub(crate) fn layout_flex<'a>(
         Some(v) => v,
         None => clamp(cross_total, min_h, max_h),
     };
+    if measure_only {
+        inner.height = cross_size;
+        inner.content_min_height = natural_cross_total;
+        return inner;
+    }
 
     let rev = axes.reverse;
     let wrap_rev = axes.wrap_reverse;
@@ -345,7 +398,7 @@ pub(crate) fn layout_flex<'a>(
                         forced_height: Some(want),
                         independent: true,
                     };
-                    it.frag = Some(layout_item(ctx, it, c, cb_inline, false));
+                    it.frag = Some(layout_item(ctx, it, c, cb_inline, false, post_flex_x(it)));
                 } else {
                     f.size.height = want;
                     f.definite_height = true;
@@ -371,7 +424,7 @@ pub(crate) fn layout_flex<'a>(
                             forced_height: Some(it.target + it.pb_main),
                             independent: true,
                         };
-                        it.frag = Some(layout_item(ctx, it, c, cb_inline, false));
+                        it.frag = Some(layout_item(ctx, it, c, cb_inline, false, true));
                     }
                     continue;
                 }
@@ -386,7 +439,7 @@ pub(crate) fn layout_flex<'a>(
                         independent: true,
                     };
                     let intrinsic = !item_definite && !it.b.style.box_style.flex_basis.is_auto();
-                    let mut f = layout_item(ctx, it, c, cb_inline, intrinsic);
+                    let mut f = layout_item(ctx, it, c, cb_inline, intrinsic, true);
                     if !item_definite {
                         f.size.height = it.target + it.pb_main;
                     }

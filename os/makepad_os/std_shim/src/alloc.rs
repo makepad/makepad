@@ -25,14 +25,18 @@
 //!
 //! Only the C entry points are resident: the engine below them builds for the host tests too.
 
-use crate::{pal, pthread, Lock};
+use crate::{fs_store, pal, pthread, set_errno, Lock, EEXIST, EINVAL, EOPNOTSUPP};
 #[cfg(not(test))]
-use crate::{fail, fs_store, set_errno, status, EEXIST, EINVAL, ENOMEM, ENOSYS};
+use crate::{fail, EACCES, ENOMEM, ENOSYS};
+#[cfg(test)]
+use fs_store::test_env::{fail, EACCES, ENOMEM};
+use alloc::vec::Vec;
 #[cfg(not(test))]
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::c_char;
+use core::ffi::{c_int, c_void};
+use core::ops::Range;
 use core::ptr::{addr_of_mut, null_mut};
 use core::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(not(test))]
 use makepad_os_core::abi::{PAL_MAP_DECOMMIT, PAL_MAP_FIXED, PAL_MAP_FIXED_NOREPLACE};
 use makepad_os_core::abi::{PAL_PROT_READ, PAL_PROT_WRITE};
 
@@ -445,7 +449,7 @@ pub(crate) unsafe fn flush_thread_cache(cache: *mut TlsAllocCache) -> usize {
 }
 
 unsafe fn alloc_large(size: usize) -> *mut u8 {
-    let Some(len) = size.checked_add(2 * HEADER + PAGE - 1).map(|n| n & !(PAGE - 1)) else { return core::ptr::null_mut() };
+    let Some(len) = size.checked_add(2 * HEADER).and_then(page_len) else { return core::ptr::null_mut() };
     let base = map_anon(len);
     if base == 0 {
         return core::ptr::null_mut();
@@ -558,7 +562,7 @@ pub unsafe extern "C" fn realloc(old: *mut c_void, size: usize) -> *mut c_void {
     let room = capacity(block) - shift;
     if head & 0xFF == TAG_LARGE {
         let len = (head >> 8) as usize;
-        let want = (size + shift + 2 * HEADER + PAGE - 1) & !(PAGE - 1);
+        let Some(want) = size.checked_add(shift).and_then(|n| n.checked_add(2 * HEADER)).and_then(page_len) else { return null_mut() };
         let base = block as usize - 2 * HEADER;
         if want == len {
             return old;
@@ -670,41 +674,206 @@ pub extern "C" fn malloc_info(_options: c_int, _stream: *mut c_void) -> c_int {
 // mmap
 // ---------------------------------------------------------------------------------------------
 
-#[cfg(not(test))]
-const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
-#[cfg(not(test))]
-const MAP_ANONYMOUS: c_int = 0x20;
-#[cfg(not(test))]
-const MAP_FIXED: c_int = 0x10;
-#[cfg(not(test))]
+pub(crate) const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+pub(crate) const MAP_ANONYMOUS: c_int = 0x20;
+pub(crate) const MAP_FIXED: c_int = 0x10;
 const MAP_FIXED_NOREPLACE: c_int = 0x10_0000;
-#[cfg(not(test))]
-const MADV_DONTNEED: c_int = 4;
-#[cfg(not(test))]
-const MADV_FREE: c_int = 8;
-#[cfg(not(test))]
+pub(crate) const MADV_DONTNEED: c_int = 4;
+pub(crate) const MADV_FREE: c_int = 8;
 const MREMAP_MAYMOVE: c_int = 1;
+const MREMAP_FIXED: c_int = 2;
+const MREMAP_DONTUNMAP: c_int = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileMapKind { Copy, DirectStore, AnonNonRw }
+
+#[derive(Clone, Copy)]
+struct FileMap {
+    base: usize,
+    len: usize,
+    kind: FileMapKind,
+    prot: u32,
+}
+
+impl FileMap {
+    fn overlap(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        let part = self.base.max(range.start)..(self.base + self.len).min(range.end);
+        (!part.is_empty()).then_some(part)
+    }
+
+    fn part(&self, range: Range<usize>) -> Self {
+        Self { base: range.start, len: range.len(), ..*self }
+    }
+}
+
+// Sorted, disjoint ranges. VM operations may run with the caller's global allocator
+// locked, so even the bookkeeping must go directly to the PAL.
+struct RawMapList {
+    ptr: core::ptr::NonNull<FileMap>,
+    len: usize,
+    bytes: usize,
+}
+
+// The allocation is owned by this list, and all access to VM_CHANGE takes its lock.
+unsafe impl Send for RawMapList {}
+
+impl RawMapList {
+    const fn new() -> Self {
+        Self { ptr: core::ptr::NonNull::dangling(), len: 0, bytes: 0 }
+    }
+
+    fn entries(&self) -> &[FileMap] {
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    fn overlaps_backing(&self, start: usize, end: usize) -> bool {
+        self.bytes != 0 && {
+            let base = self.ptr.as_ptr() as usize;
+            base < end && start < base + self.bytes
+        }
+    }
+
+    fn reserve(&mut self, extra: usize) -> bool {
+        let Some(need) = self.len.checked_add(extra).and_then(|n| n.checked_mul(size_of::<FileMap>())) else { return false };
+        if need <= self.bytes { return true; }
+        let Some(bytes) = page_len(need.max(self.bytes.saturating_mul(2))).filter(|&n| n <= isize::MAX as usize) else { return false };
+        let va = (pal().vm_map_anon)(0, bytes, PAL_PROT_READ | PAL_PROT_WRITE, 0);
+        let Some(ptr) = core::ptr::NonNull::new(va as *mut FileMap) else { return false };
+        unsafe { self.ptr.as_ptr().copy_to_nonoverlapping(ptr.as_ptr(), self.len); }
+        if self.bytes != 0 && (pal().vm_unmap)(self.ptr.as_ptr() as u64, self.bytes) < 0 {
+            (pal().vm_unmap)(va, bytes);
+            return false;
+        }
+        self.ptr = ptr;
+        self.bytes = bytes;
+        true
+    }
+
+    // Replace an initialized subrange. The caller has reserved all required space.
+    fn splice(&mut self, range: Range<usize>, insert: &[FileMap]) {
+        let len = self.len - range.len() + insert.len();
+        assert!(len <= self.bytes / size_of::<FileMap>());
+        unsafe {
+            let ptr = self.ptr.as_ptr();
+            ptr.add(range.end).copy_to(ptr.add(range.start + insert.len()), self.len - range.end);
+            insert.as_ptr().copy_to_nonoverlapping(ptr.add(range.start), insert.len());
+        }
+        self.len = len;
+    }
+
+    fn boundary(&self, at: usize) -> usize {
+        self.entries().partition_point(|m| m.base + m.len <= at)
+    }
+
+    fn splits_at(&self, at: usize) -> bool {
+        self.entries().get(self.boundary(at)).is_some_and(|m| m.base < at)
+    }
+
+    fn split(&mut self, at: usize) -> usize {
+        let i = self.boundary(at);
+        if let Some(&m) = self.entries().get(i).filter(|m| m.base < at) {
+            self.splice(i..i + 1, &[m.part(m.base..at), m.part(at..m.base + m.len)]);
+            i + 1
+        } else { i }
+    }
+
+    fn reserve_edit(&mut self, start: usize, end: usize, extra: usize) -> bool {
+        self.reserve(usize::from(self.splits_at(start)) + usize::from(self.splits_at(end)) + extra)
+    }
+
+    fn replace(&mut self, base: usize, len: usize, entry: Option<FileMap>) {
+        let start = self.split(base);
+        let end = self.split(base + len);
+        self.splice(start..end, entry.as_slice());
+    }
+
+    fn overlaps(&self, range: Range<usize>) -> impl Iterator<Item = FileMap> + '_ {
+        self.entries()[self.boundary(range.start)..].iter()
+            .take_while(move |m| m.base < range.end)
+            .filter_map(move |m| Some(m.part(m.overlap(&range)?)))
+    }
+
+    fn protect(&mut self, base: usize, end: usize, prot: u32, gaps: usize) {
+        let first = self.split(base);
+        let last = self.split(end);
+        let rw = PAL_PROT_READ | PAL_PROT_WRITE;
+        // Move the input up by the number of gaps to fill. Output never overtakes
+        // unread input, and each original entry is copied at most once.
+        unsafe {
+            let ptr = self.ptr.as_ptr();
+            ptr.add(first).copy_to(ptr.add(first + gaps), self.len - first);
+            self.len += gaps;
+            let mut out = first;
+            let mut cursor = base;
+            for i in first + gaps..last + gaps {
+                let mut m = ptr.add(i).read();
+                if prot != rw && cursor < m.base {
+                    ptr.add(out).write(FileMap { base: cursor, len: m.base - cursor, kind: FileMapKind::AnonNonRw, prot });
+                    out += 1;
+                }
+                cursor = m.base + m.len;
+                if prot != rw || m.kind != FileMapKind::AnonNonRw {
+                    m.prot = prot;
+                    ptr.add(out).write(m);
+                    out += 1;
+                }
+            }
+            if prot != rw && cursor < end {
+                ptr.add(out).write(FileMap { base: cursor, len: end - cursor, kind: FileMapKind::AnonNonRw, prot });
+                out += 1;
+            }
+            self.splice(out..last + gaps, &[]);
+        }
+    }
+}
+
+impl Drop for RawMapList {
+    fn drop(&mut self) {
+        if self.bytes != 0 { (pal().vm_unmap)(self.ptr.as_ptr() as u64, self.bytes); }
+    }
+}
+
+static VM_CHANGE: Lock<RawMapList> = Lock::new(RawMapList::new());
+
+#[cfg(test)]
+pub(crate) fn clear_file_maps_for_test() { *VM_CHANGE.lock() = RawMapList::new(); }
+
+pub(crate) fn page_size() -> usize {
+    #[cfg(not(test))]
+    let page = crate::installed_page_size();
+    #[cfg(test)]
+    let page = pal().page_size as usize;
+    if page == 0 { PAGE } else { page }
+}
+
+fn page_len(len: usize) -> Option<usize> {
+    len.checked_next_multiple_of(page_size())
+}
 
 #[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn getpagesize() -> c_int {
-    PAGE as c_int
+    page_size() as c_int
 }
 
-/// Anonymous memory, or a private copy of an open file's bytes (the files here are in RAM
-/// already; a mapping of one is a snapshot).
 #[cfg(not(test))]
 #[no_mangle]
 pub unsafe extern "C" fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void {
-    if len == 0 {
+    mmap_impl(addr, len, prot, flags, fd, offset)
+}
+
+pub(crate) unsafe fn mmap_impl(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void {
+    let Some(rounded) = page_len(len).filter(|&n| n != 0 && n <= isize::MAX as usize) else {
         set_errno(EINVAL);
         return MAP_FAILED;
-    }
-    let file_backed = flags & MAP_ANONYMOUS == 0;
-    if file_backed && (offset < 0 || offset as usize % PAGE != 0 || !fs_store::is_file(fd)) {
-        set_errno(EINVAL);
-        return MAP_FAILED;
-    }
+    };
+    let file = if flags & MAP_ANONYMOUS == 0 {
+        let Some(file) = fs_store::mmap_file(fd).filter(|_| offset >= 0 && offset as usize % page_size() == 0) else {
+            set_errno(EINVAL);
+            return MAP_FAILED;
+        };
+        Some(file)
+    } else { None };
     let pal_flags = if flags & MAP_FIXED_NOREPLACE != 0 {
         PAL_MAP_FIXED_NOREPLACE
     } else if flags & MAP_FIXED != 0 {
@@ -713,23 +882,72 @@ pub unsafe extern "C" fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags:
         0
     };
     let prot = prot as u32 & 7;
-    // A file's bytes are copied in through a writable mapping, which then takes its protection.
-    let first_prot = if file_backed { PAL_PROT_READ | PAL_PROT_WRITE } else { prot };
-    let base = (pal().vm_map_anon)(addr as u64, len, first_prot, pal_flags);
+    if prot & PAL_PROT_WRITE != 0 && prot & makepad_os_core::abi::PAL_PROT_EXEC != 0 {
+        set_errno(EINVAL);
+        return MAP_FAILED;
+    }
+    let fixed = pal_flags == PAL_MAP_FIXED;
+    let Some(end) = (if fixed { (addr as usize).checked_add(rounded) } else { Some(0) }) else {
+        set_errno(EINVAL);
+        return MAP_FAILED;
+    };
+    let prepare = |maps: &mut RawMapList, tracked: bool| {
+        if fixed { maps.reserve_edit(addr as usize, end, usize::from(tracked)) }
+        else { maps.reserve(usize::from(tracked)) }
+    };
+    if let Some(file) = &file {
+        if prot == PAL_PROT_READ {
+            let mut maps = VM_CHANGE.lock();
+            if !prepare(&mut maps, true) || (fixed && maps.overlaps_backing(addr as usize, end)) {
+                set_errno(ENOMEM);
+                return MAP_FAILED;
+            }
+            if let Some(va) = file.map_lazy(offset as u64, len, pal_flags, addr as u64) {
+                let m = FileMap { base: va as usize, len: rounded, kind: FileMapKind::DirectStore, prot };
+                maps.replace(m.base, rounded, Some(m));
+                return va as *mut c_void;
+            }
+        }
+    }
+    // A mounted file may call back into the shim. Stage before locking or replacing
+    // the destination. Snapshot reads also populate the last partial page up to EOF.
+    struct Staging { bytes: Vec<u8>, secret: bool }
+    impl Drop for Staging {
+        fn drop(&mut self) {
+            if self.secret { makepad_os_core::aead::wipe_bytes(&mut self.bytes); }
+        }
+    }
+    let staging = if let Some(file) = &file {
+        let size = if file.is_snapshot() { rounded } else { len };
+        let mut staging = Staging { bytes: Vec::new(), secret: file.is_secret() };
+        if staging.bytes.try_reserve_exact(size).is_err() { set_errno(ENOMEM); return MAP_FAILED; }
+        staging.bytes.resize(size, 0);
+        match file.read_at(offset as u64, &mut staging.bytes) {
+            Ok(n) => staging.bytes.truncate(n),
+            Err(e) => { set_errno(e); return MAP_FAILED; }
+        }
+        Some(staging)
+    } else { None };
+    let mut maps = VM_CHANGE.lock();
+    let kind = if staging.is_some() { Some(FileMapKind::Copy) }
+        else if prot != (PAL_PROT_READ | PAL_PROT_WRITE) { Some(FileMapKind::AnonNonRw) } else { None };
+    if !prepare(&mut maps, kind.is_some()) || (fixed && maps.overlaps_backing(addr as usize, end)) {
+        set_errno(ENOMEM);
+        return MAP_FAILED;
+    }
+    let base = if let Some(staging) = &staging {
+        // A snapshot can supply file bytes past len within the same last page.
+        let len = len.max(staging.bytes.len());
+        (pal().vm_map_copy)(addr as u64, len, prot, pal_flags, staging.bytes.as_ptr(), staging.bytes.len())
+    } else { (pal().vm_map_anon)(addr as u64, len, prot, pal_flags) };
     if base == 0 {
         set_errno(if pal_flags == PAL_MAP_FIXED_NOREPLACE { EEXIST } else { ENOMEM });
         return MAP_FAILED;
     }
-    if file_backed {
-        if let Err(e) = fs_store::read_at(fd, offset as u64, core::slice::from_raw_parts_mut(base as *mut u8, len)) {
-            (pal().vm_unmap)(base, len);
-            set_errno(e);
-            return MAP_FAILED;
-        }
-        if first_prot != prot {
-            (pal().vm_protect)(base, len, prot);
-        }
+    if fixed || kind.is_some() {
+        maps.replace(base as usize, rounded, kind.map(|kind| FileMap { base: base as usize, len: rounded, kind, prot }));
     }
+    if let Some(staging) = &staging { fs_store::note_fallback_mmap_copy(staging.bytes.len()); }
     base as *mut c_void
 }
 
@@ -742,50 +960,115 @@ pub unsafe extern "C" fn mmap64(addr: *mut c_void, len: usize, prot: c_int, flag
 #[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
-    status((pal().vm_unmap)(addr as u64, len))
+    munmap_impl(addr, len)
 }
 
-#[cfg(not(test))]
-#[no_mangle]
+pub(crate) fn munmap_impl(addr: *mut c_void, len: usize) -> c_int {
+    let base = addr as usize;
+    let Some(end) = page_len(len).and_then(|n| base.checked_add(n)) else { return fail(EINVAL) };
+    let mut maps = VM_CHANGE.lock();
+    if !maps.reserve_edit(base, end, 0) { return fail(ENOMEM); }
+    if maps.overlaps_backing(base, end) { return fail(EINVAL); }
+    let rc = (pal().vm_unmap)(addr as u64, len);
+    if rc < 0 { return fail(-rc); }
+    maps.replace(base, end - base, None);
+    0
+}
+
+#[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int {
     if len == 0 {
         return 0;
     }
-    status((pal().vm_protect)(addr as u64, len, prot as u32 & 7))
-}
-
-/// `MADV_DONTNEED` and `MADV_FREE` give the range's frames back (it reads as zero after);
-/// every other advice is advice.
-#[cfg(not(test))]
-#[no_mangle]
-pub extern "C" fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int {
-    if (advice == MADV_DONTNEED || advice == MADV_FREE) && len != 0 {
-        if addr as usize % PAGE != 0 {
-            return fail(EINVAL);
-        }
-        (pal().vm_map_anon)(addr as u64, len, 0, PAL_MAP_FIXED | PAL_MAP_DECOMMIT);
+    let base = addr as usize;
+    let Some(end) = page_len(len).and_then(|n| base.checked_add(n)) else { return fail(EINVAL) };
+    let mut maps = VM_CHANGE.lock();
+    let prot = prot as u32 & 7;
+    let mut gaps = 0;
+    let mut changed = false;
+    let track_gaps = prot != (PAL_PROT_READ | PAL_PROT_WRITE);
+    let mut cursor = base;
+    for m in maps.overlaps(base..end) {
+        changed |= m.prot != prot;
+        gaps += usize::from(track_gaps && cursor < m.base);
+        cursor = m.base + m.len;
     }
+    gaps += usize::from(track_gaps && cursor < end);
+    let edit = changed || gaps != 0;
+    if edit && !maps.reserve_edit(base, end, gaps) { return fail(ENOMEM); }
+    if maps.overlaps_backing(base, end) { return fail(EINVAL); }
+    let rc = (pal().vm_protect)(addr as u64, len, prot);
+    if rc < 0 { return fail(-rc); }
+    if edit { maps.protect(base, end, prot, gaps); }
     0
 }
 
 #[cfg(not(test))]
 #[no_mangle]
+pub extern "C" fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int {
+    madvise_impl(addr, len, advice)
+}
+
+pub(crate) fn madvise_impl(addr: *mut c_void, len: usize, advice: c_int) -> c_int {
+    if len == 0 || !matches!(advice, MADV_DONTNEED | MADV_FREE) { return 0; }
+    let base = addr as usize;
+    let Some(end) = page_len(len).and_then(|n| base.checked_add(n)) else { return fail(EINVAL) };
+    if base % page_size() != 0 { return fail(EINVAL); }
+    let maps = VM_CHANGE.lock();
+    let mut cursor = base;
+    let discard = |start, stop| start >= stop ||
+        (pal().vm_map_anon)(start as u64, stop - start, 0, PAL_MAP_FIXED | PAL_MAP_DECOMMIT) != 0;
+    for copy in maps.overlaps(base..end).filter(|m| m.kind == FileMapKind::Copy) {
+        if !discard(cursor, copy.base) { return fail(ENOMEM); }
+        cursor = copy.base + copy.len;
+    }
+    if discard(cursor, end) { 0 } else { fail(ENOMEM) }
+}
+
+#[cfg_attr(not(test), no_mangle)]
 pub unsafe extern "C" fn mremap(old: *mut c_void, old_len: usize, new_len: usize, flags: c_int, _new_addr: *mut c_void) -> *mut c_void {
-    let round = |len: usize| (len + PAGE - 1) & !(PAGE - 1);
-    let (old_len, new_len) = (round(old_len), round(new_len));
-    if new_len == 0 || old as usize % PAGE != 0 {
+    let (Some(old_len), Some(new_len)) = (page_len(old_len), page_len(new_len)) else {
+        set_errno(EINVAL);
+        return MAP_FAILED;
+    };
+    let Some(tail) = (old as usize).checked_add(old_len) else {
+        set_errno(EINVAL);
+        return MAP_FAILED;
+    };
+    if new_len == 0 || old as usize % page_size() != 0 {
         set_errno(EINVAL);
         return MAP_FAILED;
     }
+    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
+        set_errno(EINVAL);
+        return MAP_FAILED;
+    }
+    if flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
+        set_errno(if flags & MREMAP_MAYMOVE == 0 { EINVAL } else { EOPNOTSUPP });
+        return MAP_FAILED;
+    }
+    let mut maps = VM_CHANGE.lock();
+    let from = old as usize..tail;
     if new_len <= old_len {
         if new_len < old_len {
-            (pal().vm_unmap)(old as u64 + new_len as u64, old_len - new_len);
+            if !maps.reserve_edit(old as usize + new_len, tail, 0) { set_errno(ENOMEM); return MAP_FAILED; }
+            if maps.overlaps_backing(old as usize + new_len, tail) { set_errno(EINVAL); return MAP_FAILED; }
+            let rc = (pal().vm_unmap)(old.add(new_len) as u64, old_len - new_len);
+            if rc < 0 {
+                set_errno(-rc);
+                return MAP_FAILED;
+            }
+            maps.replace(old as usize + new_len, old_len - new_len, None);
         }
         return old;
     }
+    // Neither direct store mappings nor fallback file copies can be grown with anonymous pages.
+    if maps.overlaps(from.clone()).next().is_some() {
+        set_errno(EACCES);
+        return MAP_FAILED;
+    }
     let rw = PAL_PROT_READ | PAL_PROT_WRITE;
-    let tail = old as u64 + old_len as u64;
-    if (pal().vm_map_anon)(tail, new_len - old_len, rw, PAL_MAP_FIXED_NOREPLACE) == tail {
+    if (pal().vm_map_anon)(tail as u64, new_len - old_len, rw, PAL_MAP_FIXED_NOREPLACE) == tail as u64 {
         return old;
     }
     if flags & MREMAP_MAYMOVE == 0 {
@@ -797,8 +1080,13 @@ pub unsafe extern "C" fn mremap(old: *mut c_void, old_len: usize, new_len: usize
         set_errno(ENOMEM);
         return MAP_FAILED;
     }
-    crate::mem::memcpy(new as *mut c_void, old, old_len);
-    (pal().vm_unmap)(old as u64, old_len);
+    core::ptr::copy_nonoverlapping(from.start as *const u8, new as *mut u8, old_len);
+    let rc = (pal().vm_unmap)(old as u64, old_len);
+    if rc < 0 {
+        (pal().vm_unmap)(new, new_len);
+        set_errno(-rc);
+        return MAP_FAILED;
+    }
     new as *mut c_void
 }
 
@@ -826,6 +1114,33 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::{mpsc, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn raw_map_list_grows_and_releases_pal_storage() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        clear_file_maps_for_test();
+        let [before, _, released] = test_env::vm_counts();
+        let len = 1201 * PAGE;
+        let base = unsafe { mmap_impl(null_mut(), len, 0, MAP_ANONYMOUS, -1, 0) };
+        assert_ne!(base, MAP_FAILED);
+        let rw = (PAL_PROT_READ | PAL_PROT_WRITE) as c_int;
+        for i in (1..1201).step_by(2) {
+            assert_eq!(mprotect(unsafe { base.add(i * PAGE) }, PAGE, rw), 0);
+        }
+        {
+            let maps = VM_CHANGE.lock();
+            assert_eq!(maps.len, 601);
+            assert!(maps.entries().iter().enumerate().all(|(i, m)| m.base == base as usize + 2 * i * PAGE && m.len == PAGE && m.prot == 0));
+        }
+        let allocations = test_env::vm_counts()[0] - before;
+        assert!(allocations > 2, "both the data and multiple metadata mappings were allocated");
+        assert_eq!(mprotect(base, len, rw), 0);
+        assert!(VM_CHANGE.lock().entries().is_empty());
+        assert_eq!(madvise_impl(base, len, MADV_DONTNEED), 0);
+        assert_eq!(munmap_impl(base, len), 0);
+        clear_file_maps_for_test();
+        assert_eq!(test_env::vm_counts()[2] - released, allocations);
+    }
 
     /// The largest request a class serves.
     fn user_size(class: usize) -> usize {

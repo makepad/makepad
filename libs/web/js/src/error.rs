@@ -25,14 +25,23 @@ pub const MAX_STRING_BYTES: usize = 1 << 30;
 pub const MAX_BUFFER_BYTES: usize = u32::MAX as usize;
 
 impl Vm {
+    /// Built-ins cannot collect their Rust locals. Keep the interpreter's
+    /// transient allocation and post-abort recovery allowance when no JIT
+    /// storage is resident. JIT mappings and tables count at the nominal limit.
+    #[inline]
+    fn resident_jit_over_budget(&self, total: usize) -> bool {
+        self.heap.jit_bytes != 0 && total > self.budget.max_heap_bytes
+    }
+
     /// One step of a built-in's loop over data the script sized. It counts
     /// against the fuel like a loop back-edge. A built-in cannot collect (its
     /// locals are not roots), so what it allocates stays until it returns:
-    /// the loop also ends once the heap passes twice its budget.
+    /// the loop also bounds heap growth between safepoints.
     #[inline]
     pub fn tick(&mut self) -> JsResult<()> {
         self.charge_atoms();
-        if self.fuel == 0 || self.heap.allocated_bytes / 2 > self.budget.max_heap_bytes {
+        let total = self.heap.total_allocated_bytes();
+        if self.fuel == 0 || self.resident_jit_over_budget(total) || total / 2 > self.budget.max_heap_bytes {
             return Err(JsException::BudgetExceeded);
         }
         self.fuel -= 1;
@@ -73,7 +82,8 @@ impl Vm {
     pub fn check_alloc(&mut self, bytes: usize) -> JsResult<()> {
         self.charge_atoms();
         let limit = self.budget.max_heap_bytes;
-        if bytes > limit || self.heap.allocated_bytes.saturating_add(bytes) > limit.saturating_mul(2) {
+        let total = self.heap.total_allocated_bytes();
+        if bytes > limit || self.resident_jit_over_budget(total) || total.saturating_add(bytes) > limit.saturating_mul(2) {
             return Err(JsException::BudgetExceeded);
         }
         Ok(())

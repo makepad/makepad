@@ -22,6 +22,8 @@ use makepad_os_core::hal::IrqController;
 mod font;
 #[path = "apple_hw.rs"]
 pub(super) mod apple_hw;
+#[path = "apple_display.rs"]
+mod apple_display;
 #[path = "apple_wdt.rs"]
 pub(super) mod apple_wdt;
 #[path = "apple_m0_contract.rs"]
@@ -34,6 +36,8 @@ pub(super) use apple_usb_console::KexecRx;
 mod apple_dma;
 #[path = "apple_usb_host.rs"]
 mod apple_usb_host;
+#[path = "apple_net_ota.rs"]
+mod apple_net_ota;
 #[path = "apple_pcie_hw.rs"]
 mod apple_pcie_hw;
 #[path = "apple_nvme_hw.rs"]
@@ -499,9 +503,10 @@ fn temperature(key: apple_smc::SmcKey, milli: i64) -> String {
     format!("{name} {}.{}C", milli / 1000, (milli % 1000).abs() / 100)
 }
 
-/// Restarts through the enabled SMC, then attempts each watchdog channel.
-fn restart(console: &mut Console, smc: Option<&mut apple_hw::SmcTelemetry>) -> ! {
+/// Restarts through the enabled SMC (watchdog only on t8132).
+fn restart(console: &mut Console, chip: u16, smc: Option<&mut apple_hw::SmcTelemetry>) -> ! {
     let _ = writeln!(console, "[boot] restart requested over USB-C");
+    if chip == 0x8132 { apple_wdt::reboot_now(1); }
     if let Some(smc) = smc {
         match smc.restart() {
             Ok(()) => timer::delay_us(2_000_000),
@@ -516,6 +521,7 @@ fn restart(console: &mut Console, smc: Option<&mut apple_hw::SmcTelemetry>) -> !
 /// The temporary identity map is no longer needed. x0 points at the read-only, high FDT
 /// mapping. Entry checked the size against the arm64 boot protocol before mapping it.
 pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
+    unsafe { asm!("msr tpidr_el1, xzr", "isb", options(nostack)) };
     apple_wdt::mark_apple_active();
     apple_hw::install_guard();
     timer::init();
@@ -587,7 +593,7 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
     }
     // The AIC sends IPIs by slot: every CPU of the FDT when the heap can hold the list.
     let chip = info.soc.and_then(|s| u16::from_str_radix(s.compatible.strip_prefix("apple,t")?, 16).ok()).unwrap_or(0);
-    let policy = apple_bringup::BringupPolicy::for_chip(chip);
+    let policy = apple_bringup::stage2_policy(chip);
     let smp = (heap.is_ok() && policy.smp).then(|| apple_smp::Smp::prepare(&info, apple_aic::current_mpidr()));
     let boot_only = [apple_aic::IpiTarget::new(apple_aic::current_mpidr())];
     let online: &[apple_aic::IpiTarget] = smp.as_ref().map_or(&boot_only, |s| s.targets);
@@ -603,14 +609,16 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
     }
     // Nothing below may allocate unless the heap is up: status text starts empty.
     let (mut smc, mut usb, mut usb_state, mut smc_state) = (None, None, String::new(), String::new());
+    let mut kexec_allowed = false;
     if heap.is_ok() {
         (usb_state, smc_state) = (String::from("starting"), String::from("offline"));
         if policy.smc {
-            match apple_hw::SmcTelemetry::probe(&dtb, &mut console) {
+            match apple_hw::SmcTelemetry::probe(&dtb, chip, &mut console) {
                 Ok(t) => {
                     for &(k, v) in &t.temps {
                         let _ = writeln!(console, "[smc] {}", temperature(k, v));
                     }
+                    if let Some(rpm) = t.fan_rpm { let _ = writeln!(console, "[smc] fan 0: {rpm} rpm"); }
                     smc = Some(t);
                 }
                 Err(e) => {
@@ -619,7 +627,7 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
                 }
             }
         } else { smc_state = String::from("disabled (safe mode)"); }
-        let kexec_allowed = apple_mmu::is_ready() && !policy.smp && !policy.smc;
+        kexec_allowed = apple_mmu::is_ready() && !policy.smp && !apple_hw::smc_has_unquiesced_buffers();
         match UsbConsole::probe(&dtb, chip, &info, kexec_allowed) {
             Ok(d) => {
                 let _ = writeln!(console, "[usb] MAKEPAD1 listening on USB-C");
@@ -632,10 +640,35 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
         }
     }
     let mut bringup = if heap.is_ok() {
-        apple_bringup::Bringup::probe(&dtb, chip, policy, aic.as_ref(), smp, &mut console)
+        let ota_ctx = apple_net_ota::NetOtaContext::new(chip, &info, kexec_allowed, dtb.chosen_bootargs());
+        apple_bringup::Bringup::probe(&dtb, chip, policy, ota_ctx, aic.as_ref(), smp, &mut console)
     } else {
         apple_bringup::Bringup::default()
     };
+    let mut display = if heap.is_ok() {
+        let _ = apple_wdt::arm_recovery(apple_m0_contract::WDT_RECOVERY_SECS);
+        apple_display::DisplayBringup::probe_and_discover(&dtb, chip, info.simplefb.map(|f| f.phys_base), &mut console)
+    } else {
+        apple_display::DisplayBringup::offline()
+    };
+    let kexec_safe = bringup.smp_kexec_safe() && (apple_hw::dma_owners_outstanding() & !apple_hw::DMA_OWNER_PCIE == 0);
+    let smp_handoff = bringup.smp_kexec_handoff();
+    if let Some(dev) = usb.as_mut() {
+        dev.configure_smp_kexec(kexec_safe, smp_handoff.clone());
+    }
+    bringup.configure_net_kexec(kexec_safe, smp_handoff);
+    let headless = console.screen.is_none();
+    if usb.is_none() && !bringup.has_net_control() && headless {
+        let _ = writeln!(console, "[boot] headless with no USB/auth-net console; rebooting to Stage-1");
+        bringup.quiesce_io();
+        bringup.quiesce_store(aic.as_ref(), &mut console);
+        apple_wdt::reboot_now(1);
+    }
+    let mut wdt_armed = headless;
+    if !wdt_armed {
+        let ok = apple_wdt::disarm_recovery();
+        let _ = writeln!(console, "[wdt] recovery watchdog disarmed (ok={ok})");
+    }
     if let Some(d) = dash.as_mut() {
         let soc = info.soc.map_or(String::from("unknown SoC"), |s| format!("{} {:?} {:?}", s.compatible, s.gen, s.tier));
         d.set(0, &format!("MakepadOS Apple Silicon bring-up  {soc}"));
@@ -643,14 +676,15 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
         d.set(1, &format!("CPU {}P {}E {}M  RAM {} MiB  16K pages  {aic_text}", info.p_cores, info.e_cores, info.m_cores, ram >> 20));
     }
 
-    // When the USB console is active, poll directly from CNTVCT_EL0 rather than blocking in WFI:
-    // iBoot leaves Apple's EL2 timer-FIQ gate closed, so EL1 timer FIQs may not wake WFI.
-    timer::arm_tick_ms(if usb.is_some() { 1 } else { 10 });
+    // When the USB console or Ethernet is active, poll directly from CNTVCT_EL0 rather than
+    // blocking in WFI: iBoot leaves Apple's EL2 timer-FIQ gate closed, so EL1 timer FIQs may not wake WFI.
+    let busy_poll = usb.is_some() || bringup.has_net();
+    timer::arm_tick_ms(if busy_poll { 1 } else { 10 });
     let (mut ticks, mut shown, mut last_ms) = (0u64, u64::MAX, u64::MAX);
     let mut announced_timer = false;
     loop {
         let mut tick_now = false;
-        if usb.is_some() {
+        if usb.is_some() || bringup.has_net() {
             let ms = timer::monotonic_ns() / 1_000_000;
             if !announced_timer {
                 let _ = writeln!(console, "Boot CPU timer online");
@@ -698,6 +732,8 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
                 uart.write_byte(b);
             }
         }
+        let mut pending_kexec = None;
+        let mut pending_reboot = false;
         if let Some(dev) = usb.as_mut() {
             if let Err(e) = dev.poll() {
                 let fault = dev.fault.map(|f| format!(" ({f:?})")).unwrap_or_default();
@@ -706,26 +742,40 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
                 if let Err(e) = usb.take().unwrap().quiesce() {
                     let _ = writeln!(console, "[usb] {e}");
                 }
-            } else if let Some(plan) = dev.kexec.take() {
-                let _ = writeln!(console, "[kexec] starting Stage-2 handoff ...");
-                timer::delay_us(5_000);
-                bringup.quiesce_io();
-                if let Err(e) = usb.take().unwrap().quiesce() {
-                    let _ = writeln!(console, "[kexec] USB quiesce failed: {e}");
+                if !bringup.has_net_control() && headless {
+                    let _ = writeln!(console, "[boot] headless USB console lost; rebooting to Stage-1");
+                    bringup.quiesce_io();
                     bringup.quiesce_store(aic.as_ref(), &mut console);
                     apple_wdt::reboot_now(1);
                 }
-                bringup.quiesce_store(aic.as_ref(), &mut console);
-                super::apple_kexec::exec_arm64_image(plan);
+            } else if let Some(plan) = dev.kexec.take() {
+                pending_kexec = Some(plan);
             } else if dev.reboot {
-                timer::delay_us(5_000);
-                bringup.quiesce_io();
-                if let Err(e) = usb.take().unwrap().quiesce() {
-                    let _ = writeln!(console, "[usb] {e}");
-                }
-                bringup.quiesce_store(aic.as_ref(), &mut console);
-                restart(&mut console, smc.as_mut());
+                dev.reboot = false;
+                pending_reboot = true;
             }
+        }
+        if wdt_armed && (usb.as_ref().is_some_and(UsbConsole::configured) || bringup.has_net_control()) {
+            let ok = apple_wdt::disarm_recovery();
+            let _ = writeln!(console, "[wdt] host reachable; recovery watchdog disarmed (ok={ok})");
+            wdt_armed = false;
+        }
+        if pending_kexec.is_none() && !pending_reboot {
+            if bringup.has_net() {
+                bringup.poll_net(&mut console);
+            }
+            if let Some(plan) = bringup.take_net_kexec() {
+                pending_kexec = Some(plan);
+            } else if bringup.take_net_reboot() {
+                pending_reboot = true;
+            }
+        }
+        if let Some(plan) = pending_kexec {
+            kexec_handoff(plan, wdt_armed, &mut display, &mut bringup, &mut usb, &mut smc, aic.as_ref(), &mut console);
+            continue;
+        }
+        if pending_reboot {
+            reboot_handoff(chip, &mut bringup, &mut usb, &mut smc, aic.as_ref(), &mut console);
         }
         let secs = timer::monotonic_ns() / 1_000_000_000;
         if tick_now || secs != shown {
@@ -736,10 +786,15 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
         }
         shown = secs;
         if secs % 2 == 0 {
-            if let Some(Err(e)) = smc.as_mut().map(|t| t.refresh()) {
-                let _ = writeln!(console, "[smc] {e}");
-                smc_state = format!("lost: {e}");
-                smc = None;
+            if let Some(t) = smc.as_mut() {
+                if let Err(e) = t.refresh() {
+                    let _ = writeln!(console, "[smc] {e}");
+                    smc_state = format!("lost: {e}");
+                    if let Err(qe) = t.quiesce() {
+                        let _ = writeln!(console, "[smc] quiesce after error failed: {qe}");
+                    }
+                    smc = None;
+                }
             }
         }
         if usb.as_ref().is_some_and(UsbConsole::terminal_open) {
@@ -785,4 +840,80 @@ pub extern "C" fn boot(fdt: u64, kernel_phys: u64) -> ! {
         }
         d.set(9, &format!("Uptime {secs} s  ticks {ticks}  MMIO faults {}", apple_hw::seam_faults()));
     }
+}
+
+fn kexec_handoff(
+    plan: super::apple_kexec::Prepared,
+    keep_wdt_on_refusal: bool,
+    display: &mut apple_display::DisplayBringup,
+    bringup: &mut apple_bringup::Bringup,
+    usb: &mut Option<UsbConsole>,
+    smc: &mut Option<apple_hw::SmcTelemetry>,
+    aic: Option<&apple_aic::AppleAic>,
+    console: &mut Console,
+) {
+    // Arm a bounded 30 s hardware recovery watchdog across quiesce, handoff, trampoline, and
+    // next-kernel early boot; disarm if we refuse cleanly and the board was already disarmed.
+    let armed = apple_wdt::arm_recovery(apple_m0_contract::WDT_RECOVERY_SECS);
+    if let Err(e) = display.quiesce_for_kexec(console) {
+        if !keep_wdt_on_refusal { let _ = apple_wdt::disarm_recovery(); }
+        let _ = writeln!(console, "[kexec] refused: display quiesce failed: {e}");
+        return;
+    }
+    if apple_hw::dma_owners_outstanding() & (apple_hw::DMA_OWNER_DCP | apple_hw::DMA_OWNER_SERROR) != 0 {
+        if !keep_wdt_on_refusal { let _ = apple_wdt::disarm_recovery(); }
+        let _ = writeln!(console, "[kexec] refused: display DMA or pending SError");
+        if let Some(dev) = usb.as_mut() {
+            dev.configure_smp_kexec(false, None);
+        }
+        bringup.configure_net_kexec(false, None);
+        return;
+    }
+    let _ = writeln!(console, "[kexec] starting Stage-2 handoff (recovery_wdt={armed}) ...");
+    timer::delay_us(5_000);
+    bringup.quiesce_io();
+    if let Some(dev) = usb.take() {
+        if let Err(e) = dev.quiesce() {
+            let _ = writeln!(console, "[kexec] USB quiesce failed: {e}");
+            bringup.quiesce_store(aic, console);
+            apple_wdt::reboot_now(1);
+        }
+    }
+    if let Some(t) = smc.as_mut() {
+        if let Err(e) = t.quiesce() {
+            let _ = writeln!(console, "[kexec] SMC quiesce failed: {e}");
+        }
+    }
+    let owners = apple_hw::dma_owners_outstanding();
+    if owners != 0 {
+        let _ = writeln!(console, "[kexec] aborting: outstanding DMA owner flags {owners:#x}");
+        drop(plan);
+        bringup.quiesce_store(aic, console);
+        apple_wdt::reboot_now(1);
+    }
+    if let Err(e) = bringup.quiesce_store_for_kexec(aic, console) {
+        let _ = writeln!(console, "[kexec] aborting: {e}");
+        drop(plan);
+        apple_wdt::reboot_now(1);
+    }
+    super::apple_kexec::exec_arm64_image(plan);
+}
+
+fn reboot_handoff(
+    chip: u16,
+    bringup: &mut apple_bringup::Bringup,
+    usb: &mut Option<UsbConsole>,
+    smc: &mut Option<apple_hw::SmcTelemetry>,
+    aic: Option<&apple_aic::AppleAic>,
+    console: &mut Console,
+) -> ! {
+    timer::delay_us(5_000);
+    bringup.quiesce_io();
+    if let Some(dev) = usb.take() {
+        if let Err(e) = dev.quiesce() {
+            let _ = writeln!(console, "[usb] {e}");
+        }
+    }
+    bringup.quiesce_store(aic, console);
+    restart(console, chip, smc.as_mut());
 }

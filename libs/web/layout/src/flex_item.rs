@@ -15,7 +15,8 @@ use crate::writing_flex_pos::{widths_with_height, VerticalItem};
 use makepad_web_css::{AlignItems, BoxStyle, ContainerType, LengthOrAuto, Overflow, TableLayout};
 
 /// The border-box intrinsic height of `child` laid out with the given width
-/// and main size treated as `auto`. Cached for one set of constraints.
+/// and main size treated as `auto`. Cached per set of constraints on the child
+/// (see [`crate::measure_cache`]); the container skips placing its own items.
 pub(crate) fn measure_height(
     ctx: &mut Ctx,
     child: &BoxNode<'_>,
@@ -24,24 +25,8 @@ pub(crate) fn measure_height(
     cb_h: Option<f32>,
     ignore_ratio: bool,
 ) -> f32 {
-    let key = [
-        match mode {
-            WidthMode::Forced(w) => w,
-            WidthMode::FitContent => -1.0,
-            WidthMode::Stretch => -2.0,
-        },
-        cb_w,
-        if ignore_ratio { -cb_h.unwrap_or(1.0) - 1000.0 } else { cb_h.unwrap_or(-1.0) },
-    ];
-    if let Some((k, h)) = child.measured.get() {
-        if k == key {
-            return h;
-        }
-    }
     let c = Constraint { cb_width: cb_w, cb_height: cb_h, width: mode, forced_height: None, independent: true };
-    let h = crate::bfc::measure_intrinsic_height(ctx, child, &c, ignore_ratio);
-    child.measured.set(Some((key, h)));
-    h
+    crate::bfc::measure_intrinsic_height(ctx, child, &c, ignore_ratio)
 }
 
 pub(super) fn make_item<'a>(
@@ -49,11 +34,11 @@ pub(super) fn make_item<'a>(
     child: &'a BoxNode<'a>,
     axes: crate::writing_flex_pos::FlexAxes,
     container_bs: &BoxStyle,
-    content_w: f32,
-    definite_h: Option<f32>,
+    space: crate::flex::FlexSpace,
     wrap: bool,
     measure_cross: Option<f32>,
 ) -> Item<'a> {
+    let (content_w, definite_h) = (space.used_width, space.percent_height);
     let cs = &child.style.box_style;
     let main_x = axes.main_x;
     let inline_basis = if axes.ws.inline_is_y() { definite_h.unwrap_or(0.0) } else { content_w };
@@ -66,7 +51,9 @@ pub(super) fn make_item<'a>(
     } else {
         (&cs.height, &cs.min_height, &cs.max_height)
     };
-    let main_base = if main_x { Some(content_w) } else { definite_h };
+    // Percentages on the main axis resolve against the container's definite main size only
+    // (Flexbox §9.2 step 3); an unresolved percentage basis falls back to content.
+    let main_base = space.percent_bases(main_x).0;
     // Legacy `-webkit-box` ignores CSS Align `align-self` and overflow keywords (safe/unsafe).
     let (align, self_align) = if container_bs.legacy_box {
         let mut a = crate::align_util::align_items(container_bs);
@@ -76,10 +63,12 @@ pub(super) fn make_item<'a>(
         (cs.align_self.resolve(container_bs.align_items), resolve_align_self(cs, container_bs))
     };
 
-    let (cross, min_cross, max_cross, cross_base) = if main_x {
-        (&cs.height, &cs.min_height, &cs.max_height, definite_h)
+    // A cross percentage resolves only against a definite cross size (Flexbox §9.8).
+    let cross_base = space.percent_bases(main_x).1;
+    let (cross, min_cross, max_cross) = if main_x {
+        (&cs.height, &cs.min_height, &cs.max_height)
     } else {
-        (&cs.width, &cs.min_width, &cs.max_width, Some(content_w))
+        (&cs.width, &cs.min_width, &cs.max_width)
     };
     let natural = match &child.kind {
         BoxKind::Replaced(r) => Some(natural_size(ctx, child, r)),
@@ -90,7 +79,7 @@ pub(super) fn make_item<'a>(
         _ => None,
     };
     let ratio = crate::sizing::effective_ratio(&cs.aspect_ratio, natural_ratio);
-    let calculated = crate::sizing_l4::definite_calc_sizes(cs, [Some(content_w), definite_h],
+    let calculated = crate::sizing_l4::definite_calc_sizes(cs, [space.percent_width, definite_h],
         [e.pb_width(), e.pb_height()], [None; 2], ratio);
     let cross_stretch = calculated[usize::from(main_x)].or_else(|| stretch_size(cross, cross_base, m_cross, pb_cross));
     let stretches = cross_stretch.is_none() && matches!(align, AlignItems::Normal | AlignItems::Stretch) && if main_x {
@@ -131,7 +120,8 @@ pub(super) fn make_item<'a>(
     let clamped_definite_cross = definite_cross.map(|c| clamp_cross(ctx, c));
     // Intrinsic keywords resolve along the item's inline axis. Vertical text
     // also supplies the physical width of its laid-out lines on the block axis.
-    let avail = (main_base.unwrap_or(ctx.viewport.height) - m_main - pb_main).max(0.0);
+    let avail_base = if main_x { content_w } else { main_base.unwrap_or(ctx.viewport.height) };
+    let avail = (avail_base - m_main - pb_main).max(0.0);
     let main_value = |ctx: &mut Ctx, prop: &LengthOrAuto| {
         if let Some(v) = stretch_size(prop, main_base, m_main, pb_main) { return Some(v); }
         if let Some(v) = vertical {

@@ -13,15 +13,17 @@
 //! Costs: `map_iova`/`unmap_iova` of n pages touch `levels` entries per page plus one table
 //! allocation per new 32 MiB (L-1) region, then one TLB invalidation per call; `translate` is a
 //! `levels`-entry software walk.
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
 pub mod dart;
 pub mod layout;
+pub mod locked;
 pub mod mmio;
 
 pub use dart::{Dart, DartFault, FaultKind, IoProt, StreamMode};
 pub use layout::{DartGen, PteFormat, DART_PAGE_SHIFT, DART_PAGE_SIZE, PTES_PER_TABLE};
+pub use locked::{AttachError, LockedStream, Owner, PtWindow};
 pub use mmio::MmioBus;

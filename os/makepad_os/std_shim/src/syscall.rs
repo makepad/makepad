@@ -145,14 +145,13 @@ pub extern "C" fn setpriority(which: c_int, who: c_int, priority: c_int) -> c_in
 
 #[no_mangle]
 pub extern "C" fn sysconf(name: c_int) -> c_long {
-    let table = pal();
     match name {
         2 => 100,                                                   // _SC_CLK_TCK
         4 => 1024,                                                  // _SC_OPEN_MAX
-        30 => 4096,                                                 // _SC_PAGESIZE
+        30 => crate::heap::page_size() as c_long,                                                 // _SC_PAGESIZE
         75 => 16384,                                                // _SC_THREAD_STACK_MIN
-        83 | 84 => table.cpu_count as c_long,                       // _SC_NPROCESSORS_CONF, _ONLN
-        85 | 86 => (table.total_ram_bytes / table.page_size) as c_long, // _SC_PHYS_PAGES, _SC_AVPHYS_PAGES
+        83 | 84 => pal().cpu_count as c_long,                       // _SC_NPROCESSORS_CONF, _ONLN
+        85 | 86 => (pal().total_ram_bytes / crate::heap::page_size() as u64) as c_long, // _SC_PHYS_PAGES, _SC_AVPHYS_PAGES
         249 => 2048,                                                // _SC_MINSIGSTKSZ
         250 => 8192,                                                // _SC_SIGSTKSZ
         _ => {
@@ -165,7 +164,7 @@ pub extern "C" fn sysconf(name: c_int) -> c_long {
 #[no_mangle]
 pub extern "C" fn getauxval(kind: u64) -> u64 {
     match kind {
-        6 => 4096, // AT_PAGESZ
+        6 => crate::heap::page_size() as u64, // AT_PAGESZ
         _ => {
             set_errno(crate::ENOENT);
             0

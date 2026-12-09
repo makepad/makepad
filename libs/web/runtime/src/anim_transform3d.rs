@@ -480,6 +480,23 @@ fn perspective_slots(style: &makepad_web_css::BoxStyle) -> Vec<bool> {
     slots
 }
 
+/// The function-list text of `a`'s list followed by `b`'s, as an additive composition joins
+/// them, so the `perspective()` slots of both survive into the composed list (see
+/// [`perspective_slots`]). A list stored without text has no `perspective()`; each of its
+/// functions keeps its slot as a `matrix()`. `None` when neither list has a perspective.
+pub(crate) fn concat_slot_text(a: &makepad_web_css::BoxStyle, b: &makepad_web_css::BoxStyle) -> Option<String> {
+    use makepad_web_css::PropId;
+    let text = |s: &makepad_web_css::BoxStyle| s.ext.as_ref().and_then(|e| e.extra(PropId::Transform)).map(str::to_owned);
+    let (ta, tb) = (text(a), text(b));
+    if ta.is_none() && tb.is_none() {
+        return None;
+    }
+    let slots = |t: Option<String>, s: &makepad_web_css::BoxStyle| {
+        t.unwrap_or_else(|| vec!["matrix(1, 0, 0, 1, 0, 0)"; s.transform.len()].join(" "))
+    };
+    Some(format!("{} {}", slots(ta, a), slots(tb, b)).trim().to_owned())
+}
+
 pub(crate) fn mix_transform_list(start: &makepad_web_css::BoxStyle, end: &makepad_web_css::BoxStyle, p: f32) -> Vec<TransformOp> {
     let (a, b) = (&start.transform, &end.transform);
     let (start_persp, end_persp) = (perspective_slots(start), perspective_slots(end));

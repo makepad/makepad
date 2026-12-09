@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSS Sizing 4, Box 4, Overflow 4 and Images 5 values that layout and paint
 //! read: `calc-size()`, `contain-intrinsic-*`, `margin-trim`,
 //! `overflow-clip-margin`, `scrollbar-gutter`, `image-orientation`,
@@ -6,7 +7,6 @@
 //! The cascade stores each as its computed CSS string (see `props_ext.rs`);
 //! the typed accessors here turn that string back into the value layout and
 //! paint use, so a box that never sets these properties pays nothing.
-#![forbid(unsafe_code)]
 
 use crate::calc::parse_length_percentage;
 use crate::cssom_serialize::{lp_computed, px};
@@ -301,6 +301,16 @@ fn box_extra(b: &BoxStyle, id: PropId) -> Option<&str> {
     b.ext.as_ref().and_then(|e| e.extra(id))
 }
 
+/// CSS Sizing 4 §5.2: an automatically skipped box remembers its size on both axes.
+pub(crate) fn cv_auto_gains_auto(bx: &mut BoxStyle) {
+    let Some(ext) = bx.ext.as_mut() else { return };
+    if ext.extra(PropId::ContentVisibility) != Some("auto") { return; }
+    for id in [PropId::ContainIntrinsicWidth, PropId::ContainIntrinsicHeight] {
+        let v = ext.extra(id).unwrap_or("none");
+        if !v.starts_with("auto ") { ext.set_extra(id, Some(format!("auto {v}"))); }
+    }
+}
+
 fn lp_of(s: &str) -> Option<LengthPercentage> {
     parse_length_percentage(crate::shorthand::trim(&tokenize(s)), &LengthCtx::default())
 }
@@ -478,6 +488,22 @@ mod tests {
         let t = tokenize(v);
         let ctx = LengthCtx { font_size: 16.0, ..LengthCtx::default() };
         f(&split_components(&t), &ctx).map(|v| (v.spec, v.comp))
+    }
+
+    #[test]
+    fn cv_auto_gains_auto_on_both_axes() {
+        use crate::ua::tests::{read, El};
+        let engine = crate::StyleEngine::new();
+        for (cv, size, expected) in [
+            ("auto", ";contain-intrinsic-size:10px 20px", "auto 10px auto 20px"),
+            ("auto", "", "auto none"),
+            ("auto", ";contain-intrinsic-size:auto 5px", "auto 5px"),
+            ("visible", ";contain-intrinsic-size:10px 20px", "10px 20px"),
+        ] {
+            let css = format!("content-visibility:{cv}{size}");
+            let style = engine.compute_style(El("div"), None, &crate::parse_inline_style(&css), Default::default());
+            assert_eq!(read(&style, "contain-intrinsic-size"), expected, "{css}");
+        }
     }
 
     #[test]

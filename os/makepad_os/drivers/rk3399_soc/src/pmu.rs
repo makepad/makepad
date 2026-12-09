@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The RK3399 PMU's power domains and bus-idle handshakes, and the USB3 controllers' readiness.
 //!
 //! `PMU_PWRDN_CON` and `PMU_BUS_IDLE_REQ` are plain 32-bit registers, not hiword-masked: every
@@ -10,7 +11,7 @@
 //! driver reads back power, bus idle, clocks and reset before its first register access, and
 //! leaves the block alone when any of them did not take.
 
-use crate::cru_grf::{hiword, CRU_BASE, CRU_CLKGATE_CON0, CRU_SOFTRST_CON0, PMU_BASE};
+use crate::cru_grf::{hiword, CRU_BASE, CRU_CLKGATE_CON0, CRU_SOFTRST_CON0, GRF_BASE, PMU_BASE};
 use crate::mmio::{poll_until, MmioSpace};
 use makepad_os_core::sync::TicketSpinLock;
 
@@ -24,23 +25,36 @@ pub const PMU_BUS_IDLE_ACK: u64 = 0x68;
 pub const PMU_POLL_US: u64 = 20_000;
 
 /// Power domains in `PMU_PWRDN_CON` / `PMU_PWRDN_ST` (1 = off).
+pub const PD_TCPC1: u32 = 1 << 9;
 pub const PD_GPU: u32 = 1 << 15;
 pub const PD_VIO: u32 = 1 << 20;
 pub const PD_VO: u32 = 1 << 21;
 pub const PD_HDCP: u32 = 1 << 24;
 pub const PD_GMAC: u32 = 1 << 25;
-/// The USB3 domain (`RK3399_PD_USB3`); to be confirmed against a live readback.
+/// The USB3 controller power domain.
 pub const PD_USB3: u32 = 1 << 27;
 /// Bus-idle bits in `PMU_BUS_IDLE_REQ` / `_ST` / `_ACK` (1 = idle requested / idle).
 pub const IDLE_GPU: u32 = 1 << 0;
 pub const IDLE_GMAC: u32 = 1 << 23;
-/// The USB3 bus; to be confirmed against a live readback.
-pub const IDLE_USB3: u32 = 1 << 25;
+pub const IDLE_USB3: u32 = 1 << 12;
 
-/// `CRU_SOFTRST_CON18`: the AXI resets of the USB3 controllers (`SRST_A_USB3_OTG0` at
-/// `0xfe80_0000`, `SRST_A_USB3_OTG1` at `0xfe90_0000`).
+/// USB3 NoC, GRF and controller resets in CRU_SOFTRST_CON18.
+pub const SRST_CON18_USB3_NOC: u16 = 1 << 4;
+pub const SRST_CON18_USB3_GRF: u16 = 1 << 7;
 pub const SRST_CON18_USB3_OTG0: u16 = 1 << 5;
 pub const SRST_CON18_USB3_OTG1: u16 = 1 << 6;
+pub const GRF_USB20_PHY1_CON0: u64 = 0xE460;
+pub const CLKGATE_CON6_USB2PHY1_REF: u16 = 1 << 6;
+pub const CLKGATE_CON6_UPHY1_TCPDPHY_REF: u16 = 1 << 8;
+pub const SRST_CON9_UPHY1_TCPHY: u16 = (1 << 12) | (1 << 13);
+pub const SRST_CON20_UPHY1_TCPHY_APB: u16 = 1 << 13;
+pub const GRF_USB3OTG1_CON1: u64 = 0x2444;
+pub const GRF_USB3OTG1_HOST_DISABLE: u16 = 1 << 0;
+pub const GRF_USB3OTG1_HOST_PORT: u16 = 1 << 12;
+pub const GRF_USB3PHY1_CON0: u64 = 0xE58C;
+pub const GRF_USB3PHY1_USB3TOUSB2_EN: u16 = 1 << 3;
+pub const GRF_USB3PHY1_STATUS1: u64 = 0xE5C0;
+pub const GRF_USB3PHY1_PIPE_NOT_READY: u32 = 1 << 16;
 /// `CLKGATE_CON12`: `aclk_usb3` (0), both controllers' reference clocks (1, 2) and suspend
 /// clocks (3, 4), as mainline `clk-rk3399.c` has them. A set bit gates the clock.
 const USB3_GATES_CON12: u16 = 0x001f;
@@ -60,13 +74,14 @@ pub fn power_up_and_unidle<M: MmioSpace + ?Sized>(io: &M, lock: &TicketSpinLock<
 pub fn power_up_and_unidle_unlocked<M: MmioSpace + ?Sized>(io: &M, pd: u32, idle: u32) -> bool {
     if pd != 0 {
         io.modify32(PMU_BASE + PMU_PWRDN_CON, pd, 0);
+        if poll_until(io, PMU_POLL_US, || io.read32(PMU_BASE + PMU_PWRDN_ST) & pd == 0).is_err() {
+            return false;
+        }
     }
-    let powered = poll_until(io, PMU_POLL_US, || io.read32(PMU_BASE + PMU_PWRDN_ST) & pd == 0).is_ok();
     if idle != 0 {
         io.modify32(PMU_BASE + PMU_BUS_IDLE_REQ, idle, 0);
     }
-    let active = poll_until(io, PMU_POLL_US, || bus_idle(io) & idle == 0).is_ok();
-    powered && active
+    poll_until(io, PMU_POLL_US, || bus_idle(io) & idle == 0).is_ok()
 }
 
 /// The buses idle or acknowledging an idle request.
@@ -74,10 +89,10 @@ pub fn bus_idle<M: MmioSpace + ?Sized>(io: &M) -> u32 {
     io.read32(PMU_BASE + PMU_BUS_IDLE_ST) | io.read32(PMU_BASE + PMU_BUS_IDLE_ACK)
 }
 
-fn usb3_reset_bit(ctl: usize) -> Option<u16> {
+fn usb3_reset_mask(ctl: usize) -> Option<u16> {
     match ctl {
-        0 => Some(SRST_CON18_USB3_OTG1),
-        1 => Some(SRST_CON18_USB3_OTG0),
+        0 => Some(SRST_CON18_USB3_NOC | SRST_CON18_USB3_GRF | SRST_CON18_USB3_OTG1),
+        1 => Some(SRST_CON18_USB3_NOC | SRST_CON18_USB3_GRF | SRST_CON18_USB3_OTG0),
         _ => None,
     }
 }
@@ -85,26 +100,89 @@ fn usb3_reset_bit(ctl: usize) -> Option<u16> {
 /// Readies DWC3 controller `ctl` (0: `0xfe90_0000`, the host socket; 1: `0xfe80_0000`) for its
 /// first register access: its clocks ungated, `PD_USB3` powered and out of bus idle, its AXI
 /// reset deasserted. True only when [`usb3_reachable`] confirms all of it by reading back. On
-/// false nothing but the CRU and the PMU was touched, and the controller must not be.
+/// false only the CRU, GRF and PMU may have been touched, and the controller must not be.
 pub fn usb3_prepare_and_reachable<M: MmioSpace + ?Sized>(io: &M, lock: &TicketSpinLock<()>, ctl: usize) -> bool {
     usb3_prepare_and_reachable_with(io, ctl, |pd, idle| power_up_and_unidle(io, lock, pd, idle))
 }
 
 pub fn usb3_prepare_and_reachable_with<M: MmioSpace + ?Sized>(io: &M, ctl: usize, power_up: impl FnOnce(u32, u32) -> bool) -> bool {
-    let Some(srst) = usb3_reset_bit(ctl) else { return false };
+    usb3_prepare_with(io, ctl, power_up).is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Usb3PhyMode {
+    SuperSpeed,
+    Usb2Fallback,
+}
+
+/// Check the Type-C PHY's power, clock, resets, routing and PIPE status before using SuperSpeed.
+pub fn tcphy1_pipe_ready<M: MmioSpace + ?Sized>(io: &M) -> bool {
+    io.read32(PMU_BASE + PMU_PWRDN_ST) & PD_TCPC1 == 0
+        && io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 6) & u32::from(CLKGATE_CON6_UPHY1_TCPDPHY_REF) == 0
+        && io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 4 * 9) & u32::from(SRST_CON9_UPHY1_TCPHY) == 0
+        && io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 4 * 20) & u32::from(SRST_CON20_UPHY1_TCPHY_APB) == 0
+        && io.read32(GRF_BASE + GRF_USB3PHY1_CON0) & u32::from(GRF_USB3PHY1_USB3TOUSB2_EN) == 0
+        && io.read32(GRF_BASE + GRF_USB3PHY1_STATUS1) & GRF_USB3PHY1_PIPE_NOT_READY == 0
+}
+
+/// Select the front port's UTMI clock and pulse its OTG reset to latch the USB2-only routing.
+pub fn usb3_force_usb2_fallback<M: MmioSpace + ?Sized>(io: &M, ctl: usize) -> bool {
+    if ctl != 0 {
+        return false;
+    }
+    let phy = GRF_BASE + GRF_USB3PHY1_CON0;
+    let otg = GRF_BASE + GRF_USB3OTG1_CON1;
+    let reset = CRU_BASE + CRU_SOFTRST_CON0 + 4 * 18;
+    let srst = SRST_CON18_USB3_NOC | SRST_CON18_USB3_GRF | SRST_CON18_USB3_OTG1;
+    io.write32(phy, hiword(GRF_USB3PHY1_USB3TOUSB2_EN, GRF_USB3PHY1_USB3TOUSB2_EN));
+    io.write32(otg, hiword(GRF_USB3OTG1_HOST_PORT | GRF_USB3OTG1_HOST_DISABLE, GRF_USB3OTG1_HOST_DISABLE));
+    io.write32(reset, hiword(SRST_CON18_USB3_OTG1, SRST_CON18_USB3_OTG1));
+    io.delay_us(20);
+    io.write32(reset, hiword(srst, 0));
+    io.delay_us(20);
+    io.read32(phy) & u32::from(GRF_USB3PHY1_USB3TOUSB2_EN) != 0
+        && io.read32(otg) & u32::from(GRF_USB3OTG1_HOST_PORT | GRF_USB3OTG1_HOST_DISABLE) == u32::from(GRF_USB3OTG1_HOST_DISABLE)
+        && usb3_reachable(io, 0)
+}
+
+/// Prepare the controller using only the PMU, CRU and GRF. Readback gates the first DWC3 access.
+pub fn usb3_prepare_with<M: MmioSpace + ?Sized>(
+    io: &M, ctl: usize, power_up: impl FnOnce(u32, u32) -> bool,
+) -> Option<Usb3PhyMode> {
+    let srst = usb3_reset_mask(ctl)?;
     io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 12, hiword(USB3_GATES_CON12, 0));
     io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 30, hiword(USB3_GATES_CON30, 0));
     if !power_up(PD_USB3, IDLE_USB3) {
-        return false;
+        return None;
+    }
+    if ctl == 0 {
+        if !u2phy1_prepare_host(io) {
+            return None;
+        }
+        if !tcphy1_pipe_ready(io) {
+            return usb3_force_usb2_fallback(io, ctl).then_some(Usb3PhyMode::Usb2Fallback);
+        }
     }
     io.write32(CRU_BASE + CRU_SOFTRST_CON0 + 4 * 18, hiword(srst, 0));
-    usb3_reachable(io, ctl)
+    usb3_reachable(io, ctl).then_some(Usb3PhyMode::SuperSpeed)
+}
+
+/// Ungate SCLK_USB2PHY1_REF and release OTG soft-suspend on the front host PHY.
+pub fn u2phy1_prepare_host<M: MmioSpace + ?Sized>(io: &M) -> bool {
+    let gate = CRU_BASE + CRU_CLKGATE_CON0 + 4 * 6;
+    let phy = crate::cru_grf::GRF_BASE + GRF_USB20_PHY1_CON0;
+    io.write32(gate, hiword(CLKGATE_CON6_USB2PHY1_REF, 0));
+    if io.read32(phy) & 0x01ff != 0 {
+        io.write32(phy, hiword(0x01ff, 0));
+        io.delay_us(1_500);
+    }
+    io.read32(gate) & u32::from(CLKGATE_CON6_USB2PHY1_REF) == 0 && io.read32(phy) & 0x01ff == 0
 }
 
 /// Whether controller `ctl`'s registers may be accessed, by reads of the PMU and the CRU only:
 /// `PD_USB3` on, its bus out of idle, its AXI reset deasserted, its clocks ungated.
 pub fn usb3_reachable<M: MmioSpace + ?Sized>(io: &M, ctl: usize) -> bool {
-    let Some(srst) = usb3_reset_bit(ctl) else { return false };
+    let Some(srst) = usb3_reset_mask(ctl) else { return false };
     let gate = |con: u64| io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * con);
     io.read32(PMU_BASE + PMU_PWRDN_ST) & PD_USB3 == 0
         && bus_idle(io) & IDLE_USB3 == 0
@@ -163,11 +241,14 @@ mod tests {
     fn soc(dev: Soc) -> MockMmio<Soc> {
         let m = MockMmio::with_device(dev);
         m.hiword_range(CRU_BASE, 0x1000);
+        m.hiword_range(crate::cru_grf::GRF_BASE, 0x1_0000);
+        m.set(crate::cru_grf::GRF_BASE + GRF_USB20_PHY1_CON0, 0x1d1);
+        m.set(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 6, 0xffff);
         m.set(PMU_BASE + PMU_PWRDN_CON, PD_USB3 | PD_GPU);
         m.set(PMU_BASE + PMU_BUS_IDLE_REQ, IDLE_USB3 | IDLE_GPU);
-        m.set(SOFTRST18, u32::from(SRST_CON18_USB3_OTG0 | SRST_CON18_USB3_OTG1));
+        m.set(SOFTRST18, u32::from(SRST_CON18_USB3_NOC | SRST_CON18_USB3_GRF | SRST_CON18_USB3_OTG0 | SRST_CON18_USB3_OTG1));
         m.set(GATE12, 0x01ff); // bit 6 and up: PCIe and others, not USB3's
-        m.set(GATE30, 0x001f);
+        m.set(GATE30, 0x0f1f);
         m
     }
 
@@ -182,6 +263,9 @@ mod tests {
         for (what, dev) in cases {
             let m = soc(dev);
             assert!(!usb3_prepare_and_reachable(&m, &lock, 0), "{what}: must fail closed");
+            if m.dev.borrow().stuck_pd != 0 {
+                assert!(m.writes_to(PMU_BASE + PMU_BUS_IDLE_REQ).is_empty(), "a dead domain stays idle");
+            }
             assert_eq!(m.dev.borrow().dwc3_accesses, 0, "{what}: no DWC3 register was read or written");
             assert!(m.writes().iter().all(|(a, _)| !DWC3.contains(a)), "{what}: the write log has no DWC3 address");
             assert!(!lock.is_locked(), "{what}: the PMU lock is released");
@@ -196,6 +280,82 @@ mod tests {
         assert_eq!(m.writes_to(GATE12), [hiword(0x001f, 0)], "CLKGATE_CON12: only the USB3 clocks (bits 0..4) are ungated");
         assert_eq!(m.get(GATE12), 0x01e0, "CLKGATE_CON12 bits 5.. are left as they were");
         assert_eq!(m.dev.borrow().dwc3_accesses, 0, "preparing never touches the controller itself");
+    }
+
+    #[test]
+    fn usb3_prepare_deasserts_noc_grf_otg1_and_preserves_gpu_gates() {
+        let m = soc(Soc::default());
+        let lock = TicketSpinLock::new(());
+        assert!(usb3_prepare_and_reachable(&m, &lock, 0));
+        assert_eq!(m.get(GATE30), 0x0f00);
+        assert_eq!(m.get(SOFTRST18), u32::from(SRST_CON18_USB3_OTG0));
+        assert_eq!(m.get(CRU_BASE + CRU_CLKGATE_CON0 + 4 * 6), 0xffbf);
+        assert_eq!(m.get(crate::cru_grf::GRF_BASE + GRF_USB20_PHY1_CON0) & 0x01ff, 0);
+        for bit in [SRST_CON18_USB3_NOC, SRST_CON18_USB3_GRF] {
+            let m = soc(Soc { stuck_srst: u32::from(bit), ..Soc::default() });
+            assert!(!usb3_prepare_and_reachable(&m, &lock, 0));
+        }
+    }
+
+    #[test]
+    fn usb3_idle_bit_matches_live_rk3399_v14c_and_android_diff() {
+        assert_eq!(IDLE_USB3, 1 << 12);
+        let m = soc(Soc::default());
+        m.set(PMU_BASE + PMU_PWRDN_CON, 0x9ccf_0000);
+        m.set(PMU_BASE + PMU_BUS_IDLE_REQ, 0x2140_16f8);
+        m.set(GATE12, 0x10);
+        m.set(GATE30, 0x0c0a);
+        m.set(GRF_BASE + GRF_USB20_PHY1_CON0, 0x1d1);
+        m.set(GRF_BASE + GRF_USB3PHY1_STATUS1, 1 << 16);
+        let mode = usb3_prepare_with(&m, 0, |pd, idle| power_up_and_unidle_unlocked(&m, pd, idle));
+        assert_eq!(mode, Some(Usb3PhyMode::Usb2Fallback));
+        assert_eq!(m.get(PMU_BASE + PMU_PWRDN_CON), 0x94cf_0000);
+        assert_eq!(m.get(PMU_BASE + PMU_BUS_IDLE_REQ), 0x2140_06f8);
+        assert_ne!(m.get(GRF_BASE + GRF_USB3PHY1_CON0) & (1 << 3), 0);
+        assert_ne!(m.get(GRF_BASE + GRF_USB3OTG1_CON1) & 1, 0);
+        assert_eq!(m.get(GRF_BASE + GRF_USB3OTG1_CON1) & (1 << 12), 0);
+        // A later quiesce can encounter the worker parked with OTG1 in reset.
+        m.set(SOFTRST18, m.get(SOFTRST18) | u32::from(SRST_CON18_USB3_OTG1));
+        assert!(!usb3_reachable(&m, 0));
+        assert_eq!(m.dev.borrow().dwc3_accesses, 0);
+    }
+
+    #[test]
+    fn usb3_prepare_uses_superspeed_when_tcphy1_pipe_ready_and_usb2_when_not() {
+        let gate6 = CRU_BASE + CRU_CLKGATE_CON0 + 4 * 6;
+        let reset9 = CRU_BASE + CRU_SOFTRST_CON0 + 4 * 9;
+        let reset20 = CRU_BASE + CRU_SOFTRST_CON0 + 4 * 20;
+        let phy = GRF_BASE + GRF_USB3PHY1_CON0;
+        let otg = GRF_BASE + GRF_USB3OTG1_CON1;
+        let pipe = GRF_BASE + GRF_USB3PHY1_STATUS1;
+        let srst = SRST_CON18_USB3_NOC | SRST_CON18_USB3_GRF | SRST_CON18_USB3_OTG1;
+        for fault in [None, Some((PMU_BASE + PMU_PWRDN_CON, 1 << 9)), Some((gate6, 1 << 8)),
+            Some((reset9, 1 << 12)), Some((reset9, 1 << 13)), Some((reset20, 1 << 13)),
+            Some((phy, 1 << 3)), Some((pipe, 1 << 16))] {
+            let m = soc(Soc::default());
+            m.set(gate6, 0x19);
+            m.set(reset9, 0x4070);
+            m.set(reset20, 0x1000);
+            m.set(phy, 0x99e0);
+            m.set(otg, 0x1100);
+            m.set(pipe, 0x1);
+            if let Some((addr, mask)) = fault {
+                m.set(addr, m.get(addr) | mask);
+            }
+            assert_eq!(tcphy1_pipe_ready(&m), fault.is_none(), "readiness for {fault:?}");
+            assert!(m.writes().is_empty(), "PIPE probe is read-only");
+            let mode = usb3_prepare_with(&m, 0, |pd, idle| power_up_and_unidle_unlocked(&m, pd, idle));
+            if fault.is_some() {
+                assert_eq!(mode, Some(Usb3PhyMode::Usb2Fallback), "fallback for {fault:?}");
+                assert_eq!((m.get(phy), m.get(otg)), (0x99e8, 0x0101));
+                assert_eq!(m.writes_to(SOFTRST18), [hiword(SRST_CON18_USB3_OTG1, SRST_CON18_USB3_OTG1), hiword(srst, 0)]);
+            } else {
+                assert_eq!(mode, Some(Usb3PhyMode::SuperSpeed));
+                assert!(m.writes_to(phy).is_empty() && m.writes_to(otg).is_empty());
+                assert_eq!(m.writes_to(SOFTRST18), [hiword(srst, 0)]);
+            }
+            assert_eq!(m.dev.borrow().dwc3_accesses, 0);
+        }
     }
 
     /// A PMU shared by threads: status follows control at once, and a read of a control register

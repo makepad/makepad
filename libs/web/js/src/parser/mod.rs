@@ -66,6 +66,11 @@ pub struct Parser<'a> {
     escaped_ident: Option<ExprId>,
     /// Index in `Ast::sources` of the text the lexer is reading.
     source_index: u8,
+    /// Records `Ast::lazy_parse`: off for a text with lone surrogates, which
+    /// a deferred compile could not read again.
+    record_lazy: bool,
+    /// Set while parsing one function again (`parse_lazy`).
+    reparse: Option<lazy::Reparse<'a>>,
 }
 
 /// Parses a whole script; the returned function node is its top-level code.
@@ -210,12 +215,19 @@ impl<'a> Parser<'a> {
     ) -> PResult<Self> {
         let mut lx = Lexer::new_with_surrogates(src, surrogates, allow_hashbang, allow_html_comments);
         lx.set_at_line_start(at_line_start);
+        let mut p = Self::from_lexer(lx, atoms, Rc::from(src))?;
+        p.record_lazy = surrogates.is_empty();
+        Ok(p)
+    }
+
+    /// A parser over `lx`, whose text is `source`, at its first token.
+    fn from_lexer(mut lx: Lexer<'a>, atoms: &'a mut AtomTable, source: Rc<str>) -> PResult<Self> {
         let tok = lx.next_token(atoms)?;
         Ok(Self {
             lx,
             in_module: false,
             atoms,
-            ast: Ast { sources: vec![Rc::from(src)], ..Ast::default() },
+            ast: Ast { sources: vec![source], ..Ast::default() },
             tok,
             peeked: None,
             prev_end: 0,
@@ -225,6 +237,8 @@ impl<'a> Parser<'a> {
             rest_comma: Default::default(),
             escaped_ident: None,
             source_index: 0,
+            record_lazy: true,
+            reparse: None,
         })
     }
 
@@ -536,11 +550,26 @@ impl<'a> Parser<'a> {
     ) -> PResult<FuncNodeId> {
         let strict = force_strict || self.ctx().strict;
         let super_prop = kind != FuncKind::Normal;
+        let (resume_at, resume_line) = (self.tok.start as u32, self.tok.line);
         self.funcs.push(FnCtx { strict, is_async, is_generator, in_params: true, super_prop, ..Default::default() });
-        self.expect_p(P::LParen)?;
-        let params = self.params_to(false)?;
+        // `in` is an operator in parameter defaults, also in a `for (` head.
+        let saved_no_in = std::mem::replace(&mut self.no_in, false);
+        let params = self.expect_p(P::LParen).and_then(|_| self.params_to(false));
+        self.no_in = saved_no_in;
+        let params = params?;
         let ctx = self.funcs.pop().unwrap();
-        self.function_body(name, params, kind, ctx, line, start)
+        let id = self.function_body(name, params, kind, ctx, line, start)?;
+        let flags = u8::from(strict) * crate::lazy::LP_STRICT | u8::from(name.is_some()) * crate::lazy::LP_OWN_NAME;
+        self.record_lazy_parse(id, resume_at, resume_line, line, flags);
+        Ok(id)
+    }
+
+    /// Records how function `id` is parsed again (`lazy.rs`).
+    fn record_lazy_parse(&mut self, id: FuncNodeId, resume_at: u32, resume_line: u32, line: u32, flags: u8) {
+        if self.record_lazy {
+            let flags = flags | u8::from(self.in_module) * crate::lazy::LP_MODULE;
+            self.ast.set_lazy_parse(id, crate::lazy::LazyParse { resume_at, resume_line, line, flags });
+        }
     }
 
     fn function_body(
@@ -552,6 +581,9 @@ impl<'a> Parser<'a> {
         line: u32,
         start: usize,
     ) -> PResult<FuncNodeId> {
+        if self.cancelled() {
+            return self.err("Deferred parse cancelled");
+        }
         ctx.in_params = false;
         let param_eval = std::mem::take(&mut ctx.has_direct_eval);
         self.funcs.push(ctx);
@@ -609,6 +641,8 @@ impl<'a> Parser<'a> {
 
 mod class;
 mod expr;
+mod lazy;
 mod module;
 mod stmt;
+pub(crate) use lazy::parse_lazy;
 pub use module::parse_module;

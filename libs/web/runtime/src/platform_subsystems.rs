@@ -112,7 +112,7 @@ impl PlatformSubsystems {
     pub(crate) fn trace_object(&mut self, class: HostClassId, id: u64, tr: &mut GcTracer<'_>) {
         if self.codecs.owns_class(class) { return self.codecs.trace(id, tr); }
         if self.wiz.owns_class(class) { return self.wiz.trace_object(class, id, tr); }
-        // CryptoKey metadata is in ObjectKind::Host.internal, traced by the VM.
+        // CryptoKey metadata is in the host wrapper's internal slots, traced by the VM.
         if self.workers.owns_class(class) { return self.workers.trace_object(class, id, tr); }
         if self.idb.owns_class(class) { return self.idb.trace_object(class, id, tr); }
         if self.edit.owns_class(class) { return self.edit.trace_object(class, id, tr); }

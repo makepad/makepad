@@ -152,7 +152,7 @@ impl CdcIo for std::fs::File {
     fn readable(&self) -> std::io::Result<bool> { serial::readable(self) }
 }
 
-fn payload(file: &[u8], override_dtb: Option<&[u8]>) -> Result<Vec<u8>> {
+pub(crate) fn payload(file: &[u8], override_dtb: Option<&[u8]>) -> Result<Vec<u8>> {
     let (mut image, suffix) = if file.starts_with(&[0x1f, 0x8b]) {
         let mut bytes = vec![0; KEXEC_MAX_BYTES];
         let (used, written) = makepad_fast_inflate::gzip_decompress(file, &mut bytes)
@@ -249,7 +249,7 @@ fn request(port: &mut impl CdcIo, kind: PushKind, data: &[u8]) -> Result<OtaAck>
     read_ack(&mut early.as_slice().chain(port), seq, timeout)
 }
 
-fn ping_summary(detail: u32, epoch: u32) -> String {
+pub(crate) fn ping_summary(detail: u32, epoch: u32) -> String {
     format!("{}: chip=0x{:04x} EL={} MMU={} hotload_ready={} ap_wdt={} epoch={} detail={:#x}",
         stage_label(detail), detail >> 16, detail & 3, detail & 4 != 0, hotload_ready(detail), detail & PING_CAP_AP_WDT_OK != 0, epoch, detail)
 }

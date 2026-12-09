@@ -25,6 +25,8 @@ pub use makepad_zune_qoi::QoiErrors;
 
 mod exif;
 pub use exif::*;
+mod ico;
+pub use ico::decode_ico;
 
 /// The largest side a picture may have, pixels.
 pub const MAX_IMAGE_DIMENSION: usize = 16384;
@@ -517,123 +519,6 @@ pub fn decode_qoi(data: &[u8], limits: &Limits) -> Result<Decoded, ImageError> {
     Ok(Decoded::still(to_rgba(&pixels, width, height)?, width, height))
 }
 
-pub fn decode_ico(data: &[u8], limits: &Limits) -> Result<Decoded, ImageError> {
-    let (offset, len) = ico_best_entry(data).ok_or(ImageError::UnsupportedFormat)?;
-    let payload = &data[offset..offset + len];
-    if detect_image_format(payload) == Some("png") {
-        decode_png(payload, limits)
-    } else {
-        let (width, height) = ico_entry_size(payload).ok_or_else(|| ico_header_error(payload))?;
-        limits.checked_pixel_count(width as usize, height as usize)?;
-        decode_bmp(&ico_dib_to_bmp(payload, height)?, limits)
-    }
-}
-
-// Rank entries by the directory hints and return the selected payload's offset and length.
-fn ico_best_entry(data: &[u8]) -> Option<(usize, usize)> {
-    if data.len() < 6 {
-        return None;
-    }
-    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
-    let mut best: Option<(usize, usize, u32)> = None; // offset, len, score
-    for i in 0..count {
-        let e = 6 + i * 16;
-        if e + 16 > data.len() {
-            break;
-        }
-        let width = if data[e] == 0 { 256 } else { data[e] as u32 };
-        let height = if data[e + 1] == 0 { 256 } else { data[e + 1] as u32 };
-        let bit_count = u16::from_le_bytes([data[e + 6], data[e + 7]]) as u32;
-        let len = u32::from_le_bytes([data[e + 8], data[e + 9], data[e + 10], data[e + 11]]) as usize;
-        let offset = u32::from_le_bytes([data[e + 12], data[e + 13], data[e + 14], data[e + 15]]) as usize;
-        if len == 0 || offset.saturating_add(len) > data.len() {
-            continue;
-        }
-        let score = width * height * 64 + bit_count;
-        if best.is_none_or(|(.., s)| score > s) {
-            best = Some((offset, len, score));
-        }
-    }
-    best.map(|(offset, len, _)| (offset, len))
-}
-
-/// The displayed size of the entry: an oriented PNG, or a DIB with a trailing AND mask.
-fn ico_entry_size(payload: &[u8]) -> Option<(u32, u32)> {
-    if detect_image_format(payload) == Some("png") {
-        let (width, height) = png_size(payload).ok()?;
-        return Some((width as u32, height as u32));
-    }
-    ico_dib_header_size(payload).ok()?;
-    let width = i32::from_le_bytes(payload[4..8].try_into().ok()?);
-    let height = i32::from_le_bytes(payload[8..12].try_into().ok()?).unsigned_abs();
-    if width <= 0 || height == 0 || height % 2 != 0 {
-        return None;
-    }
-    Some((width as u32, height / 2))
-}
-
-fn ico_header_error(payload: &[u8]) -> ImageError {
-    if detect_image_format(payload) == Some("png") {
-        ImageError::PngDecode(PngDecodeErrors::GenericStatic("Failed to get PNG image dimensions"))
-    } else {
-        ico_dib_header_size(payload).err().unwrap_or(ImageError::BmpDecode(BmpDecoderErrors::GenericStatic("ICO DIB has invalid dimensions")))
-    }
-}
-
-fn ico_dib_header_size(dib: &[u8]) -> Result<usize, ImageError> {
-    if dib.len() < 40 {
-        return Err(ImageError::BmpDecode(BmpDecoderErrors::GenericStatic("ICO DIB header too small")));
-    }
-    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
-    if header_size < 40 || header_size > dib.len() {
-        return Err(ImageError::BmpDecode(BmpDecoderErrors::GenericStatic("ICO DIB header has invalid size")));
-    }
-    Ok(header_size)
-}
-
-// Wrap the DIB in a BMP file header and exclude the trailing AND mask from the image height.
-fn ico_dib_to_bmp(dib: &[u8], real_height: u32) -> Result<Vec<u8>, ImageError> {
-    let header_size = ico_dib_header_size(dib)?;
-    let bit_count = u16::from_le_bytes([dib[14], dib[15]]) as u32;
-    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
-    let mut clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
-    if bit_count <= 8 && clr_used == 0 {
-        clr_used = 1usize << bit_count;
-    }
-    if bit_count <= 8 && clr_used > (1usize << bit_count) {
-        return Err(ImageError::BmpDecode(BmpDecoderErrors::GenericStatic("ICO DIB palette is too large")));
-    }
-    let palette_bytes = if bit_count <= 8 { clr_used.checked_mul(4).ok_or(ImageError::DimensionsTooLarge { width: dib.len(), height: 1 })? } else { 0 };
-    // A plain BITMAPINFOHEADER stores its bitfield masks between the header and pixels.
-    let mask_bytes = if header_size == 40 {
-        match compression {
-            3 => 12,
-            6 => 16,
-            _ => 0,
-        }
-    } else {
-        0
-    };
-    let data_offset = 14usize
-        .checked_add(header_size)
-        .and_then(|offset| offset.checked_add(mask_bytes))
-        .and_then(|offset| offset.checked_add(palette_bytes))
-        .ok_or(ImageError::DimensionsTooLarge { width: dib.len(), height: 1 })?;
-    let file_size = 14usize.checked_add(dib.len()).filter(|&size| size <= u32::MAX as usize).ok_or(ImageError::DimensionsTooLarge { width: dib.len(), height: 1 })?;
-    if data_offset > file_size {
-        return Err(ImageError::BmpDecode(BmpDecoderErrors::GenericStatic("ICO DIB pixel data offset exceeds payload")));
-    }
-
-    let mut out = Vec::with_capacity(file_size);
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&(file_size as u32).to_le_bytes());
-    out.extend_from_slice(&[0u8; 4]);
-    out.extend_from_slice(&(data_offset as u32).to_le_bytes());
-    out.extend_from_slice(dib);
-    out[14 + 8..14 + 12].copy_from_slice(&(real_height as i32).to_le_bytes());
-    Ok(out)
-}
-
 /// Expands tightly-packed RGB pixels to RGBA with full opacity.
 fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgb.len() / 3 * 4);
@@ -779,14 +664,7 @@ pub fn image_size_by_data(data: &[u8], image_path: &Path) -> Result<(usize, usiz
             checked_pixel_count(width, height)?;
             Ok((width, height))
         }
-        "ico" => {
-            let (offset, len) = ico_best_entry(data).ok_or(ImageError::UnsupportedFormat)?;
-            let payload = &data[offset..offset + len];
-            let (width, height) = ico_entry_size(payload).ok_or_else(|| ico_header_error(payload))?;
-            let (width, height) = (width as usize, height as usize);
-            checked_pixel_count(width, height)?;
-            Ok((width, height))
-        }
+        "ico" => ico::ico_size(data),
         _ => Err(ImageError::UnsupportedFormat),
     }
 }

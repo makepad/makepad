@@ -18,7 +18,7 @@ use crate::messaging_js::{define_interface, dyn_id, illegal};
 use crate::opfs_store::{OpfsError, OpfsKind, OpfsStore};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId, ObjectClass, PropFlags};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -125,7 +125,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost, store: Arc<OpfsStore>) {
     vm.define_value(dir, key, JsValue::from_obj(entries), PropFlags::HIDDEN);
     vm.define_value(dir, Atom::SYM_ASYNC_ITERATOR, JsValue::from_obj(entries), PropFlags::HIDDEN);
 
-    let iter = vm.alloc_object(Some(vm.realm.object_proto), ObjectKind::Ordinary);
+    let iter = vm.alloc_ordinary(Some(vm.realm.object_proto));
     method(vm, iter, "next", 0, iter_next);
     let this_fn = vm.new_native_fn("[Symbol.asyncIterator]", 0, |_, t, _| Ok(t), false);
     vm.define_value(iter, Atom::SYM_ASYNC_ITERATOR, JsValue::from_obj(this_fn), PropFlags::HIDDEN);
@@ -166,7 +166,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost, store: Arc<OpfsStore>) {
             method(vm, sm, "estimate", 0, estimate);
             method(vm, sm, "persist", 0, |cx, _, _| promised(cx, |_| Ok(JsValue::TRUE)));
             method(vm, sm, "persisted", 0, |cx, _, _| promised(cx, |_| Ok(JsValue::TRUE)));
-            let s = vm.alloc_object(Some(sm), ObjectKind::Ordinary);
+            let s = vm.alloc_ordinary(Some(sm));
             if nav.is_some() { crate::navigator_js::navigator_getter(vm, h, "storage", JsValue::from_obj(s)); }
             s
         }
@@ -212,7 +212,7 @@ fn new_handle(vm: &mut Vm, h: &mut WebHost, kind: OpfsKind, path: Vec<String>) -
     h.sub.opfs.handles.insert(id, (kind, path));
     let proto = h.protos[if kind == OpfsKind::File { "FileSystemFileHandle" } else { "FileSystemDirectoryHandle" }];
     let class = h.sub.opfs.classes.map_or(NO_CLASS, |c| c.handle);
-    JsValue::from_obj(vm.alloc_object(Some(proto), ObjectKind::Host { class_id: class, data_id: id, internal: vec![] }))
+    JsValue::from_obj(vm.alloc_host_object(Some(proto), class, id, vec![]))
 }
 
 fn to_offset(cx: &mut JsContext, v: JsValue, what: &str) -> JsResult<u64> {
@@ -310,7 +310,7 @@ fn dir_iter(cx: &mut JsContext, t: JsValue, mode: u8) -> JsResult<JsValue> {
         vm.temp_roots.truncate(start);
         let class = h.sub.opfs.classes.map_or(NO_CLASS, |c| c.iter);
         let proto = h.sub.opfs.iter_proto;
-        Ok(JsValue::from_obj(vm.alloc_object(proto, ObjectKind::Host { class_id: class, data_id: id, internal: vec![] })))
+        Ok(JsValue::from_obj(vm.alloc_host_object(proto, class, id, vec![])))
     })
 }
 
@@ -403,7 +403,7 @@ fn sink(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
 }
 
 fn is_buffer(vm: &Vm, v: JsValue) -> bool {
-    v.as_obj().is_some_and(|o| matches!(vm.heap.obj(o).kind, ObjectKind::ArrayBuffer { .. } | ObjectKind::TypedArray { .. } | ObjectKind::DataView { .. }))
+    v.as_obj().is_some_and(|o| vm.is_buffer_source(o))
 }
 
 fn syntax(cx: &mut JsContext, message: &str) -> JsException { dom_error(cx, "SyntaxError", message) }
@@ -509,7 +509,7 @@ fn create_sync(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValu
             h.sub.opfs.syncs.insert(id, SyncRec { path, open: true, cursor: 0 });
             let class = h.sub.opfs.classes.map_or(NO_CLASS, |c| c.sync);
             let proto = h.protos["FileSystemSyncAccessHandle"];
-            Ok(JsValue::from_obj(vm.alloc_object(Some(proto), ObjectKind::Host { class_id: class, data_id: id, internal: vec![] })))
+            Ok(JsValue::from_obj(vm.alloc_host_object(Some(proto), class, id, vec![])))
         })
     })
 }
@@ -532,9 +532,9 @@ fn set_cursor(cx: &mut JsContext, id: u64, f: impl FnOnce(u64) -> u64) -> JsResu
 
 /// A `Uint8Array` over the bytes of `v` (an `ArrayBuffer` or a view), and whether they are shared.
 fn byte_view(cx: &mut JsContext, v: JsValue) -> JsResult<(JsValue, bool)> {
-    let kind = v.as_obj().map(|o| match cx.vm.heap.obj(o).kind {
-        ObjectKind::ArrayBuffer { .. } => 1,
-        ObjectKind::TypedArray { .. } | ObjectKind::DataView { .. } => 2,
+    let kind = v.as_obj().map(|o| match cx.vm.object_class(o) {
+        ObjectClass::ArrayBuffer => 1,
+        ObjectClass::TypedArray | ObjectClass::DataView => 2,
         _ => 0,
     });
     let (buffer, offset, len) = match kind {

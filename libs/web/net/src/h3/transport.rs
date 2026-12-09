@@ -20,7 +20,8 @@ use super::session::H3Session;
 use super::{connect_or_fallback, AltSvcCache, Alternative, H3Connection};
 use crate::quic::{QuicEndpoint, TlsClientConfig, TransportParams};
 use crate::timing::{micros, ConnectTiming};
-use crate::tls_stream::{default_tls_config, interleave_families, is_loopback_host};
+use crate::tls_stream::{default_tls_config_for_profile, interleave_families, is_loopback_host};
+use makepad_os_net::tls13::{TlsHelloProfile, TlsSessionCache, TlsSessionKey};
 use crate::{NetError, NetLimits, NetTiming, NetTransport, Origin, RawHttpRequest, RawHttpResponse};
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
@@ -76,6 +77,7 @@ enum Attempt {
 pub struct AltSvcTransport<T: NetTransport> {
     pub inner: T,
     tls: Option<TlsForHost>,
+    hello_profile: TlsHelloProfile,
     resolve: Resolve,
     /// The QUIC handshake budget before a request falls back.
     pub handshake_timeout: Duration,
@@ -97,6 +99,11 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+pub(super) fn h3_session_cache() -> &'static TlsSessionCache {
+    static CACHE: std::sync::OnceLock<TlsSessionCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(TlsSessionCache::new)
+}
+
 /// Requests that may go out again over TCP after reaching an HTTP/3 server, as the TCP pool
 /// replays them on a dropped keep-alive connection.
 fn replayable(method: &str) -> bool {
@@ -109,6 +116,7 @@ impl<T: NetTransport> AltSvcTransport<T> {
         Self {
             inner,
             tls: None,
+            hello_profile: TlsHelloProfile::Safari,
             resolve: Box::new(|host, port| Ok((host, port).to_socket_addrs()?.collect())),
             handshake_timeout: Duration::from_millis(1500),
             response_timeout: Duration::from_secs(30),
@@ -122,6 +130,11 @@ impl<T: NetTransport> AltSvcTransport<T> {
 
     pub fn with_tls(inner: T, tls: impl Fn(&str) -> TlsClientConfig + Send + Sync + 'static) -> Self {
         Self { tls: Some(Box::new(tls)), ..Self::new(inner) }
+    }
+
+    pub fn with_tls_profile(mut self, profile: TlsHelloProfile) -> Self {
+        self.hello_profile = profile;
+        self
     }
 
     /// Resolves alternatives' host names with `resolve` instead of the system resolver.
@@ -187,7 +200,8 @@ impl<T: NetTransport> AltSvcTransport<T> {
             drop(slots);
             let _guard = DialGuard { sessions: &self.sessions, ready: &self.ready, origin };
             let alt = self.alternative(origin).ok_or(Attempt::Unavailable)?;
-            match self.dial(host, &alt, limits, dial) {
+            let Origin::Tuple { port, .. } = origin else { return Err(Attempt::Unavailable) };
+            match self.dial(host, *port, &alt, limits, dial) {
                 Ok(session) => {
                     let mut slots = lock(&self.sessions);
                     slots.get_mut(origin).expect("dial owns its slot").session = Some(session.clone());
@@ -205,13 +219,13 @@ impl<T: NetTransport> AltSvcTransport<T> {
     /// A QUIC connection to the first of the alternative's addresses that completes the
     /// handshake, within `handshake_timeout` in all. `dial` takes the lookup and the QUIC
     /// handshake (which carries TLS 1.3; failed addresses included) apart.
-    fn dial(&self, host: &str, alt: &Alternative, limits: &NetLimits, dial: Option<&mut ConnectTiming>) -> io::Result<H3Session> {
+    fn dial(&self, host: &str, port: u16, alt: &Alternative, limits: &NetLimits, dial: Option<&mut ConnectTiming>) -> io::Result<H3Session> {
         let name = alt.host.trim_start_matches('[').trim_end_matches(']');
         let started = dial.is_some().then(Instant::now);
         let mut addrs = interleave_families((self.resolve)(name, alt.port)?);
         addrs.truncate(MAX_CANDIDATES);
         let resolved = Instant::now();
-        let conn = self.dial_addrs(host, is_loopback_host(name), &addrs, resolved + self.handshake_timeout, limits)?;
+        let conn = self.dial_addrs(host, port, is_loopback_host(name), &addrs, resolved + self.handshake_timeout, limits)?;
         if let (Some(dial), Some(started)) = (dial, started) {
             dial.dns_us = micros(resolved.duration_since(started));
             dial.tls_us = micros(resolved.elapsed());
@@ -219,7 +233,7 @@ impl<T: NetTransport> AltSvcTransport<T> {
         Ok(conn)
     }
 
-    fn dial_addrs(&self, host: &str, local_name: bool, addrs: &[SocketAddr], deadline: Instant, limits: &NetLimits) -> io::Result<H3Session> {
+    fn dial_addrs(&self, host: &str, port: u16, local_name: bool, addrs: &[SocketAddr], deadline: Instant, limits: &NetLimits) -> io::Result<H3Session> {
         let mut last = io::Error::new(ErrorKind::NotFound, "no address for HTTP/3 alternative");
         for (i, &addr) in addrs.iter().enumerate() {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -229,10 +243,13 @@ impl<T: NetTransport> AltSvcTransport<T> {
             // The first address and the other family's get about half the budget each; later
             // ones share what is left. Never a zero timeout.
             let budget = (left / (addrs.len() - i).min(2) as u32).max(Duration::from_millis(1));
-            let tls = self.tls.as_ref().map_or_else(
-                || default_tls_config(host, local_name && addr.ip().is_loopback()), |config| config(host),
+            let mut tls = self.tls.as_ref().map_or_else(
+                || default_tls_config_for_profile(host, local_name && addr.ip().is_loopback(), self.hello_profile),
+                |config| config(host),
             );
-            match self.dial_addr(tls, addr, budget, limits) {
+            let key = tls.resumption_ticket.is_none().then(|| TlsSessionKey::for_config(host, port, &tls)).flatten();
+            if let Some(key) = &key { tls.resumption_ticket = h3_session_cache().take(key); }
+            match self.dial_addr(tls, key, addr, budget, limits) {
                 Ok(conn) => return Ok(conn),
                 // The server answered and refused: another address of it would too.
                 Err(e) if e.kind() == ErrorKind::InvalidData => return Err(e),
@@ -242,7 +259,7 @@ impl<T: NetTransport> AltSvcTransport<T> {
         Err(last)
     }
 
-    fn dial_addr(&self, tls: TlsClientConfig, addr: SocketAddr, budget: Duration, limits: &NetLimits) -> io::Result<H3Session> {
+    fn dial_addr(&self, tls: TlsClientConfig, key: Option<TlsSessionKey>, addr: SocketAddr, budget: Duration, limits: &NetLimits) -> io::Result<H3Session> {
         let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
         let socket = UdpSocket::bind(bind)?;
         let mut ep = QuicEndpoint::client(socket, addr, tls, TransportParams::browser(), budget)?;
@@ -251,7 +268,7 @@ impl<T: NetTransport> AltSvcTransport<T> {
         }
         let mut h3 = H3Connection::browser(limits.clone());
         h3.start(ep.connection().ok_or(ErrorKind::NotConnected)?)?;
-        H3Session::start(ep, h3)
+        H3Session::start(ep, h3, key)
     }
 
     fn attempt(
@@ -451,6 +468,88 @@ mod tests {
     fn request(method: &str, path: &str) -> RawHttpRequest {
         let body = if method == "POST" { b"consent=1".to_vec() } else { vec![] };
         RawHttpRequest { method: method.into(), url: Url::parse(&format!("https://localhost{path}")).unwrap(), headers: vec![], body }
+    }
+
+    #[test]
+    fn chromium_profile_propagates_to_tcp_and_quic_tls_client_hello() -> io::Result<()> {
+        use crate::quic::{crypto::initial_keys, wire::{Frame, Header, Kind}};
+        use crate::{H2Profile, TcpTransport};
+        use std::{io::Read, net::TcpListener};
+
+        fn vector<'a>(input: &mut &'a [u8], width: usize) -> &'a [u8] {
+            let (len, rest) = input.split_at(width);
+            let n = len.iter().fold(0usize, |n, &b| (n << 8) | usize::from(b));
+            let (value, rest) = rest.split_at(n);
+            *input = rest;
+            value
+        }
+
+        fn check_hello(mut input: &[u8], suites: &[u16], alg: u8) {
+            assert_eq!(input[0], 1, "ClientHello");
+            input = &input[1..];
+            let mut hello = vector(&mut input, 3);
+            assert!(input.is_empty());
+            hello = &hello[34..]; // legacy version and random
+            vector(&mut hello, 1); // legacy session ID
+            let offered: Vec<_> = vector(&mut hello, 2).chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
+            assert_eq!(offered[0] & 0x0f0f, 0x0a0a);
+            assert!(offered[1..].starts_with(suites), "wire suites {offered:x?}");
+            vector(&mut hello, 1); // compression methods
+            let mut extensions = vector(&mut hello, 2);
+            let mut compression = None;
+            while !extensions.is_empty() {
+                let id = u16::from_be_bytes([extensions[0], extensions[1]]);
+                extensions = &extensions[2..];
+                let data = vector(&mut extensions, 2);
+                if id == 27 { assert!(compression.replace(data).is_none()); }
+            }
+            assert_eq!(compression, Some([2, 0, alg].as_slice()));
+        }
+
+        for (h2, tls, alg, suites) in [
+            (H2Profile::Safari, TlsHelloProfile::Safari, 1, [0xc02c, 0xc02b]),
+            (H2Profile::Chromium, TlsHelloProfile::Chromium, 2, [0xc02b, 0xc02f]),
+        ] {
+            let profile = crate::tls_stream::tls_hello_profile(h2);
+            let cfg = default_tls_config_for_profile("example.test", false, profile);
+            assert_eq!(cfg.hello_profile, tls);
+            assert_eq!(cfg.cert_compress_algs, [u16::from(alg)]);
+
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let mut req = request("GET", "/");
+            req.url = Url::parse(&format!("https://{}/", listener.local_addr()?)).unwrap();
+            let capture = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut header = [0; 5];
+                socket.read_exact(&mut header)?;
+                assert_eq!(header[0], 22);
+                let mut record = vec![0; u16::from_be_bytes([header[3], header[4]]) as usize];
+                socket.read_exact(&mut record)?;
+                Ok(record)
+            });
+            let tcp = TcpTransport::default().with_h2_profile(h2);
+            assert!(tcp.round_trip(&req, &NetLimits::default()).is_err());
+            check_hello(&capture.join().unwrap()?, &[0x1301, 0x1302, 0x1303, suites[0], suites[1]], alg);
+
+            let socket = UdpSocket::bind("127.0.0.1:0")?;
+            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let transport = AltSvcTransport::new(MockTransport::default()).with_tls_profile(profile);
+            let deadline = Instant::now() + Duration::from_millis(100);
+            assert!(transport.dial_addrs("example.test", 443, true, &[socket.local_addr()?], deadline, &NetLimits::default()).is_err());
+            let mut packet = [0; 2048];
+            let n = socket.recv(&mut packet)?;
+            let header = Header::parse(&packet[..n], 0)?;
+            assert_eq!(header.kind, Kind::Initial);
+            let (_, _, plain) = initial_keys(header.dcid).0.open(&packet[..header.packet_len], header.pn_offset, 0)?;
+            let mut frames = plain.as_slice();
+            let hello = loop {
+                if let Frame::Crypto { offset: 0, data } = Frame::decode(&mut frames)? { break data; }
+            };
+            check_hello(&hello, &[0x1301, 0x1302, 0x1303], alg);
+        }
+        Ok(())
     }
 
     /// A transport whose TCP side answers `routes` (the first with an `Alt-Svc`) and whose

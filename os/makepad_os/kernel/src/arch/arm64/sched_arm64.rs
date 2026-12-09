@@ -23,6 +23,22 @@ impl makepad_os_core::sync::KMutexBackend for Arm64MutexBackend {
         if thread_current() == 0 { Arm64::pause(); } else { futex_wait(word.as_ptr(), expected, -1); }
     }
     fn wake_one(word: &AtomicU32) { futex_wake(word.as_ptr(), 1); }
+    fn note_locked(rank: u8) {
+        let saved = Arm64::disable_irqs();
+        let shift = rank.saturating_sub(makepad_os_core::lockdep::rank::KMUTEX_MIN);
+        if let Some(t) = unsafe { local().as_ref() } {
+            if shift < 64 { t.sleep_locks.fetch_or(1u64 << shift, Ordering::Relaxed); }
+        }
+        Arm64::restore_irqs(saved);
+    }
+    fn note_unlocked(rank: u8) {
+        let saved = Arm64::disable_irqs();
+        let shift = rank.saturating_sub(makepad_os_core::lockdep::rank::KMUTEX_MIN);
+        if let Some(t) = unsafe { local().as_ref() } {
+            if shift < 64 { t.sleep_locks.fetch_and(!(1u64 << shift), Ordering::Relaxed); }
+        }
+        Arm64::restore_irqs(saved);
+    }
 }
 
 pub type KMutex<T, const RANK: u8> = makepad_os_core::sync::KMutex<T, Arm64MutexBackend, RANK>;
@@ -56,6 +72,8 @@ static RT_EXPIRES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPU
 struct Thread {
     ctx: UnsafeCell<CpuContext>,
     held_mutex_mask: AtomicU64,
+    // Fault eligibility follows the thread even when lockdep is disabled.
+    sleep_locks: AtomicU64,
     id: u64,
     entry: Entry,
     arg: usize,
@@ -116,6 +134,7 @@ impl Thread {
         };
         Some(Box::new(Self { ctx: UnsafeCell::new(context::init_context(top, trampoline, tp)),
             held_mutex_mask: AtomicU64::new(0),
+            sleep_locks: AtomicU64::new(0),
             id, entry, arg, stack, _kernel_stack: kernel_stack, guest_fault_stack, _tls: tls, stop, kick: AtomicBool::new(false), rt_faulted: AtomicBool::new(false), rt, budget_ns,
             prio: AtomicU8::new(SCHED_CLASS_NORMAL as u8), core_pref: AtomicU8::new(CORE_PREF_ANY as u8),
             cpu_ns: AtomicU64::new(0), run_start_ns: AtomicU64::new(0) }))
@@ -362,17 +381,27 @@ pub(super) fn spawn_jit_before_publish(entry: Entry, arg: *mut u8, size: usize, 
 }
 
 fn local() -> *mut Thread { CURRENT[core_index()].load(Ordering::Acquire) }
+// Mask local IRQs across core_index(), CURRENT[core] load, and field read so an unpinned
+// kernel worker cannot migrate onto another core between the lookup and dereference.
+fn with_current<T>(f: impl FnOnce(Option<&Thread>) -> T) -> T {
+    let flags = Arm64::disable_irqs();
+    let out = f(unsafe { local().as_ref() });
+    Arm64::restore_irqs(flags);
+    out
+}
+pub(super) fn held_sleep_locks() -> u64 {
+    with_current(|t| t.map_or(0, |t| t.sleep_locks.load(Ordering::Relaxed)))
+}
 pub extern "C" fn thread_current() -> u64 {
-    // IRQ preemption may resume us on another core, always as the same live thread.
-    unsafe { local().as_ref().map_or(0, |t| t.id) }
+    with_current(|t| t.map_or(0, |t| t.id))
 }
 pub extern "C" fn thread_is_rt() -> u32 {
-    unsafe { local().as_ref().is_some_and(|t| t.rt) as u32 }
+    with_current(|t| t.is_some_and(|t| t.rt) as u32)
 }
 
 /// `(lo, hi)` of the current thread's guest fault stack; `None` for kernel and RT threads.
 pub(super) fn current_fault_stack() -> Option<(u64, u64)> {
-    unsafe { local().as_ref() }?.guest_fault_stack.as_ref().map(|s| (s.lo(), s.hi()))
+    with_current(|t| t?.guest_fault_stack.as_ref().map(|s| (s.lo(), s.hi())))
 }
 
 pub extern "C" fn thread_set_sched(class: u32, core_pref: u32) -> i32 {
@@ -427,7 +456,10 @@ pub extern "C" fn yield_now() {
 /// The network pump checks once per poll. A timer or reschedule IPI requests a
 /// dispatcher pass, avoiding a context switch for every empty GMAC descriptor.
 pub fn yield_if_requested() {
-    if NEED_RESCHED[core_index()].swap(false, Ordering::Relaxed) { yield_now(); }
+    if NEED_RESCHED[core_index()].swap(false, Ordering::Relaxed) {
+        yield_now();
+        super::boot_prof::finish_deferred_dump();
+    }
 }
 
 pub fn request_resched() { NEED_RESCHED[core_index()].store(true, Ordering::Relaxed); }

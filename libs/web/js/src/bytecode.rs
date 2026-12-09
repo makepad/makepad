@@ -476,59 +476,219 @@ pub struct DynamicVar {
     pub fallback: VarFallback,
 }
 
+/// A compiled function. Hot fields live inline (`<= 128` bytes); what only
+/// cold paths read sits behind `cold`, absent when all of it is empty.
 pub struct FunctionBytecode {
-    pub module_id: Option<crate::module::ModuleId>,
-    pub is_generator: bool,
-    pub is_async: bool,
-    pub this_slot: Option<u16>,
-    pub template_sites: Vec<(Vec<Option<StrId>>, Vec<StrId>)>,
-    pub eval_sites: Vec<DirectEvalSite>,
-    pub dynamic_vars: Vec<DynamicVar>,
-    pub name: Atom,
-    /// The name as a string value: a closure's `name` property.
-    pub name_str: StrId,
-    pub formal_length: u16,
-    pub param_count: u16,
-    pub local_count: u16,
-    pub strict: bool,
-    pub is_arrow: bool,
-    pub kind: FuncKind,
-    /// The call keeps its actual argument list (for `arguments` and the
-    /// implicit derived constructor).
-    pub uses_arguments: bool,
-    pub ops: Vec<Op>,
+    pub ops: Box<[Op]>,
     /// Property/global names indexed by `*IC(u16)` instructions.
     pub ic_atoms: Box<[Atom]>,
     /// Precomputed deduplicated dynamic atoms referenced by this function
     /// (excluding predefined & inline-index atoms), for O(unique atoms) GC marking.
     pub gc_atoms: Box<[Atom]>,
-    pub consts: Vec<ConstEntry>,
-    pub upvalue_descs: Vec<UpvalueDesc>,
+    pub consts: Box<[ConstEntry]>,
+    pub upvalue_descs: Box<[UpvalueDesc]>,
     /// Functions this one instantiates with `MakeClosure`.
-    pub children: Vec<FuncId>,
-    pub line_table: Vec<(u32, u32)>,
-    /// The source form of the callee of each named call instruction, by its
-    /// index in `ops` (ascending): what a "not a function" error names.
-    pub callee_names: Vec<(u32, std::rc::Rc<str>)>,
+    pub children: Box<[FuncId]>,
+    pub cold: Option<Box<ColdFuncMeta>>,
+    pub name: Atom,
+    /// The name as a string value: a closure's `name` property.
+    pub name_str: StrId,
     pub source_name: StrId,
+    pub formal_length: u16,
+    pub param_count: u16,
+    pub local_count: u16,
+    pub kind: FuncKind,
+    /// `FN_*` bits.
+    pub flags: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<FunctionBytecode>() <= 128);
+
+pub const FN_GENERATOR: u8 = 1 << 0;
+pub const FN_ASYNC: u8 = 1 << 1;
+pub const FN_STRICT: u8 = 1 << 2;
+pub const FN_ARROW: u8 = 1 << 3;
+/// The call keeps its actual argument list (for `arguments` and the
+/// implicit derived constructor).
+pub const FN_USES_ARGUMENTS: u8 = 1 << 4;
+/// A script compiled by direct or indirect `eval`.
+pub const FN_EVAL: u8 = 1 << 5;
+
+/// In a `ColdFuncMeta::callee_spans` end: the span indexes `callee_pool`
+/// rather than the source text `callee_src`.
+pub const CALLEE_IN_POOL: u32 = 1 << 31;
+
+/// What a function needs only off the dispatch loop: its source text and
+/// line table, call-site names for errors, and the rarer `RareFuncMeta`.
+#[derive(Default)]
+pub struct ColdFuncMeta {
     /// What `Function.prototype.toString` returns.
     pub source: Option<FnSourceRef>,
+    pub line_table: Box<[(u32, u32)]>,
+    /// `(pc, start, end)` of the callee text of each named call instruction,
+    /// ascending by its index in `ops`: what a "not a function" error names.
+    /// Bytes of `callee_src`, or of `callee_pool` when `end` has
+    /// `CALLEE_IN_POOL`.
+    pub callee_spans: Box<[(u32, u32, u32)]>,
+    /// The source text the callee spans index: the callee as written.
+    pub callee_src: Option<StrId>,
+    /// Callee names that differ from their source text (`'a'.f` names
+    /// `"a".f`), back to back.
+    pub callee_pool: Box<str>,
+    pub module_id: Option<crate::module::ModuleId>,
+    pub rare: Option<Box<RareFuncMeta>>,
+    /// A stub's deferred body (`lazy.rs`); `None` once compiled.
+    pub lazy: Option<Box<crate::lazy::LazyBody>>,
+}
+
+/// Metadata few functions have: templates, eval, `with`, mapped
+/// `arguments`, strict islands and derived constructors.
+#[derive(Default)]
+pub struct RareFuncMeta {
+    pub this_slot: Option<u16>,
+    pub template_sites: Box<[(Vec<Option<StrId>>, Vec<StrId>)]>,
+    pub eval_sites: Box<[DirectEvalSite]>,
+    pub dynamic_vars: Box<[DynamicVar]>,
     /// Parameter indices a sloppy mapped `arguments` object aliases.
-    pub mapped_params: Vec<u16>,
+    pub mapped_params: Box<[u16]>,
     /// Bytecode PC ranges `[lo, hi)` that execute in strict mode inside a
     /// sloppy enclosing function (e.g. class heritage and computed keys).
-    pub strict_ranges: Vec<(u32, u32)>,
-    /// True for scripts compiled by direct or indirect `eval`.
-    pub is_eval: bool,
+    pub strict_ranges: Box<[(u32, u32)]>,
     /// The upvalue holding the variable environment `DeclareEvalVar` fills.
     pub eval_var_env_upvalue: u16,
 }
 
+impl RareFuncMeta {
+    fn is_empty(&self) -> bool {
+        self.this_slot.is_none()
+            && self.template_sites.is_empty()
+            && self.eval_sites.is_empty()
+            && self.dynamic_vars.is_empty()
+            && self.mapped_params.is_empty()
+            && self.strict_ranges.is_empty()
+            && self.eval_var_env_upvalue == 0
+    }
+
+    fn bytes(&self) -> usize {
+        use std::mem::size_of_val;
+        std::mem::size_of::<Self>()
+            + size_of_val(&*self.template_sites)
+            + self.template_sites.iter().map(|(c, r)| size_of_val(&c[..]) + size_of_val(&r[..])).sum::<usize>()
+            + size_of_val(&*self.eval_sites)
+            + self.eval_sites.iter().map(|e| size_of_val(&e.bindings[..]) + size_of_val(&e.envs[..])).sum::<usize>()
+            + size_of_val(&*self.dynamic_vars)
+            + self.dynamic_vars.iter().map(|v| size_of_val(&v.envs[..])).sum::<usize>()
+            + size_of_val(&*self.mapped_params)
+            + size_of_val(&*self.strict_ranges)
+    }
+}
+
+impl ColdFuncMeta {
+    /// Boxes `self` with `rare` (boxed only when not empty), or `None` when
+    /// every field is empty.
+    pub fn boxed(mut self, rare: RareFuncMeta) -> Option<Box<Self>> {
+        self.rare = (!rare.is_empty()).then(|| Box::new(rare));
+        let empty = self.source.is_none()
+            && self.line_table.is_empty()
+            && self.callee_spans.is_empty()
+            && self.module_id.is_none()
+            && self.rare.is_none()
+            && self.lazy.is_none();
+        (!empty).then(|| Box::new(self))
+    }
+}
+
 impl FunctionBytecode {
+    #[inline]
+    pub fn is_generator(&self) -> bool {
+        self.flags & FN_GENERATOR != 0
+    }
+    #[inline]
+    pub fn is_async(&self) -> bool {
+        self.flags & FN_ASYNC != 0
+    }
+    #[inline]
+    pub fn strict(&self) -> bool {
+        self.flags & FN_STRICT != 0
+    }
+    #[inline]
+    pub fn is_arrow(&self) -> bool {
+        self.flags & FN_ARROW != 0
+    }
+    #[inline]
+    pub fn uses_arguments(&self) -> bool {
+        self.flags & FN_USES_ARGUMENTS != 0
+    }
+    #[inline]
+    pub fn is_eval(&self) -> bool {
+        self.flags & FN_EVAL != 0
+    }
+
+    #[inline]
+    fn rare(&self) -> Option<&RareFuncMeta> {
+        self.cold.as_deref()?.rare.as_deref()
+    }
+
+    /// A stub's deferred body: `Some` until its first call compiles it.
+    #[inline]
+    pub fn lazy(&self) -> Option<&crate::lazy::LazyBody> {
+        self.cold.as_deref()?.lazy.as_deref()
+    }
+
+    /// What `Function.prototype.toString` returns.
+    pub fn source(&self) -> Option<FnSourceRef> {
+        self.cold.as_deref()?.source
+    }
+    pub fn module_id(&self) -> Option<crate::module::ModuleId> {
+        self.cold.as_deref()?.module_id
+    }
+    pub fn line_table(&self) -> &[(u32, u32)] {
+        self.cold.as_deref().map_or(&[], |c| &c.line_table)
+    }
+    /// The text the source callee spans index, kept alive by the function.
+    pub fn callee_src(&self) -> Option<StrId> {
+        self.cold.as_deref()?.callee_src
+    }
+    pub fn this_slot(&self) -> Option<u16> {
+        self.rare()?.this_slot
+    }
+    pub fn template_sites(&self) -> &[(Vec<Option<StrId>>, Vec<StrId>)] {
+        self.rare().map_or(&[], |r| &r.template_sites)
+    }
+    pub fn eval_sites(&self) -> &[DirectEvalSite] {
+        self.rare().map_or(&[], |r| &r.eval_sites)
+    }
+    pub fn dynamic_vars(&self) -> &[DynamicVar] {
+        self.rare().map_or(&[], |r| &r.dynamic_vars)
+    }
+    /// Parameter indices a sloppy mapped `arguments` object aliases.
+    pub fn mapped_params(&self) -> &[u16] {
+        self.rare().map_or(&[], |r| &r.mapped_params)
+    }
+    pub fn strict_ranges(&self) -> &[(u32, u32)] {
+        self.rare().map_or(&[], |r| &r.strict_ranges)
+    }
+    pub fn eval_var_env_upvalue(&self) -> u16 {
+        self.rare().map_or(0, |r| r.eval_var_env_upvalue)
+    }
+
+    /// Heap bytes behind `cold`.
+    pub(crate) fn cold_bytes(&self) -> usize {
+        use std::mem::size_of_val;
+        self.cold.as_deref().map_or(0, |c| {
+            std::mem::size_of::<ColdFuncMeta>()
+                + size_of_val(&*c.line_table)
+                + size_of_val(&*c.callee_spans)
+                + c.callee_pool.len()
+                + c.rare.as_deref().map_or(0, RareFuncMeta::bytes)
+                + c.lazy.as_deref().map_or(0, crate::lazy::LazyBody::bytes)
+        })
+    }
+
     /// The source line of the instruction at `pc`.
     pub fn line_at(&self, pc: usize) -> u32 {
         let mut line = 0;
-        for &(start, l) in &self.line_table {
+        for &(start, l) in self.line_table() {
             if start as usize > pc {
                 break;
             }
@@ -538,13 +698,19 @@ impl FunctionBytecode {
     }
 
     /// The source form of the callee of the call instruction at `pc`.
-    pub fn callee_at(&self, pc: usize) -> Option<&str> {
-        let i = self.callee_names.binary_search_by_key(&(pc as u32), |e| e.0).ok()?;
-        Some(&self.callee_names[i].1)
+    pub fn callee_at<'a>(&'a self, pc: usize, heap: &'a crate::gc::GcHeap) -> Option<&'a str> {
+        let cold = self.cold.as_deref()?;
+        let i = cold.callee_spans.binary_search_by_key(&(pc as u32), |e| e.0).ok()?;
+        let (_, start, end) = cold.callee_spans[i];
+        if end & CALLEE_IN_POOL != 0 {
+            cold.callee_pool.get(start as usize..(end & !CALLEE_IN_POOL) as usize)
+        } else {
+            heap.str(cold.callee_src?).get(start as usize..end as usize)
+        }
     }
 
     pub fn is_constructor(&self) -> bool {
-        !self.is_async && !self.is_generator && matches!(self.kind, FuncKind::Normal | FuncKind::ClassConstructor | FuncKind::DerivedConstructor)
+        !self.is_async() && !self.is_generator() && matches!(self.kind, FuncKind::Normal | FuncKind::ClassConstructor | FuncKind::DerivedConstructor)
     }
 }
 

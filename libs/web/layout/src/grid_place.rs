@@ -2,9 +2,9 @@
 //! Grid line resolution, item placement and occupied slots.
 
 use crate::box_tree::BoxNode;
-use makepad_web_css::{GridAutoFlow, GridLine, MAX_GRID_TRACKS};
+use makepad_web_css::{GridAutoFlow, GridLine, MAX_GRID_LINE, MAX_GRID_TRACKS};
 use makepad_web_types::{EdgeSizes, Rect};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// Track geometry cached on a grid container fragment so any out-of-flow descendant
@@ -116,7 +116,7 @@ fn span_to(names: &[(String, usize)], name: &str, n: u16, from: i32, forward: bo
 }
 
 pub(crate) fn request(start: &GridLine, end: &GridLine, explicit: usize, names: &[(String, usize)]) -> Request {
-    let limit = MAX_GRID_TRACKS as i32;
+    let limit = MAX_GRID_LINE;
     let line = |l: &GridLine, side: &str| match l {
         GridLine::Line(n) if *n > 0 => Some(n.min(&limit) - 1),
         GridLine::Line(n) if *n < 0 => Some(explicit as i32 + 1 + n.max(&-limit)),
@@ -128,8 +128,8 @@ pub(crate) fn request(start: &GridLine, end: &GridLine, explicit: usize, names: 
         GridLine::Named(name, n) => Some(named_line(names, name, *n, explicit)),
         _ => None,
     };
-    let span = |l: &GridLine| if let GridLine::Span(n) = l { usize::from(*n).clamp(1, MAX_GRID_TRACKS) } else { 1 };
-    let between = |a: i32, b: i32| Request { start: Some(a.min(b)), count: a.abs_diff(b).clamp(1, MAX_GRID_TRACKS as u32) as usize };
+    let span = |l: &GridLine| if let GridLine::Span(n) = l { usize::from(*n).clamp(1, MAX_GRID_LINE as usize) } else { 1 };
+    let between = |a: i32, b: i32| Request { start: Some(a.min(b)), count: a.abs_diff(b).clamp(1, MAX_GRID_LINE as u32) as usize };
     match (line(start, "start"), line(end, "end")) {
         (Some(a), Some(b)) => between(a, b),
         (Some(a), None) => match end {
@@ -211,20 +211,24 @@ pub(crate) fn inline_baseline_mode(item: &makepad_web_css::BoxStyle, parent: &ma
     }
 }
 
-// Allocate only occupied (row, column) pairs. The reserved column at the
-// track limit represents a whole row, so a maximal span costs 1,000 entries.
+// The reserved column stores the end of each occupied prefix. A wide prefix
+// stays one entry per row even when implicit tracks extend the grid past it.
 #[derive(Default)]
 pub(crate) struct Slots {
-    pub(crate) used: HashSet<(usize, usize)>,
+    pub(crate) used: HashMap<(usize, usize), usize>,
 }
 
 impl Slots {
     pub(crate) fn occupy(&mut self, major: Range<usize>, minor: Range<usize>) {
         for row in major {
-            if minor.start == 0 && minor.end == MAX_GRID_TRACKS {
-                self.used.insert((row, MAX_GRID_TRACKS));
-            } else if !self.used.contains(&(row, MAX_GRID_TRACKS)) {
-                self.used.extend(minor.clone().map(|column| (row, column)));
+            let key = (row, MAX_GRID_TRACKS);
+            let prefix = self.used.get(&key).copied().unwrap_or(0);
+            if minor.start <= prefix {
+                if minor.end > prefix {
+                    self.used.insert(key, minor.end);
+                }
+            } else {
+                self.used.extend(minor.clone().map(|column| ((row, column), column + 1)));
             }
         }
     }
@@ -232,11 +236,13 @@ impl Slots {
     pub(crate) fn next_minor(&self, major: Range<usize>, minor: Range<usize>) -> Option<usize> {
         let mut next = None;
         for row in major {
-            if self.used.contains(&(row, MAX_GRID_TRACKS)) {
-                return Some(MAX_GRID_TRACKS);
+            let prefix = self.used.get(&(row, MAX_GRID_TRACKS)).copied().unwrap_or(0);
+            if minor.start < prefix {
+                next = Some(next.unwrap_or(0).max(prefix));
+                if prefix == MAX_GRID_TRACKS { return next; }
             }
-            if let Some(column) = minor.clone().rev().find(|&col| self.used.contains(&(row, col))) {
-                next = Some(next.unwrap_or(0).max(column + 1));
+            if let Some(end) = (minor.start.max(prefix)..minor.end).rev().find_map(|col| self.used.get(&(row, col))) {
+                next = Some(next.unwrap_or(0).max(*end));
             }
         }
         next

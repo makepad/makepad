@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 use super::{client::H3_REQUEST_REJECTED, error::REQUEST_CANCELLED, H3Connection, H3Event};
 use crate::quic::QuicEndpoint;
+use makepad_os_net::tls13::TlsSessionKey;
 use crate::timing::{header_bytes, micros};
 use crate::{Headers, HttpProtocol, NetError, NetLimits, NetTiming, RawHttpRequest, RawHttpResponse};
 use std::collections::{BTreeMap, VecDeque};
@@ -72,11 +73,11 @@ pub(super) struct H3Session {
 }
 
 impl H3Session {
-    pub fn start(ep: QuicEndpoint, h3: H3Connection) -> io::Result<Self> {
-        Self::start_with_idle_for(ep, h3, IDLE_FOR)
+    pub fn start(ep: QuicEndpoint, h3: H3Connection, key: Option<TlsSessionKey>) -> io::Result<Self> {
+        Self::start_with_idle_for(ep, h3, IDLE_FOR, key)
     }
 
-    pub(super) fn start_with_idle_for(mut ep: QuicEndpoint, h3: H3Connection, idle_for: Duration) -> io::Result<Self> {
+    pub(super) fn start_with_idle_for(mut ep: QuicEndpoint, h3: H3Connection, idle_for: Duration, key: Option<TlsSessionKey>) -> io::Result<Self> {
         let c = ep.connection().ok_or(ErrorKind::NotConnected)?;
         let tls_cipher = c.negotiated_tls_suite().unwrap_or(0);
         let conn_id = crate::diag::next_conn_id();
@@ -94,7 +95,7 @@ impl H3Session {
         let accepting = Arc::new(AtomicBool::new(true));
         let flag = Arc::clone(&accepting);
         std::thread::Builder::new().name("http3-session".into()).spawn(move || {
-            Worker { ep, h3, rx, conn_id, tls_cipher, idle_for, keepalive, accepting: flag, pending: VecDeque::new(), in_flight: BTreeMap::new() }.run();
+            Worker { ep, h3, rx, conn_id, tls_cipher, key, idle_for, keepalive, accepting: flag, pending: VecDeque::new(), in_flight: BTreeMap::new() }.run();
         })?;
         Ok(Self { tx, accepting, conn_id, tls_cipher })
     }
@@ -131,6 +132,7 @@ struct Stream {
 }
 
 struct Worker {
+    key: Option<TlsSessionKey>,
     conn_id: u64,
     tls_cipher: u16,
     idle_for: Duration,
@@ -241,12 +243,20 @@ impl Worker {
     fn poll(&mut self) -> io::Result<()> {
         let udp = self.ep.poll();
         let c = self.ep.connection().ok_or(ErrorKind::NotConnected)?;
+        Self::store_tickets(c, &self.key);
         let h3 = self.h3.poll(c);
         while let Some(event) = self.h3.next_event() { self.event(event)?; }
         udp?;
         h3?;
         if self.ep.connection().is_none_or(|c| c.closed()) { return Err(ErrorKind::ConnectionAborted.into()); }
         Ok(())
+    }
+
+    fn store_tickets(c: &mut crate::quic::Connection, key: &Option<TlsSessionKey>) {
+        let tickets = c.take_session_tickets();
+        if let Some(key) = key {
+            for ticket in tickets { super::transport::h3_session_cache().put(key.clone(), ticket); }
+        }
     }
 
     fn open_pending(&mut self) -> io::Result<()> {
@@ -332,6 +342,7 @@ impl Worker {
         }
         if let Some(c) = self.ep.connection() { let _ = c.close(0x0100, &[]); }
         let _ = self.ep.poll();
+        if let Some(c) = self.ep.connection() { Self::store_tickets(c, &self.key); }
     }
 }
 
@@ -392,7 +403,7 @@ mod tests {
             let c = ep.connection().unwrap();
             assert_eq!(c.peer_max_idle_timeout_ms(), 200);
             h3.start(c)?;
-            let session = H3Session::start_with_idle_for(ep, h3, Duration::from_millis(500))?;
+            let session = H3Session::start_with_idle_for(ep, h3, Duration::from_millis(500), None)?;
             let req = RawHttpRequest { method: "GET".into(), url: crate::Url::parse("https://localhost/").unwrap(), headers: vec![], body: vec![] };
             let fetch = || -> io::Result<NetTiming> {
                 let mut timing = NetTiming::default();

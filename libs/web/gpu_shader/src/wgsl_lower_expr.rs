@@ -17,6 +17,9 @@ impl<'a, 'b> WgslCtx<'a, 'b> {
         if let Some(sp) = self.try_storage_path(expr)? {
             return self.load_storage_value(&sp);
         }
+        if let Some(folded) = self.try_fold(expr)? {
+            return Ok(folded);
+        }
         match &expr.kind {
             WgslExprKind::BoolLit(b) => Ok(self.f.expr(ExprKind::Lit(IrLit::Bool(*b)), TY_BOOL)),
             WgslExprKind::AbstractInt(v) => Ok(self.f.expr(ExprKind::Lit(IrLit::AbstractInt(*v)), TY_AINT)),
@@ -100,6 +103,12 @@ impl<'a, 'b> WgslCtx<'a, 'b> {
     fn lower_ident(&mut self, name: &str) -> Result<ExprId, GpuError> {
         if let Some(v) = self.lookup_var(name) {
             return Ok(match v {
+                WVar::Const(i) => {
+                    let v = self.const_vals[i as usize].clone();
+                    return self.const_expr(&v)?.ok_or_else(|| {
+                        GpuError::ShaderCompile(format!("WGSL const '{name}' cannot be used as a runtime value"))
+                    });
+                }
                 WVar::Local(id, ty) => self.f.expr(ExprKind::Local(id), ty),
                 WVar::Param(idx, ty, false) => self.f.expr(ExprKind::Param(idx), ty),
                 WVar::Param(idx, ty, true) => {
@@ -107,6 +116,9 @@ impl<'a, 'b> WgslCtx<'a, 'b> {
                     self.f.expr(ExprKind::Deref(p), ty)
                 }
             });
+        }
+        if let Some(e) = self.module_const_expr(name)? {
+            return Ok(e);
         }
         if let Some((cval, wty)) = self.env.checked.consts.get(name) {
             let ir_ty = wgsl_to_ir_ty(self.m, wty, &self.env.struct_tys, self.env.allow_f16);
@@ -243,8 +255,36 @@ impl<'a, 'b> WgslCtx<'a, 'b> {
         self.clamped_word_place(b, word_idx)
     }
 
+    /// Lane `lane` (0 low, 1 high half-word) of the two halves packed in `word`, as f32.
+    fn half_lane(&mut self, word: ExprId, lane: u8) -> ExprId {
+        let pair = self.f.expr(ExprKind::Builtin(Builtin::Unpack2x16Float, vec![word]), self.env.vec2f);
+        self.f.expr(ExprKind::Swizzle(pair, [lane, 0, 0, 0], 1), TY_F32)
+    }
+
     pub(super) fn load_storage_value(&mut self, sp: &StoragePath) -> Result<ExprId, GpuError> {
         match &sp.ty {
+            WgslType::Scalar(IrScalar::F16) if self.env.allow_f16 => {
+                // A half sits in the low or high half-word of its word (byte offset bit 1).
+                let w = self.load_storage_word(sp.binding, sp.byte_off, 0);
+                let two = self.f.expr(ExprKind::Lit(IrLit::U32(2)), TY_U32);
+                let bit = self.f.expr(ExprKind::Binary(BinOp::BitAnd, sp.byte_off, two), TY_U32);
+                let zero = self.f.expr(ExprKind::Lit(IrLit::U32(0)), TY_U32);
+                let high = self.f.expr(ExprKind::Binary(BinOp::Ne, bit, zero), TY_BOOL);
+                let (lo, hi) = (self.half_lane(w, 0), self.half_lane(w, 1));
+                let f = self.f.expr(ExprKind::Select(high, hi, lo), TY_F32);
+                Ok(self.f.expr(ExprKind::Convert(f), TY_F16))
+            }
+            WgslType::Vec(n, IrScalar::F16) if self.env.allow_f16 => {
+                // Two halves per word, lane k in word k / 2 (vec<f16> is 4- or 8-byte aligned).
+                let vt = self.m.vec_ty(*n, IrScalar::F16);
+                let mut lanes = Vec::with_capacity(*n as usize);
+                for k in 0..*n {
+                    let w = self.load_storage_word(sp.binding, sp.byte_off, k as u32 / 2);
+                    let f = self.half_lane(w, k % 2);
+                    lanes.push(self.f.expr(ExprKind::Convert(f), TY_F16));
+                }
+                Ok(self.f.expr(ExprKind::Construct(lanes), vt))
+            }
             WgslType::Scalar(s) | WgslType::Atomic(s) => {
                 let w = self.load_storage_word(sp.binding, sp.byte_off, 0);
                 Ok(match s {
@@ -303,6 +343,7 @@ impl<'a, 'b> WgslCtx<'a, 'b> {
                     let fsp = StoragePath { binding: sp.binding, byte_off: off, ty: f.ty };
                     vals.push(self.load_storage_value(&fsp)?);
                 }
+                let vals = self.env.ir_struct_args(self.m, self.f, sty, vals);
                 Ok(self.f.expr(ExprKind::Construct(vals), sty))
             }
             _ => Err(GpuError::ShaderCompile("unsupported storage buffer load type".into())),
@@ -361,9 +402,10 @@ impl<'a, 'b> WgslCtx<'a, 'b> {
             }
             WgslType::Struct(si) => {
                 let fields = self.env.checked.structs[*si].fields.clone();
+                let sty = self.f.ty_of(val);
                 for (fi, f) in fields.into_iter().enumerate() {
                     let fty = wgsl_to_ir_ty(self.m, &f.ty, &self.env.struct_tys, self.env.allow_f16);
-                    let fv = self.f.expr(ExprKind::Field(val, fi as u32), fty);
+                    let fv = self.f.expr(ExprKind::Field(val, self.env.ir_field(self.m, sty, fi)), fty);
                     let fo = self.f.expr(ExprKind::Lit(IrLit::U32(f.byte_offset)), TY_U32);
                     let off = self.f.expr(ExprKind::Binary(BinOp::Add, sp.byte_off, fo), TY_U32);
                     let fsp = StoragePath { binding: sp.binding, byte_off: off, ty: f.ty };
@@ -449,6 +491,9 @@ impl<'a, 'b> WgslCtx<'a, 'b> {
     fn lower_call(&mut self, callee: &str, args: &[WgslExpr]) -> Result<ExprId, GpuError> {
         if let Some(ty) = self.resolve_ctor_name(callee) {
             return self.lower_ctor(ty, args);
+        }
+        if callee == "array" && !self.env.fn_map.contains_key(callee) {
+            return self.lower_inferred_array(args);
         }
         if let Some((fid, params, ret)) = self.env.fn_map.get(callee).cloned() {
             let mut call_args = Vec::with_capacity(args.len());
@@ -543,9 +588,13 @@ impl<'a, 'b> WgslCtx<'a, 'b> {
                 let coerced: Vec<ExprId> = ir_args
                     .into_iter()
                     .enumerate()
-                    .map(|(k, a)| self.coerce(a, f_tys.get(k).copied().unwrap_or_else(|| self.f.ty_of(a))))
+                    .map(|(k, a)| {
+                        let fi = self.env.ir_field(self.m, ty, k) as usize;
+                        self.coerce(a, f_tys.get(fi).copied().unwrap_or_else(|| self.f.ty_of(a)))
+                    })
                     .collect();
-                Ok(self.f.expr(ExprKind::Construct(coerced), ty))
+                let args = self.env.ir_struct_args(self.m, self.f, ty, coerced);
+                Ok(self.f.expr(ExprKind::Construct(args), ty))
             }
             IrTy::Array(et, _) => {
                 let coerced: Vec<ExprId> = ir_args.into_iter().map(|a| self.coerce(a, et)).collect();
@@ -608,10 +657,29 @@ impl<'a, 'b> WgslCtx<'a, 'b> {
         self.coerce(e, TY_U32)
     }
 
+    /// Records a shader-creation error found where lowering cannot return it (`finish`).
+    fn defer(&mut self, msg: String) {
+        self.deferred.get_or_insert(GpuError::ShaderCompile(format!("WGSL const-expression: {msg}")));
+    }
+
     pub(super) fn coerce(&mut self, e: ExprId, target: TyId) -> ExprId {
         let cur = self.f.ty_of(e);
         if cur == target || target == TY_VOID {
             return e;
+        }
+        match (self.f.exprs[e as usize].kind.clone(), self.m.get(target).clone()) {
+            // An abstract literal that does not fit the type is a shader-creation error.
+            (ExprKind::Lit(IrLit::AbstractInt(v)), IrTy::Scalar(s @ (IrScalar::I32 | IrScalar::U32)))
+                if (s == IrScalar::I32 && i32::try_from(v).is_err()) || (s == IrScalar::U32 && u32::try_from(v).is_err()) =>
+            {
+                self.defer(format!("AbstractInt {v} does not fit {}", if s == IrScalar::I32 { "i32" } else { "u32" }));
+            }
+            (ExprKind::Lit(IrLit::AbstractFloat(v)), IrTy::Scalar(s @ (IrScalar::F32 | IrScalar::F16)))
+                if !(if s == IrScalar::F32 { (v as f32).is_finite() } else { v.abs() <= 65504.0 }) =>
+            {
+                self.defer(format!("AbstractFloat {v} does not fit {}", if s == IrScalar::F32 { "f32" } else { "f16" }));
+            }
+            _ => {}
         }
         match (self.f.exprs[e as usize].kind.clone(), self.m.get(target).clone()) {
             (ExprKind::Lit(IrLit::AbstractInt(v)), IrTy::Scalar(IrScalar::I32)) => {

@@ -2,12 +2,12 @@
 //! Axis projection for flex and positioned layout. Fragments and constraints
 //! use physical coordinates; flex distribution runs from main/cross start.
 
-use crate::bfc::{clamp, content_size, layout_box, layout_box_in_bfc, layout_box_intrinsic_height, min_max, BoxEdges, Constraint, Ctx, WidthMode};
+use crate::bfc::{clamp, content_size, layout_box, min_max, BoxEdges, Constraint, Ctx, WidthMode};
 use crate::box_tree::{BoxKind, BoxNode, InlineItem};
 use crate::floats::FloatContext;
-use crate::paintable::Frag;
+use crate::paintable::{Frag, FragLine};
 use makepad_web_css::{ComputedStyle, Direction, FlexWrap, LengthOrAuto, PropId, WritingMode, WritingSpace};
-use makepad_web_types::Point;
+use makepad_web_types::{Point, Size};
 
 /// The writing space block and inline flow layout used for this box. The
 /// BFC and IFC build horizontal lines only, so their fragments keep the
@@ -80,7 +80,7 @@ pub(crate) struct VerticalItem {
     last_baseline: Option<f32>,
 }
 
-fn alphabetic_baseline(style: &ComputedStyle) -> bool {
+pub(crate) fn alphabetic_baseline(style: &ComputedStyle) -> bool {
     matches!(style.inherited.writing_mode(), WritingMode::SidewaysRl | WritingMode::SidewaysLr)
         || style.inherited.ext.as_ref().and_then(|e| e.extra(PropId::TextOrientation)) == Some("sideways")
 }
@@ -103,13 +103,19 @@ fn line_baseline(line: &crate::paintable::FragLine, style: &ComputedStyle) -> f3
 /// Give the line breaker a logical view of definite atomic margin boxes.
 /// Its line advance is the physical height and its thickness is the width.
 /// Percentage sizes that need an indefinite base remain with the shared IFC.
-fn inline_measurement_box<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, inline: Option<f32>, block: Option<f32>) -> Option<BoxNode<'a>> {
+/// With `keep_out_of_flow`, each out-of-flow box leaves an empty placeholder of the
+/// same order, so the view also reports where its static anchor falls.
+pub(crate) fn inline_measurement_box<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, inline: Option<f32>, block: Option<f32>,
+    keep_out_of_flow: bool, sized: &[LaidOutAtom]) -> Option<BoxNode<'a>> {
     let mut view = BoxNode::new(BoxKind::Block, b.style.clone(), b.id, b.order, false);
     view.inline_content = true;
     view.first_formatted_line = b.first_formatted_line;
+    view.anon_ellipsize = b.anon_ellipsize;
     view.inline.reserve(b.inline.len());
     let ws = b.style.inherited.writing_space();
     let mut owners = Vec::new();
+    // `sized` lists the atomic inlines in source order, so one cursor pairs them in a single pass.
+    let mut next_sized = sized.iter().peekable();
     for item in &b.inline {
         let piece = match item {
             InlineItem::Atomic(child) | InlineItem::Float(child) => {
@@ -123,7 +129,11 @@ fn inline_measurement_box<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, inline: Option<f32
                     let (lo, hi) = min_max(min, max, base, pb, cs.box_sizing);
                     Some(clamp(v, lo, hi) + pb)
                 };
-                let (w, h) = if matches!(child.kind, BoxKind::Replaced(_)) {
+                let laid_out = matches!(item, InlineItem::Atomic(_))
+                    .then(|| next_sized.next_if(|a| a.order == child.order)).flatten();
+                let (w, h) = if let Some(a) = laid_out {
+                    (a.size.width, a.size.height)
+                } else if matches!(child.kind, BoxKind::Replaced(_)) {
                     let size = crate::sizing::replaced_used_size(ctx, child, block, inline);
                     (size.width + e.pb_width(), size.height + e.pb_height())
                 } else {
@@ -135,19 +145,36 @@ fn inline_measurement_box<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, inline: Option<f32
                 p.width = LengthOrAuto::px(h);
                 p.height = LengthOrAuto::px(w);
                 let owner: &ComputedStyle = owners.last().copied().unwrap_or(&b.style);
-                p.vertical_align = if (empty || matches!(child.kind, BoxKind::Replaced(_)))
-                    && cs.vertical_align == makepad_web_css::VerticalAlign::Baseline && !alphabetic_baseline(owner) {
-                    // Project a synthesized central baseline onto the line breaker's
-                    // alphabetic baseline. Both the line strut and the atomic margin
-                    // box then extend half their block size on either side of center.
-                    let metrics = crate::inline_segs::font_info(ctx, owner);
-                    makepad_web_css::VerticalAlign::Length((metrics.above - metrics.below - w - e.margin.horizontal()) * 0.5)
-                } else { cs.vertical_align };
-                let m = e.margin;
-                let physical = [m.top, m.right, m.bottom, m.left];
-                let [bs, ie, be, is] = ws.logical_to_physical_edges().map(|side| LengthOrAuto::px(physical[side]));
-                (p.margin.top, p.margin.bottom) = (bs, be);
-                (p.margin.left, p.margin.right) = if ws.dir == Direction::Ltr { (is, ie) } else { (ie, is) };
+                // An orthogonal atom has no baseline on this axis either (CSS Align 3 §9.1), nor
+                // does a scroll container (CSS 2.1 §10.8.1).
+                let orthogonal = !child.style.inherited.writing_mode().is_vertical();
+                let no_baseline = empty || orthogonal || cs.is_scroll_container();
+                let over_left = ws.mode == WritingMode::SidewaysLr;
+                let lm = line_margins(ws, e.margin);
+                let under = lm.bottom;
+                let exported = laid_out.and_then(|a| a.baseline).filter(|_| !no_baseline)
+                    .map(|x| if over_left { w - x } else { x });
+                let central = !alphabetic_baseline(owner);
+                p.vertical_align = match (cs.vertical_align, exported) {
+                    (makepad_web_css::VerticalAlign::Baseline, Some(x)) => {
+                        // Raise the margin box's line-under edge so the exported baseline sits on
+                        // the line's central or alphabetic baseline.
+                        let metrics = crate::inline_segs::font_info(ctx, owner);
+                        let target = if central { (metrics.above - metrics.below) * 0.5 } else { 0.0 };
+                        makepad_web_css::VerticalAlign::Length(target - under - x)
+                    }
+                    (makepad_web_css::VerticalAlign::Baseline, None) if central
+                        && (no_baseline || laid_out.is_some() || matches!(child.kind, BoxKind::Replaced(_))) => {
+                        // Project a synthesized central baseline onto the line breaker's
+                        // alphabetic baseline. Both the line strut and the atomic margin
+                        // box then extend half their block size on either side of center.
+                        let metrics = crate::inline_segs::font_info(ctx, owner);
+                        makepad_web_css::VerticalAlign::Length((metrics.above - metrics.below - w - e.margin.horizontal()) * 0.5)
+                    }
+                    (align, _) => align,
+                };
+                [p.margin.top, p.margin.right, p.margin.bottom, p.margin.left] =
+                    [lm.top, lm.right, lm.bottom, lm.left].map(LengthOrAuto::px);
                 p.float = cs.float;
                 p.clear = cs.clear;
                 let projected = BoxNode::new(BoxKind::Block, style.into(), child.id, child.order, true);
@@ -165,11 +192,166 @@ fn inline_measurement_box<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, inline: Option<f32
                 InlineItem::Close
             }
             InlineItem::Break(clear) => InlineItem::Break(*clear),
+            InlineItem::OutOfFlow(child) if keep_out_of_flow => {
+                let mut placeholder = BoxNode::new(BoxKind::Block, child.style.clone(), child.id, child.order, false);
+                placeholder.static_inline = child.static_inline;
+                placeholder.inline_cb = child.inline_cb;
+                InlineItem::OutOfFlow(placeholder)
+            }
             InlineItem::OutOfFlow(_) => continue,
         };
         view.inline.push(piece);
     }
     Some(view)
+}
+
+/// An atom's physical margins `m` as the vertical line breaker of a box in `ws` sees them. Its
+/// top is the line-over side: physically right, except in sideways-lr (Writing Modes 3 §6.4); in
+/// vertical-lr that is the block-end side, not block-start. Its left and right are the inline
+/// start and end sides in the line's direction.
+pub(crate) fn line_margins(ws: WritingSpace, m: makepad_web_types::EdgeSizes) -> makepad_web_types::EdgeSizes {
+    let physical = [m.top, m.right, m.bottom, m.left];
+    let [_, ie, _, is] = ws.logical_to_physical_edges().map(|side| physical[side]);
+    let (top, bottom) = if ws.mode == WritingMode::SidewaysLr { (m.left, m.right) } else { (m.right, m.left) };
+    let (left, right) = if ws.dir == Direction::Ltr { (is, ie) } else { (ie, is) };
+    makepad_web_types::EdgeSizes { top, right, bottom, left }
+}
+
+/// The text runs of a vertical box's lines whose last character is a tab stop, by line and item
+/// index: their node, width (as bits) and text. An aligned block ellipsis shifts runs but keeps these.
+pub(crate) type TabRuns = std::collections::HashMap<(usize, usize), (crate::LayoutNodeId, u32, String)>;
+
+/// The runs of `lines`, broken from `view` (the box `b`, or its measurement view over `sized`), that
+/// end in a tab stop. A tab is a single space in the line buffer, so each text node's runs count
+/// through its whitespace in segment order, which text transforms keep. An ellipsis trims runs
+/// before they get here, so the count then runs over the same content broken without it, and the
+/// trimmed run and the ellipsis match no entry. Only lines in source order can use these marks.
+pub(crate) fn tab_runs(ctx: &mut Ctx, b: &BoxNode<'_>, view: &BoxNode<'_>, lines: &[FragLine], inline: f32,
+    block: Option<f32>, sized: &[LaidOutAtom]) -> Option<TabRuns> {
+    if !view.inline.iter().any(|i| matches!(i, InlineItem::Text { text, .. } if text.contains('\t'))) { return None; }
+    let segs = crate::inline_segs::segments(ctx, view);
+    if view.style.inherited.direction != Direction::Ltr
+        || crate::bidi::unicode_bidi(&view.style) != "normal" { return None; }
+    let mut marks: std::collections::HashMap<crate::LayoutNodeId, Vec<bool>> = Default::default();
+    for s in &segs.segs {
+        let InlineItem::Text { node: Some(node), .. } = view.inline[s.item] else { continue };
+        let tab = s.split == crate::inline_segs::SPLIT_TAB;
+        let text = segs.buf.get(s.start..s.end).unwrap_or("");
+        marks.entry(node).or_default().extend(text.chars().filter(|c| c.is_whitespace()).map(|_| tab));
+    }
+    let full = if view.anon_ellipsize || crate::line_ellipsis::clips_inline_axis(&view.style) {
+        let mut full = inline_measurement_box(ctx, b, Some(inline), block, true, sized)?;
+        let mut style = (*full.style).clone();
+        style.box_style.text_overflow = makepad_web_css::TextOverflow::Clip;
+        (full.style, full.anon_ellipsize) = (std::sync::Arc::new(style), false);
+        Some(crate::ifc::layout_inline(ctx, &full, inline, None, &mut FloatContext::default(), Point::ZERO).lines)
+    } else {
+        None
+    };
+    let (mut seen, mut runs) = (std::collections::HashMap::<_, usize>::new(), TabRuns::new());
+    for (l, line) in full.as_deref().unwrap_or(lines).iter().enumerate() {
+        // A later bidi paragraph cannot reorder this line. Count whitespace
+        // even on reordered lines so the next line starts at the right mark.
+        let source_order = !segs.has_bidi || line.items.iter().filter_map(|item| match item {
+            crate::paintable::FragItem::Text(t) => Some(t), _ => None,
+        }).try_fold(0, |prev, t| {
+            (!t.rtl_visual && prev <= t.logical_idx && t.logical_idx < crate::bidi_line::PARA_RTL_BIT)
+                .then_some(t.logical_idx)
+        }).is_some();
+        for (i, item) in line.items.iter().enumerate() {
+            let crate::paintable::FragItem::Text(t) = item else { continue };
+            let Some((node, marks)) = t.node.and_then(|n| Some((n, marks.get(&n)?))) else { continue };
+            let count = seen.entry(node).or_default();
+            *count += t.text.chars().filter(|c| c.is_whitespace()).count();
+            if source_order && t.text.ends_with(char::is_whitespace) && marks.get(*count - 1) == Some(&true) {
+                runs.insert((l, i), (node, t.rect.width.to_bits(), t.text.clone()));
+            }
+        }
+    }
+    Some(runs)
+}
+
+/// A real atomic inline laid out before its vertical line is broken: its physical border-box
+/// size and the physical x of its exported alignment baseline, from its border-box left.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LaidOutAtom {
+    pub order: u32,
+    pub size: Size,
+    pub baseline: Option<f32>,
+}
+
+impl LaidOutAtom {
+    /// Inline-flex, inline-grid and inline-table export their first baseline; other
+    /// atomic inlines their last (CSS 2.1 §10.8.1, CSS Align 3 §9.1).
+    pub(crate) fn of(f: &Frag<'_>, b: &BoxNode<'_>) -> Self {
+        let first = matches!(b.kind, BoxKind::Flex | BoxKind::Grid | BoxKind::Table);
+        Self { order: b.order, size: f.size, baseline: vertical_line_baseline(f, Some(b), None, first) }
+    }
+}
+
+/// Lays out each atomic inline of the vertical box `b` as its real box, in source order. `inline`
+/// is the box's inline size (its height) when definite: the atom's containing-block height and, as
+/// in the measurement view, the percentage basis of its margins and padding. `block` is its width
+/// when definite, the basis of the atoms' percentage widths. The intrinsic and final line passes
+/// both size atoms here, so they agree on every advance. With `inline_only`, for intrinsic inline
+/// sizes alone, an atom that allows it is only sized on the inline axis
+/// ([`crate::bfc_wm::inline_only_atom`]) and gives no fragment: measuring a box lays out none of
+/// its atoms' subtrees, so each box of a nested chain is laid out once, by its line pass.
+pub(crate) fn lay_out_atoms<'a>(ctx: &mut Ctx, b: &'a BoxNode<'a>, inline: Option<f32>, block: Option<f32>,
+    inline_only: bool) -> (Vec<LaidOutAtom>, Vec<Frag<'a>>) {
+    let (mut sized, mut frags) = (Vec::new(), Vec::new());
+    for item in &b.inline {
+        let InlineItem::Atomic(child) = item else { continue };
+        let e = crate::bfc::box_edges(&child.style, inline.unwrap_or(0.0));
+        // A percentage width against an indefinite block size behaves as auto (CSS Sizing 3 §5.2.1);
+        // the atom is sized with the edges it is laid out with.
+        let width = match &child.kind {
+            BoxKind::Replaced(r) if block.is_none() && child.style.box_style.width.has_percent() => WidthMode::Forced(
+                crate::sizing::replaced_size_with_edges(ctx, child, r, [None, inline], [None, inline], e, [None; 2], false)
+                    .width + e.pb_width()),
+            _ => WidthMode::FitContent,
+        };
+        let c = Constraint { cb_width: block.unwrap_or(ctx.viewport.width), cb_height: inline, width,
+            forced_height: None, independent: true };
+        if let Some(a) = inline_only.then(|| crate::bfc_wm::inline_only_atom(ctx, child, &c, &e, block.is_some())).flatten() {
+            sized.push(a);
+            continue;
+        }
+        let f = crate::bfc::layout_atom_box(ctx, child, &c, e, block.is_some());
+        sized.push(LaidOutAtom::of(&f, child));
+        frags.push(f);
+    }
+    (sized, frags)
+}
+
+/// The line breaker's view of the vertical box `b` (`None` without atoms: `b` itself is the view),
+/// `b`'s contained sizes, and its min-content and max-content inline sizes, at the inline size
+/// `definite` when known and the width `block`; `inline_only` sizes the atoms for those sizes alone.
+/// `None` when `b` is not a vertical block of lines, or an atom has no definite size.
+#[allow(clippy::type_complexity)]
+fn lines_view<'a>(ctx: &mut Ctx, b: &BoxNode<'a>, e: &BoxEdges, cb_h: Option<f32>, definite: Option<f32>,
+    block: Option<f32>, inline_only: bool) -> Option<(Option<BoxNode<'a>>, [Option<f32>; 2], (f32, f32))> {
+    if !b.inline_content || !matches!(b.kind, BoxKind::Block) || !b.style.inherited.writing_mode().is_vertical()
+        || b.style.box_style.is_query_container()
+    {
+        return None;
+    }
+    let projected = if b.inline.iter().any(|i| matches!(i, InlineItem::Atomic(_) | InlineItem::Float(_))) {
+        let (sized, _) = lay_out_atoms(ctx, b, definite, block, inline_only);
+        Some(inline_measurement_box(ctx, b, definite, block, false, &sized)?)
+    } else { None };
+    let contained = crate::sizing::contained_size_with_ratio(b, [None, cb_h], [e.pb_width(), e.pb_height()], false);
+    let sizes = contained[1].map_or_else(|| crate::inline_segs::intrinsic_inline(ctx, projected.as_ref().unwrap_or(b)), |h| (h, h));
+    Some((projected, contained, sizes))
+}
+
+/// The min-content and max-content inline sizes (heights) of the vertical box of lines `b` with no
+/// containing-block height, at its width `block` when definite, as [`VerticalItem::measure_in_width`]
+/// gives them, but over atoms sized on the inline axis alone ([`lay_out_atoms`]).
+pub(crate) fn intrinsic_lines(ctx: &mut Ctx, b: &BoxNode<'_>, block: Option<f32>) -> (f32, f32) {
+    let (bs, e) = (&b.style.box_style, crate::bfc::box_edges(&b.style, 0.0));
+    let definite = content_size(&bs.height, None, e.pb_height(), bs.box_sizing);
+    lines_view(ctx, b, &e, None, definite, block, true).map_or_else(|| crate::inline_segs::intrinsic_inline(ctx, b), |v| v.2)
 }
 
 impl VerticalItem {
@@ -179,21 +361,11 @@ impl VerticalItem {
 
     pub(crate) fn measure_in_width(ctx: &mut Ctx, b: &BoxNode<'_>, e: &BoxEdges, cb_h: Option<f32>,
         available_h: f32, stretch: Option<f32>, block: Option<f32>) -> Option<Self> {
-        if !b.inline_content || !matches!(b.kind, BoxKind::Block) || !b.style.inherited.writing_mode().is_vertical()
-            || b.style.box_style.is_query_container()
-        {
-            return None;
-        }
         let bs = &b.style.box_style;
         let pb = e.pb_height();
         let definite = content_size(&bs.height, cb_h, pb, bs.box_sizing).or(stretch);
-        let projected = if b.inline.iter().any(|i| matches!(i, InlineItem::Atomic(_) | InlineItem::Float(_))) {
-            Some(inline_measurement_box(ctx, b, definite, block)?)
-        } else { None };
+        let (projected, contained, (min_inline, max_inline)) = lines_view(ctx, b, e, cb_h, definite, block, false)?;
         let source = projected.as_ref().unwrap_or(b);
-        let contained = crate::sizing::contained_size_with_ratio(b, [None, cb_h], [e.pb_width(), pb], false);
-        let (min_inline, max_inline) = contained[1].map_or_else(
-            || crate::inline_segs::intrinsic_inline(ctx, source), |h| (h, h));
         let available = (available_h - e.margin.vertical() - pb).max(0.0);
         let value = |prop: &LengthOrAuto| {
             if matches!(prop, LengthOrAuto::Stretch(None)) {
@@ -234,6 +406,7 @@ impl VerticalItem {
 
 pub(crate) fn layout_item<'a>(
     ctx: &mut Ctx, it: &mut crate::flex_align::FlexItem<'a>, mut c: Constraint, cb_inline: f32, intrinsic_height: bool,
+    mut width_definite: bool,
 ) -> Frag<'a> {
     if let Some(v) = &mut it.vertical {
         let bs = &it.b.style.box_style;
@@ -244,7 +417,8 @@ pub(crate) fn layout_item<'a>(
                 let projected = it.b.inline.iter().any(|i| matches!(i, InlineItem::Atomic(_) | InlineItem::Float(_)))
                     .then(|| {
                         let block = match c.width { WidthMode::Forced(w) => Some((w - it.e.pb_width()).max(0.0)), _ => None };
-                        inline_measurement_box(ctx, it.b, Some(inline), block)
+                        let (sized, _) = lay_out_atoms(ctx, it.b, Some(inline), block, false);
+                        inline_measurement_box(ctx, it.b, Some(inline), block, false, &sized)
                     }).flatten();
                 v.reflow(ctx, projected.as_ref().unwrap_or(it.b), inline);
             }
@@ -255,6 +429,7 @@ pub(crate) fn layout_item<'a>(
             let pb_w = it.e.pb_width();
             let (min, max) = min_max(&bs.min_width, &bs.max_width, Some(c.cb_width), pb_w, bs.box_sizing);
             c.width = WidthMode::Forced(clamp(v.block, min, max) + pb_w);
+            width_definite = false;
         }
     }
     if let (WidthMode::FitContent, Some(h)) = (c.width, c.forced_height) {
@@ -266,6 +441,7 @@ pub(crate) fn layout_item<'a>(
             let available = c.cb_width - it.e.margin.horizontal() - pb;
             let (min, max) = min_max(&bs.min_width, &bs.max_width, Some(c.cb_width), pb, bs.box_sizing);
             c.width = WidthMode::Forced(clamp(hi.min(available.max(lo)), min, max) + pb);
+            width_definite = false;
         }
     }
     if let BoxKind::Replaced(r) = &it.b.kind {
@@ -273,12 +449,7 @@ pub(crate) fn layout_item<'a>(
             c = crate::sizing::replaced_flex_constraint(ctx, it.b, r, c, it.e, cb_inline);
         }
     }
-    if intrinsic_height {
-        layout_box_intrinsic_height(ctx, it.b, &c)
-    } else {
-        layout_box_in_bfc(ctx, it.b, &c, &mut FloatContext::default(), Point::ZERO, it.e,
-            false, false, (0.0, Default::default(), 0))
-    }
+    crate::bfc::layout_flex_item_box(ctx, it.b, &c, it.e, intrinsic_height, width_definite)
 }
 
 /// Intrinsic physical width of a vertical flex container. CSS Flexbox
@@ -442,6 +613,9 @@ fn vertical_line_baseline(
     let clip = |x: f32| if bs.is_scroll_container() { x.clamp(0.0, f.size.width) } else { x };
     if let Some(pos) = f.grid_abspos.as_ref().and_then(|grid| grid.block_baselines[usize::from(!first)]) {
         return Some(clip(f.border.left + f.padding.left + pos));
+    }
+    if let Some(set) = f.vertical_baselines {
+        return Some(clip(if first { set.first } else { set.last }));
     }
     if let Some(from_start) = line_pos {
         return Some(clip(if ws.mode.is_block_rtl() {
@@ -706,5 +880,40 @@ mod tests {
         nested.children.push(flex);
         assert_eq!(vertical_line_baseline(&nested, None, None, true), Some(65.));
         assert_eq!(vertical_line_baseline(&nested, None, None, false), Some(25.));
+    }
+
+    #[test]
+    fn vertical_baseline_skips_a_child_hidden_whole() {
+        let mut style = ComputedStyle::default();
+        let inherited = Arc::make_mut(&mut style.inherited);
+        Arc::make_mut(inherited.ext.get_or_insert_with(Default::default))
+            .set_extra(PropId::WritingMode, Some("vertical-rl".into()));
+        let mut parent = Frag::bare(None, 0, Arc::new(style));
+        parent.size = Size::new(80., 40.);
+        for x in [40., 0.] {
+            let mut child = Frag::bare(None, 1, parent.style.clone());
+            (child.pos.x, child.size) = (x, Size::new(40., 40.));
+            child.vertical_baselines = Some(crate::paintable::VerticalBaselines { first: 30., last: 10. });
+            parent.children.push(child);
+        }
+        // A clamp hides the second (left) column's box whole; its cached set goes with it.
+        crate::line_clamp_prune::hide_child_into(&mut parent.children[1], &mut Vec::new());
+        assert_eq!(parent.children[1].vertical_baselines, None, "the hidden box keeps no column baselines");
+        assert_eq!(vertical_line_baseline(&parent, None, None, true), Some(70.), "first: the surviving child");
+        assert_eq!(vertical_line_baseline(&parent, None, None, false), Some(50.), "last: the surviving child, not the hidden one");
+        // A hidden grid exports nothing either: its cached grid baseline pair is read first.
+        let grid = crate::grid_place::GridAbsInfo {
+            block_baselines: [Some(5.), Some(25.)], used_all_tracks: (Vec::new(), Vec::new()),
+            used_explicit_range: (0..0, 0..0), inline: Default::default(), x_start: Vec::new(), x_end: Vec::new(),
+            y_start: Vec::new(), y_end: Vec::new(), explicit: [0..0, 0..0], names: [Vec::new(), Vec::new()],
+            padding: Default::default(), width: 40., height: 40., vertical: Some(true), rtl: false,
+        };
+        parent.children[1] = Frag::bare(None, 1, parent.style.clone());
+        (parent.children[1].size, parent.children[1].grid_abspos) = (Size::new(40., 40.), Some(Box::new(grid)));
+        assert_eq!(vertical_line_baseline(&parent, None, None, false), Some(25.), "a live grid exports its own last baseline");
+        crate::line_clamp_prune::hide_child_into(&mut parent.children[1], &mut Vec::new());
+        assert_eq!(parent.children[1].grid_abspos.as_ref().map(|g| g.block_baselines), Some([None, None]),
+            "the hidden grid keeps no baseline pair");
+        assert_eq!(vertical_line_baseline(&parent, None, None, false), Some(50.), "last: not the hidden grid's baseline");
     }
 }

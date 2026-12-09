@@ -1,6 +1,6 @@
+#![forbid(unsafe_code)]
 //! Specified-value canonical serialization for `<image>` lists and `clip-path`
 //! shapes (split out from `cssom_specified.rs` to keep every module compact).
-#![forbid(unsafe_code)]
 
 use crate::calc_serialize::canonicalize_math_in_tokens;
 use crate::color_serialize::serialize_specified_color;
@@ -50,6 +50,7 @@ pub(crate) fn ser_image_list(toks: &[Token]) -> Option<String> {
                     &crate::values::LengthCtx::default(),
                     crate::color::ColorCtx { current: makepad_web_types::Color::BLACK, dark_mode: false },
                     None,
+                    false,
                     false,
                 ) {
                     out.push(s); changed = true; continue;

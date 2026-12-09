@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Block flow among floats: lays out a block container's block-level children top to
 //! bottom, collapsing adjoining vertical margins and resolving clearance against the
 //! floats of the block formatting context (CSS 2.1 §8.3.1, §9.5).
@@ -26,6 +28,17 @@ pub(crate) fn layout_block_children_in_bfc<'a>(
     origin: Point,
     parent_is_bfc: bool,
 ) -> Inner<'a> {
+    layout_children(ctx, b, &b.children, crate::margin_trim::block_trim(b), content_w, definite_h,
+        collapse_top, include_bottom_margin, mt_base, floats, origin, parent_is_bfc)
+}
+
+/// A column row contains the in-flow siblings between consecutive spanners.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_children<'a>(
+    ctx: &mut Ctx, b: &'a BoxNode<'a>, children: &'a [BoxNode<'a>], trim: crate::margin_trim::BlockTrim,
+    content_w: f32, definite_h: Option<f32>, collapse_top: bool, include_bottom_margin: bool,
+    mt_base: (f32, Collapse, usize), floats: &mut FloatContext, origin: Point, parent_is_bfc: bool,
+) -> Inner<'a> {
     let mut inner = Inner::empty();
     let mut y = 0.0f32;
     // The margins waiting between the content placed so far and what follows.
@@ -35,8 +48,7 @@ pub(crate) fn layout_block_children_in_bfc<'a>(
     let mut at_top = true;
     // Index of first float placed while adjoining the current margin group (`at_top` or between collapsed siblings).
     let mut group_float_start = mt_base.2;
-    let trim = crate::margin_trim::block_trim(b);
-    for child in &b.children {
+    for child in children {
         if child.is_out_of_flow() {
             let rtl = b.style.inherited.direction == Direction::Rtl;
             let sy = y + pending.value();
@@ -72,7 +84,8 @@ pub(crate) fn layout_block_children_in_bfc<'a>(
         child.stretch_adjoin.set(crate::sizing_l4::adjoin_bits(collapse_top, include_bottom_margin));
         let clr = child.style.box_style.clear;
         let raw_clear_bfc = floats.clear_y(clr);
-        let edge = crate::margin_trim::trim_edge(box_edges(&child.style, content_w), trim, at_top);
+        let raw_edge = box_edges(&child.style, content_w);
+        let edge = crate::margin_trim::trim_edge(raw_edge, trim, at_top);
         let mut top_margin = if at_top && collapse_top { 0.0 } else { pending.join(Collapse::of(edge.margin.top)).value() };
         // CSS 2.1 §9.5.2: compare against the hypothetical border-top position assuming
         // `clear: none`. A matching float introduced inside an adjoining top-collapsing
@@ -163,7 +176,7 @@ pub(crate) fn layout_block_children_in_bfc<'a>(
             }
             (frag.margin.left, frag)
         };
-        crate::margin_trim::trim_frag(&mut f, trim, at_top);
+        crate::margin_trim::trim_frag(&mut f, trim, at_top, raw_edge.margin.top);
         // Clearance (CSS 2.1 §9.5.2) separates the child's margins from
         // what comes before; if it collapses through itself, its margins still
         // collapse with following siblings but NOT with the parent's bottom margin (§8.3.1).

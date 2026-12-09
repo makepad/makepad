@@ -14,7 +14,7 @@ use crate::js_host::{accessor, arg, method, prop, with_host, WebHost};
 use crate::messaging_js::{define_interface, dyn_id, illegal, NO_CLASS};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId, ObjectKind, PropFlags};
+use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId, PropFlags};
 use makepad_web_dom::Namespace;
 use std::collections::{HashMap, HashSet};
 
@@ -142,7 +142,7 @@ fn new_trusted(vm: &mut Vm, h: &mut WebHost, kind: TrustedKind, s: String) -> Js
     t.values.insert(id, (kind, s));
     let class_id = t.class_of(kind);
     let proto = h.protos[kind.name()];
-    JsValue::from_obj(vm.alloc_object(Some(proto), ObjectKind::Host { class_id, data_id: id, internal: vec![] }))
+    JsValue::from_obj(vm.alloc_host_object(Some(proto), class_id, id, vec![]))
 }
 
 fn compile_strings_hook(
@@ -221,7 +221,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     })), None);
     let id = h.fresh_id();
     let class_id = h.sub.wiz.tt.class_factory;
-    let obj = vm.alloc_object(Some(factory), ObjectKind::Host { class_id, data_id: id, internal: vec![] });
+    let obj = vm.alloc_host_object(Some(factory), class_id, id, vec![]);
     let key = vm.atoms.intern("trustedTypes");
     vm.define_value(vm.global, key, JsValue::from_obj(obj), PropFlags::HIDDEN);
     h.frames.intrinsic_keys.push(key);
@@ -267,7 +267,7 @@ fn create_policy(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVa
     with_host(cx, |vm, h| {
         let id = h.fresh_id();
         let (proto, t) = (h.protos["TrustedTypePolicy"], &mut h.sub.wiz.tt);
-        let obj = vm.alloc_object(Some(proto), ObjectKind::Host { class_id: t.class_policy, data_id: id, internal: vec![] });
+        let obj = vm.alloc_host_object(Some(proto), t.class_policy, id, vec![]);
         let [create_html, create_script, create_script_url] = callbacks;
         t.policies.insert(id, LiveTrustedPolicy { name: name.clone(), obj, create_html, create_script, create_script_url });
         t.created += 1;

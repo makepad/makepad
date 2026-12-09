@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The styled tree layout reads. The caller builds it from its document, so
 //! this crate never depends on the DOM.
 
@@ -38,6 +39,16 @@ pub struct MarkerInput {
     pub from_content: bool,
 }
 
+/// The natural dimensions of a replaced picture (CSS Images 3 §5.1).
+/// Either axis can be absent, even when the picture supplies an aspect ratio.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NaturalDims {
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    /// Width divided by height, finite and positive when present.
+    pub ratio: Option<f32>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayoutInputNode {
     Element {
@@ -50,6 +61,8 @@ pub enum LayoutInputNode {
         table_span: TableSpan,
         /// The natural size of a replaced element (an image's pixel size).
         intrinsic_size: Option<Size>,
+        /// When present, layout uses these dimensions. Paint still receives `intrinsic_size`.
+        natural: Option<NaturalDims>,
         image: Option<ImageHandle>,
         svg: Option<SvgHandle>,
         canvas: Option<CanvasHandle>,
@@ -78,6 +91,7 @@ impl LayoutInputNode {
             children,
             table_span: TableSpan::ONE,
             intrinsic_size: None,
+            natural: None,
             image: None,
             svg: None,
             canvas: None,

@@ -1,10 +1,10 @@
+#![forbid(unsafe_code)]
 //! Container queries (CSS Containment 3 §3-§5): the `container-type` and
 //! `container-name` properties, the `container` shorthand, `@container`
 //! rules and their evaluation against the query containers above an element.
-#![forbid(unsafe_code)]
 
 use crate::effects::custom_ident;
-use crate::media::{compare, parse_feature_condition, Condition, MediaCmp, MediaFeature, MediaValue};
+use crate::media::{compare, parse_container_condition, Condition, MediaCmp, MediaFeature, MediaValue};
 use crate::parser::{trim_ws, ContainerRule};
 use crate::shorthand::{ident_in, ident_tok, kw, Builder, Longhand};
 use crate::style::PropId;
@@ -77,6 +77,7 @@ pub struct ContainerEntry {
     pub kind: ContainerType,
     /// Content-box size from the previous layout pass. None if not laid out yet.
     pub size: Option<Size>,
+    pub tree: Option<crate::TreeCountCtx>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +88,15 @@ pub struct ContainerScope<'a> {
 
 impl ContainerScope<'_> {
     pub const EMPTY: ContainerScope<'static> = ContainerScope { ancestors: &[] };
+}
+
+pub(crate) fn has_dynamic_condition(c: &Condition<MediaFeature>) -> bool {
+    match c {
+        Condition::Leaf(f) => matches!(f.value, MediaValue::Dynamic(_)),
+        Condition::Not(inner) => has_dynamic_condition(inner),
+        Condition::And(list) | Condition::Or(list) => list.iter().any(has_dynamic_condition),
+        Condition::Invalid => false,
+    }
 }
 
 impl ContainerRule {
@@ -101,7 +111,7 @@ impl ContainerRule {
         if name.is_none() && is_style_query(query) {
             return Some(Self { name, condition: Condition::And(Vec::new()), rules: Vec::new(), style: Some(query.to_vec()) });
         }
-        let condition = parse_feature_condition(query);
+        let condition = parse_container_condition(query);
         if matches!(condition, Condition::Invalid) { return None }
         Some(Self { name, condition, rules: Vec::new(), style: None })
     }
@@ -136,6 +146,8 @@ pub(crate) fn eval_style_query<E: SelectorElement>(
     if has_random(query) || query.iter().any(bare_random) {
         return false;
     }
+    let _tree = query.iter().any(|t| matches!(t, Token::Function(n) if n.eq_ignore_ascii_case("sibling-index") || n.eq_ignore_ascii_case("sibling-count")))
+        .then(|| tree_guard(Some(crate::TreeCountCtx::for_element(container))));
     let get_attr = |name: &str| container.attr(name).map(str::to_string);
     let env = crate::if_fn::IfEnv {
         viewport: vp,
@@ -222,16 +234,31 @@ impl ContainerQuery {
             (entry.kind == ContainerType::Size || (entry.kind == ContainerType::InlineSize && !self.needs_block))
                 && self.name.as_ref().is_none_or(|name| entry.names.contains(name))
         });
-        let Some(size) = nearest.and_then(|entry| entry.size) else { return false };
-        self.condition.eval(&|f| matches_size(f, size)) == Some(true)
+        let Some(entry) = nearest else { return false };
+        self.condition.eval(&|f| matches_size(f, entry)) == Some(true)
     }
 }
 
-fn matches_size(f: &MediaFeature, size: Size) -> Option<bool> {
+fn tree_guard(tree: Option<crate::TreeCountCtx>) -> crate::values::UnitExtrasGuard {
+    crate::values::UnitExtrasGuard::push(crate::values::UnitExtras {
+        sibling_index: tree.map(|t| t.sibling_index), sibling_count: tree.map(|t| t.sibling_count),
+        ..Default::default()
+    })
+}
+
+fn matches_size(f: &MediaFeature, entry: &ContainerEntry) -> Option<bool> {
+    let size = entry.size?;
+    let evaluated;
+    let value = if let MediaValue::Dynamic(tokens) = &f.value {
+        if crate::media::has_viewport_unit(tokens) { return None; }
+        let _counts = tree_guard(entry.tree);
+        evaluated = crate::media::eval_value(tokens, &Default::default())?;
+        &evaluated
+    } else { &f.value };
     let (actual, wanted) = match f.name.as_str() {
         "width" | "inline-size" | "height" | "block-size" => {
             let actual = if matches!(f.name.as_str(), "width" | "inline-size") { size.width } else { size.height };
-            match f.value {
+            match *value {
                 MediaValue::None | MediaValue::Number(0.0) => (actual, 0.0),
                 MediaValue::Length(v) => (actual, v),
                 _ => return None,
@@ -239,7 +266,7 @@ fn matches_size(f: &MediaFeature, size: Size) -> Option<bool> {
         }
         "aspect-ratio" => {
             let ratio = size.width / size.height;
-            match f.value {
+            match *value {
                 MediaValue::None => (ratio, 0.0),
                 MediaValue::Ratio(v) | MediaValue::Number(v) if v >= 0.0 => (ratio, v),
                 _ => return None,
@@ -247,7 +274,7 @@ fn matches_size(f: &MediaFeature, size: Size) -> Option<bool> {
         }
         "orientation" => {
             let orientation = if size.height >= size.width { "portrait" } else { "landscape" };
-            return match (&f.cmp, &f.value) {
+            return match (&f.cmp, value) {
                 (MediaCmp::Bool, _) => Some(true),
                 (MediaCmp::Eq, MediaValue::Ident(v)) if matches!(v.as_str(), "portrait" | "landscape") => Some(v == orientation),
                 _ => None,

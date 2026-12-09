@@ -7,8 +7,8 @@
 //!    persistent shader cache, its host bridges; the provided crates (`provided_host`).
 //! 2. O(1) probe of `/cache/jit_boot_manifest.bin` against this image, the git packs, the overlay
 //!    and the host ABI (`jit_cache::probe_boot_cache`).
-//! 3. Restore and prelink a warm startup image, or load the cold front end on a supervisor
-//!    thread. The app lazily compiles the functions it calls on the way to its first frame.
+//! 3. Enter a sealed code snapshot and hydrate its compiler front behind the first frame.
+//!    On a miss, prelink the warm image or load the cold front end on a supervisor thread.
 //! 4. Update the boot framebuffer while the app starts. Its first window frame closes CPU
 //!    access. After a cold launch, record the observed startup image behind the running app.
 
@@ -26,7 +26,7 @@ use relax_compiler::program::{DefId, DefKind, Program};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 /// What one device boots, and how.
@@ -188,6 +188,7 @@ fn probe_relax_jit_hud() -> makepad_os_core::jit_hud::JitHudInput {
     use relax_compiler::postframe;
 
     let snap = postframe::live_snapshot();
+    let hyd = postframe::hydrate_status();
     let ui_in_episode = postframe::ui_in_episode();
     let compiled_fns = jit::COMPILED_FNS.load(Ordering::Relaxed);
     let (ahead_done, ahead_pending) = postframe::ahead_progress();
@@ -214,6 +215,22 @@ fn probe_relax_jit_hud() -> makepad_os_core::jit_hud::JitHudInput {
     let label_len = usize::from(snap.label_len).min(snap.label.len());
     if let Ok(label) = std::str::from_utf8(&snap.label[..label_len]) {
         input.set_label(label);
+    }
+    if let Some(h) = hyd {
+        let pct = ((u32::from(h.permille) * 100) / 1000).min(100);
+        if input.ui_waiting || h.state == jit::HydrateState::Hydrating {
+            input.ahead_done = u64::from(h.permille);
+            input.ahead_pending = u64::from(1000u16.saturating_sub(h.permille));
+            if input.ui_waiting {
+                if h.state == jit::HydrateState::Failed {
+                    input.set_label("Loading failed");
+                } else {
+                    input.set_label(&format!("Loading JIT {pct}%"));
+                }
+            } else {
+                input.set_label(&format!("JIT {pct}%"));
+            }
+        }
     }
     input
 }
@@ -244,7 +261,11 @@ fn prepare_relax() {
             jit::set_o3_baseline_probes(perf_telemetry::is_ui_busy, pal_free_ram_bytes);
             perf_telemetry::set_jit_enabled(true);
             hal_mali::set_jit_hud_probe(probe_relax_jit_hud);
-            hal_mali::set_hud_mode(HudMode::AlwaysLive);
+            hal_mali::set_hud_mode(if std::env::var_os("MAKEPAD_SHOW_FPS").is_some() {
+                HudMode::AlwaysLive
+            } else {
+                HudMode::AutoHide
+            });
             relax_compiler::postframe::on_ui_wait(hal_mali::wake_jit_hud);
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -292,27 +313,122 @@ fn stage(progress: Option<&BootProgressChannel>, s: BootStage, done: u32, total:
     }
 }
 
-/// Resolves the target's package from `/src` (Relax's own resolver; no cargo), runs its build
-/// scripts (makepad-platform's answered in-process), checks the provided crates, loads every
-/// crate and builds the unit, the disk cache attached.
-fn load_app(target: &AppTarget, progress: Option<&BootProgressChannel>) -> Result<LoadedApp, String> {
-    use relax_compiler::cfg::CfgSet;
-    use relax_compiler::crates::{apply_substitutes, set_crate_env, topo_order};
-    use relax_compiler::tcx::Tcx;
-    use relax_compiler::unitgraph;
+// Durations accumulate across a warm restore that falls back to a cold load. Ownership
+// follows the load onto the cold supervisor and back with its LoadedApp.
+struct BootProf {
+    t0: Instant,
+    bring_up_ms: u64,
+    prepare_relax_ms: u64,
+    host_abi_ms: u64,
+    probe_ms: u64,
+    code_snap_ms: u64,
+    unit_graph_ms: u64,
+    unitgraph_load_ms: u64,
+    check_provided_ms: u64,
+    build_scripts_ms: u64,
+    substitutes_ms: u64,
+    recipe_ms: u64,
+    restore_front_ms: u64,
+    unit_setup_ms: u64,
+    cache_open_ms: u64,
+    load_manifest_ms: u64,
+    prelink_ms: u64,
+    spawn_at: Option<Instant>,
+    spawn_to_first_frame_ms: u64,
+}
 
+impl BootProf {
+    fn new() -> Self {
+        Self {
+            t0: Instant::now(), bring_up_ms: 0, prepare_relax_ms: 0, host_abi_ms: 0, probe_ms: 0, code_snap_ms: 0,
+            unit_graph_ms: 0, unitgraph_load_ms: 0, check_provided_ms: 0, build_scripts_ms: 0,
+            substitutes_ms: 0, recipe_ms: 0, restore_front_ms: 0, unit_setup_ms: 0,
+            cache_open_ms: 0, load_manifest_ms: 0, prelink_ms: 0, spawn_at: None, spawn_to_first_frame_ms: 0,
+        }
+    }
+
+    fn measure<T>(ms: &mut u64, f: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let value = f();
+        *ms += start.elapsed().as_millis() as u64;
+        value
+    }
+}
+
+struct BootInputs {
+    session: Arc<relax_compiler::Session>,
+    tree_key: std::sync::Mutex<Option<jit_cache::BootTree>>,
+    pal: &'static KernelPalTable,
+}
+
+impl BootInputs {
+    fn current_tree(&self) -> Option<jit_cache::BootTree> {
+        let mut guard = self.tree_key.lock().unwrap_or_else(|e| e.into_inner());
+        let tree = (*guard)?;
+        if jit_cache::source_versions(self.pal) == Some(tree.versions) {
+            Some(tree)
+        } else {
+            *guard = None;
+            None
+        }
+    }
+
+    fn certificate(&self) -> Option<([u8; 32], &'static [&'static str])> {
+        self.current_tree().map(|tree| (tree.key, &["/src", "/std"][..]))
+    }
+}
+
+// These writers publish completed bytes by renaming a transient file. Check the
+// destination inside that rename, after the compiler has finished reading its inputs.
+fn fence_publication<T>(_inputs: &BootInputs, tree: Option<jit_cache::BootTree>, destination: &'static [u8], produce: impl FnOnce() -> T) -> T {
+    match tree {
+        Some(tree) => shim::with_source_fence(tree.versions, destination, produce),
+        None => produce(),
+    }
+}
+
+fn boot_session() -> Arc<relax_compiler::Session> {
     let mut session = relax_compiler::Session::default();
     // The device loads every module, including ones reached only through host callbacks.
     session.options.source_eager = true;
     // Match makepad-jit's own `--cfg makepad_os` build so unit-graph target predicates
     // (e.g. `platform/hal/Cargo.toml`'s `not(makepad_os)`) resolve identically on-device.
     session.options.cfgs.push("makepad_os".to_string());
-    let session = Arc::new(session);
+    Arc::new(session)
+}
+
+struct AppRecipe {
+    pre: Vec<relax_compiler::preload::PreCrate>,
+    root_crate: u32,
+    std_count: usize,
+    app_crates: usize,
+}
+
+fn prepare_app_recipe(target: &AppTarget, inputs: &BootInputs, manifest: &JitBootManifest, progress: Option<&BootProgressChannel>, prof: &mut BootProf) -> Result<AppRecipe, String> {
+    use relax_compiler::cfg::CfgSet;
+    use relax_compiler::crates::{apply_substitutes, set_crate_env, topo_order};
+    use relax_compiler::unitgraph;
+
+    let session = inputs.session.clone();
     stage(progress, BootStage::ResolveGraph, 0, 1, &format!("Resolving {}", target.package_name));
     let unify = relax_compiler::provided::unify_groups(None);
-    let units = unitgraph::unit_graph(&session, "/src", target.package_name, &[], false, &unify)?;
-    let mut g = unitgraph::load(&units, false, false)?;
+    let units = BootProf::measure(&mut prof.unit_graph_ms, || {
+        let cache = relax_compiler::pack::unit_graph_cache(Path::new(jit_cache::JIT_CACHE_DIR));
+        match cache {
+            Some(cache) => {
+                let tree = inputs.current_tree();
+                let units = fence_publication(inputs, tree, b"/cache/relax/cache/unit-graph-", || cache.require_tree_match().unit_graph_certified(
+                    &session, "/src", target.package_name, &[], false, &unify, "release", inputs.certificate()));
+                if tree.is_some() && inputs.current_tree().is_none() {
+                    unitgraph::unit_graph(&session, "/src", target.package_name, &[], false, &unify)
+                } else { units }
+            }
+            None => unitgraph::unit_graph(&session, "/src", target.package_name, &[], false, &unify),
+        }
+    })?;
+    let mut g = BootProf::measure(&mut prof.unitgraph_load_ms, || unitgraph::load(&units, false, false))?;
 
+    let start = Instant::now();
     let pkgs: Vec<relax_compiler::srchash::SrcPkg> = g
         .crates
         .iter()
@@ -326,12 +442,22 @@ fn load_app(target: &AppTarget, progress: Option<&BootProgressChannel>) -> Resul
             proc_macro: c.proc_macro,
         })
         .collect();
-    crate::provided_host::check_provided_sources_for_makepados(&pkgs)?;
+    let memo_tree = inputs.current_tree();
+    let memo_key = memo_tree.map(|tree| crate::provided_host::provided_memo_key(tree.key, manifest, &session.options.cfgs, target.package_name, &pkgs));
+    let checked = fence_publication(inputs, memo_tree, b"/cache/jit_provided.bin", || crate::provided_host::check_provided_sources_for_makepados(&pkgs, memo_key, progress.is_none()));
+    let checked = if memo_tree.is_some() && inputs.current_tree().is_none() {
+        crate::provided_host::check_provided_sources_for_makepados(&pkgs, None, false)
+    } else { checked };
+    prof.check_provided_ms += start.elapsed().as_millis() as u64;
+    checked?;
 
+    let start = Instant::now();
     let tool = if g.build_scripts.is_empty() { 0 } else { relax_compiler::std_source::script_tool() };
     unitgraph::run_build_scripts(&session, &mut g, "/tmp/relax-target", tool, None, false, None, None)?;
     relax_compiler::macro_reg::set_build_outputs(&session, &g.crates, &g.cfgs, &g.env, &vec![Vec::new(); g.crates.len()]);
-    apply_substitutes(&session, &mut g.crates, "/std", false)?;
+    prof.build_scripts_ms += start.elapsed().as_millis() as u64;
+    BootProf::measure(&mut prof.substitutes_ms, || apply_substitutes(&session, &mut g.crates, "/std", false))?;
+    let start = Instant::now();
     let order = topo_order(&g.crates);
 
     let cfgs: Vec<_> = g.crates.iter().enumerate().map(|(ci, c)| {
@@ -351,13 +477,33 @@ fn load_app(target: &AppTarget, progress: Option<&BootProgressChannel>) -> Resul
     let (pre, index) = relax_compiler::run::boot_crate_recipe(std, &g.crates, &cfgs, &order);
     let root_crate = index.get(g.root).copied().filter(|&k| k < pre.len())
         .ok_or_else(|| format!("{}: the root crate did not load", target.manifest_path))? as u32;
+    prof.recipe_ms += start.elapsed().as_millis() as u64;
+    Ok(AppRecipe { pre, root_crate, std_count, app_crates: order.len() })
+}
+
+/// Restore only a front certified for the mounted sources at the start and end of the read.
+fn restore_app_front(inputs: &BootInputs, pre: &[relax_compiler::preload::PreCrate], on_phase: &(dyn Fn(&str) + Sync))
+    -> Result<(Program, relax_compiler::tcx::Tcx, relax_compiler::cache::CollectedCache), String>
+{
+    let tree = inputs.certificate().ok_or("source tree changed before front restore")?;
+    let restored = relax_compiler::run::restore_boot_front_with_progress(&inputs.session, Path::new(jit_cache::JIT_CACHE_DIR), pre, Some(tree), true, on_phase);
+    if inputs.current_tree().is_none() { return Err("source tree changed during front restore".into()); }
+    restored
+}
+
+fn load_app(target: &AppTarget, inputs: &BootInputs, manifest: &JitBootManifest, progress: Option<&BootProgressChannel>, prof: &mut BootProf) -> Result<LoadedApp, String> {
+    use relax_compiler::tcx::Tcx;
+
+    let AppRecipe { pre, root_crate, std_count, app_crates } = prepare_app_recipe(target, inputs, manifest, progress, prof)?;
+    let session = &inputs.session;
     let cache_root = Path::new(jit_cache::JIT_CACHE_DIR);
     let total_steps = pre.len() as u32 + 3;
     let mut front_failure_reason = None;
+    let start = Instant::now();
     let (prog, tcx, proof) = if let Some(progress) = progress {
         progress.set_stage(BootStage::ParseFront, 0, total_steps, "");
         let images = FrontImages::open_in(cache_root, true);
-        let mut prog = Program::new(&session);
+        let mut prog = Program::new(session);
         prog.front_sink = images.as_ref().and_then(FrontImages::sink);
         prog.record_front = prog.front_sink.is_some();
         // Always parse the cold load from source, including recovery from a damaged image.
@@ -368,7 +514,7 @@ fn load_app(target: &AppTarget, progress: Option<&BootProgressChannel>) -> Resul
             }
         }
         prog.preload(pre.clone());
-        let (core, _) = relax_compiler::load_std_crates(&session, &mut prog)?;
+        let (core, _) = relax_compiler::load_std_crates(session, &mut prog)?;
         for (i, c) in pre.iter().enumerate().skip(std_count) {
             let deps = c.image_dep_names.iter().zip(&c.image_deps)
                 .filter(|(_, d)| **d < i)
@@ -387,7 +533,9 @@ fn load_app(target: &AppTarget, progress: Option<&BootProgressChannel>) -> Resul
         }
         prog.boot_files = prog.files.len();
         if let Some(images) = images {
-            let report = images.finish_boot_load_checked(&mut prog);
+            let tree = inputs.current_tree();
+            let certified = inputs.certificate().and_then(|cert| FrontImages::open_in_with_tree(cache_root, true, Some(cert)));
+            let report = fence_publication(inputs, tree, b"/cache/relax/cache/front_graph-", || certified.as_ref().unwrap_or(&images).finish_boot_load_checked(&mut prog));
             if !report.graph_written {
                 println!("[jit-boot] {}: front load report: {}/{} crate records, graph={}, err={:?}",
                     target.package_name, report.records_written, report.crates_total, report.graph_written, report.failure_reason);
@@ -399,11 +547,15 @@ fn load_app(target: &AppTarget, progress: Option<&BootProgressChannel>) -> Resul
         let mut tcx = Tcx::new();
         progress.set_stage(BootStage::ParseFront, total_steps - 1, total_steps, "Collecting types...");
         tcx.collect(&prog);
+        prof.restore_front_ms += start.elapsed().as_millis() as u64;
         (prog, tcx, None)
     } else {
-        let (prog, tcx, proof) = relax_compiler::run::restore_boot_front(&session, cache_root, &pre)?;
+        let restored = restore_app_front(inputs, &pre, &|_| {});
+        prof.restore_front_ms += start.elapsed().as_millis() as u64;
+        let (prog, tcx, proof) = restored?;
         (prog, tcx, Some(proof))
     };
+    let start = Instant::now();
     let core = prog.prelude_crate.filter(|&k| (k as usize) < prog.crates.len()).ok_or("missing core crate")?;
     let module = prog.crates[root_crate as usize].root_mod;
     let entry_def = prog.syms.get(target.entry_symbol)
@@ -411,15 +563,19 @@ fn load_app(target: &AppTarget, progress: Option<&BootProgressChannel>) -> Resul
         .filter(|&d| prog.def(d).kind == DefKind::Fn)
         .ok_or_else(|| format!("{} defines no `{}`", target.package_name, target.entry_symbol))?;
     let mut unit = Unit::new(prog, tcx, core);
+    // A snapshot rejected during placement may already have published a deferred HUD.
+    unit.hydrate.mark_ready();
     let errors = relax_compiler::domain::boot_unit_errors(&mut unit);
     if !errors.is_empty() {
         return Err(format!("{} failed unit setup:\n{}", target.package_name, errors.join("\n")));
     }
+    prof.unit_setup_ms += start.elapsed().as_millis() as u64;
     // The supervisor still owns the unit exclusively. Commit the cold front before JIT
     // compilation can extend its tables. A warm open reuses the validated fingerprints.
     let mut front_cached = proof.is_some();
     stage(progress, BootStage::ParseFront, total_steps, total_steps, "Indexing front cache...");
-    match Cache::open_in_collected(&unit, Mode::On, cache_root.to_owned(), proof.as_ref()) {
+    let cache = BootProf::measure(&mut prof.cache_open_ms, || Cache::open_in_collected_with_manifest(&unit, Mode::On, cache_root.to_owned(), proof.as_ref(), root_crate));
+    match cache {
         Ok(mut cache) => {
             if !front_cached && unit.prog.record_front {
                 match cache.record_collected_checked(&unit.prog, &unit.tcx) {
@@ -438,8 +594,8 @@ fn load_app(target: &AppTarget, progress: Option<&BootProgressChannel>) -> Resul
                     }
                 }
             }
-            cache.load_manifest(root_crate);
-            println!("[jit-boot] {}: {} crates, {} code stores, {} entries", target.package_name, order.len(), cache.stats.code_stores, cache.stats.index_entries);
+            BootProf::measure(&mut prof.load_manifest_ms, || cache.load_manifest(root_crate));
+            println!("[jit-boot] {}: {} crates, {} code stores, {} entries", target.package_name, app_crates, cache.stats.code_stores, cache.stats.index_entries);
             jit::CODE_CACHE_EMPTY.store(cache.stats.code_stores == 0, Ordering::Relaxed);
             unit.set_cache(cache);
         }
@@ -454,23 +610,28 @@ fn load_app(target: &AppTarget, progress: Option<&BootProgressChannel>) -> Resul
     // SAFETY: the unit lives as long as the code that runs from it.
     unsafe { jit::set_runtime_unit(up) };
     let main_slot = owner::call(owner::Class::Program, || unit.fn_id(FnKey::Inst(entry_def, vec![])));
-    Ok(LoadedApp { up, root_crate, main_def: entry_def, main_slot, crates: order.len(), front_cached, front_failure_reason })
+    println!("{}", shim::format_boot_io_prof("after-load"));
+    Ok(LoadedApp { up, root_crate, main_def: entry_def, main_slot, crates: app_crates, front_cached, front_failure_reason })
 }
 
 /// Runs the app's entry in the unit's permanent boot domain.
-fn run_app(app: LoadedApp, target: &AppTarget) -> Result<(), String> {
-    // SAFETY: the unit is leaked and live.
-    let unit = unsafe { &*app.up };
-    let entry = owner::call(owner::Class::Program, || unit.entry(app.main_slot));
-    println!("[jit-boot] {} starts at {entry:#x} (crate {})", target.package_name, app.root_crate);
-    // SAFETY: app.up is leaked for the device's lifetime and entry is app.main_def's slot.
-    let res = unsafe { relax_compiler::domain::run_boot_entry(app.up, target.package_name, app.root_crate, app.main_def, entry) };
-    if res.is_ok() {
-        println!("[jit-boot] {} main() returned cleanly", target.package_name);
-        // Let detached loggers flush their queued messages before the host exits.
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    res
+fn spawn_app_main(app: LoadedApp, target: &AppTarget) -> AppMain {
+    let package = target.package_name;
+    spawn_app_main_thread(package, move || {
+        let app = app;
+        // SAFETY: the unit is leaked for the device's lifetime and the owner resolves its entry.
+        let entry = owner::call(owner::Class::Program, || unsafe { (&*app.up).entry(app.main_slot) });
+        println!("[jit-boot] {package} starts at {entry:#x} (crate {})", app.root_crate);
+        unsafe { relax_compiler::domain::run_boot_entry(app.up, package, app.root_crate, app.main_def, entry) }
+    })
+}
+
+fn spawn_app_main_slots(up: *mut Unit, target: &AppTarget, ctor_slots: Vec<u32>, main_slot: u32, lang_start_slot: Option<u32>) -> AppMain {
+    let package = target.package_name;
+    let address = up as usize;
+    spawn_app_main_thread(package, move || unsafe {
+        relax_compiler::domain::run_boot_entry_slots(address as *mut Unit, package, 0, &ctor_slots, main_slot, lang_start_slot)
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -480,7 +641,7 @@ fn run_app(app: LoadedApp, target: &AppTarget) -> Result<(), String> {
 /// The cold boot's progress, for the HAL's first-frame callback (a plain `fn`, lock-free).
 static PROGRESS: OnceLock<Arc<BootProgressChannel>> = OnceLock::new();
 
-static APP_FIRST_FRAME: AtomicBool = AtomicBool::new(false);
+static APP_FIRST_FRAME: OnceLock<Instant> = OnceLock::new();
 static FB_GATE: DirectFbGate = DirectFbGate::new();
 
 /// `FB_GATE`'s sleeps on the kernel futex; a thread the kernel refuses (`-EINVAL`: an RT thread
@@ -518,7 +679,7 @@ fn dma_barrier() {
 
 fn with_pal_fb(pal: &KernelPalTable, f: impl FnOnce(&mut [u32], &FramebufferInfo)) -> bool {
     let fb = &pal.fb;
-    if APP_FIRST_FRAME.load(Ordering::Acquire)
+    if APP_FIRST_FRAME.get().is_some()
         || fb.present == 0
         || fb.bpp != 32
         || fb.width == 0
@@ -584,66 +745,193 @@ pub fn splash_fail(pal: &KernelPalTable, error: &str) {
 }
 
 fn notify_first_frame(ns: u64) {
-    APP_FIRST_FRAME.store(true, Ordering::Release);
+    let frame_at = Instant::now();
+    shim::end_boot_io_prof();
+    if let Some(pal) = BOOT_PAL.get().filter(|pal| pal.version >= 11) {
+        (pal.boot_notify)(makepad_os_core::abi::BOOT_NOTIFY_APP_FIRST_FRAME);
+    }
+    let _ = APP_FIRST_FRAME.set(frame_at);
     FB_GATE.close_wait(&PalGateWait(BOOT_PAL.get().copied()));
     if let Some(p) = PROGRESS.get() {
         p.notify_app_first_frame(ns);
     }
 }
 
-fn arm_relax_startup(app: &LoadedApp, warm: bool) {
+fn arm_relax_startup(up: *mut Unit, warm: bool) {
     // SAFETY: the unit is live for the process and startup precedes app-main.
-    let unit = unsafe { &*app.up };
+    let unit = unsafe { &*up };
+    jit::set_startup_awaits_present(true);
     jit::begin_startup_phase();
     jit::enable_pipelining(&unit.session.options);
     if warm {
-        unsafe { jit::spec_seed_manifest(app.up) };
+        jit::prelinked_start();
+        if unit.hydrate.is_ready() {
+            unsafe { jit::spec_seed_manifest(up) };
+        }
     }
     jit::startup_main(true);
 }
 
-fn spawn_app_main(app: LoadedApp, target: &AppTarget) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
-    let target = target.clone();
+type AppMain = Result<std::thread::JoinHandle<Result<(), String>>, String>;
+
+fn spawn_app_main_thread(package: &'static str, entry: impl FnOnce() -> Result<(), String> + Send + 'static) -> AppMain {
     std::thread::Builder::new()
         .name("app-main".into())
         .stack_size(8 << 20)
         .spawn(move || {
+            if let Some(pal) = BOOT_PAL.get().filter(|p| p.version >= 10) {
+                use makepad_os_core::abi::{CORE_PREF_PREFER_BIG, SCHED_CLASS_INTERACTIVE};
+                (pal.thread_set_sched)(SCHED_CLASS_INTERACTIVE, CORE_PREF_PREFER_BIG);
+            }
             let _ = makepad_cpu_budget::set_ui_thread();
-            run_app(app, &target)
+            shim::set_boot_io_main();
+            #[cfg(target_arch = "aarch64")]
+            makepad_os_jit_host::hal_mali::boot_app_enter(BOOT_PAL.get().expect("boot PAL installed"));
+            let result = entry();
+            if result.is_ok() {
+                println!("[jit-boot] {package} main() returned cleanly");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result
         })
         .map_err(|e| format!("Cannot start app thread: {e}"))
 }
 
-/// Boots the configured app and returns when its main thread exits.
+static STD_VERIFIED: OnceLock<bool> = OnceLock::new();
+static STD_VERIFY_FN: OnceLock<fn() -> Result<String, String>> = OnceLock::new();
+
+pub fn ensure_std_verified() -> bool {
+    let ok = *STD_VERIFIED.get_or_init(|| {
+        // Markers run this before the cached boot chooses its verifier.
+        let verify = STD_VERIFY_FN.get().copied().unwrap_or(crate::verify_std_from_store);
+        crate::step("jit_verify_std_from_store_ok", verify)
+    });
+    if ok {
+        if let Some(pal) = BOOT_PAL.get().filter(|pal| pal.version >= 11) {
+            (pal.boot_notify)(makepad_os_core::abi::BOOT_NOTIFY_APP_VERIFIED);
+        }
+    }
+    ok
+}
+
+fn verify_warm_std(pal: &KernelPalTable) -> bool {
+    if ensure_std_verified() { return true; }
+    if let Err(e) = std::fs::remove_file(jit_cache::JIT_MANIFEST_PATH) {
+        println!("[FAIL] jit-boot: could not invalidate boot manifest: {e}");
+    }
+    if pal.version >= 11 {
+        (pal.boot_notify)(makepad_os_core::abi::BOOT_NOTIFY_APP_FAILED);
+    }
+    false
+}
+
+/// The DSO marker also uses the cached boot when the commercial sources are present.
 pub fn boot_cached_jit_app(pal: &'static KernelPalTable, target: AppTarget) -> bool {
+    boot_cached_jit_app_with_verifier(pal, target, crate::verify_std_from_store)
+}
+
+/// Boots the configured app and returns when its main thread exits.
+pub fn boot_cached_jit_app_with_verifier(pal: &'static KernelPalTable, target: AppTarget, verify: fn() -> Result<String, String>) -> bool {
+    let _ = STD_VERIFY_FN.set(verify);
     let _ = BOOT_PAL.set(pal);
-    let t0 = Instant::now();
+    shim::set_boot_io_main();
+    let ok = run_cached_jit_app(pal, target);
+    if pal.version >= 11 {
+        use makepad_os_core::abi::{BOOT_NOTIFY_APP_EXITED, BOOT_NOTIFY_APP_FAILED};
+        (pal.boot_notify)(if ok { BOOT_NOTIFY_APP_EXITED } else { BOOT_NOTIFY_APP_FAILED });
+    }
+    ok
+}
+
+fn run_cached_jit_app(pal: &'static KernelPalTable, target: AppTarget) -> bool {
+    let mut prof = BootProf::new();
+    let t0 = prof.t0;
+    if pal.version >= 10 {
+        use makepad_os_core::abi::{CORE_PREF_PREFER_BIG, SCHED_CLASS_INTERACTIVE};
+        (pal.thread_set_sched)(SCHED_CLASS_INTERACTIVE, CORE_PREF_PREFER_BIG);
+    }
+    #[cfg(target_arch = "aarch64")]
+    makepad_os_jit_host::hal_mali::begin_boot_prof(pal);
     splash_init(pal, 210, &format!("Resolving {}...", target.package_name));
-    if let Err(e) = bring_up(pal, &target) {
+    if let Err(e) = BootProf::measure(&mut prof.bring_up_ms, || bring_up(pal, &target)) {
         println!("[FAIL] jit-boot: {} bring-up: {e}", target.app_id);
         splash_fail(pal, &e);
         return false;
     }
-    prepare_relax();
+    BootProf::measure(&mut prof.prepare_relax_ms, prepare_relax);
+    if pal.version >= 10 {
+        // Place the Relax owner thread on a BIG core during boot (restore to ANY after first frame).
+        owner::call(owner::Class::Program, || {
+            use makepad_os_core::abi::{CORE_PREF_PREFER_BIG, SCHED_CLASS_INTERACTIVE};
+            (pal.thread_set_sched)(SCHED_CLASS_INTERACTIVE, CORE_PREF_PREFER_BIG);
+        });
+    }
+    let start = Instant::now();
     crate::provided_host::register_provided_host_crates();
     let o3 = false;
     let host_abi = crate::provided_host::build_host_abi_descriptor(pal, host_c_abi_exports());
+    prof.host_abi_ms = start.elapsed().as_millis() as u64;
     let opts = codegen_opts_hash(o3);
     let manifest_root = Path::new(target.manifest_path);
-    let probe = jit_cache::probe_boot_cache(target.app_id, manifest_root, &host_abi, opts);
+    let session = boot_session();
+    let (probe, tree_key) = BootProf::measure(&mut prof.probe_ms, || {
+        let versions = jit_cache::source_versions(pal);
+        let expected = jit_cache::build_expected_manifest(target.app_id, &host_abi, opts);
+        let key = versions.and_then(|v| jit_cache::boot_tree_key(pal, &expected, v, &session.options.cfgs, target.package_name, ensure_std_verified));
+        let probe = match jit_cache::probe_expected_manifest(manifest_root, &expected) {
+            CacheProbeOutcome::WarmHit { .. } if key.is_none() =>
+                CacheProbeOutcome::ColdMiss { reason: jit_cache::CacheMissReason::GitTreeChanged, reuse_rcs_stores: true, expected },
+            outcome => outcome,
+        };
+        (probe, key)
+    });
+    let inputs = BootInputs {
+        session,
+        tree_key: std::sync::Mutex::new(tree_key),
+        pal,
+    };
     println!("[jit-boot] {} probed in {} ms: {probe:?}", target.app_id, t0.elapsed().as_millis());
 
     let (expected, reuse, restored_app) = match probe {
-        CacheProbeOutcome::WarmHit { manifest } => {
+        CacheProbeOutcome::WarmHit { manifest } => 'warm: {
+            let Some(tree) = inputs.current_tree() else { break 'warm (manifest, true, None) };
+            let target_tag = relax_compiler::codegen_id::target_tag();
+            let seal = jit_cache::code_snap_seal_hash(&tree.key, &manifest, &target_tag);
+            splash_draw(pal, 350, "Loading cached machine code...", false);
+            let loaded = BootProf::measure(&mut prof.code_snap_ms, || unsafe {
+                jit::load_code_snapshot(&inputs.session, &seal, Path::new(jit_cache::JIT_CODE_SNAP_PATH))
+            });
+            match loaded {
+                Ok(mut snap) if inputs.current_tree().is_none() => {
+                    // The sources changed during SD reads. Release the unpublished arenas.
+                    snap.unit.retired = true;
+                    println!("[jit-boot] source tree changed during code-snap load; starting cold");
+                    break 'warm (manifest, true, None);
+                }
+                Ok(snap) => return run_warm_code_snap(pal, snap, manifest, seal, tree, &target, inputs, prof),
+                Err(why) => println!("[jit-boot] code-snap miss ({why}); falling back to full warm restore"),
+            }
             splash_draw(pal, 380, "Restoring cached front end...", false);
-            match load_app(&target, None) {
+            // BOOT_TRACE also enables per-file diagnostics on fallback. Only enable the
+            // collected section timings here, where a whole restore reads a single image.
+            let enable_trace = std::env::var_os("RELAX_COLLECTED_TRACE").is_none();
+            if enable_trace { std::env::set_var("RELAX_COLLECTED_TRACE", "1"); }
+            let restored = load_app(&target, &inputs, &manifest, None, &mut prof);
+            if enable_trace { std::env::remove_var("RELAX_COLLECTED_TRACE"); }
+            match restored {
                 Ok(app) => {
                     splash_draw(pal, 540, "Prelinking startup image...", false);
-                    if prelink_warm(&app) {
-                        println!("[jit-boot] warm: {} crates ready in {} ms", app.crates, t0.elapsed().as_millis());
-                        return run_warm(pal, app, &target, t0);
+                    let signals = BootProf::measure(&mut prof.prelink_ms, || prelink_warm(&app));
+                    println!("{}", shim::format_boot_io_prof("after-prelink"));
+                    if inputs.current_tree().is_some() {
+                        if let Some(signals) = signals {
+                            println!("[jit-boot] warm: {} crates ready in {} ms", app.crates, t0.elapsed().as_millis());
+                            return run_warm(pal, app, manifest, signals, &target, prof, Some(seal), true);
+                        }
+                        (manifest, true, Some(app))
+                    } else {
+                        (manifest, true, None)
                     }
-                    (manifest, true, Some(app))
                 }
                 Err(e) => {
                     println!("[jit-boot] warm load failed ({e}); compiling with the boot screen");
@@ -660,28 +948,350 @@ pub fn boot_cached_jit_app(pal: &'static KernelPalTable, target: AppTarget) -> b
         }
     };
     splash_draw(pal, 210, &format!("First-time setup: resolving {}...", target.display_name), false);
-    if !reuse {
-        let _ = std::fs::remove_dir_all(jit_cache::JIT_CACHE_DIR);
-    }
-    cold_boot(pal, &target, expected, t0, restored_app)
+    cold_boot(pal, &target, inputs, expected, prof, restored_app, reuse)
 }
 
-fn run_warm(pal: &KernelPalTable, app: LoadedApp, target: &AppTarget, t0: Instant) -> bool {
+fn run_warm(
+    pal: &'static KernelPalTable, app: LoadedApp, manifest: JitBootManifest,
+    signals: HealSignals, target: &AppTarget, prof: BootProf, seal: Option<[u8; 32]>, code_snap_missed: bool,
+) -> bool {
+    let up = app.up;
+    let front_cached = app.front_cached;
+    run_warm_main(pal, up, target, prof, || spawn_app_main(app, target), |frame| {
+        if front_cached {
+            let signals = HealSignals { compiled: frame.compiled, demand_compiles: frame.demand_compiles, ..signals };
+            let task = if heal_due(&signals) { "cache-heal" } else { "tier-heal" };
+            let target = target.clone();
+            let address = up as usize;
+            let heal = std::thread::Builder::new().name(task.into()).spawn(move || {
+                set_boot_background(pal);
+                heal_warm_cache(address as *mut Unit, &target, manifest, frame.elapsed_ms, signals, seal.as_ref(), code_snap_missed);
+            });
+            if let Err(e) = heal { println!("[jit-boot] cannot start {task}: {e}"); }
+        }
+    })
+}
+
+#[derive(Default)]
+struct HydrateWakeFlags {
+    frame1_ready: bool,
+    urgent: bool,
+    cancelled: bool,
+}
+
+#[derive(Default)]
+struct HydrateWake {
+    flags: Mutex<HydrateWakeFlags>,
+    cv: Condvar,
+    frame: OnceLock<FirstFrame>,
+}
+
+impl HydrateWake {
+    fn urgent(&self) {
+        self.flags.lock().unwrap_or_else(|e| e.into_inner()).urgent = true;
+        self.cv.notify_all();
+    }
+
+    fn wait(&self, allow_urgent: bool) -> bool {
+        let flags = self.flags.lock().unwrap_or_else(|e| e.into_inner());
+        let flags = self.cv.wait_while(flags, |f| !f.cancelled && !f.frame1_ready && !(allow_urgent && f.urgent))
+            .unwrap_or_else(|e| e.into_inner());
+        flags.frame1_ready || (allow_urgent && flags.urgent)
+    }
+
+    fn first_frame(&self, frame: FirstFrame) {
+        let _ = self.frame.set(frame);
+        self.flags.lock().unwrap_or_else(|e| e.into_inner()).frame1_ready = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Dropping the first-frame callback on a launch failure or early exit also releases the worker.
+struct WakeOnExit(Arc<HydrateWake>);
+
+impl Drop for WakeOnExit {
+    fn drop(&mut self) {
+        let mut flags = self.0.flags.lock().unwrap_or_else(|e| e.into_inner());
+        if !flags.frame1_ready {
+            flags.cancelled = true;
+            self.0.cv.notify_all();
+        }
+    }
+}
+
+fn set_boot_background(pal: &KernelPalTable) {
+    use makepad_os_core::abi::{CORE_PREF_LITTLE_ONLY, SCHED_CLASS_BACKGROUND};
+    let _ = makepad_cpu_budget::set_thread_class(makepad_cpu_budget::BACKGROUND);
+    if pal.version >= 10 {
+        (pal.thread_set_sched)(SCHED_CLASS_BACKGROUND, CORE_PREF_LITTLE_ONLY);
+    }
+}
+
+fn set_hydration_interactive(pal: &KernelPalTable) {
+    use makepad_os_core::abi::{CORE_PREF_PREFER_BIG, SCHED_CLASS_INTERACTIVE};
+    let _ = makepad_cpu_budget::set_thread_class(makepad_cpu_budget::INTERACTIVE);
+    if pal.version >= 10 {
+        (pal.thread_set_sched)(SCHED_CLASS_INTERACTIVE, CORE_PREF_PREFER_BIG);
+    }
+}
+
+fn restore_front_for_hydration(
+    up: *mut Unit, hydrate: &jit::HydrateGate, inputs: &BootInputs, target: &AppTarget,
+    manifest: &JitBootManifest, tree: jit_cache::BootTree, total_slots: usize,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let boosted = AtomicBool::new(false);
+    let progress = |permille, label: &str| {
+        if hydrate.is_urgent() && !boosted.swap(true, Ordering::Relaxed) {
+            set_hydration_interactive(inputs.pal);
+        }
+        hydrate.set_progress(permille, label);
+    };
+    let check_tree = || {
+        if inputs.current_tree().is_some_and(|t| t.key == tree.key && t.versions == tree.versions) { Ok(()) }
+        else { Err("source tree changed during code snapshot hydration".to_string()) }
+    };
+    progress(100, "JIT 10%");
+    check_tree()?;
+    let recipe = prepare_app_recipe(target, inputs, manifest, None, &mut BootProf::new())?;
+    let recipe_done = Instant::now();
+    progress(250, "JIT 25%");
+    let (mut prog, tcx, proof) = restore_app_front(inputs, &recipe.pre, &|phase| match phase {
+        "crate stores" => progress(280, "JIT 28%"),
+        "Program" => progress(380, "JIT 38%"),
+        "Tcx" => progress(480, "JIT 48%"),
+        "prefix records" => progress(550, "JIT 55%"),
+        "definitions" => progress(600, "JIT 60%"),
+        _ => {}
+    })?;
+    let front_done = Instant::now();
+    progress(650, "JIT 65%");
+    let core = prog.prelude_crate.filter(|&k| (k as usize) < prog.crates.len()).ok_or("missing core crate")?;
+    let (provided, cache) = Cache::prepare_hydration_cache(&mut prog, &tcx, core, PathBuf::from(jit_cache::JIT_CACHE_DIR), Some(&proof), recipe.root_crate)?;
+    let cache_done = Instant::now();
+    progress(900, "JIT 90%");
+    check_tree()?;
+    // All reads of the front and its .rcs stores were private to this thread.
+    unsafe { Unit::attach_hydrated_front(up, prog, tcx, core, provided, cache)?; }
+    let done = Instant::now();
+    println!("[jit-boot] {}: background hydration complete in {} ms ({total_slots} slots bound; recipe={}ms, front={}ms, cache={}ms, attach={}ms)",
+        target.app_id, (done - start).as_millis(), (recipe_done - start).as_millis(), (front_done - recipe_done).as_millis(),
+        (cache_done - front_done).as_millis(), (done - cache_done).as_millis());
+    Ok(())
+}
+
+fn fail_hydration(hydrate: &jit::HydrateGate, app_id: &str, err: String) {
+    hydrate.mark_failed(err.clone());
+    let path = jit_cache::JIT_CODE_SNAP_PATH;
+    let removed = std::fs::remove_file(path);
+    let flushed = shim::flush_persistent_cache();
+    let cleared = removed.is_ok() || removed.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if cleared && flushed.is_ok() {
+        println!("[FAIL] jit-boot: {app_id} background hydration failed ({err}); cleared {path} for next-boot recovery");
+    } else {
+        println!("[FAIL] jit-boot: {app_id} background hydration failed ({err}); clearing {path}: {removed:?}, flush: {flushed:?}");
+    }
+}
+
+fn run_warm_code_snap(
+    pal: &'static KernelPalTable, snap: jit::LoadedCodeSnap, manifest: JitBootManifest, seal: [u8; 32],
+    tree: jit_cache::BootTree, target: &AppTarget, inputs: BootInputs, prof: BootProf,
+) -> bool {
+    let total_slots = snap.unit.fns.len();
+    let prelinked = snap.unit.fns.iter().filter(|f| f.compiled).count();
+    let hydrate = snap.unit.hydrate.clone();
+    let up = Box::into_raw(snap.unit);
+    unsafe { jit::set_runtime_unit(up) };
+    println!("[jit-boot] warm code-snap ready ({prelinked}/{total_slots} slots) in {} ms", prof.t0.elapsed().as_millis());
+
+    let wake = Arc::new(HydrateWake::default());
+    let urgent_wake = wake.clone();
+    hydrate.set_on_urgent(Box::new(move || urgent_wake.urgent()));
+    let worker_gate = Arc::downgrade(&hydrate);
+    hydrate.set_on_worker_start(Arc::new(move || {
+        if let Some(gate) = worker_gate.upgrade() {
+            if gate.is_urgent() { set_hydration_interactive(pal); } else { set_boot_background(pal); }
+        }
+    }));
+    let address = up as usize;
+    let end_wait = WakeOnExit(wake.clone());
+    let worker_gate = hydrate.clone();
+    let worker_target = target.clone();
+    let hydrate_work = move || {
+        let hydrate = worker_gate;
+        if !wake.wait(true) {
+            hydrate.mark_failed("App exited before its first frame".into());
+            return;
+        }
+        let up = address as *mut Unit;
+        let restored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !hydrate.is_urgent() { set_boot_background(pal); }
+            restore_front_for_hydration(up, &hydrate, &inputs, &worker_target, &manifest, tree, total_slots)
+        })).unwrap_or_else(|_| Err("jit-hydrate panicked during front restore".into()));
+        set_boot_background(pal);
+        if let Err(err) = restored {
+            fail_hydration(&hydrate, worker_target.app_id, err);
+            return;
+        }
+        // The coordinator owns std verification, including its synchronous spawn fallback.
+        // An urgent restore may finish before it starts. Only heal a presented, verified boot.
+        if !wake.wait(false) || !*STD_VERIFIED.wait() { return; }
+        let frame = wake.frame.get().expect("first frame signalled");
+        let urgent_miss = hydrate.is_urgent();
+        let early_snap = relax_compiler::postframe::live_snapshot();
+        let pre_hydration_miss = urgent_miss || frame.demand_compiles > 0 || early_snap.demand_compiles > 0;
+        if pre_hydration_miss {
+            // Capture the post-hydration burst (e.g. f=50..200 periodic frames) so any miss
+            // that woke hydration is sealed into `jit_code_snap.bin` before the next boot.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        let missed = if pre_hydration_miss {
+            let post_snap = relax_compiler::postframe::live_snapshot();
+            frame.demand_compiles.max(post_snap.demand_compiles).max(u64::from(urgent_miss))
+        } else {
+            frame.demand_compiles
+        };
+        let compiled = if pre_hydration_miss {
+            frame.compiled.max(jit::COMPILED_FNS.load(Ordering::Relaxed) as u64)
+        } else {
+            frame.compiled
+        };
+        let signals = HealSignals {
+            image_rewrite: missed > 0,
+            compiled,
+            demand_compiles: missed,
+            ..HealSignals::default()
+        };
+        heal_warm_cache(up, &worker_target, manifest, frame.elapsed_ms, signals, Some(&seal), false);
+    };
+    run_warm_main(pal, up, target, prof, || {
+        let thread = std::thread::Builder::new().name("jit-hydrate".into()).stack_size(8 << 20);
+        if let Err(e) = thread.spawn(hydrate_work) {
+            fail_hydration(&hydrate, target.app_id, format!("Cannot start jit-hydrate: {e}"));
+        }
+        spawn_app_main_slots(up, target, snap.ctor_slots, snap.main_slot, snap.lang_start_slot)
+    }, move |frame| {
+        end_wait.0.first_frame(frame);
+        drop(end_wait);
+    })
+}
+
+fn heal_warm_cache(
+    up: *mut Unit, target: &AppTarget, mut manifest: JitBootManifest,
+    elapsed_ms: u64, signals: HealSignals, seal: Option<&[u8; 32]>, code_snap_missed: bool,
+) {
+    let manifest_root = Path::new(target.manifest_path);
+    let app_id = target.app_id;
+    manifest.last_warm_load_ms = elapsed_ms.min(u64::from(u32::MAX)) as u32;
+    if heal_due(&signals) {
+        wait_for_cache_idle();
+        if !ensure_std_verified() { return; }
+        match commit_observed_startup_sealed(up, manifest_root, &mut manifest, false, seal) {
+            Ok(r) => println!("[jit-boot] {app_id}: warm self-heal committed ({} MiB, {} keys, {} pruned) in {} ms (trigger: compiled={}, demand_compiles={})",
+                r.rcs_bytes_after_prune >> 20, r.store_keys_flushed, r.rcs_files_pruned, r.flush_ms, signals.compiled, signals.demand_compiles),
+            Err(e) => println!("[jit-boot] {app_id}: warm self-heal commit failed: {e}"),
+        }
+        return;
+    }
+    if !wait_for_verified_tier_idle() { return; }
+    let upgrades = unsafe { jit::startup_tier_upgrades(up) };
+    if upgrades < 16 {
+        if let Some(seal) = seal.filter(|_| code_snap_missed) {
+            match jit_cache::record_code_snapshot_only(up, manifest_root, seal) {
+                Ok(jit::CodeSnapWriteOutcome::Recorded) => println!("[jit-boot] {app_id}: recorded missing or damaged warm code snapshot"),
+                Ok(jit::CodeSnapWriteOutcome::Skipped(why)) => println!("[jit-boot] code snapshot skipped: {why}"),
+                Err(e) => println!("[jit-boot] code snapshot record failed: {e}"),
+            }
+        }
+        return;
+    }
+    if relax_compiler::postframe::live_snapshot().o3_done > 0 { manifest.flags |= JIT_FLAG_HAS_O3_AHEAD; }
+    match commit_observed_startup_sealed(up, manifest_root, &mut manifest, true, seal) {
+        Ok(r) => println!("[jit-boot] {app_id}: tier-heal committed ({} MiB, {} keys, {} pruned) in {} ms ({upgrades} startup tier upgrades)",
+            r.rcs_bytes_after_prune >> 20, r.store_keys_flushed, r.rcs_files_pruned, r.flush_ms),
+        Err(e) => println!("[jit-boot] {app_id}: tier-heal commit failed: {e}"),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FirstFrame {
+    elapsed_ms: u64,
+    demand_compiles: u64,
+    compiled: u64,
+}
+
+fn run_warm_main(
+    pal: &'static KernelPalTable, up: *mut Unit, target: &AppTarget, mut prof: BootProf,
+    launch: impl FnOnce() -> AppMain, on_frame: impl FnOnce(FirstFrame),
+) -> bool {
     let progress = PROGRESS.get_or_init(|| Arc::new(BootProgressChannel::new()));
     let mut text = [0; STATUS_TEXT_CAP];
     let base = progress.snapshot(&mut text).fns_installed;
     on_app_first_frame(notify_first_frame);
-    splash_draw(pal, 960, &format!("Starting {}...", target.display_name), false);
-    arm_relax_startup(&app, true);
+    splash_draw(pal, 420, &format!("Starting {}...", target.display_name), false);
+    arm_relax_startup(up, true);
     spawn_shader_cache_writer();
-    let ran = spawn_app_main(app, target).and_then(|main| {
-        while !APP_FIRST_FRAME.load(Ordering::Acquire) && !main.is_finished() {
-            std::thread::sleep(Duration::from_millis(33));
+    prof.spawn_at = Some(Instant::now());
+    let ran = launch().and_then(|main| {
+        const SPIN: [char; 4] = ['|', '/', '-', '\\'];
+        let mut tick = 0u32;
+        let mut last_p = SPLASH_PERMILLE.load(Ordering::Acquire);
+        let mut last_status = format!("Starting {}...", target.display_name);
+        while APP_FIRST_FRAME.get().is_none() && !main.is_finished() {
+            std::thread::sleep(Duration::from_millis(60));
+            tick = tick.wrapping_add(1);
+            let hyd = relax_compiler::postframe::hydrate_status();
+            let snap = relax_compiler::postframe::live_snapshot();
+            let compiled = jit::COMPILED_FNS.load(Ordering::Relaxed);
+            let (raw_p, status) = if snap.ui_waiting {
+                let s = SPIN[(tick as usize) & 3];
+                if let Some(h) = hyd.filter(|h| h.state == jit::HydrateState::Hydrating) {
+                    let pct = ((u32::from(h.permille) * 100) / 1000).min(100);
+                    let bar = 540u16.saturating_add((h.permille * 38 / 100).min(380));
+                    (bar, format!("Loading JIT {pct}% {s}"))
+                } else if compiled > 0 {
+                    let bar = 920u16.saturating_add(((compiled.min(300) * 60) / 300) as u16);
+                    (bar, format!("Compiling UI ({compiled} fns) {s}"))
+                } else {
+                    (920, format!("Linking JIT {s}"))
+                }
+            } else if compiled > 0 {
+                let s = SPIN[(tick as usize) & 3];
+                let bar = 920u16.saturating_add(((compiled.min(300) * 60) / 300) as u16);
+                (bar, format!("Preparing {} ({compiled} fns) {s}", target.display_name))
+            } else {
+                let bar = 420u16.saturating_add((tick * 4).min(120) as u16);
+                (bar, format!("Starting {}...", target.display_name))
+            };
+            let p = last_p.max(raw_p).min(980);
+            if p != last_p || status != last_status {
+                splash_draw(pal, p, &status, false);
+                last_p = p;
+                last_status = status;
+            }
         }
-        if APP_FIRST_FRAME.load(Ordering::Acquire) {
-            finish_first_frame(target, t0, progress, base);
+        let verifier = if APP_FIRST_FRAME.get().is_some() {
+            on_frame(finish_first_frame(target, prof, progress, base));
+            if STD_VERIFIED.get().is_some() { None } else {
+                std::thread::Builder::new().name("std-verify".into()).spawn(move || {
+                    use makepad_os_core::abi::{CORE_PREF_LITTLE_ONLY, SCHED_CLASS_BACKGROUND};
+                    if pal.version >= 10 {
+                        (pal.thread_set_sched)(SCHED_CLASS_BACKGROUND, CORE_PREF_LITTLE_ONLY);
+                    }
+                    verify_warm_std(pal)
+                }).ok()
+            }
+        } else {
+            drop(on_frame);
+            None
+        };
+        // If spawning failed or the app exited before presenting, still run the check once.
+        let synchronous_ok = verifier.is_some() || verify_warm_std(pal);
+        let result = main.join().unwrap_or_else(|_| Err("App thread panicked".into()));
+        if !synchronous_ok || verifier.is_some_and(|job| !job.join().unwrap_or(false)) {
+            return Err("Standard library digest check failed".into());
         }
-        main.join().unwrap_or_else(|_| Err("App thread panicked".into()))
+        result
     });
     match ran {
         Ok(()) => true,
@@ -693,27 +1303,114 @@ fn run_warm(pal: &KernelPalTable, app: LoadedApp, target: &AppTarget, t0: Instan
     }
 }
 
-/// Release startup compilation from the foreground, outside the display callback.
-fn finish_first_frame(target: &AppTarget, t0: Instant, progress: &BootProgressChannel, base: u32) -> u64 {
+/// Release startup compilation outside the display callback. Return the frame's
+/// elapsed milliseconds, demand count, and compiled count from its telemetry snapshot.
+fn finish_first_frame(target: &AppTarget, mut prof: BootProf, progress: &BootProgressChannel, base: u32) -> FirstFrame {
     jit::relax_first_present();
-    let elapsed = t0.elapsed().as_millis() as u64;
+    if let Some(pal) = BOOT_PAL.get().filter(|p| p.version >= 10) {
+        use makepad_os_core::abi::{CORE_PREF_ANY, SCHED_CLASS_NORMAL};
+        // Release boot-time BIG-core pinning on coordinator & owner so UI owns the A72 cores cleanly.
+        (pal.thread_set_sched)(SCHED_CLASS_NORMAL, CORE_PREF_ANY);
+        owner::call(owner::Class::Program, || {
+            (pal.thread_set_sched)(SCHED_CLASS_NORMAL, CORE_PREF_ANY);
+        });
+    }
+    let frame = *APP_FIRST_FRAME.get().expect("frame signalled");
+    let elapsed = frame.duration_since(prof.t0).as_millis() as u64;
+    prof.spawn_to_first_frame_ms = frame.duration_since(prof.spawn_at.expect("app spawned")).as_millis() as u64;
+    println!("[boot-prof] jit-phases: bring_up={}ms prepare_relax={}ms host_abi={}ms probe={}ms code_snap={}ms unit_graph={}ms ug_load={}ms check_provided={}ms build_scripts={}ms substitutes={}ms recipe={}ms restore_front={}ms unit_setup={}ms cache_open={}ms manifest={}ms prelink={}ms run_warm={}ms total={elapsed}ms",
+        prof.bring_up_ms, prof.prepare_relax_ms, prof.host_abi_ms, prof.probe_ms, prof.code_snap_ms, prof.unit_graph_ms, prof.unitgraph_load_ms,
+        prof.check_provided_ms, prof.build_scripts_ms, prof.substitutes_ms, prof.recipe_ms, prof.restore_front_ms,
+        prof.unit_setup_ms, prof.cache_open_ms, prof.load_manifest_ms, prof.prelink_ms, prof.spawn_to_first_frame_ms);
+    let snap = relax_compiler::postframe::live_snapshot();
+    let compiled = jit::COMPILED_FNS.load(Ordering::Relaxed) as u64;
+    println!("[boot-prof] jit-warm: ui_wait_ns={} owner_wait_ns={} installed={} compiled={} demand_compiles={} o2_done={} o2_queued={} o2_active={} o3_done={} o3_queued={} o3_active={} {}",
+        snap.ui_wait_ns, snap.owner_wait_ns, snap.installed_fns, compiled, snap.demand_compiles,
+        snap.o2_done, snap.o2_queued, snap.o2_active, snap.o3_done, snap.o3_queued, snap.o3_active, jit::boot_compile_prof_summary());
+    println!("{}", shim::format_boot_io_prof("first-frame"));
+    #[cfg(target_arch = "aarch64")]
+    println!("{}", makepad_os_jit_host::hal_mali::boot_prof_summary());
     let installed = progress.snapshot(&mut [0; STATUS_TEXT_CAP]).fns_installed.saturating_sub(base);
     println!("[jit-boot] {} first frame {elapsed} ms after the probe began ({installed} fns installed)", target.app_id);
-    elapsed
+    FirstFrame { elapsed_ms: elapsed, demand_compiles: snap.demand_compiles, compiled }
 }
 
 /// A partial prelink goes through lazy startup with the same live unit.
-fn prelink_warm(app: &LoadedApp) -> bool {
+fn prelink_warm(app: &LoadedApp) -> Option<HealSignals> {
     // SAFETY: the unit lives until power-off and the app has not started yet.
     let report = unsafe { jit::prelink_startup_report(app.up) };
-    let unit = unsafe { &*app.up };
-    let entry_ready = owner::call(owner::Class::Program, || unit.fns[app.main_slot as usize].compiled);
+    let (entry_ready, manifest_missing) = owner::call(owner::Class::Program, || {
+        let unit = unsafe { &*app.up };
+        (unit.fns[app.main_slot as usize].compiled, unit.cache.as_ref().map_or(0, |c| c.manifest_missing as u64))
+    });
     let complete = report.has_startup_image && report.prelinked > 0 && entry_ready
         && report.stats.is_some_and(|s| s.packs_rejected == 0 && s.prelink_changed == 0 && s.prelink_failed == 0);
     if !complete {
         println!("[jit-boot] incomplete startup image ({} slots prelinked); compiling with the boot screen", report.prelinked);
     }
-    complete
+    // Failed or changed prelinks already take the cold commit path. Relax keeps its
+    // seeded and uncalled slot counts private. The demand count is sampled at first frame.
+    complete.then_some(HealSignals { image_rewrite: report.image_rewrite, manifest_missing, ..HealSignals::default() })
+}
+
+fn wait_for_verified_tier_idle() -> bool {
+    let start = Instant::now();
+    let mut idle = None;
+    while start.elapsed() < Duration::from_secs(60) {
+        match STD_VERIFIED.get() {
+            Some(false) => return false,
+            Some(true) if !jit::tier_queue_busy() => {
+                if idle.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) { return true; }
+            }
+            _ => idle = None,
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    false
+}
+
+fn wait_for_cache_idle() {
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_millis(2_500));
+    while relax_compiler::postframe::ui_idle_ns() < 1_000_000_000 && start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn commit_observed_startup_sealed(
+    up: *mut Unit, manifest_root: &Path, manifest: &mut JitBootManifest, force_image: bool, seal: Option<&[u8; 32]>,
+) -> Result<jit_cache::FlushReport, String> {
+    use relax_compiler::{borrowck::lazy, cache::warm_count};
+    let start = Instant::now();
+    let records = || warm_count::get(warm_count::RECORDS_WAITING);
+    // Let Relax's startup worker encode its batches. A live app can keep adding
+    // work, and a short tail can stay below the worker's automatic drain threshold.
+    while start.elapsed() < Duration::from_millis(2_500)
+        && (records() != 0 || lazy::queued() != 0 || lazy::running().is_some())
+    {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    jit::sweep_verdicts();
+    // The embedded unit has no cmd_run monitor to transfer completed verdicts.
+    let verdicts = owner::call(owner::Class::Program, || {
+        // SAFETY: this live unit's cache is accessed exclusively on its owner.
+        let cache = unsafe { (&mut *up).cache.as_mut() }.ok_or("no disk cache attached")?;
+        let verdicts = lazy::take_verdict_keys();
+        let count = verdicts.len();
+        for (key, verdict) in verdicts { cache.record_borrowck(key, verdict); }
+        Ok::<_, String>(count)
+    })?;
+    let pending = records();
+    // Do NOT call `jit::flush_disk_cache` here: `flush()` clears `c.pending_keys` without
+    // reopening the stores it just wrote, which would blind `record_manifest` inside
+    // `commit_boot_cache` (`record_startup_and_flush` calls `flush_cache_records()` BEFORE
+    // `record_manifest` and `c.flush()` AFTER).
+    if start.elapsed() > Duration::from_millis(500) {
+        println!("[jit-boot] cache drain took {} ms ({verdicts} verdicts, {pending} residual records, {} checks still queued)",
+            start.elapsed().as_millis(), lazy::queued());
+    }
+    let budget = auto_cache_budget_bytes(shim::store_free_bytes());
+    jit_cache::commit_boot_cache_with_snap(up, manifest_root, manifest, budget, force_image, seal)
 }
 
 /// Writes the shader cache behind the running app, now and then (a write happens only when a new
@@ -794,10 +1491,20 @@ fn progress_line(
 fn cold_boot(
     pal: &'static KernelPalTable,
     target: &AppTarget,
+    inputs: BootInputs,
     mut manifest: JitBootManifest,
-    t0: Instant,
+    mut prof: BootProf,
     restored_app: Option<LoadedApp>,
+    reuse_rcs_stores: bool,
 ) -> bool {
+    if !ensure_std_verified() {
+        splash_fail(pal, "Standard library digest check failed");
+        return false;
+    }
+    if !reuse_rcs_stores {
+        let _ = std::fs::remove_dir_all(jit_cache::JIT_CACHE_DIR);
+    }
+    let t0 = prof.t0;
     let progress = PROGRESS.get_or_init(|| Arc::new(BootProgressChannel::new())).clone();
     progress.set_stage(BootStage::ProbeCache, 0, 1, "");
     let mut text = [0; STATUS_TEXT_CAP];
@@ -813,12 +1520,13 @@ fn cold_boot(
             let result = (|| {
                 let app = match restored_app {
                     Some(app) => app,
-                    None => load_app(&app_target, Some(&sup_progress))?,
+                    None => load_app(&app_target, &inputs, &manifest, Some(&sup_progress), &mut prof)?,
                 };
                 sup_progress.set_stage(BootStage::CompileCrates, 0, 1, "");
-                arm_relax_startup(&app, false);
+                arm_relax_startup(app.up, false);
+                prof.spawn_at = Some(Instant::now());
                 let main = spawn_app_main(app.clone(), &app_target)?;
-                let _ = app_tx.send(Ok(app));
+                let _ = app_tx.send(Ok((app, prof, inputs)));
                 main.join().unwrap_or_else(|_| Err("App thread panicked".into()))
             })();
             if let Err(e) = &result {
@@ -862,11 +1570,11 @@ fn cold_boot(
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if APP_FIRST_FRAME.load(Ordering::Acquire) {
+        if APP_FIRST_FRAME.get().is_some() {
             break;
         }
         if app_exited.load(Ordering::Acquire) {
-            if APP_FIRST_FRAME.load(Ordering::Acquire) {
+            if APP_FIRST_FRAME.get().is_some() {
                 break;
             }
             println!("[jit-boot] {} exited before its first frame", target.app_id);
@@ -936,8 +1644,7 @@ fn cold_boot(
         }
         std::thread::sleep(Duration::from_millis(33));
     }
-    let first_frame_ms = finish_first_frame(target, t0, &progress, base_fns);
-    let app = match loaded_app {
+    let (app, prof, inputs) = match loaded_app {
         Some(app) => app,
         None => match app_rx.recv() {
             Ok(Ok(app)) => app,
@@ -949,6 +1656,8 @@ fn cold_boot(
         },
     };
 
+    let first_frame_ms = finish_first_frame(target, prof, &progress, base_fns).elapsed_ms;
+
     // the caches, behind the running app
     let manifest_root = PathBuf::from(target.manifest_path);
     let app_id = target.app_id;
@@ -956,7 +1665,6 @@ fn cold_boot(
         let _ = makepad_cpu_budget::set_thread_class(makepad_cpu_budget::BACKGROUND);
         manifest.last_cold_compile_ms = first_frame_ms.min(u64::from(u32::MAX)) as u32;
         manifest.flags &= !JIT_FLAG_HAS_O3_AHEAD;
-        let budget = auto_cache_budget_bytes(shim::store_free_bytes());
         // (the whole LoadedApp moves in: it is Send, its raw pointer field alone is not)
         let app = app;
         if !app.front_cached {
@@ -965,14 +1673,10 @@ fn cold_boot(
             flush_shader_cache();
             return;
         }
-        let wait_start = Instant::now();
-        std::thread::sleep(Duration::from_millis(2_500));
-        while relax_compiler::postframe::ui_idle_ns() < 1_000_000_000
-            && wait_start.elapsed() < Duration::from_secs(30)
-        {
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        match jit_cache::commit_boot_cache(app.up, &manifest_root, &mut manifest, budget) {
+        wait_for_cache_idle();
+        let seal = inputs.current_tree().map(|tree|
+            jit_cache::code_snap_seal_hash(&tree.key, &manifest, &relax_compiler::codegen_id::target_tag()));
+        match commit_observed_startup_sealed(app.up, &manifest_root, &mut manifest, false, seal.as_ref()) {
             Ok(r) => println!(
                 "[jit-boot] {app_id}: cold compile finished in {first_frame_ms} ms, cache committed ({} MiB in {}, {} keys, {} stores pruned) in {} ms",
                 r.rcs_bytes_after_prune >> 20,
@@ -995,5 +1699,44 @@ fn cold_boot(
             println!("[FAIL] jit-boot: the compile supervisor panicked");
             false
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HealSignals {
+    image_rewrite: bool,
+    compiled: u64,
+    demand_compiles: u64,
+    manifest_missing: u64,
+    seeded_startup: u64,
+    not_called_at_present: u64,
+}
+
+const HEAL_DEMAND_MIN: u64 = 8;
+const HEAL_REWRITE_MIN: u64 = 32;
+
+fn heal_due(s: &HealSignals) -> bool {
+    s.image_rewrite || s.compiled > 0
+        || s.demand_compiles >= HEAL_DEMAND_MIN
+        || s.manifest_missing > 0
+        || s.seeded_startup > 0
+        || s.not_called_at_present > HEAL_REWRITE_MIN
+}
+
+#[test]
+fn heal_due_only_on_misses() {
+    let clean = HealSignals::default();
+    assert!(!heal_due(&clean));
+    assert!(!heal_due(&HealSignals { demand_compiles: 7, ..clean }));
+    assert!(!heal_due(&HealSignals { not_called_at_present: 32, ..clean }));
+    for miss in [
+        HealSignals { compiled: 1, ..clean },
+        HealSignals { image_rewrite: true, ..clean },
+        HealSignals { demand_compiles: 8, ..clean },
+        HealSignals { manifest_missing: 1, ..clean },
+        HealSignals { seeded_startup: 1, ..clean },
+        HealSignals { not_called_at_present: 33, ..clean },
+    ] {
+        assert!(heal_due(&miss), "{miss:?}");
     }
 }

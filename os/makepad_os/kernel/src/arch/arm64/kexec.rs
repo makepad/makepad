@@ -137,6 +137,9 @@ impl<'a> Prepared<'a> {
 /// All DMA and secondary CPUs must be demonstrably stopped before modifying destination
 /// RAM. If the device or firmware never quiesces, use the factory reset path.
 pub fn exec_arm64_image(nic: &mut Gmac, plan: Prepared<'_>) -> ! {
+    if !super::rk3399_sd::drain_store_for_handoff() {
+        psci::system_reset();
+    }
     if !nic.drain_and_stop() {
         psci::system_reset();
     }
@@ -148,6 +151,7 @@ pub fn exec_arm64_image(nic: &mut Gmac, plan: Prepared<'_>) -> ! {
     if !psci::park_secondaries() {
         psci::system_reset();
     }
+    if !super::sd_idmac_mem::quiesce_for_handoff() { psci::system_reset(); }
     // The USB controllers' threads are parked or stopped; the controllers still hold rings and
     // buffers in RAM the next kernel owns.
     if !super::dwc3_usb::quiesce() {
@@ -158,10 +162,35 @@ pub fn exec_arm64_image(nic: &mut Gmac, plan: Prepared<'_>) -> ! {
     unsafe { pstore_console::handoff_after_quiesce() };
     mmu::dcache_clean_invalidate_range(plan.image.as_ptr() as u64, plan.image.len());
     mmu::dcache_clean_invalidate_range(mmu::phys_to_virt(plan.dst.base), plan.dst.size as usize);
-    mmu::dcache_clean_range(plan.dtb.base, plan.dtb.size as usize);
+    mmu::dcache_clean_invalidate_range(mmu::phys_to_virt(plan.dtb.base), plan.dtb.size as usize);
     unsafe {
         asm!("ic iallu","dsb sy","isb","br {entry}",entry=in(reg) plan.trampoline.0,
             in("x0") plan.dst.base,in("x1") plan.src_pa,in("x2") plan.image.len(),
             in("x3") plan.dtb.base,options(noreturn))
     }
+}
+
+/// Quiesces Ethernet DMA, local interrupts/timer, secondary cores, and USB xHCI
+/// controllers in the same race-free order as `exec_arm64_image`, then resets the SoC.
+///
+/// Callers MUST complete all store flushes (including USB MSC), SD `boot_control` writes,
+/// OTA ACKs, and beeper chirps BEFORE calling this function, because parking secondary
+/// cores halts the `dwc3_usb` worker thread.
+pub fn quiesce_and_reset(nic: &mut Gmac) -> ! {
+    let _ = super::rk3399_sd::drain_store_for_handoff();
+    let _ = nic.drain_and_stop();
+    // SAFETY: masking all asynchronous exceptions on core 0 immediately before reset.
+    unsafe { asm!("msr daifset, #0xf", "isb", options(nostack)) };
+    timer::stop();
+    if let Some(gic) = irq::gic() {
+        gic.disable(TIMER_PPI_INTID);
+    }
+    // Only touch DWC3/xHCI registers directly if every secondary core (including the
+    // `dwc3_usb` worker thread) is confirmed offline; otherwise go straight to PSCI reset,
+    // which resets the SoC and DWC3 in hardware without racing a live worker core.
+    if psci::park_secondaries() {
+        let _ = super::sd_idmac_mem::quiesce_for_handoff();
+        let _ = super::dwc3_usb::quiesce();
+    }
+    psci::system_reset();
 }

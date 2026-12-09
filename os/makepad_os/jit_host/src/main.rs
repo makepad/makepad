@@ -46,7 +46,9 @@ mod driver_mgr;
 mod driver_pal;
 mod dso_host;
 mod fs_bridge;
+#[cfg(feature = "gpu-pci")]
 mod hal_amd;
+#[cfg(feature = "gpu-pci")]
 mod hal_intel;
 #[cfg(target_arch = "x86_64")]
 mod hal_nv;
@@ -156,6 +158,7 @@ const AMD_VERIFY: &str = "/amd/verify";
 /// bring-up (PCIe BAR0 GTTMMADR, Forcewake, GMD_ID, GGTT + PPGTT, RCS0/BCS0/CCS0 fences, Display probe, and HAL frame).
 const INTEL_VERIFY: &str = "/intel/verify";
 
+#[cfg(feature = "gpu-pci")]
 fn register_intel_if_present(
     pal: &'static KernelPalTable,
 ) -> Option<makepad_os_intel_isa::isa::IntelArch> {
@@ -179,6 +182,7 @@ fn register_intel_if_present(
     Some(arch)
 }
 
+#[cfg(feature = "gpu-pci")]
 fn intel_verify_main(pal: &'static KernelPalTable) -> bool {
     let ok = step("intel_hardware_bringup_ok", || {
         let Some((_, desc, arch)) = hal_intel::find_intel_gpu(pal) else {
@@ -252,6 +256,7 @@ fn intel_verify_main(pal: &'static KernelPalTable) -> bool {
     ok
 }
 
+#[cfg(feature = "gpu-pci")]
 fn register_amd_if_present(pal: &'static KernelPalTable) -> Option<makepad_os_amd_isa::isa::AmdArch> {
     let arch = hal_amd::LiveAmdBackend::register_if_present(makepad_hal::Hal::global(), pal)?;
     let compiler: makepad_platform::makepad_script::shader_compile::DrawDialectCompiler = match arch {
@@ -272,6 +277,7 @@ fn register_amd_if_present(pal: &'static KernelPalTable) -> Option<makepad_os_am
     Some(arch)
 }
 
+#[cfg(feature = "gpu-pci")]
 fn amd_verify_main(pal: &'static KernelPalTable) -> bool {
     let ok = step("amd_hardware_bringup_ok", || {
         let Some((_, desc, arch)) = hal_amd::find_amd_gpu(pal) else {
@@ -336,7 +342,7 @@ fn amd_verify_main(pal: &'static KernelPalTable) -> bool {
 /// Keep verification stores on their own framebuffer paths during the std checks.
 fn app_boot_target_hint() -> Option<app_boot::AppTarget> {
     let markers = [
-        AMD_VERIFY, INTEL_VERIFY, dso_host::MALI_VERIFY, driver_mgr::DRIVERS_ROOT,
+        AMD_VERIFY, INTEL_VERIFY, dso_host::MALI_VERIFY, dso_host::DSO_APP_DIR, driver_mgr::DRIVERS_ROOT,
         domains::COUNTER_ROOT, APP_SOURCE,
     ];
     if markers.iter().any(|p| Path::new(p).exists()) {
@@ -347,7 +353,7 @@ fn app_boot_target_hint() -> Option<app_boot::AppTarget> {
         let markers = [
             UEFI_VERIFY, VM_VERIFY, "/s6e/verify", "/s6d/verify", S6C_VERIFY, S6B_VERIFY,
             S6A_VERIFY, S4B_VERIFY, S4A_VERIFY, S3F_VERIFY, NV_VERIFY, nv_bridge::HW_VERIFY,
-            domains::DESKLINK_ROOT, domains::WM_ROOT, domains::NET_ROOT, dso_host::DSO_APP_DIR,
+            domains::DESKLINK_ROOT, domains::WM_ROOT, domains::NET_ROOT,
         ];
         if markers.iter().any(|p| Path::new(p).exists()) {
             return None;
@@ -372,22 +378,25 @@ fn jit_main(pal: &'static KernelPalTable) -> bool {
     self_update::on_startup(pal);
     let app_target = app_boot_target_hint();
     if app_target.is_some() {
-        app_boot::splash_init(pal, 180, "Checking standard library...");
+        app_boot::splash_init(pal, 180, "Starting runtime...");
     }
     let std_ok = step("jit_host_std_tls_and_unwind_ok", std_tls_and_unwind);
-    let digest_ok = step("jit_verify_std_from_store_ok", verify_std_from_store);
-    if app_target.is_some() && !(std_ok && digest_ok) {
-        let error = if !std_ok { "Runtime TLS/unwind self-check failed" } else { "Standard library digest check failed" };
-        app_boot::splash_fail(pal, error);
+    // Verification markers always check the digest here. The app boot handles its warm/cold decision.
+    let digest_ok = app_target.is_some() || app_boot::ensure_std_verified();
+    if app_target.is_some() && !std_ok {
+        app_boot::splash_fail(pal, "Runtime TLS/unwind self-check failed");
     }
-    if Path::new(AMD_VERIFY).exists() {
-        return std_ok && digest_ok && amd_verify_main(pal);
+    #[cfg(feature = "gpu-pci")]
+    {
+        if Path::new(AMD_VERIFY).exists() {
+            return std_ok && digest_ok && amd_verify_main(pal);
+        }
+        if Path::new(INTEL_VERIFY).exists() {
+            return std_ok && digest_ok && intel_verify_main(pal);
+        }
+        let _ = register_amd_if_present(pal);
+        let _ = register_intel_if_present(pal);
     }
-    if Path::new(INTEL_VERIFY).exists() {
-        return std_ok && digest_ok && intel_verify_main(pal);
-    }
-    let _ = register_amd_if_present(pal);
-    let _ = register_intel_if_present(pal);
     #[cfg(target_arch = "x86_64")]
     audio_bridge::init(pal);
     if Path::new(dso_host::MALI_VERIFY).exists() {
@@ -454,7 +463,7 @@ fn jit_main(pal: &'static KernelPalTable) -> bool {
     // no test marker: the app the store's sources hold (the DSO from the commercial pack on
     // ARM64, the WM on x86_64), through the cached JIT boot
     if let Some(target) = app_target {
-        return std_ok && digest_ok && app_boot::boot_cached_jit_app(pal, target);
+        return std_ok && app_boot::boot_cached_jit_app_with_verifier(pal, target, verify_std_from_store);
     }
     #[cfg(target_arch = "aarch64")]
     if !Path::new(APP_SOURCE).exists() {

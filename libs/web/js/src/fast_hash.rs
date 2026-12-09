@@ -2,7 +2,7 @@
 //! integer-ID maps (`Atom`, `u32`, `ObjId`, `FuncId`).
 //!
 //! Security invariant: script-controlled arbitrary string keys (`AtomTable`,
-//! `MapData::buckets`) continue using `std::collections::HashMap` (SipHash).
+//! `MapData` hashes) continue using `std::collections::HashMap` (SipHash).
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};

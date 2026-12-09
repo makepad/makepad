@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Boot ABI: the address-space map, `BootInfo`, the A/B boot slot record and the crash-log ring.
 //!
 //! One definition is shared by every loader (the UEFI loader, the KVM VMM, the in-kernel kexec)
@@ -94,6 +95,7 @@ pub const BOOT_FLAG_NO_LOW_PAGES: u32 = 1 << 5;
 /// SMT is off for the whole machine (`SmtPolicy::DisableGlobal`, `smt=off`): the kernel starts
 /// one logical CPU per physical core and reports the others as `CpuRuntimeState::DisabledSmt`.
 pub const BOOT_FLAG_DISABLE_SMT: u32 = 1 << 6;
+pub const BOOT_FLAG_SAFE_MODE: u32 = 1 << 7;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,31 +453,7 @@ impl BootInfo {
 // CRC-32 (IEEE 802.3, reflected, polynomial 0xEDB8_8320)
 // ---------------------------------------------------------------------------------------------
 
-const fn crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            k += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-}
-
-static CRC32_TABLE: [u32; 256] = crc32_table();
-
-pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        c = CRC32_TABLE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
-    }
-    c ^ 0xFFFF_FFFF
-}
+pub use crate::crc32::{crc32_ieee, Crc32};
 
 // ---------------------------------------------------------------------------------------------
 // A/B boot slots with automatic rollback
@@ -752,7 +730,36 @@ pub const KERNEL_PAL_MAGIC: u64 = 0x4D4B_5050_414C_3031; // "MKPPAL01"
 /// 7: precision wall clock and raw TPM transceive (slots 68..=71).
 /// 8: nineteen USB class-device entries follow `tpm_transceive` (slots 72..=90).
 /// 9: four kernel self-update entries follow `usb_device_xfer` (slots 91..=94).
-pub const KERNEL_PAL_VERSION: u32 = 10;
+/// 10: scheduling class, current CPU and CPU time (slots 95..=97).
+/// 11: reboot mode and application lifecycle notification (slots 98..=99).
+/// 12: pinned KV snapshots (slots 100..=103).
+/// 13: store commit sequence (slot 104).
+/// 14: non-`/cache/` source-affecting store commit sequence (slot 105).
+pub const KERNEL_PAL_VERSION: u32 = 14;
+
+/// An immutable store record, retained until the handle is closed.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoreKvSnap {
+    pub handle: u64,
+    pub byte_len: u64,
+    pub ident: u64,
+}
+const _: () = assert!(core::mem::size_of::<StoreKvSnap>() == 24);
+
+pub const REBOOT_NORMAL: u32 = 0;
+pub const REBOOT_STOCK_ANDROID: u32 = 1;
+pub const REBOOT_SAFE_MODE: u32 = 2;
+
+pub const BOOT_NOTIFY_APP_FIRST_FRAME: u32 = 1;
+pub const BOOT_NOTIFY_APP_EXITED: u32 = 2;
+pub const BOOT_NOTIFY_APP_FAILED: u32 = 3;
+pub const BOOT_NOTIFY_APP_VERIFIED: u32 = 4;
+
+/// Application boots may clear the strike counter only after both notifications, in either order.
+pub const fn boot_can_commit_stable(app_required: bool, first_frame: bool, verified: bool, failed: bool) -> bool {
+    !failed && (!app_required || (first_frame && verified))
+}
 
 pub const SCHED_CLASS_UI: u32 = 0;
 pub const SCHED_CLASS_INTERACTIVE: u32 = 1;
@@ -1134,6 +1141,14 @@ pub const PAL_MAP_FIXED_NOREPLACE: u32 = 2;
 /// its frames; a page touched again is a fresh zeroed one.
 pub const PAL_MAP_DECOMMIT: u32 = 4;
 
+/// Common argument checks for the populated anonymous mapping slot.
+pub fn valid_map_copy(len: usize, prot: u32, flags: u32, src: *const u8, src_len: usize) -> bool {
+    len != 0 && src_len <= len && (src_len == 0 || !src.is_null())
+        && matches!(flags, 0 | PAL_MAP_FIXED | PAL_MAP_FIXED_NOREPLACE)
+        && prot & !(PAL_PROT_READ | PAL_PROT_WRITE | PAL_PROT_EXEC) == 0
+        && prot & (PAL_PROT_WRITE | PAL_PROT_EXEC) != (PAL_PROT_WRITE | PAL_PROT_EXEC)
+}
+
 /// Anonymous mappings of the JIT image (`vm_map_anon` without an address) live here.
 pub const VA_MMAP_BASE: u64 = VA_HEAP_BASE + (48 << 40);
 pub const VA_MMAP_END: u64 = VA_HEAP_BASE + (80 << 40);
@@ -1433,11 +1448,41 @@ pub struct KernelPalTable {
     pub thread_current_cpu: extern "C" fn() -> u32,
     /// Accumulated on-CPU nanoseconds of the calling thread.
     pub thread_cpu_ns: extern "C" fn() -> u64,
+    // Version 11, slots 98..=99.
+    pub reboot_mode: extern "C" fn(mode: u32) -> i32,
+    pub boot_notify: extern "C" fn(event: u32) -> i32,
+    // Version 12, slots 100..=103.
+    pub store_kv_open: extern "C" fn(key: *const u8, key_len: usize, out: *mut StoreKvSnap) -> i32,
+    pub store_read_kv_range: extern "C" fn(handle: u64, off: u64, out: *mut u8, len: usize) -> i64,
+    pub vm_map_store_kv: extern "C" fn(handle: u64, file_off: u64, len: usize, prot: u32, flags: u32, hint: u64) -> u64,
+    pub store_kv_close: extern "C" fn(handle: u64) -> i32,
+    /// Version 13, slot 104: monotonic store commit sequence for the metadata mirror.
+    pub store_seq: extern "C" fn() -> u64,
+    /// Version 14, slot 105: monotonic sequence incremented on non-`/cache/` store commits or extent writes.
+    pub store_source_seq: extern "C" fn() -> u64,
+    /// Slot 106. Populate private zeroed frames before publishing the final mapping.
+    pub vm_map_copy: extern "C" fn(hint: u64, len: usize, prot: u32, flags: u32, src: *const u8, src_len: usize) -> u64,
+    /// Slots 107 and 108 return the snapshot identity without acquiring a pin.
+    pub store_put_ident: extern "C" fn(key: *const u8, key_len: usize, val: *const u8, val_len: usize, out_ident: *mut u64) -> i32,
+    pub store_kv_stat: extern "C" fn(key: *const u8, key_len: usize, out_len: *mut u64, out_ident: *mut u64) -> i32,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_health_requires_frame_and_verdict_in_either_order() {
+        for first_frame in [false, true] {
+            for verified in [false, true] {
+                assert_eq!(boot_can_commit_stable(true, first_frame, verified, false), first_frame && verified);
+                assert!(boot_can_commit_stable(false, first_frame, verified, false));
+                for required in [false, true] {
+                    assert!(!boot_can_commit_stable(required, first_frame, verified, true));
+                }
+            }
+        }
+    }
 
     fn valid_boot_info(page_size: u32) -> BootInfo {
         let mut bi = BootInfo::zeroed();
@@ -1718,13 +1763,53 @@ mod tests {
     #[test]
     fn kernel_pal_v10_layout_ok() {
         use core::mem::{offset_of, size_of};
-        assert_eq!(KERNEL_PAL_VERSION, 10);
+        assert!(KERNEL_PAL_VERSION >= 10);
         assert_eq!([
             offset_of!(KernelPalTable, thread_set_sched),
             offset_of!(KernelPalTable, thread_current_cpu),
             offset_of!(KernelPalTable, thread_cpu_ns),
         ], [904, 912, 920]);
-        assert_eq!(size_of::<KernelPalTable>(), 928);
+        assert!(size_of::<KernelPalTable>() >= 928);
+    }
+
+    #[test]
+    fn kernel_pal_v11_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert!(KERNEL_PAL_VERSION >= 11);
+        assert_eq!(offset_of!(KernelPalTable, reboot_mode), 928);
+        assert_eq!(offset_of!(KernelPalTable, boot_notify), 936);
+        assert!(size_of::<KernelPalTable>() >= 944);
+        assert_eq!(BOOT_FLAG_SAFE_MODE, 1 << 7);
+    }
+
+    #[test]
+    fn kernel_pal_v12_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert!(KERNEL_PAL_VERSION >= 12);
+        assert_eq!(offset_of!(KernelPalTable, store_kv_open), 944);
+        assert_eq!(offset_of!(KernelPalTable, store_read_kv_range), 952);
+        assert_eq!(offset_of!(KernelPalTable, vm_map_store_kv), 960);
+        assert_eq!(offset_of!(KernelPalTable, store_kv_close), 968);
+        assert!(size_of::<KernelPalTable>() >= 976);
+    }
+
+    #[test]
+    fn kernel_pal_v13_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert!(KERNEL_PAL_VERSION >= 13);
+        assert_eq!(offset_of!(KernelPalTable, store_seq), 976);
+        assert!(size_of::<KernelPalTable>() >= 984);
+    }
+
+    #[test]
+    fn kernel_pal_v14_layout_ok() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!(KERNEL_PAL_VERSION, 14);
+        assert_eq!(offset_of!(KernelPalTable, store_source_seq), 984);
+        assert_eq!(offset_of!(KernelPalTable, vm_map_copy), 992);
+        assert_eq!(offset_of!(KernelPalTable, store_put_ident), 1000);
+        assert_eq!(offset_of!(KernelPalTable, store_kv_stat), 1008);
+        assert_eq!(size_of::<KernelPalTable>(), 1016);
     }
 
     #[test]
@@ -1783,7 +1868,6 @@ mod tests {
     #[test]
     fn boot_slot_config_ab_trial_confirm_and_auto_rollback() {
         assert_eq!(core::mem::size_of::<BootSlotConfig>(), 64);
-        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926, "CRC-32 check value");
 
         let mut cfg = BootSlotConfig::new_default();
         assert_eq!(cfg.validate(), Ok(()));

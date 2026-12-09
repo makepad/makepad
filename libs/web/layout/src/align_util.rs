@@ -51,6 +51,9 @@ pub(crate) enum SelfKw {
 pub(crate) struct ContentAlign {
     pub kw: ContentKw,
     pub safe: bool,
+    /// The value named `unsafe` explicitly (a scroll container's default
+    /// safe overflow alignment then does not apply).
+    pub explicit_unsafe: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,20 +62,21 @@ pub(crate) struct SelfAlign {
     pub safe: bool,
 }
 
-fn split_overflow(s: &str) -> (bool, &str) {
+/// `(safe, explicit_unsafe, rest)` of an alignment value.
+fn split_overflow(s: &str) -> (bool, bool, &str) {
     if let Some(rest) = s.strip_prefix("safe ") {
-        (true, rest)
+        (true, false, rest)
     } else if let Some(rest) = s.strip_prefix("unsafe ") {
-        (false, rest)
+        (false, true, rest)
     } else if let Some(rest) = s.strip_prefix("legacy ") {
-        (false, rest)
+        (false, false, rest)
     } else {
-        (false, s)
+        (false, false, s)
     }
 }
 
 fn parse_content_str(s: &str) -> Option<ContentAlign> {
-    let (safe, rest) = split_overflow(s);
+    let (safe, explicit_unsafe, rest) = split_overflow(s);
     let kw = match rest {
         "normal" => ContentKw::Normal,
         "stretch" => ContentKw::Stretch,
@@ -90,11 +94,11 @@ fn parse_content_str(s: &str) -> Option<ContentAlign> {
         "last baseline" => ContentKw::LastBaseline,
         _ => return None,
     };
-    Some(ContentAlign { kw, safe })
+    Some(ContentAlign { kw, safe, explicit_unsafe })
 }
 
 fn parse_self_str(s: &str) -> Option<SelfAlign> {
-    let (safe, rest) = split_overflow(s);
+    let (safe, _, rest) = split_overflow(s);
     let kw = match rest {
         "normal" | "legacy" => SelfKw::Normal,
         "stretch" => SelfKw::Stretch,
@@ -129,7 +133,7 @@ pub(crate) fn justify_content(bs: &BoxStyle) -> ContentAlign {
         JustifyContent::SpaceAround => ContentKw::SpaceAround,
         JustifyContent::SpaceEvenly => ContentKw::SpaceEvenly,
     };
-    ContentAlign { kw, safe: false }
+    ContentAlign { kw, safe: false, explicit_unsafe: false }
 }
 
 pub(crate) fn align_content(bs: &BoxStyle) -> ContentAlign {
@@ -147,7 +151,47 @@ pub(crate) fn align_content(bs: &BoxStyle) -> ContentAlign {
         AlignContent::SpaceAround => ContentKw::SpaceAround,
         AlignContent::SpaceEvenly => ContentKw::SpaceEvenly,
     };
-    ContentAlign { kw, safe: false }
+    ContentAlign { kw, safe: false, explicit_unsafe: false }
+}
+
+/// True when CSS Align 3 §5.2 block-container `align-content` is active (anything other than `normal`).
+pub(crate) fn has_block_align_content(bs: &BoxStyle) -> bool {
+    align_content(bs).kw != ContentKw::Normal
+}
+
+/// CSS Box Alignment Level 3 §5.2 / §5.3 block-axis shift for a block container's
+/// single alignment subject (all in-flow contents as one unit), in logical block-start
+/// coordinates (`0.0` = block-start edge, `+free` = block-end edge).
+pub(crate) fn block_align_content_offset(
+    bs: &BoxStyle,
+    container_size: f32,
+    subject_size: f32,
+    vertical: bool,
+) -> f32 {
+    let a = align_content(bs);
+    let (factor, fallback_safe) = match a.kw {
+        ContentKw::Normal => return 0.0,
+        ContentKw::Start | ContentKw::FlexStart | ContentKw::Stretch
+        | ContentKw::SpaceBetween | ContentKw::FirstBaseline
+        | ContentKw::Left | ContentKw::Right => (0.0, true),
+        ContentKw::Center => (0.5, false),
+        ContentKw::SpaceAround | ContentKw::SpaceEvenly => (0.5, true),
+        ContentKw::End | ContentKw::FlexEnd => (1.0, false),
+        ContentKw::LastBaseline => (1.0, true),
+    };
+    let free = container_size - subject_size;
+    if free.abs() <= crate::bfc::EPS {
+        return 0.0;
+    }
+    let block_overflow = if vertical { bs.overflow_x } else { bs.overflow_y };
+    let scroll_default_safe = !a.explicit_unsafe
+        && matches!(block_overflow, makepad_web_css::Overflow::Auto | makepad_web_css::Overflow::Scroll);
+    let use_safe = a.safe || fallback_safe || scroll_default_safe;
+    if free < 0.0 && use_safe {
+        0.0
+    } else {
+        free * factor
+    }
 }
 
 pub(crate) fn align_items(bs: &BoxStyle) -> SelfAlign {

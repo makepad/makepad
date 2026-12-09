@@ -9,13 +9,16 @@ use makepad_os_core::hal::{HalError, IrqController};
 /// Kernel slot order is the order of this slice. Each online CPU owns one inbox. Repeated
 /// sends of the same vector coalesce while the hardware doorbell is pending.
 pub struct IpiTarget {
-    mpidr: u64,
+    mpidr: AtomicU64,
     vectors: [AtomicU64; 4],
 }
 impl IpiTarget {
     pub fn new(mpidr: u64) -> Self {
-        Self { mpidr, vectors: [const { AtomicU64::new(0) }; 4] }
+        Self { mpidr: AtomicU64::new(mpidr), vectors: [const { AtomicU64::new(0) }; 4] }
     }
+
+    pub fn mpidr(&self) -> u64 { self.mpidr.load(Ordering::Acquire) }
+    pub fn set_mpidr(&self, mpidr: u64) { self.mpidr.store(mpidr, Ordering::Release); }
 
     pub fn take_vectors(&self, mut handle: impl FnMut(u8)) {
         for (i, bank) in self.vectors.iter().enumerate() {
@@ -72,7 +75,7 @@ impl IrqController for AppleAic<'_> {
         if self.gen == AicGen::V1 {
             self.base.write(0x2024, 0x8000_0001).map_err(|_| HalError::Io)?; // use fast IPIs instead of the legacy IRQ doorbells
         }
-        if current_mpidr() != self.online[0].mpidr {
+        if current_mpidr() != self.online[0].mpidr() {
             super::vectors::register_fiq_handler(handle_fiq);
             return Ok(());
         }
@@ -111,7 +114,7 @@ impl IrqController for AppleAic<'_> {
     fn send_ipi(&self, target_core: u32, vector: u8) {
         if let Some(target) = self.online.get(target_core as usize) {
             target.vectors[usize::from(vector / 64)].fetch_or(1 << (vector % 64), Ordering::Release);
-            send_fast_ipi(target.mpidr);
+            send_fast_ipi(target.mpidr());
         }
     }
 }

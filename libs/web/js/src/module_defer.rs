@@ -162,22 +162,8 @@ pub(crate) fn evaluate_module_deferred(cx: &mut JsContext<'_>, root: ModuleId) -
     let ok_target = cx.vm.new_native_fn("", 1, safe_all_fulfilled, false);
     let err_target = cx.vm.new_native_fn("", 1, safe_all_rejected, false);
     for p in promises {
-        let yes = cx.vm.helper(
-            ObjectKind::BoundFn {
-                target: ok_target,
-                bound_this: JsValue::from_obj(state),
-                bound_args: Vec::new(),
-            },
-            1,
-        );
-        let no = cx.vm.helper(
-            ObjectKind::BoundFn {
-                target: err_target,
-                bound_this: JsValue::from_obj(state),
-                bound_args: Vec::new(),
-            },
-            1,
-        );
+        let yes = cx.vm.helper(ObjectKind::new_bound_fn(ok_target, JsValue::from_obj(state), Vec::new()), 1);
+        let no = cx.vm.helper(ObjectKind::new_bound_fn(err_target, JsValue::from_obj(state), Vec::new()), 1);
         cx.await_handlers(p, yes, Some(no));
     }
     Ok(Some(combined))

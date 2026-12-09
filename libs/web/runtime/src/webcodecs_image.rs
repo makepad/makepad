@@ -259,11 +259,8 @@ fn stream_ready(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsVal
         let ok = with_host(cx, |vm, h| {
             let id = resource_id(vm, h, t).unwrap();
             let Entry::Image(i) = h.sub.codecs.entries.get_mut(&id).unwrap() else { unreachable!() };
-            use makepad_js::{object::TypedArrayKind, ObjectKind};
-            if !matches!(
-                v.as_obj().map(|o| &vm.heap.obj(o).kind),
-                Some(ObjectKind::TypedArray { kind: TypedArrayKind::Uint8, .. })
-            ) {
+            use makepad_js::object::TypedArrayKind;
+            if !v.as_obj().and_then(|o| vm.typed_array_info(o)).is_some_and(|view| view.kind == TypedArrayKind::Uint8) {
                 return Ok(false);
             }
             let Some(b) = vm.as_bytes_view(v) else {

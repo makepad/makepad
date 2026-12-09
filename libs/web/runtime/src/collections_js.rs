@@ -1,7 +1,7 @@
 //! Live `HTMLCollection` and `NodeList` (both live `childNodes` and static `querySelectorAll`) wrappers.
 use crate::js_host::{accessor, arg, field, method, with_host, HostClass, WebHost};
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, JsValue, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, JsValue, ObjId, PropFlags};
 use makepad_web_dom::NodeId;
 
 #[derive(Clone)]
@@ -178,11 +178,8 @@ pub(crate) fn wrap_live_nodelist(vm: &mut Vm, h: &mut WebHost, col: LiveCollecti
     let proto = h.protos["NodeList"];
     let target = h.alloc_with_proto(vm, HostClass::HtmlCollection, proto, id, vec![]);
     vm.temp_roots.push(target);
-    vm.has_proxies = true;
     let handler = h.intrinsics.unwrap().collection_handler;
-    let proxy = vm.alloc_object(None, ObjectKind::Proxy {
-        target: target.as_obj(), handler: Some(handler), callable: false, constructable: false,
-    });
+    let proxy = vm.alloc_proxy(target.as_obj(), Some(handler), false, false);
     vm.temp_roots.pop();
     JsValue::from_obj(proxy)
 }
@@ -196,11 +193,8 @@ pub(crate) fn wrap_child_nodes(vm: &mut Vm, h: &mut WebHost, root: NodeId) -> Js
     let proto = h.protos["NodeList"];
     let target = h.alloc_with_proto(vm, HostClass::HtmlCollection, proto, id, vec![]);
     vm.temp_roots.push(target);
-    vm.has_proxies = true;
     let handler = h.intrinsics.unwrap().collection_handler;
-    let proxy = vm.alloc_object(None, ObjectKind::Proxy {
-        target: target.as_obj(), handler: Some(handler), callable: false, constructable: false,
-    });
+    let proxy = vm.alloc_proxy(target.as_obj(), Some(handler), false, false);
     vm.temp_roots.pop();
     h.child_nodes_to_obj.insert(root, proxy);
     JsValue::from_obj(proxy)
@@ -208,7 +202,7 @@ pub(crate) fn wrap_child_nodes(vm: &mut Vm, h: &mut WebHost, root: NodeId) -> Js
 
 pub(crate) fn wrap_node_list(vm: &mut Vm, h: &mut WebHost, nodes: Vec<NodeId>) -> JsValue {
     let proto = h.protos["NodeList"];
-    let obj = vm.alloc_object(Some(proto), ObjectKind::Ordinary);
+    let obj = vm.alloc_ordinary(Some(proto));
     let mark = vm.temp_roots.len();
     vm.temp_roots.push(JsValue::from_obj(obj));
     let len = nodes.len();
@@ -228,11 +222,8 @@ pub(crate) fn wrap_collection(vm: &mut Vm, h: &mut WebHost, col: LiveCollection)
     h.collections.insert(id, col);
     let target = h.alloc(vm, HostClass::HtmlCollection, id, vec![]);
     vm.temp_roots.push(target);
-    vm.has_proxies = true;
     let handler = h.intrinsics.unwrap().collection_handler;
-    let proxy = vm.alloc_object(None, ObjectKind::Proxy {
-        target: target.as_obj(), handler: Some(handler), callable: false, constructable: false,
-    });
+    let proxy = vm.alloc_proxy(target.as_obj(), Some(handler), false, false);
     vm.temp_roots.pop();
     JsValue::from_obj(proxy)
 }

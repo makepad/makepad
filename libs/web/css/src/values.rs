@@ -1,6 +1,6 @@
+#![forbid(unsafe_code)]
 //! Value parsing: colours, lengths, `calc()`/`min()`/`max()`/`clamp()` and
 //! `var()` substitution.
-#![forbid(unsafe_code)]
 
 use crate::tokenizer::{block_end, Token};
 use std::cell::Cell;
@@ -12,6 +12,7 @@ use std::sync::Arc;
 pub(crate) struct UnitExtras {
     pub(crate) ahem: bool,
     pub(crate) root_ahem: bool,
+    pub(crate) font_ratios: Option<crate::font_units::UnitRatios>,
     pub(crate) root_line_height: Option<f32>,
     pub(crate) cq_width: Option<f32>,
     pub(crate) cq_height: Option<f32>,
@@ -27,6 +28,7 @@ thread_local! {
     static UNIT_EXTRAS: Cell<UnitExtras> = const { Cell::new(UnitExtras {
         ahem: false,
         root_ahem: false,
+        font_ratios: None,
         root_line_height: None,
         cq_width: None,
         cq_height: None,
@@ -221,13 +223,13 @@ pub(crate) fn unit_to_px_f64(v: f64, unit: &str, ctx: &LengthCtx) -> Option<f64>
         "cm" => v * 96.0 / 2.54,
         "mm" => v * 96.0 / 25.4,
         "q" => v * 96.0 / 101.6,
-        "ex" => v * fs * if ex.ahem { 0.8 } else { 0.5 },
+        "ex" => v * fs * ex.font_ratios.and_then(|r| r.ex).map_or(if ex.ahem { 0.8 } else { 0.5 }, f64::from),
         "rex" => v * rfs * if ex.root_ahem { 0.8 } else { 0.5 },
-        "ch" => v * fs * if ex.ahem { 1.0 } else { 0.6 },
+        "ch" => v * fs * ex.font_ratios.and_then(|r| r.ch).map_or(if ex.ahem { 1.0 } else { 0.6 }, f64::from),
         "rch" => v * rfs * if ex.root_ahem { 1.0 } else { 0.6 },
-        "cap" => v * fs * if ex.ahem { 0.8 } else { 0.7 },
+        "cap" => v * fs * ex.font_ratios.and_then(|r| r.cap).map_or(if ex.ahem { 0.8 } else { 0.7 }, f64::from),
         "rcap" => v * rfs * if ex.root_ahem { 0.8 } else { 0.7 },
-        "ic" => v * fs,
+        "ic" => v * fs * ex.font_ratios.and_then(|r| r.ic).map_or(1.0, f64::from),
         "ric" => v * rfs,
         "lh" => v * ctx.line_height.map_or(fs * 1.2, f64::from),
         "rlh" => v * ex.root_line_height.map_or(rfs * 1.2, f64::from),

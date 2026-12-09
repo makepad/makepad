@@ -229,10 +229,11 @@ fn decode_audio_data_wav_flac_ogg_opus_mp3_and_resample() {
         Err(AudioError::Encoding(_))
     ));
 
-    // 6. Byte quota rejection (max_decoded_bytes too small for decoded WAV).
+    // 6. A result over the byte quota rejects as EncodingError, the only rejection
+    //    decodeAudioData defines for data it cannot turn into an AudioBuffer.
     assert!(matches!(
         decode_audio_data(&wav, 48_000.0, 1024, None),
-        Err(AudioError::QuotaExceeded(_))
+        Err(AudioError::Encoding(_))
     ));
 }
 

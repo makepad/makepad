@@ -16,7 +16,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 mod page_reconcile;
 #[path = "page_fe_image.rs"]
 pub(crate) mod fe_image;
+#[path = "page_css_urls.rs"]
+pub(crate) mod css_urls;
 use page_reconcile::SheetSpec;
+pub(crate) use page_reconcile::sheet_key;
 
 /// A form submission asked for by script (`form.submit()`, `requestSubmit()`,
 /// `click()`), carried out once the script's turn is over.
@@ -36,6 +39,8 @@ pub(crate) struct DocMeta {
     pub charset_name: &'static str,
     /// `Content-Security-Policy` `require-trusted-types-for` / `trusted-types`.
     pub trusted_types: crate::trusted_types_js::TrustedTypesCsp,
+    /// The language the HTTP `Content-Language` header gives the document.
+    pub content_language: Option<String>,
 }
 
 impl DocMeta {
@@ -58,7 +63,9 @@ impl DocMeta {
         };
         let charset_name = charset.name();
         Self { nav_timing: None, referrer: referrer.and_then(|r| compute_referrer(r, url, referring_policy)), referrer_policy, charset_name,
-            trusted_types: crate::trusted_types_js::parse_csp(headers) }
+            trusted_types: crate::trusted_types_js::parse_csp(headers),
+            content_language: headers.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("content-language"))
+                .and_then(|(_, v)| crate::dom_adapter::single_language(v)) }
     }
 }
 
@@ -84,6 +91,10 @@ impl NavTimingMarks {
     pub fn load_end(&mut self, ms: f64) { self.load_end_ms = Some(ms); }
 }
 
+/// Parser script waiting for a script-blocking style sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StyleBlocked { Inline(NodeId), External(u64) }
+
 /// The document being shown and everything read out of it.
 pub(crate) struct Page {
     pub timing: NavTimingMarks,
@@ -100,6 +111,13 @@ pub(crate) struct Page {
     /// The style sheet URLs asked for, so imports cannot go in circles.
     pub parser: Option<HtmlParser>,
     pub parser_blocked_on: Option<u64>,
+    /// Parser-created styles and stylesheet links that may still block scripts.
+    pub parser_sheets: HashSet<NodeId>,
+    /// True during the parser's own reconciliation before a script.
+    pub parser_sheet_turn: bool,
+    pub style_blocked: Option<StyleBlocked>,
+    /// The external script prepared directly by the parser, excluding document.write.
+    pub parser_sheet_script: Option<u64>,
     pub defer_queue: VecDeque<crate::modules_js::DeferItem>,
     pub async_scripts: HashMap<u64, NodeId>,
     pub ordered_scripts: VecDeque<crate::modules_js::DeferItem>,
@@ -127,8 +145,16 @@ pub(crate) struct Page {
     pub sheet_cache: HashMap<String, (String, Url)>,
     pub(crate) requested_css: HashSet<String>,
     pub(crate) image_urls: HashMap<String, usize>,
-    /// Picture entries by `(initiator origin, URL, CORS mode)`: one fetch per distinct request.
-    pub(crate) image_keys: HashMap<(String, String, u8), usize>,
+    /// Picture entries by `(initiator origin, URL, CORS mode, request modifiers)`: one fetch
+    /// per distinct request.
+    pub(crate) image_keys: HashMap<(String, String, u8, String), usize>,
+    /// The external style sheet each absolute URL a sheet names came from: its referrer.
+    pub(crate) sheet_url_referrers: HashMap<String, Url>,
+    /// The cache key of each URL's one in-flight style sheet load: every completion answers
+    /// exactly the request it was made for.
+    pub(crate) sheet_inflight: HashMap<String, String>,
+    /// Style sheet loads of a URL with other request modifiers, waiting for its in-flight one.
+    pub(crate) sheet_queue: HashMap<String, VecDeque<page_reconcile::SheetLoad>>,
     /// The document and CORS mode each picture entry is fetched for.
     pub(crate) image_meta: HashMap<usize, (NodeId, CorsSetting)>,
     pub svg_sources: HashMap<NodeId, String>,
@@ -139,6 +165,10 @@ pub(crate) struct Page {
     pub referrer: Option<String>,
     pub referrer_policy: ReferrerPolicy,
     pub charset_name: &'static str,
+    /// HTTP `Content-Language` and the `<meta http-equiv>` pragma's language, which wins
+    /// (HTML §3.2.6.2): the document language for `:lang()` and the content language.
+    pub content_language: Option<String>,
+    pub meta_content_language: Option<String>,
     pub pending_form_submit: Option<PendingFormSubmit>,
     pub pending_refresh: Option<Url>,
     pub meta_refresh_checked: bool,
@@ -167,12 +197,14 @@ impl Page {
             sheets: Sheets::default(),
             traits: CssTraits::default(),
             pictures: Pictures::default(),
+            parser_sheets: HashSet::new(), parser_sheet_turn: false, style_blocked: None, parser_sheet_script: None,
             parser: None, parser_blocked_on: None, blocking_script: None, pending_script_errors: VecDeque::new(),
             defer_queue: VecDeque::new(), async_scripts: HashMap::new(), ordered_scripts: VecDeque::new(), written_scripts: VecDeque::new(), pending_writes: HashMap::new(), draining_ordered: false, non_force_async: HashSet::new(), script_sources: HashMap::new(), script_integrity: HashMap::new(), script_charset: HashMap::new(),
             doc_write_depth: 0, doc_write_bytes: 0, write_truncated: false, dom_content_loaded: false,
             generation: None, sheets_changed: true, table_hints: None, reconcile_walks: 0, sheet_specs: vec![], scope_roots: vec![], sheet_cache: HashMap::new(),
-            requested_css: HashSet::new(), image_urls: HashMap::new(), image_keys: HashMap::new(), image_meta: HashMap::new(), svg_sources: HashMap::new(), fe_image_pending: HashMap::new(), inline_svg_nodes: Vec::new(),
+            requested_css: HashSet::new(), image_urls: HashMap::new(), image_keys: HashMap::new(), sheet_url_referrers: HashMap::new(), sheet_inflight: HashMap::new(), sheet_queue: HashMap::new(), image_meta: HashMap::new(), svg_sources: HashMap::new(), fe_image_pending: HashMap::new(), inline_svg_nodes: Vec::new(),
             referrer: None, referrer_policy: ReferrerPolicy::default(), charset_name: "UTF-8",
+            content_language: None, meta_content_language: None,
             pending_form_submit: None, pending_refresh: None, meta_refresh_checked: false,
             raw_document_html: None, last_layout_passes: 0, warned_container_limit: false,
             dom,
@@ -183,6 +215,16 @@ impl Page {
     pub(crate) fn blank() -> Self {
         let (dom, doc) = Dom::new_document();
         Page::new(dom, doc, about_blank())
+    }
+
+    /// The document language (HTML §3.2.6.2): the pragma's, else the HTTP header's.
+    pub(crate) fn document_language(&self) -> Option<&str> {
+        self.meta_content_language.as_deref().or(self.content_language.as_deref())
+    }
+
+    /// Publishes the document language to the cascade until the guard drops.
+    pub(crate) fn lang_scope(&self) -> crate::dom_adapter::DocLangScope {
+        crate::dom_adapter::DocLangScope::new(&self.dom, self.document_language())
     }
 }
 
@@ -203,6 +245,7 @@ impl WebHost {
         self.page.referrer = meta.referrer;
         self.page.referrer_policy = meta.referrer_policy;
         if !meta.charset_name.is_empty() { self.page.charset_name = meta.charset_name; }
+        self.page.content_language = meta.content_language;
         self.sub.wiz.tt.csp = meta.trusted_types;
         self.worker.set_document_context(Some(self.page.url.clone()), meta.referrer_policy);
     }
@@ -219,30 +262,7 @@ impl WebHost {
     /// parser made the `<img>`) already has its natural size; its pixels reach the renderer
     /// through `events_out` before the next paint.
     pub(crate) fn request_image_for(&mut self, doc: NodeId, url: Url, cors: CorsSetting) -> usize {
-        let url_key = url.to_string();
-        let key = (self.document_origin(doc).to_string(), url_key.clone(), cors_key(cors));
-        if let Some(&idx) = self.page.image_keys.get(&key) {
-            return idx;
-        }
-        let idx = self.page.pictures.states.len();
-        self.page.pictures.states.push(ImageState::Pending);
-        self.page.image_keys.insert(key, idx);
-        self.page.image_urls.entry(url_key).or_insert(idx);
-        self.page.image_meta.insert(idx, (doc, cors));
-        let Some(result) = crate::fetch_worker::decode_data_picture(&url) else {
-            self.actions.push(HostAction::Resource(ResourceKind::Image { key: idx as u64 }, url));
-            return idx;
-        };
-        let state = match result {
-            Ok(payload) => {
-                let (state, op) = crate::media_js::decoded_picture_state(self, idx, payload);
-                self.events_out.extend(op.map(crate::RuntimeEvent::Resource));
-                state
-            }
-            Err(_) => ImageState::Failed,
-        };
-        self.page.pictures.states[idx] = state;
-        idx
+        self.request_image_with(doc, url, cors, Default::default())
     }
 
     /// The document and CORS mode a queued resource load is made for; `None` drops the load
@@ -297,18 +317,18 @@ impl WebHost {
 
     fn layout_pass(&mut self, measurer: &mut dyn TextMeasurer) {
         let timed = self.sub.devtools.start();
-        let built = build_input(
-            self.page.doc,
+        let built = self.with_tagged_filters(|h| build_input(
+            h.page.doc,
             BuildContext {
-                dom: &self.page.dom,
-                styles: &self.styles,
-                pictures: &self.page.pictures,
-                shadow: &self.shadow,
-                focus: self.input.focus,
-                caret: self.input.caret,
+                dom: &h.page.dom,
+                styles: &h.styles,
+                pictures: &h.page.pictures,
+                shadow: &h.shadow,
+                focus: h.input.focus,
+                caret: h.input.caret,
                 measurer: &mut *measurer,
             },
-        );
+        ));
         self.sub.devtools.lap(timed, |p| &mut p.layout_build_us);
         // A recording splits the pass by formatting context; without one this is `compute_layout`.
         let mut profile = self.sub.devtools.recording.then(LayoutProfile::default);
@@ -321,6 +341,11 @@ impl WebHost {
             }
         };
         self.owners = built.owners;
+        self.dirty.detached_owners.clear();
+        self.dirty.dead_paint_nodes = 0;
+        self.dirty.vertical_shift_edits = 0;
+        self.dirty.next_pseudo_id = self.owners.keys().map(|id| id.0).max()
+            .map_or(crate::tree_build::PSEUDO_ID_BASE, |m| m.saturating_add(1));
         if let Some(profile) = profile { self.devtools_layout_profiled(profile); }
     }
 
@@ -492,12 +517,15 @@ impl TextMeasurer for RecordingMeasurer<'_> {
         metrics
     }
 }
-/// Measures from the cache; a miss is approximated (or exact when `ahem`,
-/// where `AhemTextMeasurer` is the rig's deterministic stand-in for all fonts).
-struct CachedMeasurer<'a> { cache: &'a mut TextMeasureCache, approximate: bool, ahem: bool }
+/// The software rig uses its renderer's faces. The native path approximates cache misses.
+struct CachedMeasurer<'a> {
+    cache: &'a mut TextMeasureCache,
+    approximate: bool,
+    software: Option<makepad_web_paint::SoftwareTextMeasurer>,
+}
 impl TextMeasurer for CachedMeasurer<'_> {
     fn measure_width(&mut self, font: &FontSpec, text: &str) -> f32 {
-        if self.ahem { return makepad_web_paint::AhemTextMeasurer.measure_width(font, text); }
+        if let Some(software) = &mut self.software { return software.measure_width(font, text); }
         if let Some(Measure::Width(w)) = self.cache.lookup(font, Some(text)) { return w; }
         self.approximate = true;
         if makepad_web_paint::is_ahem_font(font) {
@@ -507,7 +535,7 @@ impl TextMeasurer for CachedMeasurer<'_> {
         }
     }
     fn font_metrics(&mut self, font: &FontSpec) -> FontMetrics {
-        if self.ahem { return makepad_web_paint::AhemTextMeasurer.font_metrics(font); }
+        if let Some(software) = &mut self.software { return software.font_metrics(font); }
         if let Some(Measure::Metrics(m)) = self.cache.lookup(font, None) { return m; }
         self.approximate = true;
         FixedTextMeasurer.font_metrics(font)
@@ -520,8 +548,13 @@ impl WebHost {
         self.reconcile_dom();
         self.sub.devtools.lap(timed, |p| &mut p.dom_reconcile_us);
         if std::mem::take(&mut self.dirty.hints) {
-            self.page.hints = presentational_hints(&self.page.dom, self.page.doc);
-            self.dirty.engine = true;
+            let hints = presentational_hints(&self.page.dom, self.page.doc);
+            if self.page.hints != hints {
+                self.page.hints = hints;
+                if !self.dirty.engine {
+                    self.engine.set_presentational_hints(self.page.hints.clone());
+                }
+            }
         }
         let mut rebuilt = false;
         if std::mem::take(&mut self.dirty.engine) {
@@ -530,12 +563,14 @@ impl WebHost {
             // `CSS.registerProperty` registrations outlive the sheets and win over `@property`.
             engine.adopt_registry(self.engine.registry(), true);
             self.devtools_engine_replaced(&mut engine);
+            self.sync_css_faces();
             self.engine = engine;
             for (i, &(_, id)) in self.shadow.document_adopted.iter().enumerate() {
                 if let Some(sheet) = self.shadow.sheets.get(&id) {
                     self.engine.add_author_stylesheet_with_source(sheet.parsed.clone(), RuleOriginKind::AdoptedStylesheet(i + 1));
                 }
             }
+            if let Some(faces) = self.font_face_sheet() { self.engine.add_author_stylesheet(faces); }
             self.sub.devtools.lap(timed, |p| &mut p.style_engine_us);
             (self.dirty.style, rebuilt) = (true, true);
         }
@@ -546,12 +581,23 @@ impl WebHost {
         if rebuilt {
             self.paint_cache.invalidate_hover_filter();
             // Registered custom properties are the document's, in every shadow tree too.
+            self.sync_font_unit_table();
             for engine in self.shadow.shadow_engines.values_mut() {
                 engine.adopt_registry(self.engine.registry(), false);
             }
+        } else if self.page.traits.font_units && !self.engine.has_font_units() && self.fonts.has_unit_metrics() {
+            if self.sync_font_unit_table() {
+                self.dirty.style = true;
+            }
         }
-        if !self.dirty.style && !self.dirty.attr_nodes.is_empty() {
+        // Every recascade below, the incremental ones included, matches `:lang()` against the
+        // document's language.
+        let _lang = self.page.lang_scope();
+        if !self.dirty.style && (!self.dirty.attr_nodes.is_empty() || !self.dirty.tree_parents.is_empty()) {
             crate::relayout_local::try_fast_attr_restyle(self);
+        }
+        if !self.dirty.style && !self.dirty.pseudo_nodes.is_empty() {
+            crate::hover_fast::drain_pseudo_nodes(self);
         }
         let now = self.clock.anim_now();
         if std::mem::take(&mut self.dirty.style) {
@@ -575,8 +621,14 @@ impl WebHost {
 
     fn restyle(&mut self, now: f64, reconcile_animations: bool) {
         let timed = self.sub.devtools.start();
+        let _lang = self.page.lang_scope();
+        crate::hover_fast::refresh_focus_within(self);
         self.dirty.attr_nodes.clear();
+        self.dirty.attr_layout_input.clear();
+        self.dirty.tree_parents.clear();
+        self.dirty.pseudo_nodes.clear();
         self.dirty.local_layout_roots.clear();
+        self.dirty.approx_roots.clear();
         let vp = self.media_ctx();
         // Mutations a turn kept from reconciliation still count.
         if self.page.table_hints.is_none() || self.page.dom.dirty_flags().contains(makepad_web_dom::DomDirtyFlags::TABLE_HINT) {
@@ -584,7 +636,7 @@ impl WebHost {
         }
         let hints = self.page.table_hints.as_ref().expect("table hints computed above");
         let base = compute_styles_with_table_hints(&self.page.dom, self.page.doc, &self.engine, &self.shadow,
-            vp, &self.styles.containers, hints);
+            vp, &self.styles.containers, hints, self.media.top_layer_set());
         if reconcile_animations {
             if self.animations.needs_sample(now) {
                 self.animations.sample(&self.page.dom,&self.base_styles,&mut self.styles,&self.engine,vp,now);
@@ -628,6 +680,7 @@ impl WebHost {
     /// only the subtrees an incremental restyle stashed need one.
     fn prepare_layout(&mut self) -> Option<bool> {
         self.update_animated_styles();
+        self.forget_lost_auto();
         if std::mem::take(&mut self.dirty.layout) {
             Some(true)
         } else {
@@ -635,14 +688,16 @@ impl WebHost {
         }
     }
 
-    /// A full layout, or the stashed subtrees in place when that is exact. Returns
-    /// whether the full layout ran.
-    fn run_layout(&mut self, full: bool, measurer: &mut dyn TextMeasurer) -> bool {
-        if !full && self.layout_stashed_roots(measurer) {
-            return false;
+    /// A full layout, or the stashed subtrees in place when that is exact.
+    /// Returns `None` when a full layout ran, or `Some(spliced_dom_roots)` when local splice ran.
+    fn run_layout(&mut self, full: bool, measurer: &mut dyn TextMeasurer) -> Option<Vec<NodeId>> {
+        if !full {
+            if let Some(spliced) = self.layout_stashed_roots(measurer) {
+                return Some(spliced);
+            }
         }
         self.layout(measurer);
-        true
+        None
     }
 
     pub(crate) fn ensure_layout_for_js(&mut self) {
@@ -650,10 +705,27 @@ impl WebHost {
         let forced = self.sub.devtools.start();
         let Some(full) = self.prepare_layout() else { return };
         let mut cache = std::mem::take(&mut self.text_cache);
-        let mut measurer = CachedMeasurer { cache: &mut cache, approximate: false, ahem: self.config.enable_ahem_font };
-        let ran_full = self.run_layout(full || self.dirty.layout_approx, &mut measurer);
-        // A splice keeps the approximations of the boxes it left alone.
-        self.dirty.layout_approx = measurer.approximate || (!ran_full && self.dirty.layout_approx);
+        let software = self.fonts.software.clone().map(|fonts| makepad_web_paint::SoftwareTextMeasurer { fonts });
+        let mut measurer = CachedMeasurer { cache: &mut cache, approximate: false, software };
+        match self.run_layout(full, &mut measurer) {
+            None => {
+                // Full layout replaced the entire tree: record whether it needed approximation
+                // and drop any prior local approx roots.
+                self.dirty.layout_approx_full = measurer.approximate;
+                self.dirty.approx_roots.clear();
+            }
+            Some(spliced_dom_roots) => {
+                // Local splice preserves any outstanding `layout_approx_full` flag and records
+                // the actually spliced roots (including climbed scroll containers) if approximate.
+                if measurer.approximate {
+                    for r in spliced_dom_roots {
+                        if !self.dirty.approx_roots.contains(&r) {
+                            self.dirty.approx_roots.push(r);
+                        }
+                    }
+                }
+            }
+        }
         if !self.styles.elements.is_empty() { self.has_rendered_once = true; }
         self.dirty.paint = true;
         self.text_cache = cache;
@@ -662,11 +734,21 @@ impl WebHost {
 
     pub(crate) fn flush_layout(&mut self, inner: &mut dyn TextMeasurer) -> bool {
         let layout = self.prepare_layout();
-        if layout.is_none() && !self.dirty.layout_approx { return false; }
-        let full = layout != Some(false) || self.dirty.layout_approx;
-        self.dirty.layout_approx = false;
+        if layout.is_none() && !self.dirty.has_layout_approx() { return false; }
+        let full = layout == Some(true) || self.dirty.layout_approx_full;
+        if !full && !self.dirty.approx_roots.is_empty() {
+            let approx = std::mem::take(&mut self.dirty.approx_roots);
+            for r in approx {
+                if !self.dirty.local_layout_roots.contains(&r) {
+                    self.dirty.local_layout_roots.push(r);
+                }
+            }
+        } else {
+            self.dirty.approx_roots.clear();
+        }
+        self.dirty.layout_approx_full = false;
         let mut cache = std::mem::take(&mut self.text_cache);
-        self.run_layout(full, &mut RecordingMeasurer { cache: &mut cache, inner });
+        let _ = self.run_layout(full, &mut RecordingMeasurer { cache: &mut cache, inner });
         self.has_rendered_once = true;
         self.text_cache = cache;
         self.dirty.paint = true;
@@ -674,9 +756,11 @@ impl WebHost {
     }
 
     fn register_background_images(&mut self) {
-        let styles = &self.styles;
-        let all = styles.elements.values().chain(styles.before.values()).chain(styles.after.values()).chain(styles.marker.values());
-        let wanted = wanted_images(&self.page, all);
+        self.tag_modified_images();
+        let wanted = self.with_tagged_filters(|h| {
+            let styles = &h.styles;
+            wanted_images(&h.page, styles.elements.values().chain(styles.before.values()).chain(styles.after.values()).chain(styles.marker.values()))
+        });
         self.request_background_images(wanted);
         let styles = &self.styles;
         self.page.pictures.wants_unoriented |= styles.elements.values().chain(styles.before.values()).chain(styles.after.values())
@@ -684,12 +768,30 @@ impl WebHost {
         self.upload_unoriented_pictures();
     }
 
-    /// [`Self::register_background_images`] for the element styles of `nodes` alone.
+    /// [`Self::register_background_images`] for the element and pseudo styles of `nodes` alone.
     pub(crate) fn register_background_images_for(&mut self, nodes: &[NodeId]) {
-        let wanted = wanted_images(&self.page, nodes.iter().filter_map(|n| self.styles.elements.get(n)));
+        for n in nodes {
+            if let Some(style) = self.styles.elements.get_mut(n) { css_urls::tag_style(style); }
+            if let Some(style) = self.styles.before.get_mut(n) { css_urls::tag_style(style); }
+            if let Some(style) = self.styles.after.get_mut(n) { css_urls::tag_style(style); }
+            if let Some(style) = self.styles.marker.get_mut(n) { css_urls::tag_style(style); }
+        }
+        let wanted = self.with_tagged_filters(|h| {
+            let s = &h.styles;
+            wanted_images(
+                &h.page,
+                nodes.iter().filter_map(|n| s.elements.get(n))
+                    .chain(nodes.iter().filter_map(|n| s.before.get(n)))
+                    .chain(nodes.iter().filter_map(|n| s.after.get(n)))
+                    .chain(nodes.iter().filter_map(|n| s.marker.get(n))),
+            )
+        });
         self.request_background_images(wanted);
-        if nodes.iter().filter_map(|n| self.styles.elements.get(n))
-            .any(|s| s.inherited.image_orientation() == makepad_web_css::ImageOrientation::None)
+        let s = &self.styles;
+        if nodes.iter().filter_map(|n| s.elements.get(n))
+            .chain(nodes.iter().filter_map(|n| s.before.get(n)))
+            .chain(nodes.iter().filter_map(|n| s.after.get(n)))
+            .any(|st| st.inherited.image_orientation() == makepad_web_css::ImageOrientation::None)
         {
             self.page.pictures.wants_unoriented = true;
             self.upload_unoriented_pictures();
@@ -699,7 +801,8 @@ impl WebHost {
     fn request_background_images(&mut self, wanted: Vec<(String, Url)>) {
         for (raw, url) in wanted {
             if self.page.pictures.background_urls.contains_key(&raw) { continue; }
-            let index = self.request_image(url);
+            let spec = css_urls::untag(&raw).1;
+            let index = self.request_css_image(url, spec.as_ref());
             self.page.pictures.background_urls.insert(raw, index);
         }
     }
@@ -712,26 +815,24 @@ impl WebHost {
         if !pictures.wants_unoriented || pictures.exif.len() == pictures.unoriented.len() {
             return;
         }
-        let todo: Vec<(usize, u8)> = pictures.exif.iter().filter(|(i, _)| !pictures.unoriented.contains_key(i)).map(|(&i, &o)| (i, o)).collect();
-        for (idx, orientation) in todo {
-            let Some((w, h, rgba)) = self.page.pictures.raster_rgba.get(&idx).cloned() else { continue };
-            let upright = makepad_image_decode::Decoded { width: w as usize, height: h as usize, frames: vec![rgba], ..Default::default() };
-            let stored = makepad_image_decode::apply_exif_orientation(upright, makepad_image_decode::inverse_exif_orientation(u16::from(orientation)));
+        let todo: Vec<_> = pictures.exif.keys().filter(|i| !pictures.unoriented.contains_key(i)).copied().collect();
+        for idx in todo {
+            let Some((width, height, rgba)) = crate::media_js::stored_rgba(pictures, idx) else { continue };
             let handle = makepad_web_types::ImageHandle(self.worker.handle());
-            let (width, height) = (stored.width as u32, stored.height as u32);
-            let rgba = stored.frames.into_iter().next().unwrap_or_default();
             self.events_out.push(crate::RuntimeEvent::Resource(crate::ResourceOp::PutImageRgba { handle, width, height, rgba }));
-            self.page.pictures.unoriented.insert(idx, handle);
+            pictures.unoriented.insert(idx, handle);
             self.dirty.layout = true;
         }
     }
 }
 
-/// The image URLs `styles` name that the page has not requested yet. A
-/// `::first-letter` style rides on its block's box style.
+/// The image URLs `styles` name that the page has not requested yet. A `::first-letter`
+/// or `::first-line` style rides on its block's box style.
 fn wanted_images<'a>(page: &Page, styles: impl Iterator<Item = &'a makepad_web_css::ComputedStyle>) -> Vec<(String, Url)> {
     let mut wanted: Vec<(String, Url)> = Vec::new();
-    for style in styles.flat_map(|s| std::iter::once(s).chain(s.box_style.first_letter.as_deref())) {
+    let pseudos = |s: &'a makepad_web_css::ComputedStyle| s.box_style.first_letter.as_deref()
+        .into_iter().chain(s.box_style.ext.as_deref().and_then(|e| e.first_line.as_deref()));
+    for style in styles.flat_map(|s| std::iter::once(s).chain(pseudos(s))) {
         let bs = &style.box_style;
         let mut extra: Vec<String> = crate::tree_build::build_images::content_image(bs).map(|s| s.url).into_iter().collect();
         extra.extend(crate::tree_build::build_images::background_fallbacks(bs).into_iter().flatten().flatten().flat_map(|f| f.urls));
@@ -740,7 +841,7 @@ fn wanted_images<'a>(page: &Page, styles: impl Iterator<Item = &'a makepad_web_c
             .filter_map(|image| if let BackgroundImage::Url(raw) = image { Some(raw) } else { None });
         for raw in urls.chain(extra.iter()) {
             if raw.trim().is_empty() || page.pictures.background_urls.contains_key(raw) { continue; }
-            if let Ok(url) = Url::parse_with_base(raw, &page.base) {
+            if let Ok(url) = Url::parse_with_base(&css_urls::untag(raw).0, &page.base) {
                 wanted.push((raw.clone(), url));
             }
         }

@@ -373,16 +373,31 @@ pub mod syr82x {
     /// Sets the voltage of `vsel` to the lowest step at or above `uv`, within the caller's safe
     /// window, keeping the enable bit as it was.
     pub fn set_voltage_uv(bus: &mut impl I2cBus, addr: u8, vsel: u8, uv: u32, min_uv: u32, max_uv: u32) -> SocResult<u32> {
+        let (sel, got) = voltage_selector(vsel, uv, min_uv, max_uv)?;
+        bus.update_u8(addr, vsel, VSEL_NSEL_MASK, sel)?;
+        Ok(got)
+    }
+
+    /// Sets the safe selector and enables the buck in one byte write, preserving mode bit 6.
+    pub fn set_voltage_and_enable_uv(bus: &mut impl I2cBus, addr: u8, vsel: u8, uv: u32, min_uv: u32, max_uv: u32) -> SocResult<u32> {
+        let (sel, got) = voltage_selector(vsel, uv, min_uv, max_uv)?;
+        bus.update_u8(addr, vsel, VSEL_BUCK_EN | VSEL_NSEL_MASK, VSEL_BUCK_EN | sel)?;
+        Ok(got)
+    }
+
+    fn voltage_selector(vsel: u8, uv: u32, min_uv: u32, max_uv: u32) -> SocResult<(u8, u32)> {
         if vsel > VSEL1 || uv < min_uv || uv > max_uv || uv < MIN_UV {
             return Err(SocError::InvalidArg);
         }
         let sel = (uv - MIN_UV).div_ceil(STEP_UV);
-        let got = MIN_UV + sel * STEP_UV;
-        if sel > u32::from(VSEL_NSEL_MASK) || got > max_uv {
+        if sel > u32::from(VSEL_NSEL_MASK) {
             return Err(SocError::InvalidArg);
         }
-        bus.update_u8(addr, vsel, VSEL_NSEL_MASK, sel as u8)?;
-        Ok(got)
+        let got = MIN_UV + sel * STEP_UV;
+        if got > max_uv {
+            return Err(SocError::InvalidArg);
+        }
+        Ok((sel as u8, got))
     }
 }
 
@@ -614,6 +629,21 @@ mod tests {
         let m_empty = bus_with(&[]);
         let mut i2c_empty = I2c::new(&m_empty, I2C0_BASE);
         assert_eq!(rk808::verify_live(&mut i2c_empty), Err(SocError::Nak));
+    }
+
+    #[test]
+    fn syr82x_set_voltage_and_enable_sets_bit7_and_preserves_mode_bit() {
+        use syr82x::{ADDR_SYR828, VSEL0};
+        let m = bus_with(&[ADDR_SYR828]);
+        let mut bus = I2c::new(&m, I2C0_BASE);
+        m.dev.borrow_mut().targets.get_mut(&ADDR_SYR828).unwrap()[0] = 0x7f;
+        for uv in [700_000, 900_001, u32::MAX] {
+            assert_eq!(syr82x::set_voltage_and_enable_uv(&mut bus, ADDR_SYR828, VSEL0, uv, 800_000, 900_001), Err(SocError::InvalidArg));
+        }
+        assert!(m.writes().is_empty(), "invalid voltages must not start a transaction");
+        assert_eq!(syr82x::set_voltage_and_enable_uv(&mut bus, ADDR_SYR828, VSEL0, 800_000, 800_000, 900_000), Ok(800_000));
+        assert_eq!(m.writes_to(I2C0_BASE + MTXCNT), [3], "one address/register/value write");
+        assert_eq!(m.dev.borrow().targets[&ADDR_SYR828][0], 0xc7);
     }
 
     #[test]

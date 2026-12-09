@@ -6,8 +6,7 @@ use makepad_shader::shader_ir::*;
 use makepad_shader::shader_output::TextureType;
 use makepad_web_types::GpuError;
 
-use crate::glsl_ast::{GlslExpr, GlslExprKind};
-use crate::glsl_check::GlslSamplerKind;
+use crate::glsl_ast::GlslExpr;
 use crate::glsl_lower::LowerCtx;
 use crate::shader_ident_id;
 
@@ -260,7 +259,7 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
     }
 
     fn lower_texture_builtin(&mut self, name: &str, args: &[GlslExpr]) -> Result<ExprId, GpuError> {
-        let (tex_g, slot, kind, tex_ty) = self.resolve_sampler_arg(&args[0])?;
+        let (tex_g, slot, kind, tex_ty) = self.resolve_sampler(&args[0])?;
         let tex_e = self.f.expr(ExprKind::Global(tex_g), tex_ty);
         let tt = kind.texture_type();
 
@@ -342,16 +341,6 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
             })),
             ret_ty,
         ))
-    }
-
-    fn resolve_sampler_arg(&self, expr: &GlslExpr) -> Result<(GlobalId, u32, GlslSamplerKind, TyId), GpuError> {
-        match &expr.kind {
-            GlslExprKind::Ident(n) => self.env.sampler_map.get(n).copied().ok_or_else(|| {
-                GpuError::ShaderCompile(format!("unknown GLSL sampler '{n}'"))
-            }),
-            GlslExprKind::Index(base, _) => self.resolve_sampler_arg(base),
-            _ => Err(GpuError::ShaderCompile("GLSL texture call expects a sampler uniform".into())),
-        }
     }
 
     fn load_rt_x(&mut self) -> ExprId {

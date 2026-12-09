@@ -27,7 +27,7 @@ mod bare {
     };
     use dho900_input::frontpanel::{Leds, BAUD};
     use dho900_stage1::{
-        mkplz4_container_len, mkplz4_table_end, patch_stage2_dtb, poll_front_panel_escape, range_in_ram_outside_tz,
+        configure_uart0_panel, mkplz4_container_len, mkplz4_table_end, patch_stage2_dtb, poll_front_panel_escape, range_in_ram_outside_tz,
         readable_dtb, select_patched_dtb_pa, stage1_rx_range, stage2_slot_in_ram, FALLBACK_RAMDISK_PA, MMIO_START,
         STAGE2_MAX_BYTES, TRUSTZONE_BASE, TRUSTZONE_END,
     };
@@ -440,6 +440,7 @@ mod bare {
             psci_system_reset()
         }
 
+        configure_uart0_panel(&io);
         let mut uart = Uart::new(io, UART0_BASE);
         let mut panel = uart.init(UART_CLK_HZ, u64::from(BAUD)).ok().map(|_| &mut uart);
         if let Some(p) = panel.as_deref_mut() {

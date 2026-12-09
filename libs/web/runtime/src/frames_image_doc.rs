@@ -100,6 +100,9 @@ pub(crate) fn discover_frame_images(
         if Url::contains_dangling_markup(&raw) && matches!(url.scheme(), "http" | "https") {
             continue;
         }
+        if crate::lazy_images::defer(&mut session.host, img) {
+            continue;
+        }
         let key = url.to_string();
         let cors = crate::session_ext::CorsSetting::from_attr(session.host.page.dom.get_attr(img, "crossorigin"));
         let idx = session.host.request_image_for(doc, url, cors);

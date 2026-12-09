@@ -3,3 +3,6 @@ tools/arch_usb/ home-path the USB image provisions its own default user's home; 
 fab/elec/sim/tests/proofs/cosim.rs node-number cycle numbers in a test's expected stops (commercial, later makepad/apps), not a machine
 fab/brep/upstream/kernel/src/hlr/tests.rs private-node a distance in a comment of an upstream solidcore test (synced code), not a machine
 os/makepad_os/docs/hw/apple/ private-gpu public Apple Silicon chip and Mac board product catalog, not dev machine inventory
+tools/private_check/ copyleft-license the copyleft guard rule patterns themselves
+docs/legal/PROVENANCE-AND-CLEAN-ROOM.md copyleft-license provenance policy document naming disallowed license notices
+libs/score_live/src/tandem_library.rs copyleft-license informational UI license notice for optional user-installed external Synth patches (never bundled)

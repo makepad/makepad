@@ -43,11 +43,14 @@ fn joiner() -> io::Result<Arc<Sender<JoinRequest>>> {
 }
 
 impl<R: 'static> WorkletThread<R> {
+    /// `tick` runs on every wake of the worker, rendering or not: the realm's event loop turn
+    /// (its message ports deliver there while no quantum is due).
     pub fn spawn(
         command_capacity: usize,
         init: impl FnOnce(Arc<AtomicBool>) -> R + Send + 'static,
         render: impl Fn(&mut R, u64, &mut WorkletEndpoint) + Send + 'static,
         remove: impl Fn(&mut R, u64) + Send + 'static,
+        tick: impl Fn(&mut R) + Send + 'static,
     ) -> io::Result<Self> {
         let joiner = joiner()?;
         let (commands, rx) = sync_channel::<Task<R>>(command_capacity.max(1));
@@ -65,11 +68,26 @@ impl<R: 'static> WorkletThread<R> {
                 };
                 let idle = task.is_none();
                 if let Some(task) = task { task(&mut realm, &mut nodes); }
-                nodes.retain_mut(|(id, pipe)| {
-                    if pipe.closed() { remove(&mut realm, *id); return false; }
-                    render(&mut realm, *id, pipe);
-                    true
-                });
+                tick(&mut realm);
+                loop {
+                    nodes.retain_mut(|(id, pipe)| {
+                        if pipe.closed() { remove(&mut realm, *id); return false; }
+                        true
+                    });
+                    if cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let next = nodes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, (_, pipe))| pipe.peek_next_frame().map(|f| (f, i)))
+                        .min();
+                    let Some((_, idx)) = next else { break };
+                    let (id, ref mut pipe) = nodes[idx];
+                    pipe.set_single_step(true);
+                    render(&mut realm, id, pipe);
+                    pipe.set_single_step(false);
+                }
                 if idle { thread::park(); }
             }
         })?;
@@ -178,12 +196,11 @@ struct OfflineProcessor<R: 'static> {
 
 impl<R: 'static> WorkletProcessorBridge for OfflineProcessor<R> {
     fn set_current_frame(&mut self, frame: u64) { self.frame = frame; }
+    /// The return value is the active source flag. The processor stays in its realm until the
+    /// node is dropped: a node with active inputs calls it again after it returned false.
     fn process(&mut self, inputs: &[&[&[f32]]], outputs: &mut [&mut [&mut [f32]]], params: &[(&str, &[f32])]) -> bool {
-        with_realm(self.key, |realm| {
-            let active = (self.render)(realm, self.id, self.frame, inputs, outputs, params);
-            if !active { (self.remove)(realm, self.id); }
-            active
-        }).unwrap_or(false)
+        with_realm(self.key, |realm| (self.render)(realm, self.id, self.frame, inputs, outputs, params))
+            .unwrap_or(false)
     }
 }
 
@@ -203,16 +220,19 @@ mod tests {
         let (start, wait) = channel();
         let (snapshot, received) = channel();
         let (joined, finished) = channel();
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = ticks.clone();
         let mut worker = WorkletThread::spawn(1, move |_| {
             wait.recv().unwrap();
             Vec::<u32>::new()
-        }, |_, _, _| {}, |_, _| {}).unwrap();
+        }, |_, _, _| {}, |_, _| {}, move |_| { counter.fetch_add(1, Ordering::Relaxed); }).unwrap();
         for index in 0..4 {
             assert!(worker.submit(move |items, _| items.push(index)));
         }
         assert!(worker.submit(move |items, _| snapshot.send(items.clone()).unwrap()));
         start.send(()).unwrap();
         assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), [0, 1, 2, 3]);
+        assert!(ticks.load(Ordering::Relaxed) >= 4, "the worker ticks its realm after every task");
         worker.on_joined(move || joined.send(()).unwrap());
         drop(worker);
         finished.recv_timeout(Duration::from_secs(2)).expect("worker should have exited");

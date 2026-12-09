@@ -42,12 +42,16 @@ fn paint_marker_image_and_column_rules_and_background_blend_mode() {
 fn paint_first_line_background_and_webkit_text_fill_color() {
     let red = Color::rgb(255, 0, 0);
     let mut style = block();
+    Arc::make_mut(&mut style.inherited).white_space = makepad_web_css::WhiteSpace::Pre;
+    style.box_style.std_line_clamp = Some(makepad_web_css::LineClamp { lines: Some(1), ellipsis: Some("…".into()) });
     let mut first = style.clone();
     first.box_style.background_color = red;
-    let ext = Arc::make_mut(&mut first.inherited).ext.get_or_insert_with(Default::default);
+    let font = Arc::make_mut(&mut first.inherited);
+    font.color = Color::WHITE;
+    let ext = font.ext.get_or_insert_with(Default::default);
     Arc::make_mut(ext).set_extra(PropId::WebkitTextFillColor, Some("rgb(0, 128, 0)".into()));
     style.box_style.ext.get_or_insert_with(Default::default).first_line = Some(Arc::new(first));
-    let root = LayoutInputNode::element(1, "div", style, vec![LayoutInputNode::text(2, "ink")]);
+    let root = LayoutInputNode::element(1, "div", style, vec![LayoutInputNode::text(2, "ink\nnext")]);
     let tree = compute_layout(&root, Size::new(200., 100.), &mut FixedTextMeasurer);
     let items = build_display_list(&tree, tree.viewport).items;
     let backgrounds: Vec<_> = items.iter().filter_map(|i| match i {
@@ -57,6 +61,8 @@ fn paint_first_line_background_and_webkit_text_fill_color() {
     assert!(backgrounds[0].width > 0. && backgrounds[0].width < 200.);
     assert!(items.iter().any(|i| matches!(i, DisplayItem::TextRun { color, text, .. }
         if *color == Color::rgb(0, 128, 0) && text == "ink")));
+    assert!(items.iter().any(|i| matches!(i, DisplayItem::TextRun { color: Color::BLACK, text, .. } if text == "…")),
+        "the generated block ellipsis keeps its container ink");
 }
 
 #[test]
@@ -111,6 +117,57 @@ fn first_line_background_only_reaches_the_leading_anonymous_block() {
         LineItem::Text(t) if t.text == "first" => Some(t.rect), _ => None,
     }).unwrap();
     check_first_line_paint(&tree, color, expected);
+}
+
+#[test]
+fn first_line_background_uses_first_line_font_size_and_family() {
+    use makepad_web_types::{FontMetrics, FontSpec, TextMeasurer};
+
+    struct FaceMetrics;
+    impl TextMeasurer for FaceMetrics {
+        fn font_metrics(&mut self, font: &FontSpec) -> FontMetrics {
+            let mut metrics = FixedTextMeasurer.font_metrics(font);
+            if font.families == ["Custom"] {
+                metrics.ascent = font.size_px * 0.6;
+                metrics.descent = font.size_px * 0.4;
+            }
+            metrics
+        }
+        fn measure_width(&mut self, font: &FontSpec, text: &str) -> f32 {
+            FixedTextMeasurer.measure_width(font, text)
+        }
+    }
+
+    let color = Color::rgb(215, 72, 40);
+    let mut parent = block();
+    Arc::make_mut(&mut parent.inherited).font_size = 10.;
+    let mut first = parent.clone();
+    let font = Arc::make_mut(&mut first.inherited);
+    font.font_size = 20.;
+    font.font_family = vec!["Custom".into()];
+    font.line_height = makepad_web_css::LineHeight::Number(1.5);
+    first.box_style.background_color = color;
+    parent.box_style.ext.get_or_insert_with(Default::default).first_line = Some(Arc::new(first));
+    let root = LayoutInputNode::element(1, "div", parent, vec![LayoutInputNode::text(2, "X")]);
+    let tree = compute_layout(&root, Size::new(100., 60.), &mut FaceMetrics);
+    let line = &tree.nodes[0].lines[0];
+    assert_eq!(line.rect.height, 30.);
+    assert_eq!(line.baseline, 17.);
+    check_first_line_paint(&tree, color, Rect::new(0., 5., 12., 20.));
+}
+
+#[test]
+fn first_line_vertical_align_length_does_not_double_shift_background() {
+    let color = Color::rgb(215, 72, 40);
+    let mut parent = block();
+    let mut first = parent.clone();
+    first.box_style.vertical_align = VerticalAlign::Length(10.);
+    first.box_style.background_color = color;
+    parent.box_style.ext.get_or_insert_with(Default::default).first_line = Some(Arc::new(first));
+    let root = LayoutInputNode::element(1, "div", parent, vec![LayoutInputNode::text(2, "X")]);
+    let tree = compute_layout(&root, Size::new(100., 60.), &mut FixedTextMeasurer);
+    let [LineItem::Text(text)] = tree.nodes[0].lines[0].items.as_slice() else { panic!("expected one text run") };
+    check_first_line_paint(&tree, color, text.rect);
 }
 
 fn check_first_line_paint(tree: &PaintableTree, color: Color, expected: Rect) {

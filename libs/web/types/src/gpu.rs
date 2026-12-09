@@ -719,7 +719,7 @@ mod tests {
         assert_eq!(refl.version, WebGlShaderVersion::Es100);
         let pipe = dev
             .create_render_pipeline(GpuRenderPipelineDesc {
-                shader, vertex_entry: "main".into(), fragment_entry: Some("main".into()),
+                shader, fragment_shader: None, vertex_entry: "main".into(), fragment_entry: Some("main".into()),
                 vertex_constants: vec![], fragment_constants: vec![], vertex_buffers: vec![],
                 topology: GpuPrimitiveTopology::TriangleList, strip_index_format: None,
                 front_face: GpuFrontFace::Ccw, cull_mode: GpuCullMode::None, unclipped_depth: false,

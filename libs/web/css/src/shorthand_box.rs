@@ -1,5 +1,5 @@
-//! Expand box, flex, grid and font shorthands into validated longhand candidates.
 #![forbid(unsafe_code)]
+//! Expand box, flex, grid and font shorthands into validated longhand candidates.
 use crate::shorthand::*;
 use crate::style::*;
 use crate::tokenizer::Token;
@@ -168,7 +168,11 @@ fn expand_font(comps: &[&[Token]], out: &mut Vec<Longhand>) -> bool {
         let c = comps[i];
         if ident_in(c, &["italic", "oblique"]) {
             style = Some(c);
-        } else if ident_in(c, &["bold", "bolder", "lighter"]) || matches!(c, [Token::Number { .. }]) {
+        } else if ident_in(c, &["bold", "bolder", "lighter"])
+            // A number is a weight only in `1..=1000`: a unitless `0` begins
+            // the required size, and other numbers stay invalid sizes.
+            || matches!(c, [Token::Number { value, .. }] if (1.0..=1000.0).contains(value))
+        {
             weight = Some(c);
         } else if !ident_in(
             c,

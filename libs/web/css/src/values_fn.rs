@@ -1,6 +1,6 @@
+#![forbid(unsafe_code)]
 //! CSS Values 5 `inherit()` and `ident()` substitution functions, plus computed-value
 //! normalization for `@property`-registered custom properties.
-#![forbid(unsafe_code)]
 
 use crate::attr::{contains_subst, split_attr_args, untag, SubstCtx, Tagged};
 use crate::calc::{parse_angle_ctx, parse_calc, parse_integer, parse_length, parse_length_percentage, parse_number, parse_resolution, parse_time, CalcUnit, CalcVal};
@@ -219,6 +219,14 @@ pub(crate) fn compute_registered_tokens(
                 }
             }
             SyntaxType::LengthPercentage => {
+                // A mixed calculation keeps its percentage dependency even when
+                // the percentage coefficient is zero (CSS Values 4 §10.12).
+                if let Some(CalcVal::Lin { unit: CalcUnit::LengthPercent, val, pct, .. }) = parse_calc(one, ctx) {
+                    if pct == 0.0 {
+                        let sign = if val < 0.0 { "-" } else { "+" };
+                        return tokenize(&format!("calc(0% {sign} {})", crate::cssom_serialize::px(val.abs())));
+                    }
+                }
                 if let Some(lp) = parse_length_percentage(one, ctx) {
                     let s = match lp {
                         LengthPercentage::Px(v) => format!("{}px", if v == 0.0 { 0.0 } else { v }),

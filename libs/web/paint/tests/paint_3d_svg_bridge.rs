@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! HTML boxes that name SVG `<filter>`, `<clipPath>` and `<mask>` elements of the document's
 //! `<defs>` picture, through the software rasterizer.
 
@@ -84,6 +85,22 @@ fn svg_clip_paths_and_masks_resolve_in_the_box_user_space() {
     assert_eq!(black.pixel(40, 40), Color::WHITE, "mask-mode luminance overrides mask-type: black hides");
     let missing = with(mask(bbox, "missing", None), DisplayItem::PopMask);
     assert_eq!(missing.pixel(40, 40), Color::WHITE, "a missing mask hides the box");
+}
+
+#[test]
+fn obb_clip_path_transform_applies_in_user_space() {
+    let cp = r#"<clipPath id="cp" clipPathUnits="objectBoundingBox" transform="translate(50,0)"><rect width="0.5" height="1"/></clipPath>"#;
+    let mut res = defs(cp);
+    let bbox = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let html = draw(vec![clip(bbox, "cp"), fill(bbox, GREEN), DisplayItem::PopClip], &res);
+    assert_eq!([html.pixel(25, 50), html.pixel(75, 50)], [Color::WHITE, GREEN]);
+
+    let svg = SvgHandle((1 << 63) | 1);
+    res.put_svg(svg, &format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120">
+        <defs>{cp}</defs><rect x="20" y="10" width="100" height="80" fill="green" clip-path="url(#cp)"/></svg>"#));
+    let content = draw(vec![DisplayItem::DrawSvg { rect: Rect::new(0.0, 0.0, 120.0, 120.0), svg }], &res);
+    assert_eq!([content.pixel(69, 50), content.pixel(70, 50), content.pixel(119, 89), content.pixel(119, 90)],
+        [Color::WHITE, GREEN, GREEN, Color::WHITE], "the translated clip starts at the SVG element's origin plus 50px");
 }
 
 #[test]

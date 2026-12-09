@@ -1,12 +1,17 @@
+#![forbid(unsafe_code)]
 //! CSS Grid Layout Level 1 §7.2.4 (`grid-template`), §7.4 (`grid`) and Grid 3 `grid-lanes`
 //! shorthand parsing, validation, expansion, and canonical CSSOM serialization.
-#![forbid(unsafe_code)]
 
 use crate::layout_props::{parse_grid_template_areas_dims, parse_line_names, parse_template, parse_track_size, parse_track_sizes};
 use crate::prop_id::PropId;
 use crate::shorthand::{ident_in, ident_tok, trim, Longhand};
 use crate::tokenizer::{serialize, tokenize, Token};
 use crate::values::{comp_ident, split_components, LengthCtx};
+
+#[path = "subgrid_cssom.rs"]
+mod subgrid_cssom;
+pub use subgrid_cssom::{GridContext, SubgridLineList};
+pub(crate) use subgrid_cssom::{copy_subgrid, finish_subgrid, parse_subgrid_line_list, resolved_subgrid, set_subgrid};
 
 /// Splits `v` at the single top-level `/` token, returning `None` if more than one `/` appears.
 fn split_single_slash(v: &[Token]) -> Option<(&[Token], Option<&[Token]>)> {
@@ -142,59 +147,10 @@ fn parse_template_areas_form(lhs: &[Token], rhs: Option<&[Token]>, ctx: &LengthC
     Some((row_tokens, col_tokens, area_tokens))
 }
 
-/// Parses CSS Grid 2 `subgrid <line-name-list>?`, returning its canonical serialization.
+/// Parses CSS Grid 2 `subgrid <line-name-list>?`, returning its canonical CSSOM
+/// serialization (identifiers escaped).
 pub(crate) fn parse_subgrid_template(v: &[Token]) -> Option<String> {
-    let comps = split_components(v);
-    let (first, rest) = comps.split_first()?;
-    if !ident_in(first, &["subgrid"]) {
-        return None;
-    }
-    let fmt_bracket = |c: &[Token]| -> Option<String> {
-        let names = parse_line_names(c)?;
-        Some(if names.is_empty() { "[]".to_owned() } else { format!("[{}]", names.join(" ")) })
-    };
-    let mut parts = vec!["subgrid".to_owned()];
-    let mut has_auto_fill = false;
-    for c in rest {
-        if is_bracket(c) {
-            parts.push(fmt_bracket(c)?);
-        } else if let Some((name, args)) = crate::values::comp_function(c) {
-            if !name.eq_ignore_ascii_case("repeat") {
-                return None;
-            }
-            let rparts = crate::values::split_commas(args);
-            let [cnt_tok, list_tok] = rparts.as_slice() else { return None };
-            let cnt_t = trim(cnt_tok);
-            let cnt_s = if ident_in(cnt_t, &["auto-fill"]) {
-                if has_auto_fill {
-                    return None;
-                }
-                has_auto_fill = true;
-                "auto-fill".to_owned()
-            } else {
-                let n = crate::calc::parse_integer(cnt_t, &LengthCtx::default())?;
-                if n < 1 {
-                    return None;
-                }
-                n.to_string()
-            };
-            let list_comps = split_components(list_tok);
-            if list_comps.is_empty() {
-                return None;
-            }
-            let mut brackets = Vec::with_capacity(list_comps.len());
-            for b in list_comps {
-                if !is_bracket(b) {
-                    return None;
-                }
-                brackets.push(fmt_bracket(b)?);
-            }
-            parts.push(format!("repeat({cnt_s}, {})", brackets.join(" ")));
-        } else {
-            return None;
-        }
-    }
-    Some(parts.join(" "))
+    parse_subgrid_line_list(v).map(|list| list.to_css_escaped())
 }
 
 /// Expands `grid-template` into `[GridTemplateRows, GridTemplateColumns, GridTemplateAreas]`.

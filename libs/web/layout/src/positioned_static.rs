@@ -121,7 +121,9 @@ pub(super) fn offset_relative(frag: &mut Frag<'_>, inherited_cb: (f32, Option<f3
         let total = Point::new(own.x + parent_off.x, own.y + parent_off.y);
         cum[i] = total;
         if total.x != 0.0 || total.y != 0.0 {
-            frag.children[i].pos = Point::new(frag.children[i].pos.x + total.x, frag.children[i].pos.y + total.y);
+            let child = &mut frag.children[i];
+            child.pos = Point::new(child.pos.x + total.x, child.pos.y + total.y);
+            child.relative_shift = Point::new(child.relative_shift.x + total.x, child.relative_shift.y + total.y);
             if frag.children[i].content == PaintContent::Inline {
                 any_inline = true;
             }

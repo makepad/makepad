@@ -64,6 +64,10 @@ impl RememberedAxes {
     }
 }
 
+pub(crate) fn style_uses_auto_sizing(style: &ComputedStyle) -> bool {
+    auto_axis(style, true) || auto_axis(style, false)
+}
+
 fn auto_axis(style: &ComputedStyle, width: bool) -> bool {
     let bs = &style.box_style;
     matches!(bs.contain_intrinsic(width), ContainIntrinsicAxis::AutoNone | ContainIntrinsicAxis::AutoLength(_))
@@ -87,6 +91,9 @@ pub(crate) fn apply_remembered(used: &mut ComputedStyle, size: Size) {
 }
 
 fn observe_sizes(remembered: &mut HashMap<NodeId, Size>, styles: &Styles, tree: &PaintableTree) -> bool {
+    if !styles.has_auto_sizing && remembered.is_empty() {
+        return false;
+    }
     let vp = Rect::new(tree.viewport_scroll.x, tree.viewport_scroll.y, tree.viewport.width, tree.viewport.height);
     let mut changed = false;
     for (&node, style) in &styles.elements {
@@ -138,6 +145,17 @@ fn observe_sizes(remembered: &mut HashMap<NodeId, Size>, styles: &Styles, tree: 
     changed
 }
 
+fn retain_auto_axes(slot: &mut Size, style: &ComputedStyle) -> bool {
+    let mut axes = RememberedAxes::decode(*slot);
+    let vertical = style.inherited.writing_mode().is_vertical();
+    let track_inline = auto_axis(style, !vertical);
+    let track_block = auto_axis(style, vertical);
+    if !track_inline { axes.inline = None; }
+    if !track_block { axes.block = None; }
+    axes.offscreen &= track_inline || track_block;
+    if let Some(size) = axes.encode() { *slot = size; true } else { false }
+}
+
 pub(crate) fn forget_disconnected_and_non_auto(h: &mut WebHost) {
     let mut sizes = std::mem::take(&mut h.page.pictures.remembered);
     sizes.retain(|&node, slot| {
@@ -152,14 +170,7 @@ pub(crate) fn forget_disconnected_and_non_auto(h: &mut WebHost) {
             &frame.render.styles
         };
         let Some(style) = styles.elements.get(&node) else { return true };
-        let mut axes = RememberedAxes::decode(*slot);
-        let vertical = style.inherited.writing_mode().is_vertical();
-        let track_inline = auto_axis(style, !vertical);
-        let track_block = auto_axis(style, vertical);
-        if !track_inline { axes.inline = None; }
-        if !track_block { axes.block = None; }
-        axes.offscreen &= track_inline || track_block;
-        if let Some(size) = axes.encode() { *slot = size; true } else { false }
+        retain_auto_axes(slot, style)
     });
     h.page.pictures.remembered = sizes;
 }
@@ -180,23 +191,39 @@ pub(crate) fn request_resize_for_frame(h: &mut WebHost, doc: NodeId) -> Result<b
     Ok(true)
 }
 
-fn measured_extent(tree: &PaintableTree) -> Option<Size> {
-    let root = tree.root()?;
-    let mut left = root.border_box.x;
-    let mut right = root.border_box.right();
-    let mut bottom = root.border_box.bottom();
-    for n in std::iter::once(root).chain(root.children.iter().map(|&i| &tree.nodes[i])) {
-        for r in [n.border_box, n.overflow_rect] {
-            left = left.min(r.x);
-            right = right.max(r.right());
-            bottom = bottom.max(r.bottom());
-        }
-    }
-    if root.style.inherited.writing_mode() == makepad_web_css::WritingMode::VerticalRl { right -= left; }
-    Some(Size::new(right.max(0.), bottom.max(0.)))
-}
-
 impl WebHost {
+    /// Losing auto takes effect at a forced layout too. A missing box (including a
+    /// disconnected node) keeps its remembered size until the rendering update.
+    pub(crate) fn forget_lost_auto(&mut self) {
+        use makepad_web_css::Display;
+        if !self.dirty.layout_pending() { return; }
+        let dom = &self.page.dom;
+        self.page.pictures.remembered.retain(|node, slot| {
+            let Some(style) = self.styles.elements.get(node) else { return true };
+            match style.box_style.display {
+                Display::None | Display::Contents => true,
+                Display::Inline if !dom.element_data(*node).is_some_and(crate::tree_build::is_replaced) => true,
+                _ => retain_auto_axes(slot, style),
+            }
+        });
+    }
+
+    pub(crate) fn measured_extent(tree: &PaintableTree) -> Option<Size> {
+        let root = tree.root()?;
+        let mut left = root.border_box.x;
+        let mut right = root.border_box.right();
+        let mut bottom = root.border_box.bottom();
+        for n in std::iter::once(root).chain(root.children.iter().map(|&i| &tree.nodes[i])) {
+            for r in [n.border_box, n.overflow_rect] {
+                left = left.min(r.x);
+                right = right.max(r.right());
+                bottom = bottom.max(r.bottom());
+            }
+        }
+        if root.style.inherited.writing_mode().is_block_rtl() { right -= left; }
+        Some(Size::new(right.max(0.), bottom.max(0.)))
+    }
+
     /// Records last remembered sizes (after a layout) and responsive frames' natural sizes. True
     /// when a natural size changed: the page needs one more layout.
     pub(crate) fn sync_rendered_sizes(&mut self) -> bool {
@@ -226,7 +253,7 @@ impl WebHost {
                 self.page.pictures.frame_natural.remove(&iframe).is_some()
             } else if f.responsive_opted_in && f.needs_responsive_measure && f.last_non_responsive_size.is_some()
                 && f.pending_doc_url.is_none() {
-                let Some(size) = measured_extent(&f.render.paint_tree) else { continue };
+                let Some(size) = Self::measured_extent(&f.render.paint_tree) else { continue };
                 self.page.pictures.frame_natural.insert(iframe, size);
                 f.needs_responsive_measure = false;
                 f.render.dirty_layout = true;

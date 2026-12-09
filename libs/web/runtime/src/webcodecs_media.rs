@@ -594,7 +594,11 @@ fn video_new(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsVal
         let Media::Video(f) = active(cx, src, "VideoFrame")? else { unreachable!() };
         f
     } else {
-        bitmap_source(cx, src)?
+        let (f, clean) = bitmap_source(cx, src)?;
+        if !clean {
+            return with_host(cx, |vm, h| Err(h.dom_exception(vm, "SecurityError", "The image source is not origin-clean")));
+        }
+        f
     };
     frame.timestamp = time(cx, init, "timestamp", copied.then_some(frame.timestamp))?;
     frame.duration = duration(cx, init, frame.duration)?;

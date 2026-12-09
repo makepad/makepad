@@ -5,20 +5,26 @@
 //! content (`frame-sizing`), tree-counting functions after DOM changes, computed values of the
 //! newer properties, and a full home page -> autocomplete -> search -> results flow.
 
-use makepad_web_net::{MockTransport, NetError, NetLimits, NetTransport, RawHttpRequest, RawHttpResponse, Url};
-use makepad_web_runtime::{PageSession, RuntimeConfig, RuntimeEvent, SharedCookieJar};
+use makepad_web_net::{HttpProtocol, MockTransport, NetError, NetLimits, NetTiming, NetTransport, RawHttpRequest, RawHttpResponse, Url};
+use makepad_web_runtime::{FaviconImage, OriginStorage, PageSession, RuntimeConfig, RuntimeEvent, SharedCookieJar};
 use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size, WebInputEvent};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const HOME: &str = "https://www.google.com/";
 const HTML: &str = "text/html; charset=utf-8";
 const WAIT: Duration = Duration::from_secs(4);
 
-struct Site(Arc<MockTransport>);
+struct Site(Arc<MockTransport>, Option<NetTiming>);
 impl NetTransport for Site {
     fn round_trip(&self, request: &RawHttpRequest, limits: &NetLimits) -> Result<RawHttpResponse, NetError> {
         self.0.round_trip(request, limits)
+    }
+    fn round_trip_timed(&self, request: &RawHttpRequest, limits: &NetLimits) -> Result<(RawHttpResponse, NetTiming), NetError> {
+        match self.1 {
+            Some(timing) => Ok((self.round_trip(request, limits)?, timing)),
+            None => self.0.round_trip_timed(request, limits),
+        }
     }
 }
 
@@ -31,16 +37,24 @@ struct Tab {
     events: Vec<RuntimeEvent>,
 }
 
-fn tab(routes: &[Route<'_>], jar: &Arc<SharedCookieJar>) -> Tab {
+fn routes_mock(routes: &[Route<'_>]) -> MockTransport {
     let mut mock = MockTransport::default();
     for &(url, headers, body) in routes {
         let mut response = RawHttpResponse::new(200, body.as_bytes());
         response.headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         mock.insert("GET", &Url::parse(url).unwrap(), response);
     }
-    let mock = Arc::new(mock);
+    mock
+}
+
+fn tab(routes: &[Route<'_>], jar: &Arc<SharedCookieJar>) -> Tab {
     let config = RuntimeConfig { shared_cookies: Some(jar.clone()), ..RuntimeConfig::default() };
-    let page = PageSession::with_transport(Size::new(800., 600.), config, Site(mock.clone()));
+    mock_tab(routes_mock(routes), config, None)
+}
+
+fn mock_tab(mock: MockTransport, config: RuntimeConfig, timing: Option<NetTiming>) -> Tab {
+    let mock = Arc::new(mock);
+    let page = PageSession::with_transport(Size::new(800., 600.), config, Site(mock.clone(), timing));
     Tab { mock, page, events: Vec::new() }
 }
 
@@ -89,6 +103,26 @@ impl Tab {
         let key = key.to_string();
         self.input(WebInputEvent::KeyDown { key: key.clone(), code: String::new(), shift: false, ctrl: false, alt: false, meta: false });
         self.input(WebInputEvent::KeyUp { key, code: String::new(), shift: false, ctrl: false, alt: false, meta: false });
+    }
+    /// Polls until the session reports a site icon (icon loads never hold `poll_until_idle`).
+    fn favicon(&mut self) -> FaviconImage {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(image) = self.events.iter().rev().find_map(|e| match e {
+                RuntimeEvent::FaviconChanged(Some(image)) => Some(image.clone()),
+                _ => None,
+            }) {
+                return image;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for a favicon");
+            std::thread::sleep(Duration::from_millis(5));
+            let events = self.page.poll(&mut FixedTextMeasurer);
+            self.events.extend(events);
+        }
+    }
+    /// How many requests went to `url`.
+    fn requests_to(&self, url: &str) -> usize {
+        self.mock.requests().iter().filter(|r| r.url.to_string() == url).count()
     }
     /// The last request sent to `url` (scheme, host, path and query).
     fn request(&self, url: &str) -> RawHttpRequest {
@@ -272,4 +306,301 @@ fn google_homepage_and_search_flow_full_fidelity() {
     tab.go(HOME);
     assert_eq!(header(&tab.request(HOME), "cookie"), Some("NID=511; AEC=x; SRCH=1"), "cookies persist across navigations");
     assert_eq!(tab.eval("document.cookie"), "AEC=x; SRCH=1", "HttpOnly stays out of script");
+}
+
+fn timing(protocol: HttpProtocol) -> NetTiming {
+    NetTiming { dns_us: 5_000, tcp_us: 10_000, tls_us: 20_000, ttfb_us: 35_000, download_us: 12_000,
+        total_us: 82_000, transfer_bytes: 1234, protocol, ..NetTiming::default() }
+}
+
+#[test]
+fn perf_navigation_timing_available_during_loading_with_real_net_timing_and_h2_h3_protocol() {
+    let html = r#"<script>
+        var early = performance.getEntriesByType('navigation')[0];
+        var earlyNow = performance.now();
+        var state = document.readyState, response = performance.timing.responseStart, deliveries = [];
+        new PerformanceObserver(l => deliveries.push(...l.getEntries())).observe({type:'navigation', buffered:true});
+    </script>"#;
+    for (protocol, name) in [(HttpProtocol::Http2, "h2"), (HttpProtocol::Http3, "h3")] {
+        let mock = routes_mock(&[(HOME, &[("Content-Type", HTML)], html)]);
+        let mut tab = mock_tab(mock, RuntimeConfig::default(), Some(timing(protocol)));
+        tab.go(HOME);
+        assert_eq!(tab.eval("state + '|' + early.nextHopProtocol + '|' + early.deliveryType"), format!("loading|{name}|"));
+        assert_eq!(tab.eval("earlyNow >= early.responseEnd && early.requestStart > 0 && early.responseStart > early.requestStart && early.responseEnd >= early.responseStart &&
+            Math.abs(early.responseStart + performance.timeOrigin - response) <= 1"), "true");
+        assert_eq!(tab.eval("[early.transferSize, early.decodedBodySize, early.encodedBodySize, early.responseStatus].join()"),
+            format!("1234,{0},{0},200", html.len()));
+        assert_eq!(tab.eval("[early.domInteractive, early.loadEventEnd, early.duration].join()"), "0,0,0");
+        assert_eq!(tab.eval("var allNav = performance.getEntriesByType('navigation'), n = allNav[0];
+            allNav.length === 1 && n.domInteractive >= n.responseEnd && n.loadEventEnd >= n.domComplete && n.duration === n.loadEventEnd"), "true");
+        tab.until("deliveries.length === 1");
+        assert_eq!(tab.eval("deliveries[0].loadEventEnd === n.loadEventEnd"), "true");
+    }
+}
+
+#[test]
+fn perf_navigation_type_reload_back_forward_and_legacy_navigation_api() {
+    let second = "https://www.google.com/b";
+    let mut mock = routes_mock(&[(HOME, &[("Content-Type", HTML)], "A"), (second, &[("Content-Type", HTML)], "B")]);
+    for (from, to) in [("https://www.google.com/start", "/hop"), ("https://www.google.com/hop", "/b")] {
+        let mut response = RawHttpResponse::new(302, Vec::new());
+        response.headers.push(("Location".into(), to.into()));
+        mock.insert("GET", &Url::parse(from).unwrap(), response);
+    }
+    let mut tab = mock_tab(mock, RuntimeConfig::default(), None);
+    tab.go(HOME);
+    assert_eq!(tab.eval("[PerformanceNavigation.TYPE_NAVIGATE, PerformanceNavigation.TYPE_RELOAD,
+        PerformanceNavigation.TYPE_BACK_FORWARD, PerformanceNavigation.TYPE_RESERVED, performance.navigation === performance.navigation].join()"),
+        "0,1,2,255,true");
+    assert_eq!(tab.eval("var d = Object.getOwnPropertyDescriptor(PerformanceNavigation.prototype, 'TYPE_RELOAD');
+        [d.value,d.enumerable,d.writable,d.configurable].join()"), "1,true,false,false");
+    let types = "[performance.getEntriesByType('navigation')[0].type, performance.navigation.type, performance.navigation.toJSON().type].join()";
+    assert_eq!(tab.eval(types), "navigate,0,0");
+    tab.go(second);
+    for (cmd, want, url) in [(PageCommand::Reload, "reload,1,1", second), (PageCommand::Back, "back_forward,2,2", HOME),
+        (PageCommand::Forward, "back_forward,2,2", second)] {
+        tab.command(cmd);
+        tab.idle();
+        assert_eq!(tab.page.url(), url);
+        assert_eq!(tab.eval(types), want);
+    }
+    tab.go("https://www.google.com/start");
+    assert_eq!(tab.eval("[performance.getEntriesByType('navigation')[0].name === location.href,
+        performance.getEntriesByType('navigation')[0].redirectCount, performance.navigation.redirectCount,
+        performance.navigation.toJSON().redirectCount].join()"), "true,2,2,2");
+}
+
+#[test]
+fn perf_resource_timing_covers_fetch_xhr_css_img_script_with_tao_and_protocol() {
+    let html = r#"<script>
+        var seen = [];
+        function count(u) { return performance.getEntriesByName(u, 'resource').length }
+        var a = 'https://cdn.test/a.js', b = 'https://cdn.test/b.js';
+    </script><link rel="stylesheet" href="/style"><img src="/pic">
+    <script src="https://cdn.test/a.js"></script><script src="https://cdn.test/b.js"></script>
+    <script>
+        fetch('/f').then(() => seen.push(count('https://www.google.com/f')));
+        var xhr = new XMLHttpRequest();
+        xhr.open('GET','/x'); xhr.onload = () => seen.push(count('https://www.google.com/x')); xhr.send();
+    </script>"#;
+    let mock = routes_mock(&[(HOME, &[("Content-Type", HTML)], html),
+        ("https://www.google.com/style", &[("Content-Type", "text/css")], "img{width:3px}"),
+        ("https://www.google.com/pic", &[("Content-Type", "image/svg+xml")], "<svg xmlns='http://www.w3.org/2000/svg' width='3' height='3'/>"),
+        ("https://www.google.com/f", &[], "f"), ("https://www.google.com/x", &[], "x"),
+        ("https://cdn.test/a.js", &[("Content-Type", "text/javascript")], "seen.push(count(a));"),
+        ("https://cdn.test/b.js", &[("Content-Type", "text/javascript"), ("Timing-Allow-Origin", "*")], "seen.push(count(b));")]);
+    let mut tab = mock_tab(mock, RuntimeConfig::default(), Some(timing(HttpProtocol::Http3)));
+    tab.go(HOME);
+    tab.until("seen.length === 4");
+    assert_eq!(tab.eval("seen.join()"), "1,1,1,1", "script and request callbacks see their own entry");
+    for (url, kind, allowed) in [("https://www.google.com/style", "link", true), ("https://www.google.com/pic", "img", true),
+        ("https://www.google.com/f", "fetch", true), ("https://www.google.com/x", "xmlhttprequest", true),
+        ("https://cdn.test/a.js", "script", false), ("https://cdn.test/b.js", "script", true)] {
+        assert_eq!(tab.eval(&format!("var rows = performance.getEntriesByName('{url}', 'resource'), r = rows[0];
+            [rows.length,r.initiatorType,r.duration > 0,r.nextHopProtocol].join()")),
+            format!("1,{kind},true,{}", if allowed { "h3" } else { "" }), "{url}");
+        if allowed {
+            assert_eq!(tab.eval("r.responseStart > r.requestStart && r.requestStart > 0 && r.responseEnd >= r.responseStart &&
+                r.domainLookupEnd >= r.domainLookupStart && r.transferSize >= r.encodedBodySize && r.responseStatus === 200"), "true", "{url}");
+        } else {
+            assert_eq!(tab.eval("[r.redirectStart,r.redirectEnd,r.domainLookupStart,r.domainLookupEnd,r.connectStart,r.connectEnd,
+                r.secureConnectionStart,r.requestStart,r.responseStart,r.transferSize,r.encodedBodySize,r.decodedBodySize,r.responseStatus].every(n => n === 0)"),
+                "true", "cross-origin detail without Timing-Allow-Origin");
+        }
+    }
+}
+
+#[test]
+fn perf_now_lives_on_prototype_not_own_property() {
+    let mut tab = mock_tab(MockTransport::default(), RuntimeConfig::default(), None);
+    tab.load("<title>clock</title>");
+    assert_eq!(tab.eval("[Object.prototype.hasOwnProperty.call(performance,'now'),typeof Performance.prototype.now].join()"), "false,function");
+    assert_eq!(tab.eval("Performance.prototype.now = () => 42; performance.now()"), "42");
+}
+
+#[test]
+fn local_storage_persists_across_page_sessions_while_session_storage_stays_ephemeral() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("makepad-storage-session-{}-{nonce}", std::process::id()));
+    let path = dir.join("local_storage.json");
+    let open = || {
+        let config = RuntimeConfig { shared_storage: Some(Arc::new(OriginStorage::load_or_create(path.clone()))), ..RuntimeConfig::default() };
+        let mut tab = mock_tab(MockTransport::default(), config, None);
+        tab.load("<title>storage</title>");
+        tab
+    };
+    let mut first = open();
+    first.eval(r#"localStorage.setItem('sb_wiz','{"v":1}'); sessionStorage.setItem('tmp','x')"#);
+    let mut second = open(); // The first store is still alive: this checks the turn flush.
+    assert_eq!(second.eval(r#"localStorage.getItem('sb_wiz') === '{"v":1}' && sessionStorage.getItem('tmp') === null"#), "true");
+    second.eval("localStorage.removeItem('sb_wiz')");
+    drop(second);
+    drop(first);
+    assert_eq!(open().eval("localStorage.getItem('sb_wiz') === null"), "true");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ua_button_safe_center_aligns_google_ai_mode_and_consent_buttons() {
+    let mut tab = mock_tab(MockTransport::default(), RuntimeConfig::default(), None);
+    tab.load(r#"<button style="display:block;height:36px;padding:0;border:0"><div style="height:20px">AI-modus</div></button>
+        <button style="display:inline-block;height:48px;padding:0;border:0"><div style="height:20px">Alles afwijzen</div></button>
+        <button style="display:block;height:16px;padding:0;border:0"><div style="height:24px">Tall</div></button>
+        <button style="display:block;height:36px;padding:0;border:0;align-content:start"><div style="height:20px">Start</div></button>"#);
+    assert_eq!(tab.eval("Array.from(document.querySelectorAll('button'), b =>
+        b.firstElementChild.getBoundingClientRect().y - b.getBoundingClientRect().y).join()"), "8,14,0,0");
+}
+
+/// A `side`-pixel square `.ico` of one opaque 32-bit DIB (and its empty AND mask).
+fn ico(side: u8) -> Vec<u8> {
+    let n = usize::from(side);
+    let mut dib = 40u32.to_le_bytes().to_vec();
+    dib.extend_from_slice(&i32::from(side).to_le_bytes());
+    dib.extend_from_slice(&(i32::from(side) * 2).to_le_bytes());
+    dib.extend_from_slice(&[1, 0, 32, 0]);
+    dib.resize(40, 0);
+    dib.extend_from_slice(&[0x40, 0x80, 0xc0, 0xff].repeat(n * n));
+    dib.resize(dib.len() + n.div_ceil(32) * 4 * n, 0);
+    let mut out = vec![0, 0, 1, 0, 1, 0, side, side, 0, 0, 1, 0, 32, 0];
+    out.extend_from_slice(&(dib.len() as u32).to_le_bytes());
+    out.extend_from_slice(&22u32.to_le_bytes());
+    out.extend(dib);
+    out
+}
+
+fn favicon_tab(mock: MockTransport) -> Tab {
+    mock_tab(mock, RuntimeConfig { fetch_favicons: true, ..RuntimeConfig::default() }, None)
+}
+
+/// Holds the requests for `path` until the gate opens: an icon still on its way.
+struct Gated {
+    mock: Arc<MockTransport>,
+    path: &'static str,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+impl NetTransport for Gated {
+    fn round_trip(&self, request: &RawHttpRequest, limits: &NetLimits) -> Result<RawHttpResponse, NetError> {
+        if request.url.path() == self.path {
+            let (open, opened) = &*self.gate;
+            let deadline = Instant::now() + WAIT;
+            let mut guard = open.lock().unwrap();
+            while !*guard && Instant::now() < deadline {
+                guard = opened.wait_timeout(guard, WAIT).unwrap().0;
+            }
+        }
+        self.mock.round_trip(request, limits)
+    }
+}
+
+#[test]
+fn favicon_resolves_protocol_relative_link_ico_and_emits_rgba() {
+    let icon = "https://www.gstatic.com/images/branding/searchlogo/ico/favicon.ico";
+    let mut mock = routes_mock(&[(HOME, &[("Content-Type", HTML)], "<!doctype html><head><title>Google</title>\
+        <link href=\"//www.gstatic.com/images/branding/searchlogo/ico/favicon.ico\" rel=\"icon\"></head><body>search")]);
+    let mut response = RawHttpResponse::new(200, ico(32));
+    response.headers.push(("Content-Type".into(), "image/x-icon".into()));
+    mock.insert("GET", &Url::parse(icon).unwrap(), response);
+    let (mock, gate) = (Arc::new(mock), Arc::new((Mutex::new(false), Condvar::new())));
+    let transport = Gated { mock: mock.clone(), path: "/images/branding/searchlogo/ico/favicon.ico", gate: gate.clone() };
+    let config = RuntimeConfig { fetch_favicons: true, ..RuntimeConfig::default() };
+    let mut tab = Tab { mock, page: PageSession::with_transport(Size::new(800., 600.), config, transport), events: Vec::new() };
+    tab.go(HOME);
+    assert!(!tab.page.is_loading() && tab.events.iter().any(|e| matches!(e, RuntimeEvent::Page(PageEvent::LoadingChanged(false)))),
+        "the page finished loading while its icon is held");
+    assert_eq!(tab.eval("document.readyState"), "complete", "the icon does not hold load");
+    let reported: Vec<_> = tab.events.iter().filter_map(|e| match e { RuntimeEvent::FaviconChanged(i) => Some(i.clone()), _ => None }).collect();
+    assert_eq!(reported, vec![None], "the new document reports no icon until its icon arrives");
+    assert_eq!(tab.page.favicon_candidates(), [icon, "https://www.google.com/favicon.ico"], "the protocol-relative link, then the origin's");
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    assert!(matches!(tab.favicon(), FaviconImage::Rgba { width: 32, height: 32, ref rgba } if rgba[..4] == [0xc0, 0x80, 0x40, 0xff]),
+        "the 32x32 icon's pixels");
+    let sent = tab.request(icon);
+    assert_eq!((header(&sent, "sec-fetch-dest"), header(&sent, "sec-fetch-mode")), (Some("image"), Some("no-cors")), "an image request");
+    assert_eq!(tab.requests_to("https://www.google.com/favicon.ico"), 0, "the fallback is not asked for once the link's icon reads");
+}
+
+#[test]
+fn favicon_falls_back_to_origin_favicon_ico_and_handles_svg_and_data_urls() {
+    // A: the link's picture is missing; the origin's /favicon.ico is asked for next.
+    let mut mock = routes_mock(&[(HOME, &[("Content-Type", HTML)], "<link rel=icon href=/missing.png><p>home")]);
+    mock.insert("GET", &Url::parse("https://www.google.com/missing.png").unwrap(), RawHttpResponse::new(404, "gone".as_bytes()));
+    mock.insert("GET", &Url::parse("https://www.google.com/favicon.ico").unwrap(), RawHttpResponse::new(200, ico(16)));
+    let mut tab = favicon_tab(mock);
+    tab.go(HOME);
+    assert!(matches!(tab.favicon(), FaviconImage::Rgba { width: 16, height: 16, .. }), "the origin's icon after the 404");
+    assert_eq!((tab.requests_to("https://www.google.com/missing.png"), tab.requests_to("https://www.google.com/favicon.ico")), (1, 1));
+
+    // B: an SVG `data:` icon decodes at once and is reported as SVG; nothing is fetched.
+    let mut tab = favicon_tab(MockTransport::default());
+    tab.load("<link id=ic rel=icon type=image/svg+xml href=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'>\
+        <rect width='16' height='16' fill='red'/></svg>\"><p>svg");
+    assert!(matches!(tab.favicon(), FaviconImage::Svg { ref source } if source.contains("fill='red'")), "the SVG source");
+    assert!(tab.mock.requests().is_empty(), "no /favicon.ico once the data: icon reads");
+    // Removing the only icon falls back to /favicon.ico (missing) and clears the tab icon back to None.
+    tab.events.clear();
+    tab.eval("ic.remove()");
+    let deadline = Instant::now() + WAIT;
+    while !tab.events.iter().any(|e| matches!(e, RuntimeEvent::FaviconChanged(None))) {
+        assert!(Instant::now() < deadline, "removing the icon clears it");
+        let got = tab.page.poll(&mut FixedTextMeasurer);
+        tab.events.extend(got);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Ranking: 24x24 outranks 16x16, and /favicon.ico is preserved even with 4 declared links.
+    let mut tab = favicon_tab(MockTransport::default());
+    tab.command(PageCommand::LoadHtml {
+        base_url: HOME.into(),
+        html: "<link rel=icon sizes=16x16 href=/s16.png><link rel=icon sizes=24x24 href=/s24.png>\
+               <link rel=icon sizes=64x64 href=/s64.png><link rel=icon sizes=48x48 href=/s48.png>".into(),
+    });
+    tab.idle();
+    assert_eq!(tab.page.favicon_candidates(), [
+        "https://www.google.com/s48.png",
+        "https://www.google.com/s64.png",
+        "https://www.google.com/s24.png",
+        "https://www.google.com/favicon.ico",
+    ]);
+
+    // C: about:blank and data: documents have no origin icon to fall back to.
+    let mut tab = favicon_tab(MockTransport::default());
+    tab.command(PageCommand::LoadHtml { base_url: "about:blank".into(), html: "<link rel=icon href=/a.ico><p>blank".into() });
+    tab.idle();
+    assert!(tab.page.favicon_candidates().is_empty(), "about:blank: no candidate");
+    tab.go("data:text/html,<link rel=icon href=/b.ico><p>data");
+    assert!(tab.page.favicon_candidates().is_empty(), "data: no candidate");
+    assert!(tab.mock.requests().is_empty() && !tab.events.iter().any(|e| matches!(e, RuntimeEvent::FaviconChanged(Some(_)))),
+        "no /favicon.ico request and no icon");
+}
+
+#[test]
+fn details_hides_body_until_summary_clicked_and_reorders_summary_first() {
+    let mut tab = mock_tab(MockTransport::default(), RuntimeConfig::default(), None);
+    tab.load("<details id=d><p id=body>Hidden</p><summary id=s>Toggle</summary></details>\
+        <details id=n><p id=nb>No summary</p></details>");
+    assert_eq!(tab.eval("[d.open, body.getBoundingClientRect().height === 0, s.getBoundingClientRect().height > 0].join()"),
+        "false,true,true", "closed: the summary alone is shown");
+    assert_eq!(tab.eval("n.getBoundingClientRect().height > 0 && nb.getBoundingClientRect().height === 0"), "true",
+        "closed without a summary: a generated one stands in");
+    tab.eval("s.click()");
+    tab.idle();
+    assert_eq!(tab.eval("[d.open, body.getBoundingClientRect().height > 0,
+        s.getBoundingClientRect().y < body.getBoundingClientRect().y].join()"), "true,true,true",
+        "open: the body shows, under its summary although the summary comes after it");
+}
+
+#[test]
+fn style_sheet_available_in_create_html_document_for_insert_rule() {
+    let mut tab = mock_tab(MockTransport::default(), RuntimeConfig::default(), None);
+    tab.load("<title>cssom</title>");
+    assert_eq!(tab.eval(r#"(()=>{
+        const detached = document.createElement('style');
+        const detachedNull = detached.sheet === null;
+        const d = document.implementation.createHTMLDocument('');
+        const s = d.createElement('style');
+        d.head.appendChild(s);
+        s.sheet.insertRule('.g { color: red; }', 0);
+        return [detachedNull, s.sheet.cssRules.length, d.styleSheets.length, s.sheet.cssRules[0] instanceof CSSStyleRule].join();
+    })()"#), "true,1,1,true");
 }

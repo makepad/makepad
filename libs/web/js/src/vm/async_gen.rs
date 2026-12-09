@@ -160,6 +160,7 @@ impl Vm {
         let caller_realm = self.current_realm;
         let callee_realm = self.fn_realm(sf.closure);
         self.switch_realm(callee_realm);
+        self.heap.ensure_ic_table(sf.func);
         self.frames.push(CallFrame {
             kind,
             func: sf.func,
@@ -194,7 +195,7 @@ impl JsContext<'_> {
         let frame = self.vm.frames.last().unwrap();
         let kind = frame.kind;
         if op == Op::SuspendStart {
-            let is_async = self.vm.heap.func(frame.func).is_async;
+            let is_async = self.vm.heap.func(frame.func).is_async();
             let f = JsValue::from_obj(frame.closure);
             let default = if is_async { self.vm.realm.async_gen_proto } else { self.vm.realm.gen_proto };
             let proto = self.prototype_for_new(f, default)?;

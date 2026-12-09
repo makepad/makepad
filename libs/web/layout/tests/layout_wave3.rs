@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Wave 3 layout conformance tests: flexbox staticpos & intrinsic sizing,
 //! intrinsic block/replaced keywords, grid abspos & unknown named lines,
 //! CSS2 clearance/tables/block-in-inline/inline-relpos, line-clamp, and
@@ -56,6 +57,7 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
             children: Vec::new(),
             table_span: TableSpan::ONE,
             intrinsic_size: Some(Size::new(*w, *h)),
+            natural: None,
             image: Some(ImageHandle(1)),
             svg: None,
             canvas: None,

@@ -4,14 +4,15 @@ use std::any::{Any, TypeId};
 use std::sync::Arc;
 
 use makepad_js::{GcTracer, HostClassId, HostTraceHook, JsContext, JsRuntime, JsValue};
+use makepad_web_gpu_core::HalGpuBackend;
 use makepad_web_types::{
-    GpuBindGroupLayoutEntry, GpuBindingType, GpuCommand, GpuComputePassCmd, GpuIndexFormat,
+    GpuBackend, GpuBindGroupLayoutEntry, GpuBindingType, GpuCommand, GpuComputePassCmd, GpuIndexFormat,
     GpuLimits, GpuRenderPassCmd, GpuResourceBinding, GpuShaderStage, GpuTextureSampleType,
     GpuTextureViewDimension, MockGpuBackend, WgslEntryPointInfo, WgslModuleReflection,
 };
 use makepad_web_webgpu::{
     create_canvas_context, install_webgpu, poll_devices, ExternalImageData, ExternalImageProvider,
-    WebGpuHostState,
+    ImageBitmapProvider, WebGpuHostState,
 };
 
 struct TestImageProvider {
@@ -34,7 +35,7 @@ struct TestHost {
 }
 
 impl TestHost {
-    fn new(backend: Arc<MockGpuBackend>, is_secure_context: bool) -> Self {
+    fn new(backend: Arc<dyn GpuBackend>, is_secure_context: bool) -> Self {
         Self {
             webgpu: WebGpuHostState::new(backend, "https://threejs.org".to_string(), is_secure_context),
         }
@@ -63,7 +64,7 @@ impl HostTraceHook for TestHost {
     }
 }
 
-fn setup_realm(backend: Arc<MockGpuBackend>, secure: bool) -> (JsRuntime, TestHost) {
+fn setup_realm(backend: Arc<dyn GpuBackend>, secure: bool) -> (JsRuntime, TestHost) {
     let mut rt = JsRuntime::new();
     let mut host = TestHost::new(backend, secure);
     rt.with_context(None, |cx| {
@@ -135,7 +136,7 @@ fn webgpu_adapter_device_privacy_and_limits() {
 
     // 2. Secure context exposes sanitized adapter, bucketed limits, and forbids timestamp-query
     let backend = Arc::new(MockGpuBackend::new());
-    let (mut rt, mut host) = setup_realm(Arc::clone(&backend), true);
+    let (mut rt, mut host) = setup_realm(backend.clone(), true);
     let result = run_async(
         &mut rt,
         &mut host,
@@ -196,7 +197,7 @@ fn webgpu_adapter_device_privacy_and_limits() {
             throw new Error("device.features mismatch");
         }
         if (device.limits.maxTextureDimension2D !== 2048) throw new Error("required limit not applied");
-        if (device.limits.maxBufferSize !== 128 * 1024 * 1024) throw new Error("bucketed maxBufferSize mismatch");
+        if (device.limits.maxBufferSize !== 256 * 1024 * 1024) throw new Error("bucketed maxBufferSize mismatch");
         if (device.limits.maxColorAttachments !== 4) throw new Error("bucketed maxColorAttachments mismatch");
         if (device.limits.maxComputeWorkgroupSizeX !== 256) throw new Error("workgroup X mismatch");
         if (device.limits.maxComputeWorkgroupsPerDimension !== 65535) throw new Error("workgroups dim mismatch");
@@ -228,7 +229,7 @@ fn webgpu_adapter_device_privacy_and_limits() {
 #[test]
 fn webgpu_buffer_map_async_and_detach_on_unmap() {
     let backend = Arc::new(MockGpuBackend::new());
-    let (mut rt, mut host) = setup_realm(Arc::clone(&backend), true);
+    let (mut rt, mut host) = setup_realm(backend.clone(), true);
     let result = run_async(
         &mut rt,
         &mut host,
@@ -370,7 +371,7 @@ fn webgpu_auto_layout_and_bind_groups() {
         messages: vec![],
     }));
 
-    let (mut rt, mut host) = setup_realm(Arc::clone(&backend), true);
+    let (mut rt, mut host) = setup_realm(backend.clone(), true);
     let result = run_async(
         &mut rt,
         &mut host,
@@ -488,7 +489,7 @@ fn webgpu_auto_layout_and_bind_groups() {
 #[test]
 fn webgpu_render_and_compute_encoder_recording() {
     let backend = Arc::new(MockGpuBackend::new());
-    let (mut rt, mut host) = setup_realm(Arc::clone(&backend), true);
+    let (mut rt, mut host) = setup_realm(backend.clone(), true);
     host.webgpu.set_external_image_provider(Some(Box::new(TestImageProvider { origin_clean: false })));
 
     // Verify CORS SecurityError on tainted external image first, then clean copy
@@ -685,4 +686,207 @@ fn webgpu_render_and_compute_encoder_recording() {
         other => panic!("expected RenderPass second, got {other:?}"),
     }
     assert!(matches!(rec.submitted_commands[2], GpuCommand::SignalFence(_)));
+}
+
+const MSAA_SETUP: &str = r#"
+    const adapter = await navigator.gpu.requestAdapter();
+    const device = await adapter.requestDevice();
+    const module = device.createShaderModule({ code: `
+        @vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+            return vec4f(f32(i32(vi & 1u) * 4 - 1), f32(i32(vi >> 1u) * 4 - 1), 0.0, 1.0);
+        }
+        @fragment fn fs() -> @location(0) vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }` });
+    const pipeline = device.createRenderPipeline({
+        layout: "auto",
+        vertex: { module, entryPoint: "vs" },
+        fragment: { module, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] },
+        multisample: { count: 4 },
+    });
+    const tex = (format, sampleCount) => device.createTexture({
+        size: [8, 8], format, sampleCount,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const msaa = tex("rgba8unorm", 4);
+    const resolve = tex("rgba8unorm", 1);
+    const pass = async (view, resolveTarget, storeOp, draw) => {
+        device.pushErrorScope("validation");
+        const enc = device.createCommandEncoder();
+        const p = enc.beginRenderPass({ colorAttachments: [{
+            view, resolveTarget, loadOp: "clear", clearValue: [0, 0, 0, 1], storeOp,
+        }] });
+        if (draw) { p.setPipeline(pipeline); p.draw(3); }
+        p.end();
+        device.queue.submit([enc.finish()]);
+        const err = await device.popErrorScope();
+        return err === null ? "ok" : err.message;
+    };
+"#;
+
+#[test]
+fn webgpu_msaa_resolve_target_wired_through_render_pass() {
+    let backend = Arc::new(HalGpuBackend::new_headless());
+    let (mut rt, mut host) = setup_realm(backend.clone(), true);
+    for (store_op, copies) in [("discard", 0), ("store", 1)] {
+        let body = format!(r#"{MSAA_SETUP} return await pass(msaa.createView(), resolve.createView(), "{store_op}", true);"#);
+        assert_eq!(run_async(&mut rt, &mut host, &body), "ok", "storeOp {store_op}");
+        let probe = backend.last_render_pass().expect("render pass probe");
+        assert_eq!(probe.samples, 4, "the pass renders 4x multisampled");
+        assert_eq!(probe.resolved, vec![true], "colour attachment 0 resolves into its resolveTarget");
+        assert_eq!(probe.draws, 1);
+        assert_eq!(probe.msaa_store_copies, copies, "storeOp {store_op} keeps the multisampled image");
+    }
+    let errors = run_async(&mut rt, &mut host, &format!(r#"{MSAA_SETUP}
+        return [
+            await pass(resolve.createView(), tex("rgba8unorm", 1).createView(), "store", false),
+            await pass(msaa.createView(), tex("bgra8unorm", 1).createView(), "store", false),
+            await pass(msaa.createView(), tex("rgba8unorm", 4).createView(), "store", false),
+        ].join("|");"#));
+    let errors: Vec<&str> = errors.split('|').collect();
+    assert!(errors[0].contains("multisampled"), "single-sampled view with a resolveTarget: {}", errors[0]);
+    assert!(errors[1].contains("format"), "resolveTarget of another format: {}", errors[1]);
+    assert!(errors[2].contains("single-sampled"), "multisampled resolveTarget: {}", errors[2]);
+}
+
+struct FixedBitmap(ExternalImageData);
+
+impl ImageBitmapProvider for FixedBitmap {
+    fn resolve_image_bitmap(&mut self, _vm: &makepad_js::vm::Vm, source: JsValue) -> Option<ExternalImageData> {
+        source.is_object().then(|| self.0.clone())
+    }
+}
+
+const COPY_SETUP: &str = r#"
+    const adapter = await navigator.gpu.requestAdapter();
+    const device = await adapter.requestDevice();
+    const texture = device.createTexture({
+        size: [2, 2, 1], format: "rgba8unorm",
+        usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const copy = (source) => {
+        try { device.queue.copyExternalImageToTexture({ source }, { texture }, [1, 1]); return "ok"; }
+        catch (e) { return e.name; }
+    };
+"#;
+
+#[test]
+fn webgpu_copy_external_image_reads_image_bitmaps() {
+    let backend = Arc::new(MockGpuBackend::new());
+    let (mut rt, mut host) = setup_realm(backend.clone(), true);
+    let bitmap = |w: u32, h: u32, rgba8: Vec<u8>, origin_clean: bool| ExternalImageData { width: w, height: h, rgba8, origin_clean };
+    for (img, want) in [
+        (bitmap(1, 1, vec![9, 8, 7, 255], true), "ok"),
+        (bitmap(0, 0, Vec::new(), true), "InvalidStateError"),
+        (bitmap(1, 1, vec![9, 8, 7, 255], false), "SecurityError"),
+    ] {
+        host.webgpu.set_image_bitmap_provider(Some(Box::new(FixedBitmap(img))));
+        assert_eq!(run_async(&mut rt, &mut host, &format!("{COPY_SETUP} return copy({{}});")), want, "provider bitmap");
+    }
+    host.webgpu.set_image_bitmap_provider(None);
+    let got = run_async(&mut rt, &mut host, &format!(r#"{COPY_SETUP}
+        return [
+            copy({{ width: 1, height: 1, data: new Uint8ClampedArray([1, 2, 3, 4]) }}),
+            copy({{ width: 1, height: 1, _mp_rgba: new Uint8Array([5, 6, 7, 8]), close() {{}} }}),
+            copy({{ width: 1, height: 1, rgba8: new Uint8Array([10, 11, 12, 13]) }}),
+            copy({{ width: 0, height: 0, close() {{}} }}),
+            copy({{ width: 2, height: 2, data: new Uint8Array(4) }}),
+            copy({{ width: 1, height: 1, data: new Uint8Array(4), originClean: false }}),
+            copy({{ foo: 1 }}),
+        ].join(",");"#));
+    assert_eq!(got, "ok,ok,ok,InvalidStateError,OperationError,SecurityError,TypeError");
+    let uploads: Vec<Vec<u8>> = backend.snapshot_record().texture_writes.into_iter().map(|w| w.data).collect();
+    assert_eq!(uploads, vec![vec![9, 8, 7, 255], vec![1, 2, 3, 4], vec![5, 6, 7, 8], vec![10, 11, 12, 13]], "only usable sources upload");
+}
+
+/// A `bgra8unorm` destination takes the RGBA8 source with red and blue swapped; a zero-sized
+/// copy is a valid no-op; a copy deeper than one layer is a validation error.
+#[test]
+fn webgpu_copy_external_image_bgra_zero_size_and_depth() {
+    let backend = Arc::new(MockGpuBackend::new());
+    let (mut rt, mut host) = setup_realm(backend.clone(), true);
+    let got = run_async(&mut rt, &mut host, r#"
+        const adapter = await navigator.gpu.requestAdapter();
+        const device = await adapter.requestDevice();
+        const usage = GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING;
+        const tex = (format) => device.createTexture({ size: [2, 2, 1], format, usage });
+        const source = { width: 1, height: 1, data: new Uint8Array([200, 100, 50, 255]) };
+        const copy = async (texture, size) => {
+            device.pushErrorScope("validation");
+            device.queue.copyExternalImageToTexture({ source }, { texture }, size);
+            const err = await device.popErrorScope();
+            return err === null ? "ok" : "validation";
+        };
+        return [
+            await copy(tex("bgra8unorm"), [1, 1]),
+            await copy(tex("rgba8unorm"), [1, 1]),
+            await copy(tex("rgba8unorm"), [0, 1]),
+            await copy(tex("rgba8unorm"), [1, 1, 0]),
+            await copy(tex("rgba8unorm"), [1, 1, 2]),
+        ].join(",");
+    "#);
+    assert_eq!(got, "ok,ok,ok,ok,validation", "bgra, rgba, zero width, zero depth, depth 2");
+    let uploads: Vec<Vec<u8>> = backend.snapshot_record().texture_writes.into_iter().map(|w| w.data).collect();
+    assert_eq!(uploads, vec![vec![50, 100, 200, 255], vec![200, 100, 50, 255]], "BGRA swizzle; zero-sized copies write nothing");
+}
+
+/// `setBindGroup` checks each dynamic offset's alignment and that the binding's resolved
+/// range, moved by it, stays in its buffer (an omitted size resolves at creation, so any
+/// offset moves it past the end). `beginRenderPass` takes only single-mip, single-layer views
+/// of this device's RENDER_ATTACHMENT textures.
+#[test]
+fn webgpu_dynamic_offsets_and_attachment_views_validated() {
+    let backend = Arc::new(MockGpuBackend::new());
+    let (mut rt, mut host) = setup_realm(backend, true);
+    let got = run_async(&mut rt, &mut host, r#"
+        const adapter = await navigator.gpu.requestAdapter();
+        const device = await adapter.requestDevice();
+        const buf = device.createBuffer({ size: 1024, usage: GPUBufferUsage.UNIFORM });
+        const layout = device.createBindGroupLayout({ entries: [{
+            binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform", hasDynamicOffset: true },
+        }] });
+        const sized = device.createBindGroup({ layout, entries: [{ binding: 0, resource: { buffer: buf, size: 256 } }] });
+        const whole = device.createBindGroup({ layout, entries: [{ binding: 0, resource: { buffer: buf } }] });
+        const scoped = async (f) => {
+            device.pushErrorScope("validation");
+            f();
+            const err = await device.popErrorScope();
+            return err === null ? "ok" : err.message;
+        };
+        const set = (bg, offsets) => scoped(() => {
+            const pass = device.createCommandEncoder().beginComputePass();
+            pass.setBindGroup(0, bg, offsets);
+            pass.end();
+        });
+        const attach = (view) => scoped(() => {
+            const pass = device.createCommandEncoder().beginRenderPass({
+                colorAttachments: [{ view, loadOp: "clear", storeOp: "store" }],
+            });
+            pass.end();
+        });
+        const mipped = device.createTexture({
+            size: [4, 4], format: "rgba8unorm", mipLevelCount: 2, usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        const sampledOnly = device.createTexture({ size: [4, 4], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING });
+        return [
+            await set(sized, [256]),
+            await set(sized, [768]),
+            await set(sized, [128]),
+            await set(sized, [1024]),
+            await set(whole, [0]),
+            await set(whole, [256]),
+            await set(sized, []),
+            await attach(mipped.createView({ baseMipLevel: 1, mipLevelCount: 1 })),
+            await attach(mipped.createView()),
+            await attach(sampledOnly.createView()),
+        ].join("|");
+    "#);
+    let got: Vec<&str> = got.split('|').collect();
+    assert_eq!(&got[..2], ["ok", "ok"], "aligned offsets keeping the 256-byte range in the buffer");
+    assert!(got[2].contains("multiple of 256"), "misaligned dynamic offset: {}", got[2]);
+    assert!(got[3].contains("past the buffer"), "offset moving the range past the end: {}", got[3]);
+    assert_eq!(got[4], "ok", "whole-buffer binding at offset 0");
+    assert!(got[5].contains("past the buffer"), "an omitted size is resolved, not shrunk by the offset: {}", got[5]);
+    assert!(got[6].contains("dynamic offsets"), "missing dynamic offset: {}", got[6]);
+    assert_eq!(got[7], "ok", "a one-mip view of a RENDER_ATTACHMENT texture");
+    assert!(got[8].contains("1 mip level"), "a two-mip attachment view: {}", got[8]);
+    assert!(got[9].contains("RENDER_ATTACHMENT"), "a view of a texture without RENDER_ATTACHMENT: {}", got[9]);
 }

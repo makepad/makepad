@@ -9,6 +9,7 @@ use super::regexp::{get_method, is_regexp, regexp_create, require_global};
 use super::{arg, constructor, methods, relative_index};
 use crate::atom::Atom;
 use crate::error::JsResult;
+use crate::js_string::len_u32;
 use crate::object::ObjectKind;
 use crate::value::{is_js_whitespace, JsValue, StrId};
 use crate::vm::{JsContext, Vm};
@@ -154,8 +155,8 @@ fn from_char_code(cx: &mut JsContext<'_>, _this: JsValue, args: &[JsValue]) -> J
     if all_ascii {
         let bytes: Vec<u8> = units.into_iter().map(|u| u as u8).collect();
         let s = String::from_utf8(bytes).expect("ascii");
-        let len = s.len() as u32;
-        return Ok(JsValue::from_str_id(cx.vm.heap.alloc_string_meta(Rc::from(s), len, true)));
+        let len = len_u32(s.len());
+        return Ok(JsValue::from_str_id(cx.vm.heap.alloc_str_meta(&s, len, true)));
     }
     Ok(cx.vm.new_string_utf16(&units))
 }
@@ -229,10 +230,12 @@ fn sub_id(vm: &mut Vm, id: StrId, start: usize, end: usize) -> JsValue {
         if start >= end { return JsValue::from_str_id(vm.empty_str); }
         if start == 0 && end == u16_len { return JsValue::from_str_id(id); }
         if let Some((b0, b1)) = crate::js_string::slice_utf8_bounds(vm.heap.str(id), is_ascii, start, end) {
-            let slice = &vm.heap.str(id)[b0..b1];
+            let text = vm.heap.str_buf(id);
+            let slice = &text[b0..b1];
             if slice.len() == 1 && slice.as_bytes()[0] < 128 { return vm.ascii_char_val(slice.as_bytes()[0]); }
             let ascii = is_ascii || slice.is_ascii();
-            return JsValue::from_str_id(vm.heap.alloc_string_meta(Rc::from(slice), (end - start) as u32, ascii));
+            let len = len_u32(end - start);
+            return JsValue::from_str_id(vm.heap.alloc_str_meta(slice, len, ascii));
         }
     }
     let u = vm.js_str(id).slice_utf16(start, end);
@@ -393,8 +396,8 @@ fn ascii_case<const UPPER: bool>(cx: &mut JsContext<'_>, this: JsValue) -> JsRes
         let unchanged = if UPPER { !s.bytes().any(|b| b.is_ascii_lowercase()) } else { !s.bytes().any(|b| b.is_ascii_uppercase()) };
         if unchanged { return Ok(JsValue::from_str_id(id)); }
         let out = if UPPER { s.to_ascii_uppercase() } else { s.to_ascii_lowercase() };
-        let len = out.len() as u32;
-        return Ok(JsValue::from_str_id(cx.vm.heap.alloc_string_meta(Rc::from(out), len, true)));
+        let len = len_u32(out.len());
+        return Ok(JsValue::from_str_id(cx.vm.heap.alloc_str_meta(&out, len, true)));
     }
     let out = if UPPER { cx.vm.str_of(id).to_uppercase() } else { cx.vm.str_of(id).to_lowercase() };
     Ok(cx.vm.new_string(&out))
@@ -563,7 +566,7 @@ fn trim(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResult<Js
     if let Some(u) = cx.vm.heap.ill_formed.get(&id.0).cloned() {
         return Ok(cx.vm.new_string_utf16(trim_utf16(&u, true, true)));
     }
-    let s = cx.vm.str_of(id).clone();
+    let s = cx.vm.heap.str_buf(id);
     Ok(cx.vm.new_string(s.trim_matches(is_js_whitespace)))
 }
 
@@ -577,7 +580,7 @@ fn to_well_formed(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> J
     if !cx.vm.heap.is_ill_formed(id) {
         Ok(JsValue::from_str_id(id))
     } else {
-        let s = cx.vm.str_of(id).clone();
+        let s = cx.vm.heap.str_rc(id);
         Ok(cx.vm.new_string_rc(s))
     }
 }
@@ -587,7 +590,7 @@ fn trim_start(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsRes
     if let Some(u) = cx.vm.heap.ill_formed.get(&id.0).cloned() {
         return Ok(cx.vm.new_string_utf16(trim_utf16(&u, true, false)));
     }
-    let s = cx.vm.str_of(id).clone();
+    let s = cx.vm.heap.str_buf(id);
     Ok(cx.vm.new_string(s.trim_start_matches(is_js_whitespace)))
 }
 
@@ -596,7 +599,7 @@ fn trim_end(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResul
     if let Some(u) = cx.vm.heap.ill_formed.get(&id.0).cloned() {
         return Ok(cx.vm.new_string_utf16(trim_utf16(&u, false, true)));
     }
-    let s = cx.vm.str_of(id).clone();
+    let s = cx.vm.heap.str_buf(id);
     Ok(cx.vm.new_string(s.trim_end_matches(is_js_whitespace)))
 }
 
@@ -642,7 +645,7 @@ fn split(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<Js
         cx.root(JsValue::from_str_id(sep_id));
         if cx.vm.heap.str_entry(sep_id).is_empty() {
             if !cx.vm.heap.is_ill_formed(id) && cx.vm.heap.str_entry(id).is_ascii() {
-                let s = cx.vm.str_of(id).clone();
+                let s = cx.vm.heap.str_buf(id);
                 let n = s.len().min(limit);
                 values.reserve(n.min(1 << 16));
                 for (k, &b) in s.as_bytes()[..n].iter().enumerate() {
@@ -657,8 +660,8 @@ fn split(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<Js
                 }
             }
         } else if !cx.vm.heap.is_ill_formed(id) && !cx.vm.heap.is_ill_formed(sep_id) {
-            let s = cx.vm.str_of(id).clone();
-            let sep = cx.vm.str_of(sep_id).clone();
+            let s = cx.vm.heap.str_buf(id);
+            let sep = cx.vm.heap.str_buf(sep_id);
             for part in s.split(&*sep).take(limit) {
                 cx.vm.tick()?;
                 values.push(cx.vm.new_string(part));
@@ -714,7 +717,7 @@ fn repeat(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<J
         for _ in 0..count { out.extend_from_slice(&u); }
         return Ok(cx.vm.new_string_utf16(&out));
     }
-    let s = cx.vm.str_of(id).clone();
+    let s = cx.vm.heap.str_buf(id);
     cx.vm.check_string_len((n * s.len() as f64).min(usize::MAX as f64) as usize)?;
     Ok(cx.vm.new_string(&s.repeat(n as usize)))
 }

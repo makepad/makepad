@@ -8,6 +8,7 @@ pub mod constants;
 mod buffers_draw;
 mod fbo_rbo;
 mod gl_state_ops;
+mod image_source;
 mod js_bindings;
 mod params_ext;
 mod pipeline_cache;
@@ -30,11 +31,12 @@ use makepad_js::object::TypedArrayKind;
 use makepad_js::vm::Vm;
 use makepad_js::{
     Atom, GcTracer, HostClassDef, HostClassId, JsContext, JsException, JsValue, NativeCallback,
-    ObjId, ObjectKind, PropFlags,
+    ObjId, PropFlags,
 };
 use makepad_web_types::{GpuBackend, GpuCanvasSurface, GpuError, ReadbackTarget, Web3dApi};
 
 use crate::state::WebGlContext;
+pub use image_source::ImageBitmapProvider;
 
 /// Opaque identifier of a live WebGL context managed by [`WebGlHostState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -263,6 +265,7 @@ pub struct WebGlHostState {
     next_ctx_id: u64,
     pub(crate) contexts: HashMap<WebGlContextId, WebGlContext>,
     pub(crate) external_image_provider: Option<Box<dyn ExternalImageProvider>>,
+    pub(crate) image_bitmap_provider: Option<Box<dyn ImageBitmapProvider>>,
     pub(crate) pending_events: Vec<WebGlContextEventNotice>,
 }
 
@@ -285,6 +288,7 @@ impl WebGlHostState {
             next_ctx_id: 1,
             contexts: HashMap::new(),
             external_image_provider: None,
+            image_bitmap_provider: None,
             pending_events: Vec::new(),
         }
     }
@@ -299,6 +303,12 @@ impl WebGlHostState {
 
     pub fn set_external_image_provider(&mut self, provider: Option<Box<dyn ExternalImageProvider>>) {
         self.external_image_provider = provider;
+    }
+
+    /// Sets the hook resolving `ImageBitmap` objects for texture uploads; consulted after the
+    /// external image provider, before reading bitmap-shaped objects directly.
+    pub fn set_image_bitmap_provider(&mut self, provider: Option<Box<dyn ImageBitmapProvider>>) {
+        self.image_bitmap_provider = provider;
     }
 
     pub fn owns_class(&self, class_id: HostClassId) -> bool {
@@ -316,12 +326,9 @@ impl WebGlHostState {
 
     pub fn context_id_for_js_obj(&self, vm: &Vm, val: JsValue) -> Option<WebGlContextId> {
         let obj = val.as_obj()?;
-        if let ObjectKind::Host { class_id, data_id, .. } = vm.heap.obj(obj).kind {
-            if class_id == self.classes.context1 || class_id == self.classes.context2 {
-                return Some(WebGlContextId(data_id));
-            }
-        }
-        None
+        let (class_id, data_id) = vm.host_data(obj)?;
+        (class_id == self.classes.context1 || class_id == self.classes.context2)
+            .then_some(WebGlContextId(data_id))
     }
 
     pub fn resize_context(&mut self, ctx_id: WebGlContextId, width: u32, height: u32) {
@@ -516,7 +523,7 @@ pub fn install_webgl_in_vm(vm: &mut Vm, state: &mut WebGlHostState) -> Result<()
     };
 
     let def_iface = |vm: &mut Vm, name: &str, ctor_fn: NativeCallback| -> (ObjId, ObjId) {
-        let proto = vm.alloc_object(Some(vm.realm.object_proto), ObjectKind::Ordinary);
+        let proto = vm.alloc_ordinary(Some(vm.realm.object_proto));
         let ctor = vm.new_native_fn(name, 0, ctor_fn, true);
         vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
         let tag = vm.new_string(name);
@@ -580,10 +587,7 @@ pub fn create_webgl_context(
 
     let proto = if is_webgl2 { state.protos.context2 } else { state.protos.context1 };
     let class_id = if is_webgl2 { state.classes.context2 } else { state.classes.context1 };
-    let js_obj = vm.alloc_object(
-        Some(proto),
-        ObjectKind::Host { class_id, data_id: ctx_id.0, internal: Vec::new() },
-    );
+    let js_obj = vm.alloc_host_object(Some(proto), class_id, ctx_id.0, Vec::new());
 
     let ctx = WebGlContext::new(
         ctx_id,
@@ -671,10 +675,7 @@ pub(crate) fn make_res_obj(
         ResKind::TransformFeedback => (state.classes.transform_feedback, state.protos.transform_feedback),
         ResKind::Vao => (state.classes.vao, state.protos.vao),
     };
-    vm.alloc_object(
-        Some(proto),
-        ObjectKind::Host { class_id, data_id: pack_handle(ctx_id, res_id), internal: Vec::new() },
-    )
+    vm.alloc_host_object(Some(proto), class_id, pack_handle(ctx_id, res_id), Vec::new())
 }
 
 pub(crate) fn extract_res_handle(
@@ -698,12 +699,8 @@ pub(crate) fn extract_res_handle(
         ResKind::TransformFeedback => state.classes.transform_feedback,
         ResKind::Vao => state.classes.vao,
     };
-    if let ObjectKind::Host { class_id, data_id, .. } = vm.heap.obj(obj).kind {
-        if class_id == expected {
-            return Some(unpack_handle(data_id));
-        }
-    }
-    None
+    let (class_id, data_id) = vm.host_data(obj)?;
+    (class_id == expected).then(|| unpack_handle(data_id))
 }
 
 pub(crate) fn with_ctx_and_state<R>(
@@ -754,11 +751,9 @@ pub(crate) fn with_ext_ctx<R>(
     else {
         return Err(cx.vm.type_error("WebGL host state is not registered"));
     };
-    let ctx_id = this.as_obj().and_then(|o| match cx.vm.heap.obj(o).kind {
-        ObjectKind::Host { class_id, data_id, .. } if class_id == state.classes.extension => {
-            Some(WebGlContextId(data_id))
-        }
-        _ => None,
+    let ctx_id = this.as_obj().and_then(|o| {
+        let (class_id, data_id) = cx.vm.host_data(o)?;
+        (class_id == state.classes.extension).then_some(WebGlContextId(data_id))
     });
     let Some(ctx_id) = ctx_id else {
         return Err(cx.vm.type_error("Illegal invocation: expected WebGL extension object"));
@@ -793,10 +788,7 @@ pub(crate) fn make_float32_array(vm: &mut Vm, values: &[f32]) -> ObjId {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
     let buffer = vm.new_array_buffer(bytes);
-    vm.alloc_object(
-        Some(vm.realm.typed_protos[TypedArrayKind::Float32 as usize]),
-        ObjectKind::TypedArray { kind: TypedArrayKind::Float32, buffer, byte_offset: 0, len: values.len() },
-    )
+    vm.alloc_typed_array(TypedArrayKind::Float32, buffer, 0, values.len())
 }
 
 pub(crate) fn make_int32_array(vm: &mut Vm, values: &[i32]) -> ObjId {
@@ -805,10 +797,7 @@ pub(crate) fn make_int32_array(vm: &mut Vm, values: &[i32]) -> ObjId {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
     let buffer = vm.new_array_buffer(bytes);
-    vm.alloc_object(
-        Some(vm.realm.typed_protos[TypedArrayKind::Int32 as usize]),
-        ObjectKind::TypedArray { kind: TypedArrayKind::Int32, buffer, byte_offset: 0, len: values.len() },
-    )
+    vm.alloc_typed_array(TypedArrayKind::Int32, buffer, 0, values.len())
 }
 
 pub(crate) fn make_uint32_array(vm: &mut Vm, values: &[u32]) -> ObjId {
@@ -817,8 +806,5 @@ pub(crate) fn make_uint32_array(vm: &mut Vm, values: &[u32]) -> ObjId {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
     let buffer = vm.new_array_buffer(bytes);
-    vm.alloc_object(
-        Some(vm.realm.typed_protos[TypedArrayKind::Uint32 as usize]),
-        ObjectKind::TypedArray { kind: TypedArrayKind::Uint32, buffer, byte_offset: 0, len: values.len() },
-    )
+    vm.alloc_typed_array(TypedArrayKind::Uint32, buffer, 0, values.len())
 }

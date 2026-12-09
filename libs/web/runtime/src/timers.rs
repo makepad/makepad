@@ -14,6 +14,7 @@ use std::time::{Duration,Instant,SystemTime,UNIX_EPOCH};
 pub(crate) struct PageClock {
     start: Instant,
     epoch_ms: f64,
+    nav_lead_ms: f64,
     manual: Rc<Cell<Option<Duration>>>,
     anim_sample: Rc<Cell<Option<f64>>>,
 }
@@ -22,12 +23,19 @@ impl PageClock {
         Self {
             start: Instant::now(),
             epoch_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0,
+            nav_lead_ms: 0.0,
             manual: Rc::new(Cell::new(None)),
             anim_sample: Rc::new(Cell::new(None)),
         }
     }
+    /// Includes the document fetch in high-resolution timestamps from this realm.
+    pub fn set_nav_lead_ms(&mut self, lead_ms: f64) {
+        self.nav_lead_ms = if lead_ms.is_finite() && lead_ms > 0.0 { lead_ms } else { 0.0 };
+        self.anim_sample.set(None);
+    }
+    pub fn time_origin_ms(&self) -> f64 { self.epoch_ms - self.nav_lead_ms }
     pub fn now(&self) -> f64 {
-        self.manual.get().unwrap_or_else(|| self.start.elapsed()).as_secs_f64() * 1000.0
+        self.nav_lead_ms + self.manual.get().unwrap_or_else(|| self.start.elapsed()).as_secs_f64() * 1000.0
     }
     /// HR-Time §7 coarsened timestamp (5 µs resolution) shared by `performance.now()`
     /// and `Event.timeStamp`.
@@ -48,12 +56,12 @@ impl PageClock {
     pub fn refresh_anim(&self) {
         self.anim_sample.set(Some(self.now()));
     }
-    pub fn date_now(&self) -> f64 { self.epoch_ms+self.now() }
+    pub fn date_now(&self) -> f64 { self.time_origin_ms() + self.now() }
     pub fn advance(&mut self, d: Duration) {
         let base = self.manual.get().unwrap_or_else(|| self.start.elapsed());
         let next = base.saturating_add(d);
         self.manual.set(Some(next));
-        self.anim_sample.set(Some(next.as_secs_f64() * 1000.0));
+        self.anim_sample.set(Some(self.nav_lead_ms + next.as_secs_f64() * 1000.0));
     }
 }
 

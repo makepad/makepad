@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The cascade, with CSS Scoping Level 1's shadow tree contexts.
 //!
 //! An element's own tree (the document, or the shadow tree it is in) gives
@@ -18,7 +19,6 @@
 //! Cost per element: the bucketed rules of its own engine, plus every
 //! `:host` rule of the hosted tree and every `::slotted()` rule of the
 //! assigning tree when those contexts are given.
-#![forbid(unsafe_code)]
 
 use crate::engine::{RuleSet, StyleEngine};
 use crate::scratch::{with_scratch, Sources, StyleScratch, Value};
@@ -29,7 +29,6 @@ use crate::selector::{PseudoElement, SelectorElement};
 use crate::shorthand::*;
 use crate::style::*;
 use crate::tokenizer::Token;
-use crate::cascade_revert::revert_kind;
 use std::sync::Arc;
 
 struct LayerNode {
@@ -105,8 +104,16 @@ const FACE_PROPERTIES: [PropId; 14] = [
 
 pub(crate) use crate::cascade_revert::{RevertKind, Stage};
 
+/// A part as exposed in the tree containing this host.
+pub struct PartLevel<'a, E: SelectorElement> {
+    pub engine: &'a StyleEngine,
+    pub host: E,
+    pub names: Vec<String>,
+}
+
 /// The shadow tree contexts of one element, beyond its own tree.
 pub struct ShadowStyleCtx<'a, E: SelectorElement> {
+    pub parts: &'a [PartLevel<'a, E>],
     /// The engine of the shadow tree the element hosts, and the element as
     /// that tree's `:host` rules see it.
     pub host_engine: Option<(&'a StyleEngine, E)>,
@@ -117,7 +124,7 @@ pub struct ShadowStyleCtx<'a, E: SelectorElement> {
 
 impl<E: SelectorElement> Default for ShadowStyleCtx<'_, E> {
     fn default() -> Self {
-        ShadowStyleCtx { host_engine: None, slotted_engine: None }
+        ShadowStyleCtx { host_engine: None, slotted_engine: None, parts: &[] }
     }
 }
 
@@ -182,7 +189,7 @@ impl StyleEngine {
     ) -> ComputedStyle {
         let inline = (!inline.is_empty()).then(|| prepare_block(inline));
         let _style_queries = self.style_queries(el, parent, vp);
-        let flags = self.collect_cascade(el, None, vp, inline.as_ref(), hints, &shadow, containers, bloom.copied(), scratch)
+        let flags = self.collect_cascade(el, None, vp, inline.as_ref(), hints, &shadow, containers, bloom, scratch)
             .expect("an ordinary element always has a computed style");
         let mut style = self.compute(el, None, parent, inline.as_ref(), vp, hints, &shadow, containers, flags, scratch);
         if self.has_scoped_pseudo(PseudoElement::FirstLetter, &shadow) {
@@ -230,6 +237,7 @@ impl StyleEngine {
 
     fn has_scoped_pseudo<E: SelectorElement>(&self, pseudo: PseudoElement, shadow: &ShadowStyleCtx<'_, E>) -> bool {
         self.has_pseudo_rules(pseudo)
+            || shadow.parts.iter().any(|level| level.engine.has_pseudo_rules(pseudo))
             || shadow.host_engine.is_some_and(|(engine, _)| engine.has_pseudo_rules(pseudo))
             || shadow.slotted_engine.is_some_and(|(engine, _)| engine.has_pseudo_rules(pseudo))
     }
@@ -251,7 +259,7 @@ impl StyleEngine {
         bloom: Option<&AncestorBloom>, scratch: &mut StyleScratch,
     ) -> Option<ComputedStyle> {
         scratch.pseudo_alias_mask = pseudo.scroll_button_aliases(&element_style.inherited).iter().fold(0, |m, p| m | p.mask());
-        let flags = self.collect_cascade(el, Some(pseudo), vp, None, None, shadow, containers, bloom.copied(), scratch);
+        let flags = self.collect_cascade(el, Some(pseudo), vp, None, None, shadow, containers, bloom, scratch);
         let style = flags.map(|flags| self.compute(el, Some(pseudo), Some(element_style), None, vp, None, shadow, containers, flags, scratch));
         scratch.pseudo_alias_mask = 0;
         style
@@ -262,9 +270,10 @@ impl StyleEngine {
     /// `::scroll-button(up):disabled`, `::before:hover`) tested against `state`.
     pub fn compute_pseudo_style_with_state<E: SelectorElement>(
         &self, el: E, pseudo: PseudoElement, element_style: &ComputedStyle, vp: ViewportCtx, state: PseudoElemState,
+        containers: ContainerScope<'_>,
     ) -> Option<ComputedStyle> {
         with_scratch(|scratch| self.compute_pseudo_style_scoped_cq_bloom_with_state_and_scratch(
-            el, pseudo, element_style, vp, ShadowStyleCtx::default(), ContainerScope::EMPTY, None, state, scratch,
+            el, pseudo, element_style, vp, ShadowStyleCtx::default(), containers, None, state, scratch,
         ))
     }
 
@@ -296,7 +305,7 @@ impl StyleEngine {
         scratch: &mut StyleScratch,
     ) -> ComputedStyle {
         let sources = Sources {
-            doc: &self.rules, hints, inline,
+            doc: &self.rules, pres_hints: &self.pres_hints, hints, inline, parts: shadow.parts,
             host: shadow.host_engine.map(|(e, _)| &e.rules),
             slot: shadow.slotted_engine.map(|(e, _)| &e.rules),
         };
@@ -313,7 +322,7 @@ impl StyleEngine {
             .and_then(|e| e.size).map(|s| s.height);
         let needs_sibling = flags & BLOCK_HAS_SIBLING_FN != 0
             || (flags & (BLOCK_HAS_VAR_REF | BLOCK_HAS_CUSTOM_PROP) != 0
-                && parent_style.custom_properties.values().any(|tokens| has_sibling_fn(tokens)));
+                && parent_style.custom_properties.has_sibling_fn_value());
         let counts = needs_sibling.then(|| crate::TreeCountCtx::for_element(el));
         let sibling_index = counts.map(|c| c.sibling_index);
         let sibling_count = counts.map(|c| c.sibling_count);
@@ -326,6 +335,7 @@ impl StyleEngine {
             sibling_index,
             sibling_count,
             random_element: needs_sibling.then(|| crate::random_fn::element_key(el)),
+            font_ratios: None,
             vertical: parent_style.inherited.writing_mode().is_vertical(),
         };
         let _extras_guard = crate::values::UnitExtrasGuard::push(extras);
@@ -349,9 +359,11 @@ impl StyleEngine {
         // Pass 1: custom properties inherit, a registered one by its registration; the declared
         // ones are substituted with unified `var()`, `env()`, `attr()`, and `if()` resolution,
         // with CSS-wide keywords (`initial`, `inherit`, `unset`, `revert`, `revert-layer`, `revert-rule`).
-        let get_attr = |name: &str| el.attr(name).map(str::to_string);
+        let rule_element = |st: Stage| st.context.checked_sub(crate::cascade_match::PART_CONTEXT)
+            .map_or(el, |k| shadow.parts[k].host);
+        let get_attr = |st, name: &str| rule_element(st).attr(name).map(str::to_owned);
         let (mut custom, mut taint_map) = if flags & BLOCK_HAS_CUSTOM_PROP != 0 {
-            crate::attr::resolve_custom_properties(seq(), &parent_style.custom_properties, &self.registry, if_env, &get_attr)
+            crate::attr::resolve_custom_properties(seq(), &parent_style.custom_properties, &self.registry, if_env, &get_attr, parent_taint)
         } else {
             (self.registry.base(&parent_style.custom_properties), crate::attr::TaintMap::new())
         };
@@ -372,8 +384,8 @@ impl StyleEngine {
             // Keep inherited taint only for names not overwritten by untainted declarations, and propagate to dependents.
             let mut declared_raw: std::collections::HashMap<&str, &[Token]> = std::collections::HashMap::new();
             for (p, _) in seq() {
-                if let Prepared::Custom(n, toks) = p {
-                    declared_raw.insert(n.as_str(), toks.as_slice());
+                if let Prepared::Custom(c) = p {
+                    declared_raw.insert(c.name.as_str(), c.canonical.as_slice());
                 }
             }
             anim_taint.retain(|n| !declared_raw.contains_key(n.as_str()));
@@ -391,9 +403,8 @@ impl StyleEngine {
             }
         }
         let custom_no_anim_taint: Option<Arc<CustomProperties>> = (!anim_taint.is_empty()).then(|| {
-            let mut m = (*custom).clone();
-            for n in &anim_taint { m.remove(n); }
-            Arc::new(m)
+            let hidden = anim_taint.iter().map(|n| (Arc::from(n.as_str()), None)).collect();
+            CustomProperties::with_delta(Arc::clone(&custom), hidden)
         });
         // CSS Properties & Values API 1 §3.2: if `font-size` references a registered custom
         // property whose own declared tokens contain a font-relative unit, that creates a cycle.
@@ -402,10 +413,10 @@ impl StyleEngine {
         } else {
             seq()
                 .filter_map(|(p, _)| match p {
-                    Prepared::Custom(name, raw)
-                        if self.registry.get(name).is_some() && crate::values_fn::has_font_relative_unit(raw) =>
+                    Prepared::Custom(c)
+                        if self.registry.get(&c.name).is_some() && crate::values_fn::has_font_relative_unit(&c.canonical) =>
                     {
-                        Some(name.as_str())
+                        Some(c.name.as_str())
                     }
                     _ => None,
                 })
@@ -431,7 +442,11 @@ impl StyleEngine {
                     Prepared::Longhand(id, _) if *id == early_id => {
                         dir_entries.push((Value::Specified(entry.0), st));
                     }
-                    Prepared::WithVar(name, tokens) if canonical_property(name) == early_id.name() => {
+                    Prepared::CssWide(id, kw) if *id == early_id => dir_entries.push((Value::CssWide(*kw), st)),
+                    Prepared::WithVar(v) if canonical_property(&v.name) == early_id.name() => {
+                        let (name, tokens) = (&v.name, &v.tokens[..]);
+                        let _counts = st.part_tree_counts();
+                        let get_attr = |name: &str| rule_element(st).attr(name).map(str::to_owned);
                         let _scope = crate::random_fn::scope_for(name, tokens);
                         let sub = crate::attr::substitute_property_tokens(tokens, &custom, &taint_map, if_env, &get_attr);
                         match sub {
@@ -444,10 +459,10 @@ impl StyleEngine {
                     _ => {}
                 }
             }
-            if flags & BLOCK_MAY_REVERT != 0 && dir_entries.iter().any(|(v, st)| revert_kind(v.tokens(&sources, *st)).is_some()) {
+            if flags & BLOCK_MAY_REVERT != 0 && dir_entries.iter().any(|(v, st)| v.revert_kind(&sources, *st).is_some()) {
                 let mut kept: Vec<(Value, Stage)> = Vec::with_capacity(dir_entries.len());
                 for (v, st) in dir_entries.drain(..) {
-                    if let Some(kind) = revert_kind(v.tokens(&sources, st)) {
+                    if let Some(kind) = v.revert_kind(&sources, st) {
                         kept.retain(|(_, s)| !st.reverts(*s, kind));
                         if kept.is_empty() {
                             kept.push((Value::Unset, st));
@@ -459,7 +474,11 @@ impl StyleEngine {
                 *dir_entries = kept;
             }
             for (v, st) in dir_entries.iter() {
-                if builder.apply_checked(early_id, trim(v.tokens(&sources, *st))) {
+                let applied = match v {
+                    Value::CssWide(kw) => Prepared::apply_css_wide(&mut builder, early_id, *kw),
+                    _ => builder.apply_checked(early_id, trim(v.tokens(&sources, *st))),
+                };
+                if applied {
                     mark_imp(&mut builder, early_id, *st);
                 }
             }
@@ -475,13 +494,19 @@ impl StyleEngine {
         for &entry in &scratch.seq {
             let (p, st) = (sources.declaration(entry), entry.1);
             match p {
-                Prepared::Longhand(PropId::Direction | PropId::WritingMode, _) => {}
-                Prepared::Color(id, colors, _) => longhands.push((*id, Value::Color(entry.0, *colors), st)),
+                Prepared::Longhand(PropId::Direction | PropId::WritingMode, _)
+                | Prepared::CssWide(PropId::Direction | PropId::WritingMode, _) => {}
+                Prepared::Color(id, colors, _) => longhands.push((*id, Value::Color(*colors), st)),
+                Prepared::CssWide(id, kw) => longhands.push((*id, Value::CssWide(*kw), st)),
+                Prepared::Fast(id, value) => longhands.push((*id, Value::Fast(*value), st)),
                 Prepared::Longhand(id, _) => longhands.push((*id, Value::Specified(entry.0), st)),
                 Prepared::Logical(lp, _) => longhands.push((lp.resolve(rtl), Value::Specified(entry.0), st)),
-                Prepared::WithVar(name, _) if matches!(canonical_property(name), "direction" | "writing-mode") => {}
-                Prepared::WithVar(name, tokens) => {
+                Prepared::WithVar(v) if matches!(canonical_property(&v.name), "direction" | "writing-mode") => {}
+                Prepared::WithVar(v) => {
+                    let (name, tokens) = (&v.name, &v.tokens[..]);
                     expanded.clear();
+                    let _counts = st.part_tree_counts();
+                    let get_attr = |name: &str| rule_element(st).attr(name).map(str::to_owned);
                     let _scope = crate::random_fn::scope_for(name, tokens);
                     let cyclic_vars = if matches!(canonical_property(name), "font-size" | "font") {
                         font_rel_reg.as_slice()
@@ -510,12 +535,12 @@ impl StyleEngine {
                 Prepared::Custom(..) => {}
             }
         }
-        if flags & BLOCK_MAY_REVERT != 0 && longhands.iter().any(|(_, v, st)| revert_kind(v.tokens(&sources, *st)).is_some()) {
+        if flags & BLOCK_MAY_REVERT != 0 && longhands.iter().any(|(_, v, st)| v.revert_kind(&sources, *st).is_some()) {
             // Only with `revert`/`revert-layer`/`revert-rule` in play: O(n) per such entry.
             let mut kept: Vec<(PropId, Value, Stage)> = Vec::with_capacity(longhands.len());
             let mut last_norm_rev_layer: std::collections::HashMap<PropId, Stage> = std::collections::HashMap::new();
             for (id, v, st) in longhands.drain(..) {
-                let Some(kind) = revert_kind(v.tokens(&sources, st)) else {
+                let Some(kind) = v.revert_kind(&sources, st) else {
                     if !st.important {
                         last_norm_rev_layer.remove(&id);
                     }
@@ -553,7 +578,7 @@ impl StyleEngine {
         }
         if builder.dark_mode != if_env.color_dark_mode && !self.registry.is_empty() {
             if_env.color_dark_mode = builder.dark_mode;
-            let has_reg_custom = seq().any(|(p, _)| matches!(p, Prepared::Custom(n, _) if self.registry.get(n).is_some()));
+            let has_reg_custom = seq().any(|(p, _)| matches!(p, Prepared::Custom(c) if self.registry.get(&c.name).is_some()));
             if has_reg_custom {
                 let (recomputed, _) = crate::attr::resolve_custom_properties(
                     seq(),
@@ -561,15 +586,19 @@ impl StyleEngine {
                     &self.registry,
                     if_env,
                     &get_attr,
+                    &[],
                 );
                 custom = recomputed;
                 // Re-substitute non-ColorScheme properties that used var() against the updated registered colors.
                 for (p, st) in seq() {
-                    if let Prepared::WithVar(name, tokens) = p {
+                    if let Prepared::WithVar(v) = p {
+                        let (name, tokens) = (&v.name, &v.tokens[..]);
                         if matches!(canonical_property(name), "direction" | "writing-mode" | "color-scheme") {
                             continue;
                         }
                         expanded.clear();
+                        let _counts = st.part_tree_counts();
+                        let get_attr = |name: &str| rule_element(st).attr(name).map(str::to_owned);
                         let _scope = crate::random_fn::scope_for(name, tokens);
                         if crate::attr::substitute_property_tokens(tokens, &custom, &taint_map, if_env, &get_attr)
                             .is_some_and(|t| {
@@ -584,16 +613,37 @@ impl StyleEngine {
                 }
             }
         }
-        for (id, v, st) in longhands.iter().filter(|(id, ..)| matches!(*id, PropId::FontFamily | PropId::FontWeight)) {
-            if v.apply(&mut builder, *id, &sources, *st) { mark_imp(&mut builder, *id, *st); }
+        let mut font_changed = false;
+        for (id, v, st) in longhands.iter().filter(|(id, ..)| matches!(*id, PropId::FontFamily | PropId::FontWeight | PropId::FontStyle | PropId::TextOrientation)) {
+            if v.apply(&mut builder, *id, &sources, *st) {
+                font_changed = true;
+                mark_imp(&mut builder, *id, *st);
+            }
         }
-        extras.ahem = self.rules.is_ahem_family(&builder.inherited.font_family, builder.inherited.font_weight);
-        extras.vertical = builder.inherited.writing_mode().is_vertical();
+        let has_font_units = !self.font_units.is_empty();
+        let has_font_size = has_font_units && longhands.iter().any(|(id, ..)| *id == PropId::FontSize);
+        let vertical = builder.inherited.writing_mode().is_vertical();
+        let same_font = !font_changed && vertical == parent_style.inherited.writing_mode().is_vertical();
+        let parent_ratios = if has_font_units && (has_font_size || same_font) {
+            crate::font_units::for_style(&self.font_units, &parent_style.inherited)
+        } else { None };
+        extras.ahem = self.rules.is_ahem_family(&parent_style.inherited.font_family, parent_style.inherited.font_weight);
+        extras.vertical = vertical;
+        extras.font_ratios = parent_ratios;
         crate::values::set_unit_extras(extras);
-        let early = |id: PropId| matches!(id, PropId::Direction | PropId::FontSize | PropId::Color | PropId::ColorScheme | PropId::FontFamily | PropId::FontWeight | PropId::LineHeight);
+        let early = |id: PropId| matches!(id, PropId::Direction | PropId::FontSize | PropId::Color | PropId::ColorScheme | PropId::FontFamily | PropId::FontWeight | PropId::FontStyle | PropId::TextOrientation | PropId::LineHeight);
         for (id, v, st) in longhands.iter().filter(|(id, ..)| matches!(*id, PropId::FontSize | PropId::Color)) {
             if v.apply(&mut builder, *id, &sources, *st) { mark_imp(&mut builder, *id, *st); }
         }
+        extras.ahem = self.rules.is_ahem_family(&builder.inherited.font_family, builder.inherited.font_weight);
+        extras.font_ratios = if !has_font_units {
+            None
+        } else if same_font {
+            parent_ratios
+        } else {
+            crate::font_units::for_style(&self.font_units, &builder.inherited)
+        };
+        crate::values::set_unit_extras(extras);
         builder.ctx.font_size = builder.inherited.font_size;
         if is_root {
             builder.ctx.root_font_size = builder.inherited.font_size;
@@ -614,6 +664,7 @@ impl StyleEngine {
                 &self.registry,
                 updated_env,
                 &get_attr,
+                &[],
             );
             custom = recomputed;
         }
@@ -640,7 +691,7 @@ impl StyleEngine {
                 // CSS Position 4 §4.2: only the UA's top-layer rules set `overlay`; an author's
                 // value computes to `none`.
                 if *id == PropId::Overlay && st.origin == 0 {
-                    let auto = crate::shorthand::ident_in(v.tokens(&sources, *st), &["auto"]);
+                    let auto = v.is_ident_ci(&sources, *st, "auto");
                     builder.bx.ext.get_or_insert_with(Default::default).set_extra(PropId::Overlay, auto.then(|| "auto".to_owned()));
                 }
             }
@@ -701,5 +752,32 @@ impl StyleEngine {
         let mut style = builder.finish_element(custom, is_root, is_doc_root);
         crate::counters::resolve_content(&mut style, |name| el.attr(name).map(str::to_string));
         style
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{parse_stylesheet, ContainerEntry, ContainerType};
+    use crate::selector::tests::TestElement;
+
+    #[test]
+    fn carousel_pseudo_state_style_sees_container_scope() {
+        let mut engine = StyleEngine::new();
+        engine.add_author_stylesheet(parse_stylesheet("#s{scroll-marker-group:before}
+            @container (width = 400px){#s::scroll-marker-group{--t:pass}}"));
+        let el = TestElement::default();
+        let vp = ViewportCtx::default();
+        let element = engine.compute_style(el, None, &[], vp);
+        let value = |entries: &[ContainerEntry]| {
+            engine.compute_pseudo_style_with_state(el, PseudoElement::ScrollMarkerGroup, &element, vp,
+                Default::default(), ContainerScope { ancestors: entries })
+                .and_then(|s| s.custom_properties.get("--t").map(|v| crate::tokenizer::serialize(v)))
+        };
+        let entry = |width| ContainerEntry { tree: None, names: vec![], kind: ContainerType::InlineSize,
+            size: Some(makepad_web_types::Size::new(width, 100.)) };
+        assert_eq!(value(&[entry(400.)]).as_deref(), Some("pass"));
+        assert_eq!(value(ContainerScope::EMPTY.ancestors), None);
+        assert_eq!(value(&[entry(300.)]), None);
     }
 }

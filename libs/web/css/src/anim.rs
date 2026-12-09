@@ -573,6 +573,7 @@ pub(crate) fn compute_keyframe_style(
     decls: &[Declaration],
     vp: ViewportCtx,
     registry: &crate::registered::Registry,
+    font_units: &crate::font_units::FontUnitIndex,
 ) -> (ComputedStyle, Vec<P>) {
     let sib = base.box_style.ext.as_ref().and_then(|e| e.sibling_info);
     let _extras_guard = crate::values::UnitExtrasGuard::push(crate::values::UnitExtras {
@@ -583,7 +584,8 @@ pub(crate) fn compute_keyframe_style(
         cq_height: None,
         sibling_index: sib.map(|(i, _)| i),
         sibling_count: sib.map(|(_, c)| c),
-        random_element: sib.map(|(i, c)| u64::from(i) << 32 | u64::from(c)),
+        random_element: Some(sib.map_or(1, |(i, c)| u64::from(i) << 32 | u64::from(c))),
+        font_ratios: crate::font_units::for_style(font_units, &base.inherited),
         vertical: base.inherited.writing_mode().is_vertical(),
     });
     let mut b = Builder::from_base(base, parent.unwrap_or(initial), initial, vp);
@@ -591,21 +593,27 @@ pub(crate) fn compute_keyframe_style(
     let mut custom = base.custom_properties.clone();
     let has_kf_custom = decls.iter().any(|d| !d.important && d.name.starts_with("--"));
     if has_kf_custom {
-        let map = Arc::make_mut(&mut custom);
+        // The keyframe's changes, the last per name winning, go over the base map at the end;
+        // a keyframe that changes nothing keeps the base map's very `Arc`.
+        let mut delta: Vec<(Arc<str>, Option<Arc<Vec<Token>>>)> = Vec::new();
+        let current = |delta: &[(Arc<str>, Option<Arc<Vec<Token>>>)], k: &str| {
+            match delta.iter().rev().find(|(n, _)| **n == *k) {
+                Some((_, v)) => v.clone(),
+                None => custom.get(k).cloned(),
+            }
+        };
         let mut anim_tainted: Vec<String> = b.inherited.ext.as_deref().map_or_else(Vec::new, |e| e.anim_taint.clone());
         for d in decls.iter().filter(|d| !d.important && d.name.starts_with("--")) {
+            let name: Arc<str> = Arc::from(d.name.as_str());
             if matches!(
                 comp_ident(trim(&d.value)).map(str::to_ascii_lowercase).as_deref(),
                 Some("revert" | "revert-layer" | "revert-rule")
             ) {
-                match base.custom_properties.get(&d.name) {
-                    Some(v) => { map.insert(d.name.clone(), v.clone()); }
-                    None => { map.remove(&d.name); }
-                }
+                delta.push((name, base.custom_properties.get(&d.name).cloned()));
                 continue;
             }
             let v = if crate::values::contains_var(&d.value) {
-                substitute_vars(&d.value, &mut |k| map.get(k).cloned(), 0)
+                substitute_vars(&d.value, &mut |k| current(&delta, k), 0)
             } else {
                 Some(d.value.clone())
             };
@@ -614,17 +622,18 @@ pub(crate) fn compute_keyframe_style(
                     if let Some(rule) = registry.get(&d.name) {
                         if crate::registered::matches_syntax(&rule.syntax, &toks) {
                             let computed = crate::values_fn::compute_registered_tokens(rule, &toks, &b.ctx, b.dark_mode);
-                            map.insert(d.name.clone(), Arc::new(computed));
+                            delta.push((name, Some(Arc::new(computed))));
                             if !anim_tainted.iter().any(|n| n == &d.name) { anim_tainted.push(d.name.clone()); }
                         }
                     } else {
-                        map.insert(d.name.clone(), Arc::new(toks));
+                        delta.push((name, Some(Arc::new(toks))));
                         if !anim_tainted.iter().any(|n| n == &d.name) { anim_tainted.push(d.name.clone()); }
                     }
                 }
-                None => { map.remove(&d.name); }
+                None => delta.push((name, None)),
             }
         }
+        custom = crate::style::CustomProperties::with_delta(custom, delta);
         if !anim_tainted.is_empty() {
             let mut e = b.inherited.ext.as_deref().cloned().unwrap_or_default();
             e.anim_taint = anim_tainted;
@@ -633,8 +642,15 @@ pub(crate) fn compute_keyframe_style(
     }
     let mut longhands = Vec::new();
     for d in decls.iter().filter(|d| !d.important && !d.name.starts_with("--")) {
-        if let Some(v) = substitute_vars(&d.value, &mut |k| custom.get(k).cloned(), 0) {
-            expand(&d.name, trim(&v), &mut longhands);
+        let _scope = crate::random_fn::scope_for(&d.name, &d.value);
+        if d.value.iter().any(|t| matches!(t, Token::Function(f) if ["random", "random-item", "var"].iter().any(|n| f.eq_ignore_ascii_case(n)))) {
+            let env = crate::if_fn::IfEnv { viewport: vp, color_dark_mode: b.dark_mode, registry,
+                parent_custom: &parent.unwrap_or(initial).custom_properties, parent_taint: &[], length_ctx: b.ctx };
+            if let Some(v) = crate::attr::substitute_property_tokens(&d.value, &custom, &Default::default(), env, &|_| None) {
+                expand(&d.name, trim(&v), &mut longhands);
+            }
+        } else {
+            expand(&d.name, trim(&d.value), &mut longhands);
         }
     }
     // `interpolate-size` is not animatable, so a keyframe cannot change it: the

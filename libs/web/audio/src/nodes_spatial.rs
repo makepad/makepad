@@ -1,12 +1,13 @@
 //! Spatialization audio nodes:
 //! - `StereoPannerNode` (`StereoPannerState`, W3C §1.29 equal-power stereo/mono panning)
 //! - `AudioListener` (`AudioListenerState`, 9 a-rate position/forward/up params)
-//! - `PannerNode` (`PannerNodeState`, Three.js `PositionalAudio`: equalpower + spherical-head
-//!   HRTF, 3 distance models, directional sound cones)
+//! - `PannerNode` (`PannerNodeState`, Three.js `PositionalAudio`: equalpower + structural
+//!   HRTF (spherical-head ITD and shadow, elevation-dependent pinna echoes), 3 distance models,
+//!   directional sound cones)
 
 use crate::buffer::AudioBus;
 use crate::param::{AudioParamState, AutomationRate};
-use crate::{AudioError, RENDER_QUANTUM_FRAMES};
+use crate::{AudioError, MAX_SAMPLE_RATE, RENDER_QUANTUM_FRAMES};
 use std::f64::consts::FRAC_PI_2;
 use std::sync::Arc;
 
@@ -286,7 +287,24 @@ impl PannerConfig {
     }
 }
 
-const HRTF_RING_LEN: usize = 128;
+/// Largest spherical-head (Woodworth) interaural time difference.
+const HRTF_MAX_ITD_SECS: f64 = 0.00066;
+/// Brown–Duda structural pinna model (IEEE Trans. Speech Audio Process. 6(5), 1998, Table I):
+/// echo `k` has reflection coefficient `PINNA_RHO[k]` and a delay of
+/// `A[k] cos(az / 2) sin(D[k] (90° - el)) + B[k]` samples at 44.1 kHz, so the response
+/// depends on elevation as well as azimuth. The coefficients sum to zero: unity gain at DC.
+const PINNA_RHO: [f32; 5] = [0.5, -1.0, 0.5, -0.25, 0.25];
+const PINNA_A: [f64; 5] = [1.0, 5.0, 5.0, 5.0, 5.0];
+const PINNA_B: [f64; 5] = [2.0, 4.0, 7.0, 11.0, 13.0];
+const PINNA_D: [f64; 5] = [1.0, 0.5, 0.5, 0.5, 0.5];
+const PINNA_MAX_DELAY_SECS: f64 = 18.0 / 44_100.0;
+/// Per-ear HRTF delay ring: a power of two holding the ITD plus the longest pinna echo (and the
+/// fractional read's extra frame) at the highest context sample rate.
+const HRTF_RING_LEN: usize = 1024;
+const _: () = assert!(
+    (HRTF_MAX_ITD_SECS + PINNA_MAX_DELAY_SECS) * MAX_SAMPLE_RATE as f64 + 2.0
+        <= HRTF_RING_LEN as f64
+);
 
 /// W3C `PannerNode` DSP state with equal-power and spherical-head HRTF spatialization.
 #[derive(Clone, Debug)]
@@ -298,9 +316,9 @@ pub struct PannerNodeState {
     pub orientation_x: AudioParamState,
     pub orientation_y: AudioParamState,
     pub orientation_z: AudioParamState,
-    // Spherical-head HRTF ITD delay lines & contralateral head-shadow LP state (zero alloc).
-    hrtf_delay_l: [f32; HRTF_RING_LEN],
-    hrtf_delay_r: [f32; HRTF_RING_LEN],
+    // HRTF delay lines (ITD and pinna echoes, allocated once) & contralateral head-shadow LP state.
+    hrtf_delay_l: Box<[f32]>,
+    hrtf_delay_r: Box<[f32]>,
     hrtf_write_pos: usize,
     hrtf_lp_l: f32,
     hrtf_lp_r: f32,
@@ -319,8 +337,8 @@ impl PannerNodeState {
             orientation_x: p(1.0),
             orientation_y: p(0.0),
             orientation_z: p(0.0),
-            hrtf_delay_l: [0.0; HRTF_RING_LEN],
-            hrtf_delay_r: [0.0; HRTF_RING_LEN],
+            hrtf_delay_l: vec![0.0; HRTF_RING_LEN].into_boxed_slice(),
+            hrtf_delay_r: vec![0.0; HRTF_RING_LEN].into_boxed_slice(),
             hrtf_write_pos: 0,
             hrtf_lp_l: 0.0,
             hrtf_lp_r: 0.0,
@@ -331,6 +349,14 @@ impl PannerNodeState {
         cfg.validate()?;
         self.config = cfg;
         Ok(())
+    }
+
+    pub fn has_pending_tail(&self) -> bool {
+        self.config.panning_model == PanningModel::Hrtf
+            && (self.hrtf_lp_l != 0.0
+                || self.hrtf_lp_r != 0.0
+                || self.hrtf_delay_l.iter().any(|&v| v != 0.0)
+                || self.hrtf_delay_r.iter().any(|&v| v != 0.0))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -421,10 +447,12 @@ impl PannerNodeState {
             };
 
             if self.config.panning_model == PanningModel::Hrtf {
-                // Spherical-head Woodworth ITD (up to 0.66 ms) + contralateral head-shadow LP.
+                // Spherical-head Woodworth ITD (up to 0.66 ms), pinna echoes behind each ear's
+                // direct path, then the contralateral head-shadow LP.
                 let az = sp.folded_azimuth_rad;
-                let itd_secs = (0.00033 * (az.sin() + az)).clamp(-0.00066, 0.00066);
-                let itd_samples = (itd_secs.abs() * sr).min((HRTF_RING_LEN - 2) as f64);
+                let itd_secs =
+                    (0.00033 * (az.sin() + az)).clamp(-HRTF_MAX_ITD_SECS, HRTF_MAX_ITD_SECS);
+                let itd_samples = itd_secs.abs() * sr;
                 let (delay_l, delay_r) = if itd_secs >= 0.0 {
                     (itd_samples, 0.0)
                 } else {
@@ -434,8 +462,8 @@ impl PannerNodeState {
                 let wp = self.hrtf_write_pos;
                 self.hrtf_delay_l[wp] = l_sig;
                 self.hrtf_delay_r[wp] = r_sig;
-                l_sig = read_frac_ring(&self.hrtf_delay_l, wp, delay_l);
-                r_sig = read_frac_ring(&self.hrtf_delay_r, wp, delay_r);
+                l_sig = pinna_path(&self.hrtf_delay_l, wp, delay_l, &sp.pinna_delay_secs, sr);
+                r_sig = pinna_path(&self.hrtf_delay_r, wp, delay_r, &sp.pinna_delay_secs, sr);
                 self.hrtf_write_pos = (wp + 1) & (HRTF_RING_LEN - 1);
 
                 let shadow = az.sin().abs() as f32;
@@ -460,6 +488,8 @@ impl PannerNodeState {
 #[derive(Clone, Copy)]
 struct SpatialTerms {
     folded_azimuth_rad: f64,
+    /// HRTF only (zero for equal-power): pinna echo delays behind the direct path.
+    pinna_delay_secs: [f64; 5],
     distance_gain: f64,
     cone_gain: f64,
 }
@@ -518,12 +548,13 @@ fn compute_spatial(
         }
     };
 
-    // Azimuth projected onto listener's orthonormal basis (W3C §1.25.2).
-    let folded_azimuth_rad = if dist < 1e-12 {
-        0.0
+    // Azimuth and elevation in the listener's orthonormal basis (W3C §6.4.1).
+    let (folded_azimuth_rad, elevation_rad) = if dist < 1e-12 {
+        (0.0, 0.0)
     } else {
         let fwd = normalize3(lst_fwd, [0.0, 0.0, -1.0]);
         let right = normalize3(cross3(fwd, lst_up), [1.0, 0.0, 0.0]);
+        let up = cross3(right, fwd);
         let x = dot3(sl, right);
         let z = dot3(sl, fwd);
         let mut az = x.atan2(z); // [-PI, PI], +PI/2 = right, -PI/2 = left
@@ -532,8 +563,16 @@ fn compute_spatial(
         } else if az < -FRAC_PI_2 {
             az = -std::f64::consts::PI - az;
         }
-        az
+        (az, (dot3(sl, up) / dist).clamp(-1.0, 1.0).asin())
     };
+    let mut pinna_delay_secs = [0.0; 5];
+    if cfg.panning_model == PanningModel::Hrtf {
+        let tilt = FRAC_PI_2 - elevation_rad;
+        let spread = (0.5 * folded_azimuth_rad).cos();
+        for (k, d) in pinna_delay_secs.iter_mut().enumerate() {
+            *d = (PINNA_A[k] * spread * (PINNA_D[k] * tilt).sin() + PINNA_B[k]) / 44_100.0;
+        }
+    }
 
     // Directional sound cone gain (W3C §1.25.5).
     let orient_len = norm3(src_orient);
@@ -564,6 +603,7 @@ fn compute_spatial(
 
     SpatialTerms {
         folded_azimuth_rad,
+        pinna_delay_secs,
         distance_gain,
         cone_gain,
     }
@@ -598,8 +638,18 @@ fn normalize3(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     }
 }
 
+/// One ear's direct path `delay` frames back plus its pinna echoes behind it.
 #[inline]
-fn read_frac_ring(ring: &[f32; HRTF_RING_LEN], wp: usize, delay: f64) -> f32 {
+fn pinna_path(ring: &[f32], wp: usize, delay: f64, pinna_secs: &[f64; 5], sr: f64) -> f32 {
+    let mut y = read_frac_ring(ring, wp, delay);
+    for (rho, secs) in PINNA_RHO.iter().zip(pinna_secs) {
+        y += rho * read_frac_ring(ring, wp, delay + secs * sr);
+    }
+    y
+}
+
+#[inline]
+fn read_frac_ring(ring: &[f32], wp: usize, delay: f64) -> f32 {
     let d0 = delay.floor() as usize;
     let frac = (delay - d0 as f64) as f32;
     let idx0 = wp.wrapping_sub(d0) & (HRTF_RING_LEN - 1);

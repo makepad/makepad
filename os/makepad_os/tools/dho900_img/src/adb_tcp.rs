@@ -146,21 +146,39 @@ impl AdbClient {
         self.ensure_root_with_delay(DEFAULT_ROOT_RECONNECT_WAIT)
     }
 
+    fn probe_uid(&mut self) -> core::result::Result<String, AdbError> {
+        let uid = self.shell("id -u")?;
+        let trimmed = uid.trim();
+        let numeric = !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit());
+        if is_root_uid_output(trimmed) || numeric {
+            return Ok(uid);
+        }
+        self.shell("id")
+    }
+
     pub(crate) fn ensure_root_with_delay(&mut self, wait: Duration) -> core::result::Result<(), AdbError> {
-        if self.shell("id -u")?.trim() == "0" {
+        if is_root_uid_output(&self.probe_uid()?) {
             return Ok(());
         }
         let (local_id, remote_id) = self.open_stream("root:")?;
         let mut reply = Vec::new();
         loop {
-            let (hdr, data) = self.recv_packet()?;
+            let (hdr, data) = match self.recv_packet() {
+                Ok(pkt) => pkt,
+                Err(e) if is_disconnect_io(&e) => break,
+                Err(e) => return Err(e),
+            };
             if hdr.arg1 != local_id {
                 continue;
             }
             match hdr.command {
                 A_WRTE if hdr.arg0 == remote_id => {
                     reply.extend_from_slice(&data);
-                    self.send_packet(A_OKAY, local_id, remote_id, &[])?;
+                    match self.send_packet(A_OKAY, local_id, remote_id, &[]) {
+                        Ok(()) => {}
+                        Err(e) if is_disconnect_io(&e) => break,
+                        Err(e) => return Err(e),
+                    }
                 }
                 A_CLSE => {
                     let _ = self.send_packet(A_CLSE, local_id, remote_id, &[]);
@@ -169,37 +187,49 @@ impl AdbClient {
                 _ => {}
             }
         }
+        let note = String::from_utf8_lossy(&reply);
+        if note.to_ascii_lowercase().contains("already running as root")
+            && self.probe_uid().is_ok_and(|u| is_root_uid_output(&u))
+        {
+            return Ok(());
+        }
         thread::sleep(wait);
-        let mut last_err = None;
-        for attempt in 0..5 {
+        let mut last_err: Option<AdbError> = None;
+        let mut last_uid: Option<String> = None;
+        for attempt in 0..20 {
             match Self::connect(self.addr, self.timeout) {
-                Ok(reconnected) => {
-                    *self = reconnected;
-                    last_err = None;
-                    break;
-                }
+                Ok(mut reconnected) => match reconnected.probe_uid() {
+                    Ok(uid) if is_root_uid_output(&uid) => {
+                        *self = reconnected;
+                        return Ok(());
+                    }
+                    Ok(uid) => {
+                        last_uid = Some(uid);
+                        last_err = None;
+                    }
+                    Err(e) if is_disconnect_io(&e) => {
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                },
                 Err(e) => {
                     last_err = Some(e);
-                    if attempt < 4 {
-                        thread::sleep(Duration::from_millis(200));
-                    }
                 }
             }
+            if attempt < 19 {
+                thread::sleep(Duration::from_millis(250));
+            }
         }
-        if let Some(e) = last_err {
-            return Err(e);
-        }
-        let uid = self.shell("id -u")?;
-        if uid.trim() == "0" {
-            Ok(())
-        } else {
-            let note = String::from_utf8_lossy(&reply);
-            Err(AdbError::NotRoot(format!(
+        if let Some(uid) = last_uid {
+            return Err(AdbError::NotRoot(format!(
                 "expected uid 0 after root:, got {:?} (root reply: {:?})",
                 uid.trim(),
                 note.trim()
-            )))
+            )));
         }
+        Err(last_err.unwrap_or_else(|| {
+            AdbError::NotRoot(format!("root reconnect failed (root reply: {:?})", note.trim()))
+        }))
     }
 
     pub fn shell(&mut self, cmd: &str) -> core::result::Result<String, AdbError> {
@@ -496,6 +526,25 @@ impl SyncReader {
     }
 }
 
+fn is_disconnect_io(err: &AdbError) -> bool {
+    matches!(
+        err,
+        AdbError::Io(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionAborted
+            )
+    )
+}
+
+fn is_root_uid_output(out: &str) -> bool {
+    let t = out.trim();
+    t == "0" || t.starts_with("uid=0(") || t.contains("uid=0(")
+}
+
 #[cfg(test)]
 pub(crate) mod test_server {
     use super::*;
@@ -508,6 +557,9 @@ pub(crate) mod test_server {
     pub struct MockAdbState {
         pub require_auth: bool,
         pub is_root: bool,
+        pub drop_after_root_wrte: bool,
+        pub custom_id_u: bool,
+        pub root_reply: Option<String>,
         pub files: BTreeMap<String, Vec<u8>>,
         pub file_modes: BTreeMap<String, u32>,
         pub shell_handler: Option<Box<dyn Fn(&mut MockAdbState, &str) -> String + Send>>,
@@ -518,6 +570,9 @@ pub(crate) mod test_server {
             Self {
                 require_auth: false,
                 is_root: true,
+                drop_after_root_wrte: false,
+                custom_id_u: false,
+                root_reply: None,
                 files: BTreeMap::new(),
                 file_modes: BTreeMap::new(),
                 shell_handler: None,
@@ -682,14 +737,29 @@ pub(crate) mod test_server {
                     break;
                 }
             } else if dest == "root:" {
-                state.lock().unwrap().is_root = true;
-                let _ = send_wrte_chunks(&mut stream, remote_id, local_id, b"restarting adbd as root\n", maxdata);
+                let (drop_now, msg) = {
+                    let mut st = state.lock().unwrap();
+                    st.is_root = true;
+                    (
+                        st.drop_after_root_wrte,
+                        st.root_reply
+                            .clone()
+                            .unwrap_or_else(|| "restarting adbd as root\n".to_owned()),
+                    )
+                };
+                if drop_now {
+                    let _ = write_pkt(&mut stream, A_WRTE, remote_id, local_id, msg.as_bytes());
+                    break;
+                }
+                let _ = send_wrte_chunks(&mut stream, remote_id, local_id, msg.as_bytes(), maxdata);
                 let _ = write_pkt(&mut stream, A_CLSE, remote_id, local_id, &[]);
-                break;
+                if !msg.to_ascii_lowercase().contains("already running as root") {
+                    break;
+                }
             } else if let Some(cmd) = dest.strip_prefix("shell:") {
                 let output = {
                     let mut st = state.lock().unwrap();
-                    if cmd.trim() == "id -u" {
+                    if cmd.trim() == "id -u" && !st.custom_id_u {
                         if st.is_root { "0\n".to_owned() } else { "2000\n".to_owned() }
                     } else if let Some(handler) = st.shell_handler.take() {
                         let out = handler(&mut st, cmd);
@@ -774,5 +844,48 @@ mod tests {
             AdbClient::connect(auth_server.addr, Duration::from_secs(5)),
             Err(AdbError::AuthRequired(_))
         ));
+    }
+
+    #[test]
+    fn adb_ensure_root_survives_abrupt_eof_and_parses_toolbox_id() {
+        // 1. Abrupt TCP drop right after A_WRTE("restarting adbd as root\n"), without A_CLSE.
+        let mut st = MockAdbState {
+            is_root: false,
+            drop_after_root_wrte: true,
+            ..Default::default()
+        };
+        st.shell_handler = None;
+        let server = MockAdbServer::start(st);
+        let mut client = AdbClient::connect(server.addr, Duration::from_secs(5)).unwrap();
+        client.ensure_root_with_delay(Duration::from_millis(20)).unwrap();
+        assert_eq!(client.shell("id -u").unwrap().trim(), "0");
+
+        // 2. Legacy toolbox `id` output (`uid=0(root) gid=0(root)`) when `id -u` is unsupported.
+        let mut st2 = MockAdbState { is_root: true, custom_id_u: true, ..Default::default() };
+        st2.shell_handler = Some(Box::new(|_, cmd| match cmd.trim() {
+            "id -u" => "id: invalid option -- u\n".to_owned(),
+            "id" => "uid=0(root) gid=0(root) groups=0(root)\n".to_owned(),
+            _ => String::new(),
+        }));
+        let server2 = MockAdbServer::start(st2);
+        let mut client2 = AdbClient::connect(server2.addr, Duration::from_secs(5)).unwrap();
+        client2.ensure_root_with_delay(Duration::from_millis(20)).unwrap();
+
+        // 3. "adbd is already running as root" reply without closing the connection.
+        let mut st3 = MockAdbState {
+            is_root: false,
+            root_reply: Some("adbd is already running as root\n".to_owned()),
+            ..Default::default()
+        };
+        st3.shell_handler = Some(Box::new(|st, cmd| {
+            if cmd.trim() == "id -u" {
+                if st.is_root { "0\n".to_owned() } else { "2000\n".to_owned() }
+            } else {
+                String::new()
+            }
+        }));
+        let server3 = MockAdbServer::start(st3);
+        let mut client3 = AdbClient::connect(server3.addr, Duration::from_secs(5)).unwrap();
+        client3.ensure_root_with_delay(Duration::from_secs(5)).unwrap();
     }
 }

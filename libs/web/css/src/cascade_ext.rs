@@ -1,13 +1,13 @@
+#![forbid(unsafe_code)]
 //! CSSOM keeps grouping and nested style rules in their authored tree.
 //! The cascade desugars selectors, so its flattened style rules cannot supply selectorText.
-#![forbid(unsafe_code)]
 
-use super::{layer_name, parse_declaration, scope_prelude_in, scope_bounds, trim_ws};
-use crate::tokenizer::{block_end, serialize, tokenize, Token};
+use super::{layer_name, parse_declaration, scope_prelude_in, scope_bounds, trim_ws, Source};
+use crate::tokenizer::{block_end, serialize, Token};
 use crate::values::split_commas;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RuleContext { Sheet, Group, Scope, Style }
+pub enum RuleContext { Sheet, Group, Scope, Style, Keyframes }
 
 #[derive(Clone)]
 pub enum RuleKind {
@@ -20,6 +20,8 @@ pub enum RuleKind {
     Supports,
     FontFace,
     NestedDeclarations,
+    Keyframes(String),
+    Keyframe,
     Other,
 }
 
@@ -29,6 +31,7 @@ impl RuleKind {
             Self::Style => "CSSStyleRule", Self::Scope { .. } => "CSSScopeRule",
             Self::LayerBlock(_) => "CSSLayerBlockRule", Self::LayerStatement(_) => "CSSLayerStatementRule",
             Self::Import { .. } => "CSSImportRule", Self::Media => "CSSMediaRule",
+            Self::Keyframes(_) => "CSSKeyframesRule", Self::Keyframe => "CSSKeyframeRule",
             Self::NestedDeclarations => "CSSNestedDeclarations", Self::FontFace => "CSSFontFaceRule", Self::Supports => "CSSSupportsRule", Self::Other => "CSSRule",
         }
     }
@@ -71,6 +74,63 @@ fn layer(tokens: &[Token]) -> Option<String> {
     Some(layer_name(trim_ws(tokens))?.iter().map(|s| crate::cssom::css_escape(s)).collect::<Vec<_>>().join("."))
 }
 
+/// Trim whitespace immediately inside functional pseudo-elements in a serialized selector.
+fn trim_pseudo_element_args(s: &str) -> String {
+    if !s.contains("::") { return s.to_owned(); }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.char_indices().peekable();
+    let mut parens = Vec::new();
+    while let Some((start, c)) = chars.next() {
+        if c.is_ascii_whitespace() {
+            while chars.next_if(|(_, c)| c.is_ascii_whitespace()).is_some() {}
+            let end = chars.peek().map_or(s.len(), |&(i, _)| i);
+            if !(matches!(chars.peek(), Some((_, ')'))) && parens.last() == Some(&true)) {
+                out.push_str(&s[start..end]);
+            }
+            continue;
+        }
+        out.push(c);
+        match c {
+            '/' if chars.next_if(|&(_, c)| c == '*').is_some() => {
+                out.push('*');
+                while let Some((_, c)) = chars.next() {
+                    out.push(c);
+                    if c == '*' && chars.next_if(|&(_, c)| c == '/').is_some() {
+                        out.push('/');
+                        break;
+                    }
+                }
+            }
+            '\\' => { if let Some((_, escaped)) = chars.next() { out.push(escaped); } }
+            '"' | '\'' => {
+                while let Some((_, q)) = chars.next() {
+                    out.push(q);
+                    if q == c { break; }
+                    if q == '\\' {
+                        if let Some((_, escaped)) = chars.next() { out.push(escaped); }
+                    }
+                }
+            }
+            ':' if chars.next_if(|&(_, c)| c == ':').is_some() => {
+                out.push(':');
+                let name_start = out.len();
+                while let Some((_, c)) = chars.next_if(|&(_, c)| c.is_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()) {
+                    out.push(c);
+                }
+                if out.len() > name_start && chars.next_if(|&(_, c)| c == '(').is_some() {
+                    out.push('(');
+                    parens.push(true);
+                    while chars.next_if(|(_, c)| c.is_ascii_whitespace()).is_some() {}
+                }
+            }
+            '(' => parens.push(false),
+            ')' => { parens.pop(); }
+            _ => {}
+        }
+    }
+    out
+}
+
 pub fn cssom_selector(tokens: &[Token], ctx: RuleContext) -> Option<String> {
     let nested = matches!(ctx, RuleContext::Style | RuleContext::Scope);
     let desugared;
@@ -81,10 +141,24 @@ pub fn cssom_selector(tokens: &[Token], ctx: RuleContext) -> Option<String> {
     crate::selector::parse_selector_list(validate).ok()?;
     Some(split_commas(tokens).iter().map(|arm| {
         let arm = trim_ws(arm);
+        let text = trim_pseudo_element_args(&serialize(arm));
         if ctx == RuleContext::Style && matches!(arm.first(), Some(Token::Delim('>' | '+' | '~'))) {
-            format!("& {}", serialize(arm))
-        } else { serialize(arm) }
+            format!("& {text}")
+        } else { text }
     }).collect::<Vec<_>>().join(", "))
+}
+
+#[cfg(test)]
+#[test]
+fn cssom_selector_trims_pseudo_element_args() {
+    for (input, expected) in [("::scroll-button( up )", "::scroll-button(up)"),
+        ("div::scroll-button(  *)", "div::scroll-button(*)")] {
+        assert_eq!(cssom_selector(&crate::tokenizer::tokenize(input), RuleContext::Sheet).as_deref(), Some(expected));
+    }
+    for input in [":nth-child( 2n+1 )", "div  > .plain", "[title='::part( a )']", "p/* ::part( a ) */"] {
+        assert_eq!(trim_pseudo_element_args(input), input);
+    }
+    assert_eq!(trim_pseudo_element_args("::part( f( x ) ' ) ' )"), "::part(f( x ) ' ) ')");
 }
 
 fn import_rule(p: &[Token]) -> Option<(RuleKind, String)> {
@@ -110,11 +184,15 @@ fn import_rule(p: &[Token]) -> Option<(RuleKind, String)> {
     Some((RuleKind::Import { layer: name, media }, text))
 }
 
-fn parse_rule(head: &[Token], block: Option<&[Token]>, ctx: RuleContext, depth: usize, constructed: bool) -> Option<CssomRule> {
+fn parse_rule(head: &[Token], block: Option<&[Token]>, ctx: RuleContext, depth: usize, constructed: bool, src: Option<Source>) -> Option<CssomRule> {
     let head = trim_ws(head);
     let mut prelude = serialize(head);
     let mut next = ctx;
-    let kind = if let [Token::AtKeyword(at), rest @ ..] = head {
+    let kind = if ctx == RuleContext::Keyframes {
+        block?;
+        prelude = super::keyframe_selector(head)?;
+        RuleKind::Keyframe
+    } else if let [Token::AtKeyword(at), rest @ ..] = head {
         let p = trim_ws(rest);
         match (at.to_ascii_lowercase().as_str(), block.is_some()) {
             ("scope", true) => {
@@ -142,6 +220,16 @@ fn parse_rule(head: &[Token], block: Option<&[Token]>, ctx: RuleContext, depth: 
                 prelude = text;
                 kind
             }
+            ("keyframes" | "-webkit-keyframes", true) => {
+                let name = match p {
+                    [Token::String(s)] => s,
+                    [Token::Ident(s)] if !["none", "inherit", "initial", "revert", "revert-layer", "unset", "default"]
+                        .iter().any(|k| s.eq_ignore_ascii_case(k)) => s,
+                    _ => return None,
+                };
+                next = RuleContext::Keyframes;
+                RuleKind::Keyframes(name.clone())
+            }
             ("media", true) => RuleKind::Media,
             ("supports", true) => RuleKind::Supports,
             ("font-face", true) if p.is_empty() => RuleKind::FontFace,
@@ -157,6 +245,10 @@ fn parse_rule(head: &[Token], block: Option<&[Token]>, ctx: RuleContext, depth: 
     if next == RuleContext::Sheet { next = RuleContext::Group; }
     let mut rule = CssomRule { kind, prelude, text: String::new(), body: None, children: Vec::new(), child_context: next };
     match block {
+        Some(b) if matches!(rule.kind, RuleKind::Keyframe) => {
+            rule.body = Some(super::keyframe_text_in(b, src));
+            rule.refresh();
+        }
         Some(b) if matches!(rule.kind, RuleKind::FontFace) => {
             rule.body = Some(serialize(b));
             rule.refresh();
@@ -165,7 +257,7 @@ fn parse_rule(head: &[Token], block: Option<&[Token]>, ctx: RuleContext, depth: 
             rule.text = format!("{} {{{}}}", rule.prelude, serialize(b));
         }
         Some(b) => {
-            let (decls, children) = parse_list(b, next, depth + 1, matches!(rule.kind, RuleKind::Style), constructed);
+            let (decls, children) = parse_list(b, next, depth + 1, matches!(rule.kind, RuleKind::Style), constructed, src);
             if matches!(rule.kind, RuleKind::Style) { rule.body = Some(decls); }
             rule.children = children;
             rule.refresh();
@@ -175,7 +267,7 @@ fn parse_rule(head: &[Token], block: Option<&[Token]>, ctx: RuleContext, depth: 
     Some(rule)
 }
 
-fn parse_list(tokens: &[Token], ctx: RuleContext, depth: usize, style_rule: bool, constructed: bool) -> (String, Vec<CssomRule>) {
+fn parse_list(tokens: &[Token], ctx: RuleContext, depth: usize, style_rule: bool, constructed: bool, src: Option<Source>) -> (String, Vec<CssomRule>) {
     let mut leading = String::new();
     let flush = |pending: &mut Vec<String>, rules: &mut Vec<CssomRule>, leading: &mut String| {
         if pending.is_empty() { return; }
@@ -207,9 +299,9 @@ fn parse_list(tokens: &[Token], ctx: RuleContext, depth: usize, style_rule: bool
         } else { None };
         i += 1;
         if block.is_none() && matches!(ctx, RuleContext::Scope | RuleContext::Style) {
-            if let Some(d) = parse_declaration(head) {
+            if let Some(d) = parse_declaration(head, src) {
                 let tokens = trim_ws(&d.value);
-                let mut value = serialize(tokens);
+                let mut value = d.declaration_value_text().into_owned();
                 if constructed && style_rule && !value.eq_ignore_ascii_case("currentcolor") && matches!(d.name.as_str(),
                     "color" | "background-color" | "border-color" | "border-top-color" | "border-right-color" |
                     "border-bottom-color" | "border-left-color" | "outline-color" | "fill" | "stroke") {
@@ -223,7 +315,7 @@ fn parse_list(tokens: &[Token], ctx: RuleContext, depth: usize, style_rule: bool
                 continue;
             }
         }
-        if let Some(rule) = parse_rule(head, block, ctx, depth, constructed) {
+        if let Some(rule) = parse_rule(head, block, ctx, depth, constructed, src) {
             flush(&mut declarations, &mut rules, &mut leading);
             rules.push(rule);
         }
@@ -245,5 +337,5 @@ fn ends_open(tokens: &[Token]) -> bool {
 }
 
 pub fn cssom_rules(css: &str, ctx: RuleContext, constructed: bool) -> Vec<CssomRule> {
-    parse_list(&tokenize(css), ctx, 0, false, constructed).1
+    super::with_source(css, |tokens, src| parse_list(tokens, ctx, 0, false, constructed, src).1)
 }

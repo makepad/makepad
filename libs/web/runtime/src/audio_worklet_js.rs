@@ -9,17 +9,44 @@ use makepad_js::module::ModuleStatus;
 use makepad_js::object::TypedArrayKind;
 use makepad_js::vm::Vm;
 use makepad_js::{Atom, GcTracer, HostClassDef, HostClassId, HostTraceHook, JsBudget, JsContext,
-    JsException, JsRuntime, JsValue, ModuleHooks, ModuleId, ObjId, ObjectKind, PropFlags};
+    JsException, JsRuntime, JsValue, ModuleHooks, ModuleId, ObjId, ObjectClass, PropFlags};
 use makepad_web_audio::{AutomationRate, WorkletParameter};
 use makepad_web_net::Url;
 use std::collections::{HashMap, HashSet};
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
 type Registration = (String, Vec<WorkletParameter>);
+/// The processors the page may construct, with their parameter descriptors.
+pub(crate) type Registry = Arc<Mutex<HashMap<String, Vec<WorkletParameter>>>>;
 type LoadError = (String, String);
+
+/// An errored processor (its constructor or `process()` threw, or its options did not clone):
+/// the page fires `processorerror` at the node that owns `instance`.
+pub(crate) struct ProcessorFault { pub instance: u64, pub message: String, pub filename: String, pub lineno: u32, pub colno: u32 }
+
+/// Where a realm reports processor faults: the page drains `list` in its next turn, which
+/// `wake` asks for (the realm may run on the worklet thread).
+#[derive(Clone, Default)]
+pub(crate) struct FaultSink { pub list: Arc<Mutex<Vec<ProcessorFault>>>, pub wake: Option<crate::WakeFn> }
+
+impl FaultSink {
+    fn push(&self, fault: ProcessorFault) {
+        self.list.lock().unwrap_or_else(|e| e.into_inner()).push(fault);
+        if let Some(wake) = &self.wake { wake(); }
+    }
+}
+
+// The top frame of an error's `stack` (`    at name (file:line)`).
+fn top_frame(stack: &str) -> Option<(String, u32)> {
+    let line = stack.lines().find(|l| l.trim_start().starts_with("at "))?;
+    let (file, line) = line.rsplit_once('(')?.1.strip_suffix(')')?.rsplit_once(':')?;
+    Some((file.to_owned(), line.parse().ok().filter(|&n| n > 0)?))
+}
 pub(super) struct Realm {
     js: JsRuntime,
     host: State,
     modules: HashMap<String, ModuleId>,
+    /// Set when the context closes: script is aborted then, which is no processor error.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 struct State {
@@ -28,6 +55,14 @@ struct State {
     frame: u64,
     delivery_frame: Option<u64>,
     constructors: HashMap<String, JsValue>,
+    /// The module URL each processor name was registered from (a fault's `filename`).
+    sources: HashMap<String, String>,
+    faults: FaultSink,
+    /// Registrations outside a module evaluation (from a message handler) reach the page here.
+    registry: Registry,
+    loading: bool,
+    /// Wakes the realm's thread when one of its ports has a message (idle delivery).
+    wake: Option<crate::WakeFn>,
     registrations: Vec<Registration>,
     processors: HashMap<u64, Instance>,
     pending_port: Option<JsValue>,
@@ -44,6 +79,7 @@ struct Instance {
     object: JsValue,
     port_token: u64,
     quantum: Option<Quantum>,
+    source: String,
 }
 
 impl HostTraceHook for State {
@@ -90,7 +126,9 @@ fn exception(vm: &mut Vm, name: &str, message: &str) -> JsException {
 const PORT_SCOPE: &str = include_str!("../../audio/src/worklet_global.js");
 
 impl Realm {
-    pub(super) fn new(sample_rate: f32, hub: Arc<PortHub>, fuel: u64) -> Result<Self, String> {
+    /// `shared` is the realm side of `AudioWorklet.port`: the global `port`.
+    pub(super) fn new(sample_rate: f32, hub: Arc<PortHub>, fuel: u64, faults: FaultSink, wake: Option<crate::WakeFn>,
+        shared: PortId, registry: Registry) -> Result<Self, String> {
         let mut js = JsRuntime::new();
         let dispatch = js.eval(PORT_SCOPE, "audio-worklet-scope").map_err(|e| js.describe_exception(&e))?;
         let port_class = js.register_host_class(HostClassDef { name: "MessagePort".into() });
@@ -137,13 +175,41 @@ impl Realm {
         }));
         js.set_budget(JsBudget { ops_remaining: fuel, ..js.budget() });
         js.set_console_hook(Some(Box::new(|level, msg| eprintln!("[AudioWorklet {level}] {msg}"))));
-        let host = State { hub, sample_rate, frame: 0, delivery_frame: None, constructors: HashMap::new(), registrations: Vec::new(),
+        let host = State { hub, sample_rate, frame: 0, delivery_frame: None, constructors: HashMap::new(), sources: HashMap::new(), faults, registry, loading: false, wake, registrations: Vec::new(),
             processors: HashMap::new(), pending_port: None, port_class, port_proto, ports: HashMap::new(),
             next_port: 0, dispatch, map_set, set_add };
-        Ok(Self { js, host, modules: HashMap::new() })
+        let mut realm = Self { js, host, modules: HashMap::new(), stop: None };
+        realm.js.with_context(Some(&mut realm.host), |cx| {
+            let port = adopt(cx, shared).1;
+            let g = cx.vm.global;
+            field(cx.vm, g, "port", port);
+            Ok(())
+        }).map_err(|e| realm.js.describe_exception(&e))?;
+        Ok(realm)
     }
 
-    pub(super) fn set_abort(&mut self, stop: Arc<AtomicBool>) { self.js.set_abort_flag(Some(stop)); }
+    /// A turn of the realm's event loop between render quanta: its ports' messages. `frame` is
+    /// the context's current frame when the caller knows it (`currentFrame` while idle).
+    pub(super) fn tick(&mut self, frame: Option<u64>) {
+        // A known frame is a quantum boundary (the offline page turn): the checkpoint is due.
+        if let Some(f) = frame {
+            self.host.frame = self.host.frame.max(f);
+            if self.js.has_pending_microtasks() { let _ = self.js.run_microtasks(Some(&mut self.host)); }
+        }
+        let h = &self.host;
+        if !h.ports.values().any(|&(id, _, started)| started && h.hub.has_ready(id)) { return; }
+        let _ = deliver_messages(&mut self.js, &mut self.host);
+        // More than one turn's share waits for the next wake.
+        let h = &self.host;
+        if h.ports.values().any(|&(id, _, started)| started && h.hub.has_ready(id)) {
+            if let Some(wake) = &h.wake { wake(); }
+        }
+    }
+
+    pub(super) fn set_abort(&mut self, stop: Arc<AtomicBool>) {
+        self.stop = Some(stop.clone());
+        self.js.set_abort_flag(Some(stop));
+    }
 
     fn error(&mut self, e: JsException) -> LoadError {
         let JsException::Thrown(v) = e else { return ("AbortError".into(), "Audio worklet exceeded its execution budget".into()) };
@@ -187,6 +253,7 @@ impl Realm {
         }
         self.js.link_module(root, Some(&mut self.host)).map_err(|e| self.error(e))?;
         self.modules.extend(fresh);
+        self.host.loading = true;
         let result = (|| {
             self.js.evaluate_module(root, Some(&mut self.host))?;
             self.js.run_microtasks(Some(&mut self.host))?;
@@ -197,15 +264,20 @@ impl Realm {
                 Ok(())
             })
         })();
+        self.host.loading = false;
         if let Err(e) = result {
             for (name, _) in self.host.registrations.drain(..) { self.host.constructors.remove(&name); }
             return Err(self.error(e));
         }
+        for (name, _) in &self.host.registrations { self.host.sources.insert(name.clone(), url.to_owned()); }
         Ok(std::mem::take(&mut self.host.registrations))
     }
 
-    pub(super) fn create(&mut self, id: u64, name: &str, options: WirePayload, port: PortId) -> Result<(), String> {
+    /// Constructs processor `id` at the context's current `frame` (its `currentFrame`).
+    pub(super) fn create(&mut self, id: u64, name: &str, options: WirePayload, port: PortId, frame: u64) -> Result<(), String> {
+        self.host.frame = self.host.frame.max(frame);
         let ctor = *self.host.constructors.get(name).ok_or("Unknown audio worklet processor")?;
+        let source = self.host.sources.get(name).cloned().unwrap_or_default();
         let res = self.js.with_context(Some(&mut self.host), |cx| {
             let mark = cx.root_mark();
             let (port_token, wrapper) = adopt(cx, port);
@@ -214,13 +286,18 @@ impl Realm {
             cx.root(options);
             state(cx).pending_port = Some(wrapper);
             let object = cx.construct(ctor, &[options], ctor)?;
-            if state(cx).pending_port.is_some() { return Err(cx.vm.type_error("Processor did not call its base constructor")); }
-            state(cx).processors.insert(id, Instance { object, port_token, quantum: None });
+            // A constructor may return a processor it built before (a singleton) without calling
+            // its base: this instance's port then goes unused.
+            let port_token = if state(cx).pending_port.take().is_some() { state(cx).close(port_token); 0 } else { port_token };
+            state(cx).processors.insert(id, Instance { object, port_token, quantum: None, source: source.clone() });
             cx.root_reset(mark);
             Ok(())
         });
         self.host.pending_port = None;
-        if let Err(e) = res { self.host.hub.close(port); return Err(self.error(e).1); }
+        if let Err(e) = res {
+            self.host.hub.close(port);
+            return Err(self.fault(id, e, source));
+        }
         Ok(())
     }
 
@@ -228,14 +305,58 @@ impl Realm {
         if let Some(p) = self.host.processors.remove(&id) { self.host.close(p.port_token); }
     }
 
+    // W3C: a processor whose `process()` threw is errored: it is dropped, renders silence and
+    // the node gets `processorerror`.
+    fn fail(&mut self, id: u64, e: JsException) {
+        let source = self.host.processors.get(&id).map(|p| p.source.clone()).unwrap_or_default();
+        self.remove(id);
+        self.fault(id, e, source);
+    }
+
+    /// Records the fault for the page and returns its message. A thrown value without a stack
+    /// is placed at the start of the processor's module.
+    fn fault(&mut self, instance: u64, e: JsException, source: String) -> String {
+        let (message, stack) = match e {
+            JsException::Thrown(v) => self.js.with_context(Some(&mut self.host), |cx| {
+                let mark = cx.root_mark();
+                cx.root(v);
+                let stack = if v.is_object() {
+                    cx.get_named(v, "stack").ok().and_then(|s| s.as_str_id()).map(|s| cx.vm.str_of(s).to_string())
+                } else { None };
+                let name = if v.is_object() { cx.get_named(v, "name").ok().unwrap_or(JsValue::UNDEFINED) } else { JsValue::UNDEFINED };
+                let name = name.as_str_id().map_or_else(|| "Error".into(), |s| cx.vm.str_of(s).to_string());
+                let msg = cx.to_string(v).map(|s| s.to_string()).unwrap_or_else(|_| "Audio worklet threw an exception".into());
+                cx.root_reset(mark);
+                let message = if msg.starts_with(&name) { msg } else { format!("{name}: {msg}") };
+                Ok((message, stack))
+            }).unwrap_or_else(|_| ("Audio worklet threw an exception".into(), None)),
+            _ => ("Audio worklet exceeded its execution budget".into(), None),
+        };
+        if self.stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) { return message; }
+        let (filename, lineno) = stack.as_deref().and_then(top_frame).unwrap_or((source, 1));
+        self.host.faults.push(ProcessorFault { instance, message: message.clone(), filename, lineno, colno: 1 });
+        message
+    }
+
     pub(super) fn process(&mut self, id: u64, frame: u64, inputs: &[&[&[f32]]], outputs: &mut [&mut [&mut [f32]]],
         params: &[(&str, &[f32])]) -> bool {
+        // W3C: the microtask checkpoint follows the render quantum (every processor of it), so
+        // the first process() call of a new quantum runs the last one's microtasks first.
+        if self.host.delivery_frame != Some(frame) {
+            if self.js.has_pending_microtasks() { let _ = self.js.run_microtasks(Some(&mut self.host)); }
+            self.host.delivery_frame = Some(frame);
+            if let Err(e) = deliver_messages(&mut self.js, &mut self.host) {
+                for buf in outputs.iter_mut().flat_map(|bus| bus.iter_mut()) { buf.fill(0.0); }
+                self.fail(id, e);
+                return false;
+            }
+        }
         self.host.frame = frame;
         let result = self.js.with_context(Some(&mut self.host), |cx| {
             let mark = cx.root_mark();
             let result = (|| {
-                if state(cx).delivery_frame != Some(frame) { state(cx).delivery_frame = Some(frame); deliver(cx)?; }
-                let inst = state(cx).processors.get_mut(&id).ok_or(JsException::BudgetExceeded)?;
+                // An errored (or never constructed) processor renders silence.
+                let Some(inst) = state(cx).processors.get_mut(&id) else { return Ok(None) };
                 let object = inst.object;
                 let mut q = inst.quantum.take();
                 if !q.as_ref().is_some_and(|q| q.matches(cx.vm, inputs, outputs, params)) {
@@ -259,19 +380,22 @@ impl Realm {
                     }
                 }
                 state(cx).processors.get_mut(&id).unwrap().quantum = Some(q);
-                Ok(active)
+                Ok(Some(active))
             })();
             cx.root_reset(mark);
             result
-        }).and_then(|active| {
-            if self.js.has_pending_microtasks() { self.js.run_microtasks(Some(&mut self.host))?; }
-            Ok(active)
         });
-        if let Err(e) = result {
-            for buf in outputs.iter_mut().flat_map(|bus| bus.iter_mut()) { buf.fill(0.0); }
-            eprintln!("[AudioWorklet] {}", self.error(e).1);
+        match result {
+            Ok(Some(active)) => active,
+            Ok(None) => { for buf in outputs.iter_mut().flat_map(|bus| bus.iter_mut()) { buf.fill(0.0); } false }
+            Err(e) => {
+                // W3C: an exception from process() (or its lookup) errors the processor: silence
+                // from this quantum on, and `processorerror` at the node.
+                for buf in outputs.iter_mut().flat_map(|bus| bus.iter_mut()) { buf.fill(0.0); }
+                self.fail(id, e);
+                false
+            }
         }
-        result.unwrap_or(false)
     }
 }
 
@@ -281,7 +405,7 @@ fn processor_base(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsV
     let port = state(cx).pending_port.take().ok_or_else(|| cx.vm.type_error("Illegal AudioWorkletProcessor construction"))?;
     cx.root(port);
     let proto = cx.prototype_for_new(target, cx.vm.realm.object_proto)?;
-    let o = cx.vm.alloc_object(Some(proto), ObjectKind::Ordinary);
+    let o = cx.vm.alloc_ordinary(Some(proto));
     let key = cx.vm.atoms.intern("port");
     cx.vm.define_value(o, key, port, PropFlags(PropFlags::ENUMERABLE));
     Ok(JsValue::from_obj(o))
@@ -290,24 +414,14 @@ fn processor_base(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsV
 fn register(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let name = cx.to_string(arg(args, 0))?.to_string();
     let ctor = arg(args, 1);
+    // W3C registerProcessor(): the name, then the constructor and its prototype. `process` is
+    // looked up on the instance at each render quantum, not here.
     if name.is_empty() || state(cx).constructors.contains_key(&name) {
         return Err(exception(cx.vm, "NotSupportedError", "Processor name is empty or already registered"));
     }
-    let mut target = ctor.as_obj();
-    let constructable = loop {
-        break match target.map(|o| &cx.vm.heap.obj(o).kind) {
-            Some(ObjectKind::Closure { func,.. }) => cx.vm.heap.func(*func).is_constructor(),
-            Some(ObjectKind::NativeFn { is_ctor,.. } | ObjectKind::Proxy { constructable:is_ctor,.. }) => *is_ctor,
-            Some(ObjectKind::BoundFn { target: inner,.. }) => { target = Some(*inner); continue; }
-            _ => false,
-        };
-    };
-    if !constructable { return Err(exception(cx.vm, "NotSupportedError", "Processor must be a constructor")); }
+    if !cx.vm.is_constructor(ctor) { return Err(cx.vm.type_error("The processor definition must be a constructor")); }
     let proto = cx.get_v(ctor, Atom::PROTOTYPE)?;
-    if !proto.is_object() { return Err(exception(cx.vm, "NotSupportedError", "Processor must have a prototype")); }
-    cx.root(proto);
-    let process = cx.get_named(proto, "process")?;
-    if !cx.vm.is_callable(process) { return Err(exception(cx.vm, "NotSupportedError", "Processor must define process()")); }
+    if !proto.is_object() { return Err(cx.vm.type_error("The processor's prototype must be an object")); }
     let descriptors = cx.get_named(ctor, "parameterDescriptors")?;
     let mut params = Vec::new();
     if !descriptors.is_undefined() {
@@ -338,7 +452,8 @@ fn register(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValu
     let h = state(cx);
     if h.constructors.contains_key(&name) { return Err(exception(cx.vm, "NotSupportedError", "Processor already registered")); }
     h.constructors.insert(name.clone(), ctor);
-    h.registrations.push((name, params));
+    if h.loading { h.registrations.push((name, params)); }
+    else { h.registry.lock().unwrap_or_else(|e| e.into_inner()).insert(name, params); }
     Ok(JsValue::UNDEFINED)
 }
 
@@ -349,20 +464,20 @@ struct Quantum {
 
 fn samples(vm: &mut Vm, view: JsValue) -> Option<&mut Vec<u8>> {
     let (buffer, _, _) = crate::audio_param_js::f32_view(vm, view)?;
-    match &mut vm.heap.obj_mut(buffer).kind { ObjectKind::ArrayBuffer { data, detached: false } => Some(data), _ => None }
+    vm.attached_buffer_vec_mut(buffer)
 }
 fn view(vm: &mut Vm, len: usize) -> JsResult<JsValue> {
     let bytes = len.saturating_mul(4);
     vm.check_alloc(bytes)?;
     let buffer = vm.new_array_buffer(vec![0; bytes]);
     let kind = TypedArrayKind::Float32;
-    Ok(JsValue::from_obj(vm.alloc_object(Some(vm.realm.typed_protos[kind as usize]), ObjectKind::TypedArray { kind, buffer, byte_offset: 0, len })))
+    Ok(JsValue::from_obj(vm.alloc_typed_array(kind, buffer, 0, len)))
 }
 fn frozen(vm: &mut Vm, items: &[JsValue]) -> JsValue {
     let o = vm.new_array(Vec::new());
     for (i, &v) in items.iter().enumerate() { vm.define_value(o, Atom::from_index(i as u32).unwrap(), v, PropFlags(PropFlags::ENUMERABLE)); }
-    if let ObjectKind::Array { length_writable, .. } = &mut vm.heap.obj_mut(o).kind { *length_writable = false; }
-    vm.heap.obj_mut(o).set_extensible(false);
+    vm.set_array_length_writable(o, false);
+    vm.set_object_extensible(o, false);
     JsValue::from_obj(o)
 }
 fn buses<I: Iterator<Item=usize>>(vm: &mut Vm, sizes: impl Iterator<Item=I>) -> JsResult<(JsValue, Vec<Vec<JsValue>>)> {
@@ -379,7 +494,7 @@ impl Quantum {
     fn new(vm: &mut Vm, inputs: &[&[&[f32]]], outputs: &[&mut [&mut [f32]]], params: &[(&str, &[f32])]) -> JsResult<Self> {
         let (i, input) = buses(vm, inputs.iter().map(|b| b.iter().map(|s| s.len())))?;
         let (o, output) = buses(vm, outputs.iter().map(|b| b.iter().map(|s| s.len())))?;
-        let p = vm.alloc_object(None, ObjectKind::Ordinary);
+        let p = vm.alloc_ordinary(None);
         let mut values = Vec::with_capacity(params.len());
         for &(name, data) in params {
             let v = view(vm, data.len())?;
@@ -387,7 +502,7 @@ impl Quantum {
             vm.define_value(p, key, v, PropFlags(PropFlags::ENUMERABLE));
             values.push((name.to_owned(), v));
         }
-        vm.heap.obj_mut(p).set_extensible(false);
+        vm.set_object_extensible(p, false);
         Ok(Self { arguments: [i, o, JsValue::from_obj(p)], input, output, params: values })
     }
     fn matches(&self, vm: &Vm, inputs: &[&[&[f32]]], outputs: &[&mut [&mut [f32]]], params: &[(&str, &[f32])]) -> bool {
@@ -408,39 +523,45 @@ fn adopt(cx: &mut JsContext, id: PortId) -> (u64, JsValue) {
     h.next_port += 1;
     let (token, proto, class_id) = (h.next_port, h.port_proto, h.port_class);
     h.hub.set_enabled(id, false);
-    h.hub.rebind_wake(id, None);
-    let obj = cx.vm.alloc_object(Some(proto), ObjectKind::Host { class_id, data_id: token, internal: vec![] });
+    h.hub.rebind_wake(id, h.wake.clone());
+    let obj = cx.vm.alloc_host_object(Some(proto), class_id, token, vec![]);
     state(cx).ports.insert(token, (id, obj, false));
     (token, JsValue::from_obj(obj))
 }
-fn deliver(cx: &mut JsContext) -> JsResult<()> {
+fn deliver_messages(js: &mut JsRuntime, host: &mut State) -> JsResult<()> {
     for _ in 0..MAX_PORT_TASKS_PER_TURN {
-        let h = state(cx);
-        let Some((port, env)) = h.ports.values().filter(|p| p.2)
-            .find_map(|&(id, obj, _)| Some((JsValue::from_obj(obj), h.hub.pop_ready(id)?))) else { break };
-        let dispatch = h.dispatch;
-        let mark = cx.root_mark();
-        cx.root(port);
-        let event = cx.vm.new_object();
-        cx.root(JsValue::from_obj(event));
-        let ty = match decode(cx, env.payload) {
-            Ok((data, ports)) => {
-                field(cx.vm, event, "data", data);
-                let arr = frozen(cx.vm, &ports);
-                field(cx.vm, event, "ports", arr);
-                "message"
-            }
-            Err(JsException::BudgetExceeded) => return Err(JsException::BudgetExceeded),
-            Err(_) => "messageerror",
-        };
-        let name = cx.vm.new_string(ty);
-        field(cx.vm, event, "type", name);
-        field(cx.vm, event, "target", port);
-        let dispatched = cx.call(dispatch, JsValue::UNDEFINED, &[port, JsValue::from_obj(event)]);
-        cx.root_reset(mark);
-        if matches!(dispatched, Err(JsException::BudgetExceeded)) { return Err(JsException::BudgetExceeded); }
+        if !js.with_context(Some(host), deliver_one)? { break; }
+        if js.has_pending_microtasks() { js.run_microtasks(Some(host))?; }
     }
     Ok(())
+}
+
+fn deliver_one(cx: &mut JsContext) -> JsResult<bool> {
+    let h = state(cx);
+    let Some((port, env)) = h.ports.values().filter(|p| p.2)
+        .find_map(|&(id, obj, _)| Some((JsValue::from_obj(obj), h.hub.pop_ready(id)?))) else { return Ok(false); };
+    let dispatch = h.dispatch;
+    let mark = cx.root_mark();
+    cx.root(port);
+    let event = cx.vm.new_object();
+    cx.root(JsValue::from_obj(event));
+    let ty = match decode(cx, env.payload) {
+        Ok((data, ports)) => {
+            field(cx.vm, event, "data", data);
+            let arr = frozen(cx.vm, &ports);
+            field(cx.vm, event, "ports", arr);
+            "message"
+        }
+        Err(JsException::BudgetExceeded) => return Err(JsException::BudgetExceeded),
+        Err(_) => "messageerror",
+    };
+    let name = cx.vm.new_string(ty);
+    field(cx.vm, event, "type", name);
+    field(cx.vm, event, "target", port);
+    let dispatched = cx.call(dispatch, JsValue::UNDEFINED, &[port, JsValue::from_obj(event)]);
+    cx.root_reset(mark);
+    if matches!(dispatched, Err(JsException::BudgetExceeded)) { return Err(JsException::BudgetExceeded); }
+    Ok(true)
 }
 
 fn clone_error(vm: &mut Vm) -> JsException { exception(vm, "DataCloneError", "Value cannot be cloned into an audio worklet message") }
@@ -477,9 +598,11 @@ fn post_message(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<Js
     }
     for o in w.buffers { cx.vm.detach_array_buffer(o); }
     let h = state(cx);
-    let ports = w.ports.into_iter().map(|(_,t,id)| { h.ports.remove(&t); id }).collect();
-    if let Some(&(id, _, _)) = h.ports.get(&token) {
-        if !h.hub.post(id, PortEnvelope::new(WirePayload { root, nodes: w.nodes, ports }, String::new())) && h.hub.is_entangled(id) {
+    let Some(&(id, _, _)) = h.ports.get(&token) else { return Ok(JsValue::UNDEFINED); };
+    let ports: Vec<_> = w.ports.into_iter().map(|(_,t,pid)| { h.ports.remove(&t); pid }).collect();
+    if !h.hub.post(id, PortEnvelope::new(WirePayload { root, nodes: w.nodes, ports: ports.clone() }, String::new())) {
+        for pid in ports { h.hub.close(pid); }
+        if h.hub.is_entangled(id) {
             return Err(exception(cx.vm, "QuotaExceededError", "MessagePort queue is full"));
         }
     }
@@ -498,7 +621,11 @@ impl Encoder {
         if let Some(b) = v.as_bool() { return Ok(V::Bool(b)); }
         if let Some(n) = v.as_int() { return Ok(V::Int(n)); }
         if let Some(n) = v.as_number() { return Ok(V::Float(n)); }
-        if let Some(s) = v.as_str_id() { let s = cx.vm.str_of(s).clone(); self.charge(cx.vm, s.len())?; return Ok(V::Str(s.to_string())); }
+        if let Some(s) = v.as_str_id() {
+            let len = cx.vm.str_of(s).len();
+            self.charge(cx.vm, len)?;
+            return Ok(V::Str(cx.vm.str_of(s).to_owned()));
+        }
         if let Some(b) = v.as_bigint() {
             let n = cx.vm.heap.bigint(b);
             let neg = n.is_negative();
@@ -516,9 +643,9 @@ impl Encoder {
         self.nodes.push(WireNode::Date(0.));
         let next = depth + 1;
         use WireNode as N;
-        let n = match &cx.vm.heap.obj(o).kind {
-            ObjectKind::Ordinary | ObjectKind::Array { .. } => {
-                let array = match cx.vm.heap.obj(o).kind { ObjectKind::Array { len, .. } => Some(len), _ => None };
+        let n = match cx.vm.object_class(o) {
+            ObjectClass::Ordinary | ObjectClass::Array => {
+                let array = cx.vm.array_len(o);
                 let (mut entries, mut props) = (Vec::new(), Vec::new());
                 let keys = cx.vm.own_keys(o);
                 cx.root_atoms(&keys);
@@ -531,36 +658,48 @@ impl Encoder {
                 }
                 if let Some(len) = array { N::Array { len, entries, props } } else { N::PlainObject(props) }
             }
-            ObjectKind::ArrayBuffer { data, detached: false } => { let len = data.len(); self.charge(cx.vm,len)?; N::ArrayBuffer(cx.vm.as_bytes_view(v).unwrap().to_vec()) }
-            ObjectKind::TypedArray { kind, buffer, byte_offset, len } => {
-                let (kind, buf, byte_offset, len) = (*kind as u8, *buffer, *byte_offset, *len);
-                let V::NodeRef(buffer_node) = self.encode(cx, JsValue::from_obj(buf), next)? else { unreachable!() };
-                N::TypedArray { kind, buffer_node, byte_offset, len }
+            ObjectClass::ArrayBuffer => {
+                let Some(bytes) = cx.vm.array_buffer_bytes(o) else { return Err(clone_error(cx.vm)) };
+                let len = bytes.len();
+                self.charge(cx.vm, len)?;
+                N::ArrayBuffer(cx.vm.array_buffer_bytes(o).unwrap().to_vec())
             }
-            ObjectKind::DataView { buffer, byte_offset, byte_len } => {
-                let (buf, byte_offset, byte_len) = (*buffer,*byte_offset,*byte_len);
-                let V::NodeRef(buffer_node) = self.encode(cx, JsValue::from_obj(buf), next)? else { unreachable!() };
-                N::DataView { buffer_node, byte_offset, byte_len }
+            ObjectClass::TypedArray => {
+                let view = cx.vm.typed_array_info(o).unwrap();
+                let V::NodeRef(buffer_node) = self.encode(cx, JsValue::from_obj(view.buffer), next)? else { unreachable!() };
+                N::TypedArray { kind: view.kind as u8, buffer_node, byte_offset: view.byte_offset, len: view.len }
             }
-            ObjectKind::Date(d) => N::Date(*d),
-            ObjectKind::RegExp(re) => N::RegExp { pattern:re.pattern.to_string(), flags:re.flags_str.to_string() },
-            ObjectKind::BoxedPrimitive(p) if p.is_number() => N::BoxedNumber(p.as_number().unwrap()),
-            ObjectKind::BoxedPrimitive(p) if p.is_bool() => N::BoxedBool(p.as_bool().unwrap()),
-            ObjectKind::BoxedPrimitive(p) if p.is_string() => N::BoxedString(cx.vm.str_of(p.as_str_id().unwrap()).to_string()),
-            ObjectKind::Error => {
+            ObjectClass::DataView => {
+                let view = cx.vm.data_view_info(o).unwrap();
+                let V::NodeRef(buffer_node) = self.encode(cx, JsValue::from_obj(view.buffer), next)? else { unreachable!() };
+                N::DataView { buffer_node, byte_offset: view.byte_offset, byte_len: view.byte_len }
+            }
+            ObjectClass::Date => N::Date(cx.vm.date_value(o).unwrap()),
+            ObjectClass::RegExp => {
+                let re = cx.vm.regexp_compiled(o).unwrap();
+                N::RegExp { pattern:re.pattern.to_string(), flags:re.flags_str.to_string() }
+            }
+            ObjectClass::BoxedPrimitive => {
+                let p = cx.vm.boxed_primitive(o).unwrap();
+                if let Some(n) = p.as_number() { N::BoxedNumber(n) }
+                else if let Some(b) = p.as_bool() { N::BoxedBool(b) }
+                else if p.is_string() { N::BoxedString(cx.vm.str_of(p.as_str_id().unwrap()).to_string()) }
+                else { return Err(clone_error(cx.vm)); }
+            }
+            ObjectClass::Error => {
                 let name = cx.get_named(v,"name")?; let name = cx.to_string(name)?.to_string();
                 let msg = cx.get_named(v,"message")?; let message = cx.to_string(msg)?.to_string();
                 let cause = if cx.vm.own_flags(o,Atom::CAUSE).is_some() { let c = cx.get_v(v,Atom::CAUSE)?; Some(Box::new(self.encode(cx,c,next)?)) } else { None };
                 N::Error { kind:name.clone(),name,message,cause }
             }
-            ObjectKind::Map(d) | ObjectKind::Set(d) => {
-                let pairs: Vec<_> = d.entries.iter().flatten().copied().collect();
+            class @ (ObjectClass::Map | ObjectClass::Set) => {
+                let pairs: Vec<_> = cx.vm.collection_entries(o).unwrap().iter().flatten().copied().collect();
                 for &(k,v) in &pairs { cx.root(k); cx.root(v); }
-                if matches!(cx.vm.heap.obj(o).kind, ObjectKind::Set(_)) {
+                if class == ObjectClass::Set {
                     N::Set(pairs.into_iter().map(|(k,_)| self.encode(cx,k,next)).collect::<JsResult<_>>()?)
                 } else { N::Map(pairs.into_iter().map(|(k,v)| Ok((self.encode(cx,k,next)?, self.encode(cx,v,next)?))).collect::<JsResult<_>>()?) }
             }
-            ObjectKind::Host { .. } => N::Port(self.ports.iter().position(|p| p.0 == o).ok_or_else(|| clone_error(cx.vm))?),
+            ObjectClass::Host => N::Port(self.ports.iter().position(|p| p.0 == o).ok_or_else(|| clone_error(cx.vm))?),
             _ => return Err(clone_error(cx.vm)),
         };
         self.nodes[i as usize] = n;
@@ -581,28 +720,31 @@ fn decode(cx: &mut JsContext, payload: WirePayload) -> JsResult<(JsValue, Vec<Js
             if matches!(n,N::TypedArray { .. } | N::DataView { .. }) != pass { continue; }
             cx.vm.tick()?;
             let r = &cx.vm.realm;
-            let (proto, kind) = match n {
-                N::PlainObject(_) => (r.object_proto,ObjectKind::Ordinary),
-                N::Array { len,.. } => (r.array_proto,ObjectKind::Array { len:*len, elements: Vec::new(), length_writable:true }),
-                N::Date(ms) => (r.date_proto,ObjectKind::Date(*ms)),
-                N::BoxedNumber(x) => (r.number_proto,ObjectKind::BoxedPrimitive(JsValue::number(*x))),
-                N::BoxedBool(x) => (r.boolean_proto,ObjectKind::BoxedPrimitive(JsValue::from_bool(*x))),
-                N::BoxedString(s) => (r.string_proto,ObjectKind::BoxedPrimitive(cx.vm.new_string(s))),
-                N::Map(_) => (r.collection_protos[0],ObjectKind::Map(Default::default())),
-                N::Set(_) => (r.collection_protos[1],ObjectKind::Set(Default::default())),
+            let obj = match n {
+                N::PlainObject(_) => cx.vm.alloc_ordinary(Some(r.object_proto)),
+                N::Array { len,.. } => cx.vm.new_array_with_len(*len),
+                N::Date(ms) => cx.vm.alloc_date(*ms),
+                N::BoxedNumber(x) => cx.vm.alloc_boxed_primitive(Some(r.number_proto), JsValue::number(*x)),
+                N::BoxedBool(x) => cx.vm.alloc_boxed_primitive(Some(r.boolean_proto), JsValue::from_bool(*x)),
+                N::BoxedString(s) => {
+                    let proto = r.string_proto;
+                    let value = cx.vm.new_string(s);
+                    cx.vm.alloc_boxed_primitive(Some(proto), value)
+                }
+                N::Map(_) => cx.vm.alloc_map(Some(r.collection_protos[0])),
+                N::Set(_) => cx.vm.alloc_set(Some(r.collection_protos[1])),
                 N::TypedArray { kind,buffer_node,byte_offset,len } => {
                     let kind = *types.get(*kind as usize).ok_or_else(|| clone_error(cx.vm))?;
                     let buffer = objects.get(*buffer_node as usize).and_then(|v| v.as_obj()).ok_or_else(|| clone_error(cx.vm))?;
-                    (cx.vm.realm.typed_protos[kind as usize],ObjectKind::TypedArray { kind,buffer,byte_offset:*byte_offset,len:*len })
+                    cx.vm.try_alloc_typed_array(kind, buffer, *byte_offset, *len).ok_or_else(|| clone_error(cx.vm))?
                 }
                 N::DataView { buffer_node,byte_offset,byte_len } => {
                     let buffer = objects.get(*buffer_node as usize).and_then(|v| v.as_obj()).ok_or_else(|| clone_error(cx.vm))?;
-                    (cx.vm.realm.data_view_proto,ObjectKind::DataView { buffer,byte_offset:*byte_offset,byte_len:*byte_len })
+                    cx.vm.try_alloc_data_view(buffer, *byte_offset, *byte_len).ok_or_else(|| clone_error(cx.vm))?
                 }
                 N::ArrayBuffer(data) => {
                     cx.vm.check_alloc(data.len())?;
-                    let b = cx.vm.new_array_buffer(std::mem::take(data));
-                    objects[i] = cx.root(JsValue::from_obj(b)); continue;
+                    cx.vm.new_array_buffer(std::mem::take(data))
                 }
                 N::Error { name, message,.. } | N::DomException { name, message } => {
                     let JsException::Thrown(v) = exception(cx.vm,name,message) else { unreachable!() };
@@ -617,7 +759,6 @@ fn decode(cx: &mut JsContext, payload: WirePayload) -> JsResult<(JsValue, Vec<Js
                 N::Port(idx) => { objects[i] = *ports.get(*idx).ok_or_else(|| clone_error(cx.vm))?; continue; }
                 N::Blob { .. } => return Err(clone_error(cx.vm)),
             };
-            let obj = cx.vm.alloc_object(Some(proto),kind);
             objects[i] = cx.root(JsValue::from_obj(obj));
         }
     }

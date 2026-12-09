@@ -16,8 +16,10 @@ pub enum ExternType { Func(u32), Table(TableType), Memory(Limits), Global(Global
 pub struct Import { pub module: String, pub name: String, pub ty: ExternType }
 #[derive(Clone, Debug)]
 pub struct Export { pub name: String, pub kind: u8, pub index: u32 }
+/// A constant expression. A multi-instruction (extended) expression is `Expr`, an index into
+/// `CompiledModule::const_exprs`, whose items are the other variants plus the `Op` arithmetic.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Init { Value(Val), Global(u32), RefFunc(u32) }
+pub(crate) enum Init { Value(Val), Global(u32), RefFunc(u32), Expr(u32), Op(u8) }
 #[derive(Clone, Debug)]
 pub(crate) enum Mode { Passive, Active(u32, Init), Declarative }
 #[derive(Clone, Debug)]
@@ -30,10 +32,13 @@ pub struct CompiledModule {
     pub(crate) customs: Vec<(String, Vec<u8>)>,
     pub(crate) funcs: Vec<u32>,
     pub(crate) tables: Vec<TableType>,
+    /// The initial element of each defined table: its initializer, or null.
+    pub(crate) table_inits: Vec<Init>,
     pub(crate) memories: Vec<Limits>,
     pub(crate) globals: Vec<GlobalType>,
     pub(crate) imported: [usize; 4],
     pub(crate) initializers: Vec<Init>,
+    pub(crate) const_exprs: Vec<Box<[Init]>>,
     pub(crate) elements: Vec<Element>,
     pub(crate) data: Vec<(Mode, Vec<u8>)>,
     pub(crate) data_count: Option<u32>,
@@ -56,13 +61,13 @@ impl CompiledModule {
     pub fn custom_sections<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [u8]> {
         self.customs.iter().filter(move |(n, _)| n == name).map(|(_, v)| v.as_slice())
     }
-    pub(crate) fn func_type(&self, idx: u32) -> Option<&FuncType> {
+    pub fn func_type(&self, idx: u32) -> Option<&FuncType> {
         self.signature(*self.funcs.get(idx as usize)?)
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct CompiledFunc {
+pub struct CompiledFunc {
     pub ty: Arc<FuncType>,
     pub local_types: Box<[ValType]>,
     pub non_param_locals: u32,
@@ -78,24 +83,29 @@ pub(crate) struct CompiledFunc {
     pub consts_v128: Box<[crate::V128]>,
     pub branches: Box<[BrTarget]>,
     pub br_tables: Box<[Box<[BrTarget]>]>,
+    /// (memory index, offset) of vector memory ops on a memory other than 0.
+    pub mem_args: Box<[(u32, u32)]>,
 }
 
 /// A taken branch keeps the top arity values at the target operand height.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct BrTarget { pub pc: u32, pub arity: usize, pub height: usize }
+pub struct BrTarget { pub pc: u32, pub arity: usize, pub height: usize }
+
+/// `MemoryAt` is a vector memory op on a memory other than 0; its immediate indexes `mem_args`.
+#[derive(Clone, Copy, Debug)]
+pub enum SimdForm { Load, UnaryVector, BinaryVector, Other, MemoryAt }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SimdForm { Load, UnaryVector, BinaryVector, Other }
+pub struct SimdOp { pub opcode: u16, pub lane: u8, pub form: SimdForm }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SimdOp { pub opcode: u8, pub lane: u8, pub form: SimdForm }
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Instr {
+pub enum Instr {
     Trap, If(u32), Jump(u32), JumpIf(u32), Br(u32), BrIf(u32), BrTableIdx(u32), Return,
-    Call(u32), Indirect(u32, u32), Drop, Select, LocalGet(u32), LocalSet(u32), LocalTee(u32),
-    LocalRef(u8, u32), LocalVector(u8, u32), Global(u8, u32), Table(u8, u32), Memory(u8, u32), I32Load(u32), I32Store(u32), I32Load8U(u32), I32Store8(u32),
-    ConstI32(i32), ConstF32(u32), Const64Idx(u32), ConstV128Idx(u32), RefNull(ValType),
+    Call(u32), Indirect(u32, u32), TailCall(u32), TailIndirect(u32, u32), Drop, Select, LocalGet(u32), LocalSet(u32), LocalTee(u32),
+    LocalRef(u8, u32), LocalVector(u8, u32), Global(u8, u32), Table(u8, u32),
+    // Memory 0: (op, offset), or (op, memory index) for memory.size and memory.grow.
+    Memory(u8, u32), MemoryAt(u8, u32, u32), I32Load(u32), I32Store(u32), I32Load8U(u32), I32Store8(u32),
+    ConstI32(i32), ConstF32(u32), ConstI64Idx(u32), ConstF64Idx(u32), ConstV128Idx(u32), RefNull(ValType),
     I32Add, I32Sub, I32Mul, I32Shl, I32LtS, I32GeS, I32Eqz, Numeric(u8), RefFunc(u32), IsNull,
     Bulk(u8, u32, u32), SimdImm(SimdOp, u32),
 }

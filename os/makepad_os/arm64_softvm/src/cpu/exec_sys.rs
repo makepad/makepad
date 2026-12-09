@@ -1,9 +1,14 @@
 use super::{
-    exec_int::Flow,
+    exec_int::{Flow, Mem},
     insn::{DecodedInsn, Op},
+    mmu::{address_translate, AccessKind},
     Cpu,
 };
-use crate::{audit::AuditEvent, EntropySource, GuestRam, VmAuditRing};
+use crate::{
+    audit::AuditEvent,
+    dev::timer::{CNTFRQ_HZ, INSNS_PER_TICK_SHIFT},
+    EntropySource, VmAuditRing,
+};
 
 type Key = (u8, u8, u8, u8, u8);
 
@@ -25,7 +30,17 @@ fn access_trap(cpu: &mut Cpu, pc: u64, (op0, op1, crn, crm, op2): Key, rt: u8, r
 // The outer loop commits ticks in batches. Include earlier retired instructions
 // on this page so counter reads in a tight guest loop see time advance.
 fn ticks(cpu: &Cpu, retired: u64) -> u64 {
-    cpu.virtual_ticks.wrapping_add((retired + u64::from(cpu.insn_tick_rem)) / 8)
+    cpu.virtual_ticks.wrapping_add((retired + u64::from(cpu.insn_tick_rem)) >> INSNS_PER_TICK_SHIFT)
+}
+
+/// The ASID operand of a TLBI, 8 or 16 bits as TCR_EL1.AS says.
+fn tlbi_asid(cpu: &Cpu, value: u64) -> u16 {
+    let raw = (value >> 48) as u16;
+    if (cpu.tcr_el1 >> 36) & 1 != 0 {
+        raw
+    } else {
+        raw & 0xff
+    }
 }
 
 pub(super) fn fast(cpu: &mut Cpu, d: DecodedInsn, pc: u64, retired: u64) -> Flow {
@@ -92,7 +107,7 @@ fn debug_register(key: Key) -> Option<u64> {
 #[inline(never)]
 pub(super) fn slow(
     cpu: &mut Cpu,
-    ram: &mut GuestRam,
+    mem: &mut Mem,
     audit: &mut VmAuditRing,
     entropy: &mut dyn EntropySource,
     w: u32,
@@ -141,10 +156,11 @@ pub(super) fn slow(
         return match key {
             (1, 3, 7, 4, 1) if el0 && cpu.sctlr_el1 & (1 << 14) == 0 => access_trap(cpu, pc, key, rt, false),
             (1, 3, 7, 4, 1) => {
-                if ram.zero_range(value & !63, 64).is_err() {
-                    cpu.data_abort(pc, value, true, 0x10)
-                } else {
-                    Flow::Next
+                // DC ZVA: FAR_EL1 reports the operand as given, not the trimmed block.
+                match mem.mmu.translate(cpu, mem.ram, value & !63, AccessKind::Write, cpu.el) {
+                    Err(fsc) => cpu.data_abort(pc, value, true, fsc),
+                    Ok(pa) if mem.ram.zero_range(pa, 64).is_err() => cpu.data_abort(pc, value, true, 0x10),
+                    Ok(_) => Flow::Next,
                 }
             }
             (1, 3, 7, 5 | 10 | 11 | 14, 1) => {
@@ -157,11 +173,16 @@ pub(super) fn slow(
             _ if el0 => cpu.fault(pc, 0, 0, None),
             (1, 0, 7, 1 | 5, 0) | (1, 0, 7, 6, 1) | (1, 0, 7, 6 | 10 | 14, 2) => Flow::Next,
             (1, 0, 8, 3 | 7, 0..=3 | 5 | 7) => {
-                cpu.bump_tlb_gen();
+                match op2 {
+                    0 => mem.mmu.flush_all(cpu),
+                    2 => mem.mmu.flush_asid(tlbi_asid(cpu, value), cpu.tlb_gen),
+                    1 | 5 => mem.mmu.flush_va(value, Some(tlbi_asid(cpu, value)), cpu.tlb_gen),
+                    _ => mem.mmu.flush_va(value, None, cpu.tlb_gen),
+                }
                 Flow::Resample
             }
             (1, 0, 7, 8, 0..=3) => {
-                cpu.par_el1 = (value & 0x0000_ffff_ffff_f000) | (0xff << 56);
+                cpu.par_el1 = address_translate(cpu, mem.ram, value, u8::from(op2 < 2), op2 & 1 != 0);
                 Flow::Next
             }
             _ => undef(cpu, audit),
@@ -200,10 +221,11 @@ pub(super) fn slow(
             }
             u64::from(cpu.daif & 0x3c0)
         }
+        (3, 3, 4, 4, 0 | 1) if cpu.fp_trapped() => return cpu.fp_trap(pc),
         (3, 3, 4, 4, 0 | 1) => {
-            let reg = if op2 == 0 { &mut cpu.fpcr } else { &mut cpu.fpsr };
+            let (reg, mask) = if op2 == 0 { (&mut cpu.fpcr, 0x07c0_0000) } else { (&mut cpu.fpsr, 0x0800_009f) };
             if !read {
-                *reg = value as u32;
+                *reg = value as u32 & mask;
             }
             u64::from(*reg)
         }
@@ -214,7 +236,7 @@ pub(super) fn slow(
                 return access_trap(cpu, pc, key, rt, true);
             }
             if op2 == 0 {
-                24_000_000
+                CNTFRQ_HZ
             } else {
                 ticks(cpu, retired)
             }
@@ -256,7 +278,7 @@ pub(super) fn slow(
         (3, 0, 1, 0, 0) => {
             if !read {
                 cpu.sctlr_el1 = value;
-                cpu.bump_tlb_gen();
+                mem.mmu.flush_all(cpu);
                 return Flow::Resample;
             }
             cpu.sctlr_el1
@@ -269,9 +291,10 @@ pub(super) fn slow(
             };
             let result = rw(register, read, value);
             if !read {
+                // TTBR writes keep the TLB: entries are tagged with their ASID.
                 cpu.recompute_asid();
                 if op2 == 2 {
-                    cpu.bump_tlb_gen();
+                    mem.mmu.flush_all(cpu);
                 }
                 return Flow::Resample;
             }

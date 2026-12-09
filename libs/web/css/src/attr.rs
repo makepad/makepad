@@ -397,17 +397,22 @@ impl<'a, F: Fn(&str) -> Option<String>> SubstCtx<'a, F> {
 
 /// Pass 1: resolves custom properties with unified `var()` and `attr()` substitution,
 /// joint cycle detection, `@property` syntax checks, and per-token `attr()`-taint tracking.
-pub(crate) fn resolve_custom_properties<'a, F: Fn(&str) -> Option<String>>(
+pub(crate) fn resolve_custom_properties<'a, F: Fn(Stage, &str) -> Option<String>>(
     seq: impl Iterator<Item = (&'a Prepared, Stage)>,
     parent: &Arc<CustomProperties>,
     registry: &Registry,
     if_env: crate::if_fn::IfEnv<'_>,
     attr: &F,
+    parent_taint: &[String],
 ) -> (Arc<CustomProperties>, TaintMap) {
-    let base = &registry.base(parent);
+    let base = registry.base(parent);
     let mut declared: Option<HashMap<String, Vec<(Arc<Vec<Token>>, Stage)>>> = None;
     for (p, st) in seq {
-        if let Prepared::Custom(name, tokens) = p {
+        if let Prepared::Custom(custom) = p {
+            let (name, canonical, specified) = (&custom.name, &custom.canonical, &custom.specified);
+            let tokens = if registry.get(name).is_none() {
+                specified.as_ref().unwrap_or(canonical)
+            } else { canonical };
             declared
                 .get_or_insert_with(HashMap::new)
                 .entry(name.clone())
@@ -416,10 +421,10 @@ pub(crate) fn resolve_custom_properties<'a, F: Fn(&str) -> Option<String>>(
         }
     }
     let Some(declared) = declared else {
-        return (base.clone(), HashMap::new());
+        return (base, HashMap::new());
     };
     let mut resolver = CustomResolver {
-        base,
+        base: &base,
         parent,
         registry,
         if_env,
@@ -430,28 +435,35 @@ pub(crate) fn resolve_custom_properties<'a, F: Fn(&str) -> Option<String>>(
         cyclic: Vec::new(),
         visited_this_root: Vec::new(),
     };
-    let mut map: CustomProperties = (**base).clone();
+    // Only the declared names change: they go over `base` as one layer (or into it, when
+    // `base` is this element's own registered-property layer), never into a copy of it. A
+    // value equal to the one below keeps the `Arc` below, and a delta that changes nothing
+    // shares `base` itself.
+    let mut delta: Vec<(Arc<str>, Option<Arc<Vec<Token>>>)> = Vec::with_capacity(declared.len());
     let mut taint_map: TaintMap = HashMap::new();
     for name in declared.keys() {
         resolver.visited_this_root.clear();
-        match resolver.resolve(name) {
-            Some((v, taint)) => {
-                map.insert(name.clone(), v);
-                if let Some(t) = taint {
-                    taint_map.insert(name.clone(), t);
-                }
+        let resolved = resolver.resolve(name);
+        match &resolved {
+            Some((_, Some(t))) => {
+                taint_map.insert(name.clone(), t.clone());
             }
-            None => {
-                map.remove(name);
+            // An untainted value equal to a tainted inherited one ends up sharing the parent's
+            // `Arc`, which reads as inherited (and so tainted): record it as untainted here.
+            Some((v, None)) if parent_taint.iter().any(|n| n == name)
+                && parent.get(name).is_some_and(|p| !Arc::ptr_eq(p, v) && **p == **v) => {
+                taint_map.insert(name.clone(), Arc::new(vec![false; v.len()]));
             }
+            _ => {}
         }
+        delta.push((Arc::from(name.as_str()), resolved.map(|(v, _)| v)));
     }
-    (Arc::new(map), taint_map)
+    (CustomProperties::with_delta(base, delta), taint_map)
 }
 
 type ResolvedVar = (Arc<Vec<Token>>, Option<Arc<Vec<bool>>>);
 
-struct CustomResolver<'a, F: Fn(&str) -> Option<String>> {
+struct CustomResolver<'a, F: Fn(Stage, &str) -> Option<String>> {
     base: &'a CustomProperties,
     parent: &'a CustomProperties,
     registry: &'a Registry,
@@ -464,7 +476,7 @@ struct CustomResolver<'a, F: Fn(&str) -> Option<String>> {
     visited_this_root: Vec<String>,
 }
 
-impl<'a, F: Fn(&str) -> Option<String>> CustomResolver<'a, F> {
+impl<'a, F: Fn(Stage, &str) -> Option<String>> CustomResolver<'a, F> {
     fn resolve(&mut self, name: &str) -> Option<ResolvedVar> {
         if let Some(at) = self.visiting.iter().position(|n| n == name) {
             let on_cycle: Vec<String> = self.visiting[at..].to_vec();
@@ -552,6 +564,7 @@ impl<'a, F: Fn(&str) -> Option<String>> CustomResolver<'a, F> {
 
     fn resolve_at(&mut self, name: &str, idx: usize, imp_rev_rule: Option<Stage>) -> Option<ResolvedVar> {
         let (mut raw, st) = self.declared[name][idx].clone();
+        let _counts = st.part_tree_counts();
         if self.registry.get(name).is_some() {
             crate::random_fn::canonicalize_random(name, Arc::make_mut(&mut raw));
         }
@@ -572,8 +585,10 @@ impl<'a, F: Fn(&str) -> Option<String>> CustomResolver<'a, F> {
         }
         let result = if contains_subst(&raw) {
             self.visiting.push(name.to_string());
+            let attr = self.attr;
+            let get_attr = |name: &str| attr(st, name);
             let mut sctx = SubstCtx {
-                attr: self.attr,
+                attr: &get_attr,
                 attr_stack: Vec::new(),
                 if_env: Some(self.if_env),
             };
@@ -666,5 +681,7 @@ pub(crate) fn substitute_excluding_cycles<F: Fn(&str) -> Option<String>>(
     if cyclic || !check_attr_taint(&tagged) {
         return None;
     }
-    Some(untag(&tagged))
+    let mut tokens = untag(&tagged);
+    tokens.dedup_by(|a, b| *a == Token::Whitespace && *b == Token::Whitespace);
+    Some(tokens)
 }

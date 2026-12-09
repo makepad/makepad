@@ -16,7 +16,7 @@ use crate::grid_size::{
 use crate::paintable::{Frag, PaintContent};
 use makepad_web_css::{
     AlignContent, AlignItems, Direction, JustifyItems, LengthOrAuto, Overflow,
-    MAX_GRID_TRACKS,
+    MAX_GRID_LINE, MAX_GRID_TRACKS,
 };
 use makepad_web_types::{EdgeSizes, Point};
 use std::ops::Range;
@@ -106,7 +106,7 @@ impl<'a> Grid<'a> {
         for a in &s.grid_template_areas {
             for (i, start, end) in [(0, a.col_start, a.col_end), (1, a.row_start, a.row_end)] {
                 let have = tracks[i].len();
-                let target = end.min(if shared[i].is_some() { have } else { MAX_GRID_TRACKS });
+                let target = end.min(if shared[i].is_some() { have } else { MAX_GRID_LINE as usize });
                 if start < target {
                     areas[i].push((a.name.clone(), start..target));
                 }
@@ -118,7 +118,7 @@ impl<'a> Grid<'a> {
         if let Some((area_rows, area_cols)) = s.ext.as_ref().and_then(|e| e.grid_areas_dims) {
             for (i, end) in [(0, area_cols), (1, area_rows)] {
                 let have = tracks[i].len();
-                let target = end.min(if shared[i].is_some() { have } else { MAX_GRID_TRACKS });
+                let target = end.min(if shared[i].is_some() { have } else { MAX_GRID_LINE as usize });
                 if target > have {
                     tracks[i].extend((have..target).map(|k| implicit(auto[i], (k - template_len[i]) as isize, available[i])));
                 }
@@ -297,7 +297,20 @@ pub(crate) fn intrinsic_grid_with_cb<'a>(
     intrinsic_grid_with_bounds(ctx, b, own_h, w_bounds, h_bounds)
 }
 
+/// Cached per height and bounds on the box (see [`crate::measure_cache`]).
 pub(crate) fn intrinsic_grid_with_bounds<'a>(
+    ctx: &mut Ctx,
+    b: &'a BoxNode<'a>,
+    own_h: Option<f32>,
+    w_bounds: (f32, f32),
+    h_bounds: (f32, f32),
+) -> (f32, f32) {
+    use crate::measure_cache::{intrinsic_cached, IntrinsicKind};
+    let args = [own_h, Some(w_bounds.0), Some(w_bounds.1), Some(h_bounds.0), Some(h_bounds.1)];
+    intrinsic_cached(ctx, b, IntrinsicKind::GridBounds, args, |ctx| intrinsic_grid_uncached(ctx, b, own_h, w_bounds, h_bounds))
+}
+
+fn intrinsic_grid_uncached<'a>(
     ctx: &mut Ctx,
     b: &'a BoxNode<'a>,
     own_h: Option<f32>,
@@ -354,7 +367,7 @@ pub(crate) fn intrinsic_grid_with_bounds<'a>(
         let mut first = values.clone();
         size_intrinsic(&mut tracks, g.gaps[0], &mut first, if maximum { 2 } else { 1 });
         let x = positions(&mut tracks, g.gaps[0], Some(width), 0.0, f32::INFINITY, Align::Start, false, &first);
-        let y = layout_rows(ctx, bs, &mut g, &x, own_h, min_h, max_h, ac, safe).0;
+        let y = layout_rows(ctx, bs, &mut g, &x, own_h, min_h, max_h, ac, safe, true).0;
         let mut resolved = subgrid::column_values(ctx, &g, bs.justify_items, bs.align_items, own_h, bs.align_content, Some(&y));
         if contributions_changed(&values, &resolved) { intrinsic_column_sizes(&mut g.tracks[0].clone(), g.gaps[0], &mut resolved) } else { widths }
     };
@@ -397,6 +410,29 @@ fn reset_tracks(tracks: &mut [Track], avail: Option<f32>) {
     }
 }
 
+/// Pass 2 is expected to lay a stretched or percentage-height item out again at its row
+/// height, whatever its first fragment: then row sizing needs only its measurement. A
+/// wrong guess costs one more layout in Pass 2, never a different result.
+fn relayout_expected(node: &BoxNode<'_>, bs: &makepad_web_css::BoxStyle, c: &Constraint, e: &crate::sizing::BoxEdges) -> bool {
+    let s = &node.style.box_style;
+    if [&s.height, &s.min_height, &s.max_height].iter().any(|v| v.has_percent() || matches!(v, LengthOrAuto::Stretch(_))) {
+        return true;
+    }
+    let align = s.align_self.resolve(bs.align_items);
+    let ratio = s.aspect_ratio.effective(None).is_some();
+    let fit_width = matches!(c.width, WidthMode::FitContent) && s.width.is_auto();
+    let normal_height = !non_stretch_replaced(node) && (!ratio || fit_width);
+    (align == AlignItems::Stretch || (normal_height && align == AlignItems::Normal))
+        && matches!(s.height, LengthOrAuto::Auto) && !e.auto[0] && !e.auto[2]
+        && !ratio && s.container_type != makepad_web_css::ContainerType::Size && height_sensitive(node)
+}
+
+/// A row-sizing fragment with the constraint it was laid out under. `true` marks a
+/// measurement only: no children, to be laid out again before it is placed.
+type RowFrag<'a> = (Constraint, Frag<'a>, bool);
+
+/// Sizes the rows from the items laid out at the column sizes `x`. With `discard` the
+/// caller keeps no fragments, so every item that is not a subgrid is only measured.
 #[allow(clippy::too_many_arguments)]
 fn layout_rows<'a>(
     ctx: &mut Ctx,
@@ -408,8 +444,9 @@ fn layout_rows<'a>(
     max_h: f32,
     ac: Align,
     ac_safe: bool,
-) -> (Positions, Vec<(Constraint, Frag<'a>)>, Vec<Option<bool>>, Vec<f32>, Vec<f32>) {
-    let mut fragments: Vec<(Constraint, Frag<'a>)> = Vec::with_capacity(g.items.len());
+    discard: bool,
+) -> (Positions, Vec<RowFrag<'a>>, Vec<Option<bool>>, Vec<f32>, Vec<f32>) {
+    let mut fragments: Vec<RowFrag<'a>> = Vec::with_capacity(g.items.len());
     let mut heights = Vec::with_capacity(g.items.len());
     let mut first_bl = vec![0.0f32; g.tracks[1].len()];
     let mut last_bl = vec![0.0f32; g.tracks[1].len()];
@@ -439,14 +476,21 @@ fn layout_rows<'a>(
             WidthMode::FitContent
         };
         let c = Constraint { cb_width: w, cb_height: None, width: width_mode, forced_height: None, independent: true };
-        let (f, nested) = subgrid::layout_item(ctx, g, it, &it.area, [Some(x), None], &c, None);
+        let mode = row_baseline_mode(it.node, &g.tracks[1][it.area[1].clone()], bs, &e);
+        let measured = crate::measure_cache::enabled()
+            && !subgrid::is_subgrid(it.node)
+            && (discard || relayout_expected(it.node, bs, &c, &e));
+        let (f, nested) = if measured {
+            (subgrid::measure_item(ctx, g, it.node, &c, mode.is_some()), None)
+        } else {
+            subgrid::layout_item(ctx, g, it, &it.area, [Some(x), None], &c, None)
+        };
         let h = f.size.height + f.margin.vertical();
         let outer_pb_h = e.pb_height() + e.margin.vertical();
         let is_form = matches!(&it.node.kind, BoxKind::Replaced(r) if matches!(r.content, PaintContent::Form(_)));
         let y_scrolls = !is_form && scrolls_axis(s.overflow_y);
         let definite_h = content_size(&s.height, None, e.pb_height(), s.box_sizing).is_some();
-        let mode = row_baseline_mode(it.node, &g.tracks[1][it.area[1].clone()], bs, &e)
-            .filter(|_| nested.is_none());
+        let mode = mode.filter(|_| nested.is_none());
         let (min, max) = if s.height.is_auto() && crate::grid_wm::has_vertical_lines(it.node) {
             let outer = outer_pb_h;
             let (lo, hi) = min_max(&s.min_height, &s.max_height, None, e.pb_height(), s.box_sizing);
@@ -485,7 +529,7 @@ fn layout_rows<'a>(
         bl_modes.push(mode);
         if let Some(rows) = nested { heights.extend(rows); }
         else { heights.push(RowValue::new(value, mode, &f)); }
-        fragments.push((c, f));
+        fragments.push((c, f, measured));
     }
     let mut heights = subgrid::baseline_values(g, 1, heights, &mut first_bl, &mut last_bl);
     if let Some(y) = g.shared[1].as_ref().and_then(|a| a.positions.clone()) {
@@ -514,6 +558,23 @@ pub(crate) fn layout_grid<'a>(
     max_h: f32,
     padding: EdgeSizes,
 ) -> Inner<'a> {
+    layout_grid_probe(ctx, b, width, height, min_h, max_h, padding, false)
+}
+
+/// [`layout_grid`]; with `measure_only` the caller reads only the content height, so the
+/// rows are sized from item measurements and the items are not laid out at their final
+/// areas: no children, tracks or baselines come back.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_grid_probe<'a>(
+    ctx: &mut Ctx,
+    b: &'a BoxNode<'a>,
+    width: f32,
+    height: Option<f32>,
+    min_h: f32,
+    max_h: f32,
+    padding: EdgeSizes,
+    measure_only: bool,
+) -> Inner<'a> {
     let bs = &b.style.box_style;
     let rtl = b.style.inherited.direction == Direction::Rtl;
     if let Some(m) = crate::grid_wm::vertical_grid(b) {
@@ -531,7 +592,7 @@ pub(crate) fn layout_grid<'a>(
     let mut x = g.shared[0].as_ref().and_then(|a| a.positions.clone()).unwrap_or_else(||
         positions(&mut g.tracks[0], g.gaps[0], Some(width), 0.0, f32::INFINITY, jc, jc_safe, &col_values));
     let (mut y, mut fragments, mut bl_modes, mut first_bl, mut last_bl) =
-        layout_rows(ctx, bs, &mut g, &x, height, min_h, max_h, ac, ac_safe);
+        layout_rows(ctx, bs, &mut g, &x, height, min_h, max_h, ac, ac_safe, measure_only);
     if g.shared[1].as_ref().is_some_and(|a| a.positions.is_none()) {
         // The parent is collecting row contributions. Its resolved rows will
         // supply the containing blocks for the final fragment pass.
@@ -553,7 +614,7 @@ pub(crate) fn layout_grid<'a>(
                 reset_tracks(&mut g.tracks[1], height);
             }
             (y, fragments, bl_modes, first_bl, last_bl) =
-                layout_rows(ctx, bs, &mut g, &x, height, min_h, max_h, ac, ac_safe);
+                layout_rows(ctx, bs, &mut g, &x, height, min_h, max_h, ac, ac_safe, measure_only);
         }
     }
     let mut inner = Inner::empty();
@@ -561,13 +622,17 @@ pub(crate) fn layout_grid<'a>(
     inner.content_min_height = g.tracks[1].iter().filter(|t| !t.collapsed).map(|t| t.base).sum::<f32>()
         + gutter(&g.tracks[1], g.gaps[1]);
     inner.collapse_through = false;
+    if measure_only {
+        return inner;
+    }
     // Re-lay out items that need the final row height (percentages, stretching, aspect-ratio)
     // and refresh row baselines from the final fragments before positioning.
     let mut inline = subgrid::InlineGroups::default();
     let mut final_frags: Vec<(Frag<'a>, Option<bool>)> = Vec::with_capacity(g.items.len());
     let inherited_groups = (&first_bl[..], &last_bl[..]);
     let [mut final_first, mut final_last] = subgrid::final_row_groups(&g, &first_bl, &last_bl);
-    for ((it, (mut c, mut f)), &mode) in g.items.iter().zip(fragments).zip(&bl_modes) {
+    for ((it, (mut c, mut f, measured)), &mode) in g.items.iter().zip(fragments).zip(&bl_modes) {
+        let first = c;
         let s = &it.node.style.box_style;
         let w = c.cb_width;
         let h = y.size(&it.area[1]);
@@ -597,16 +662,23 @@ pub(crate) fn layout_grid<'a>(
             || [&s.height, &s.min_height, &s.max_height].iter().any(|v| matches!(v, LengthOrAuto::Stretch(_)))
             || c.forced_height.is_some_and(|want| {
                 width_from_height
+                    || !matches!(crate::align_util::align_content(s).kw, crate::align_util::ContentKw::Normal | crate::align_util::ContentKw::Stretch)
                     || (((f.size.height - want).abs() > EPS || !f.definite_height) && height_sensitive(it.node))
             })
         {
             f = subgrid::layout_item(ctx, &g, it, &it.area, [Some(&x), Some(&y)], &c, Some(inherited_groups)).0;
-        } else if let Some(want) = c.forced_height {
-            f.size.height = want;
-            f.definite_height = true;
-            if s.is_scroll_container() {
-                f.first_baseline = f.first_baseline.map(|v| v.clamp(0.0, want));
-                f.last_baseline = f.last_baseline.map(|v| v.clamp(0.0, want));
+        } else {
+            if measured {
+                // Row sizing guessed this item would be laid out again: lay it out as measured.
+                f = subgrid::layout_item(ctx, &g, it, &it.area, [Some(&x), None], &first, None).0;
+            }
+            if let Some(want) = c.forced_height {
+                f.size.height = want;
+                f.definite_height = true;
+                if s.is_scroll_container() {
+                    f.first_baseline = f.first_baseline.map(|v| v.clamp(0.0, want));
+                    f.last_baseline = f.last_baseline.map(|v| v.clamp(0.0, want));
+                }
             }
         }
         match mode {

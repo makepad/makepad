@@ -1,18 +1,25 @@
 //! `agent-init`: the guest's `/init`.
 //!
-//! As PID 1 on Linux it does the early boot and serves the host over
-//! virtio-vsock until the host goes away, then powers the guest off. Started
-//! any other way it serves a supervisor on loopback:
+//! As PID 1 on Linux it does the early boot and serves the host until the
+//! host goes away, then powers the guest off: over the arm64 soft VM's
+//! virtio-console port (`/dev/vport0p1`, waited for; the workspace then
+//! waits for the host's `MountWorkspace`) when the boot devices say soft VM
+//! (`boot_probe::host_link`), else over virtio-vsock. Started any
+//! other way it serves a supervisor on loopback:
 //!
 //!   agent-init --vsock                        (Linux: what PID 1 starts)
+//!   agent-init --vport [PATH]                 (the soft VM: /dev/vport0p1)
 //!   agent-init --tcp 127.0.0.1:PORT [--proxy-port N] [--cwd DIR]
 //!   agent-init --unix /path/to/socket [--proxy-port N] [--cwd DIR]
 
+use makepad_agent_vm_init::transport::VIRTIO_PORT_PATH;
 use makepad_agent_vm_init::{run_guest, GuestConfig, GuestTransport};
+use std::path::Path;
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
     eprintln!("usage: agent-init (--tcp <addr:port> | --unix <socket>) [--proxy-port <n>] [--cwd <dir>]");
+    eprintln!("       agent-init --vport [<port device>]");
     #[cfg(unix)]
     eprintln!("       agent-init --mcp-browser");
     ExitCode::from(2)
@@ -23,8 +30,14 @@ fn usage() -> ExitCode {
 fn serve(args: Vec<String>) -> ExitCode {
     let mut transport = None;
     let mut config = GuestConfig::local();
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
+        if arg == "--vport" {
+            let path = args.next_if(|next| !next.starts_with("--")).unwrap_or_else(|| VIRTIO_PORT_PATH.to_string());
+            transport = Some(GuestTransport::open_virtio_port(Path::new(&path)));
+            config = GuestConfig::soft_vm();
+            continue;
+        }
         #[cfg(target_os = "linux")]
         if arg == "--vsock" {
             transport = Some(GuestTransport::connect_vsock_host());
@@ -74,14 +87,33 @@ fn serve(args: Vec<String>) -> ExitCode {
 /// kernel hands it, so neither ever takes a status the other waits for.
 #[cfg(target_os = "linux")]
 fn serve_as_pid1() -> ExitCode {
-    use makepad_agent_vm_init::{boot, sys};
-    for step in boot::early_boot() {
-        match step.result {
-            Ok(()) => eprintln!("agent-init: {}", step.what),
-            Err(err) => eprintln!("agent-init: {} FAILED: {err}", step.what),
+    use makepad_agent_vm_init::{boot, boot_probe, sys};
+    let report = |steps: Vec<boot::BootStep>| {
+        for step in steps {
+            match step.result {
+                Ok(()) => eprintln!("agent-init: {}", step.what),
+                Err(err) => eprintln!("agent-init: {} FAILED: {err}", step.what),
+            }
         }
-    }
-    match std::process::Command::new("/proc/self/exe").arg("--vsock").spawn() {
+    };
+    report(boot::early_boot_pre_mount());
+    // The link is decided from the devices the kernel found, not from
+    // whether the soft VM's port has appeared yet. There the workspace
+    // waits for the host's MountWorkspace, after the resume handshake; a
+    // vsock host gets it mounted now, as always.
+    let link = boot_probe::await_host_link(Path::new("/"), sys::vsock_available, boot_probe::LINK_PATIENCE);
+    let worker_args: &[&str] = match link {
+        boot_probe::HostLink::SoftVm => {
+            boot_probe::wait_for_device(Path::new(VIRTIO_PORT_PATH));
+            &["--vport", VIRTIO_PORT_PATH]
+        }
+        boot_probe::HostLink::Vsock => {
+            let result = boot::mount_workspace(boot::WORKSPACE_TAG, boot::WORKSPACE_DIR, false);
+            report(vec![boot::BootStep { what: format!("mount virtiofs on {}", boot::WORKSPACE_DIR), result }]);
+            &["--vsock"]
+        }
+    };
+    match std::process::Command::new("/proc/self/exe").args(worker_args).spawn() {
         Ok(worker) => {
             let worker_pid = worker.id() as i32;
             loop {

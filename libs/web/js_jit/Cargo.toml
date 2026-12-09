@@ -1,0 +1,11 @@
+[package]
+name = "makepad-web-js-jit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Optional Relax native execution for Makepad JavaScript"
+
+[dependencies]
+makepad-js = { path = "../js" }
+relax-backend = { workspace = true }
+relax-session = { workspace = true }

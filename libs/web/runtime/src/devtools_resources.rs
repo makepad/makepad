@@ -90,10 +90,12 @@ impl PageSession {
         }
         let log = &self.devtools.net;
         let mut seen = HashSet::new();
-        for entry in self.devtools_network_entries() {
+        for entry in self.devtools_network_log() {
             let shown = entry.nav_id == self.nav_id.0 && entry.state == DevToolsNetState::Finished;
-            if !shown || entry.category != DevToolsResourceCategory::Js || !seen.insert(entry.url.as_str()) { continue; }
+            if !shown || entry.category != DevToolsResourceCategory::Js || seen.contains(entry.url.as_str()) { continue; }
+            // An entry whose text was dropped does not hide a later one that kept it.
             let Some(text) = log.script_text(entry) else { continue };
+            seen.insert(entry.url.as_str());
             let kind = if entry.resource_kind == "module" { DevToolsSourceKind::Module } else { DevToolsSourceKind::Script };
             listed(&mut out, entry.id << 4 | 5, kind, short_name(&entry.url), entry.url.clone(), text);
         }
@@ -115,13 +117,19 @@ impl PageSession {
 
     /// Runs `f` on the shown document's storage area: the origin's shared one, or the
     /// document's own for an opaque origin, as `window.localStorage` picks it.
-    fn devtools_storage<R>(&mut self, kind: DevToolsStorageKind, f: impl FnOnce(&mut BTreeMap<String, String>, usize) -> R) -> R {
+    fn devtools_storage<R>(&mut self, kind: DevToolsStorageKind, f: impl FnOnce(&mut BTreeMap<String, String>, usize) -> (R, bool)) -> R {
         let h = &mut self.host;
         let (which, quota) = (usize::from(kind == DevToolsStorageKind::Session), h.config.storage_quota_bytes);
-        if !matches!(h.page.origin, Origin::Tuple { .. }) { return f(&mut h.opaque_storage[which], quota); }
+        if !matches!(h.page.origin, Origin::Tuple { .. }) { return f(&mut h.opaque_storage[which], quota).0; }
         let store = if which == 0 { &h.local_storage } else { &h.session_storage };
-        let mut origins = store.0.lock().unwrap_or_else(|e| e.into_inner());
-        f(origins.entry(h.page.origin.to_string()).or_default(), quota)
+        let mut origins = store.lock().unwrap_or_else(|e| e.into_inner());
+        let (result, changed) = f(origins.entry(h.page.origin.to_string()).or_default(), quota);
+        if changed && which == 0 {
+            store.mark_dirty();
+            drop(origins);
+            let _ = store.flush_if_dirty();
+        }
+        result
     }
 
     /// The area's pairs in key order, as script enumerates them.
@@ -131,7 +139,7 @@ impl PageSession {
         let pairs = |map: &BTreeMap<String, String>| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         if !matches!(h.page.origin, Origin::Tuple { .. }) { return pairs(&h.opaque_storage[which]); }
         let store = if which == 0 { &h.local_storage } else { &h.session_storage };
-        let origins = store.0.lock().unwrap_or_else(|e| e.into_inner());
+        let origins = store.lock().unwrap_or_else(|e| e.into_inner());
         origins.get(&h.page.origin.to_string()).map(pairs).unwrap_or_default()
     }
 
@@ -146,20 +154,28 @@ impl PageSession {
             let used: usize = map.iter().map(|(k, v)| k.len() + v.len()).sum();
             let previous = map.get(&key).map_or(0, |v| key.len() + v.len());
             if (used - previous).saturating_add(key.len()).saturating_add(value.len()) > quota {
-                return Err("Storage quota exceeded".to_string());
+                return (Err("Storage quota exceeded".to_string()), false);
             }
-            map.insert(key, value);
-            Ok(())
+            let changed = map.get(&key) != Some(&value);
+            if changed { map.insert(key, value); }
+            (Ok(()), changed)
         })
     }
 
     /// `removeItem`; whether the key was there.
     pub fn devtools_remove_storage_entry(&mut self, kind: DevToolsStorageKind, key: &str) -> bool {
-        self.devtools_storage(kind, |map, _| map.remove(key).is_some())
+        self.devtools_storage(kind, |map, _| {
+            let removed = map.remove(key).is_some();
+            (removed, removed)
+        })
     }
 
     /// `clear`, for the shown document's origin only.
     pub fn devtools_clear_storage(&mut self, kind: DevToolsStorageKind) {
-        self.devtools_storage(kind, |map, _| map.clear());
+        self.devtools_storage(kind, |map, _| {
+            let changed = !map.is_empty();
+            map.clear();
+            ((), changed)
+        });
     }
 }

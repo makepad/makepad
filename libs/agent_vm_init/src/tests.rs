@@ -1,13 +1,22 @@
 //! The guest loop against a scripted host over loopback TCP: no kernel, no
 //! VM, the real PTY and the real proxy shim.
 
-use crate::{run_guest, GuestConfig, GuestTransport};
+use crate::accel_shim::{
+    build_open, external_ignore_cfg, operand_targets, path_operands, resolve_locale, run_session, Outcome,
+    ShimTool, StdioKind, Workspace,
+};
+use crate::{run_guest, GuestConfig, GuestSystem, GuestTransport, NOT_RESUMED};
 use makepad_agent_vm_proto::io::{read_frame, write_frame};
 use makepad_agent_vm_proto::{
-    Frame, FrameDecoder, Message, SIGTERM, STREAM_CONTROL, STREAM_PTY, STREAM_SURFACE,
-    SURFACE_FORMAT_RGBA8888,
+    AccelEventKind, AccelOpen, AccelTarget, Frame, FrameDecoder, Message, SIGTERM, STREAM_ACCEL_BASE, STREAM_CONTROL,
+    STREAM_PTY, STREAM_SURFACE, SURFACE_FORMAT_RGBA8888,
 };
+use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread::JoinHandle;
@@ -296,4 +305,641 @@ fn surface_socket_relays_valid_frames_only() {
 
     host.finish();
     assert!(!socket.exists(), "the socket is removed when the guest loop ends");
+}
+
+static MOUNTS: Mutex<Vec<(String, String, bool)>> = Mutex::new(Vec::new());
+static SEEDED_EPOCHS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static SYNCED_CLOCK: AtomicU64 = AtomicU64::new(0);
+
+/// A guest kernel that records what the init asked of it.
+fn recording_system() -> GuestSystem {
+    GuestSystem {
+        apply_resume_seed: |entropy, epoch_ns| {
+            SEEDED_EPOCHS.lock().unwrap().push(epoch_ns);
+            (epoch_ns != 0, entropy.iter().any(|b| *b != 0))
+        },
+        clock_sync: |epoch_ns| {
+            SYNCED_CLOCK.store(epoch_ns, Ordering::SeqCst);
+            true
+        },
+        mount_workspace: |tag, target, read_only| {
+            if tag == "missing" {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no such virtio-fs tag"));
+            }
+            MOUNTS.lock().unwrap().push((tag.to_string(), target.to_string(), read_only));
+            Ok(())
+        },
+    }
+}
+
+fn mount(tag: &str, read_only: bool) -> Message {
+    Message::MountWorkspace { tag: tag.to_string(), target: "/workspace".to_string(), read_only }
+}
+
+#[test]
+fn resume_gate_orders_seed_ack_mount_and_clock_sync() {
+    let mut config = GuestConfig::local();
+    config.resume_gate = true;
+    config.system = recording_system();
+    let mut host = ScriptedHost::start(config);
+
+    // A template is announced before anything else.
+    let ready = host.next();
+    assert_eq!((ready.stream_id, ready.message), (STREAM_CONTROL, Message::TemplateReady));
+
+    // Before a seed: no agent starts and nothing is mounted.
+    host.send(STREAM_PTY, sh("printf should-not-run"));
+    let (out, code, _) = host.run_to_exit(STREAM_PTY);
+    assert!(out.contains(NOT_RESUMED) && !out.contains("should-not-run"), "{out:?}");
+    assert_eq!(code, 126);
+    host.send(STREAM_CONTROL, mount("workspace", false));
+    assert_eq!(host.next().message, Message::MountAck { ok: false, reason: NOT_RESUMED.to_string() });
+
+    // An all-zero seed seeds nothing: rng_ok is false and the gate holds.
+    host.send(STREAM_CONTROL, Message::ResumeSeed { entropy: [0; 64], epoch_ns: 5, generation: 1 });
+    assert_eq!(host.next().message, Message::ResumeAck { generation: 1, clock_ok: true, rng_ok: false });
+    host.send(STREAM_CONTROL, mount("workspace", false));
+    assert!(matches!(host.next().message, Message::MountAck { ok: false, .. }));
+
+    // A real seed, with a mount pipelined right behind it: the seed is
+    // applied and acknowledged before the mount is even read.
+    let epoch_ns = 1_765_000_000_000_000_000;
+    host.send(STREAM_CONTROL, Message::ResumeSeed { entropy: [7; 64], epoch_ns, generation: 2 });
+    host.send(STREAM_CONTROL, mount("workspace", true));
+    let ack = host.next();
+    assert_eq!((ack.stream_id, ack.message), (STREAM_CONTROL, Message::ResumeAck { generation: 2, clock_ok: true, rng_ok: true }));
+    assert_eq!(host.next().message, Message::MountAck { ok: true, reason: String::new() });
+    assert_eq!(*MOUNTS.lock().unwrap(), [("workspace".to_string(), "/workspace".to_string(), true)]);
+    assert_eq!(*SEEDED_EPOCHS.lock().unwrap(), [5, epoch_ns]);
+    // A failed mount says why.
+    host.send(STREAM_CONTROL, mount("missing", false));
+    assert!(matches!(host.next().message, Message::MountAck { ok: false, reason } if reason.contains("no such virtio-fs tag")));
+
+    // ClockSync has no answer; a ping behind it proves it was applied first.
+    host.send(STREAM_CONTROL, Message::ClockSync { epoch_ns: epoch_ns + 5 });
+    host.send(STREAM_CONTROL, Message::ControlPing { seq: 3 });
+    assert!(matches!(host.next().message, Message::ControlPong { seq: 3, .. }));
+    assert_eq!(SYNCED_CLOCK.load(Ordering::SeqCst), epoch_ns + 5);
+
+    // Agents run now; one stays, waiting for a line.
+    host.send(STREAM_PTY, sh("printf resumed"));
+    let (out, code, _) = host.run_to_exit(STREAM_PTY);
+    assert!(out.contains("resumed"), "{out:?}");
+    assert_eq!(code, 0);
+    const LINE: u32 = 3;
+    host.send(LINE, sh("printf ready; read line; printf \"got:%s\" \"$line\""));
+    host.output_until(LINE, "ready");
+
+    // A seed off the control stream is no seed: no ack, nothing applied.
+    host.send(STREAM_PTY, Message::ResumeSeed { entropy: [0; 64], epoch_ns: 9, generation: 3 });
+    assert_quiet(&mut host, 4);
+    // Each seed decides the gate anew: a reseed that fails closes it, on a
+    // running agent's input, size and signals too.
+    host.send(STREAM_CONTROL, Message::ResumeSeed { entropy: [0; 64], epoch_ns: 11, generation: 4 });
+    assert_eq!(host.next().message, Message::ResumeAck { generation: 4, clock_ok: true, rng_ok: false });
+    host.send(LINE, Message::PtyIn { data: b"early\n".to_vec() });
+    host.send(LINE, Message::Resize { cols: 10, rows: 5 });
+    host.send(LINE, Message::Signal { signum: SIGTERM });
+    host.send(STREAM_CONTROL, mount("workspace", false));
+    assert_eq!(host.next().message, Message::MountAck { ok: false, reason: NOT_RESUMED.to_string() });
+    host.send(STREAM_PTY, sh("printf should-not-run"));
+    let (out, code, _) = host.run_to_exit(STREAM_PTY);
+    assert!(out.contains(NOT_RESUMED) && code == 126, "{out:?}");
+    host.send(STREAM_CONTROL, Message::ResumeSeed { entropy: [9; 64], epoch_ns: 12, generation: 5 });
+    assert!(matches!(host.next().message, Message::ResumeAck { generation: 5, rng_ok: true, .. }));
+    host.send(STREAM_CONTROL, mount("workspace", false));
+    assert_eq!(host.next().message, Message::MountAck { ok: true, reason: String::new() });
+    assert_eq!(*SEEDED_EPOCHS.lock().unwrap(), [5, epoch_ns, 11, 12]);
+    host.send(LINE, Message::PtyIn { data: b"late\n".to_vec() });
+    let (out, code, _) = host.run_to_exit(LINE);
+    assert!(out.contains("got:late") && !out.contains("early") && code == 0, "nothing reached it while closed: {out:?}");
+    host.finish();
+
+    // Without the gate (vsock hosts) nothing is announced: the first frame
+    // is the answer to the host's own ping.
+    let mut host = ScriptedHost::start(GuestConfig::local());
+    host.send(STREAM_CONTROL, Message::ControlPing { seq: 1 });
+    assert!(matches!(host.next().message, Message::ControlPong { seq: 1, .. }));
+    host.finish();
+}
+
+fn accel_open(args: &[&str]) -> Message {
+    Message::AccelOpen(AccelOpen {
+        tool: 1,
+        cwd_ino: 1,
+        args: args.iter().map(|a| a.to_string()).collect(),
+        targets: Vec::new(),
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        stdin_is_pipe_or_file: false,
+        locale: "C.UTF-8".to_string(),
+        has_external_ignore_cfg: false,
+        initial_credit: 4096,
+    })
+}
+
+fn shim_next(shim: &mut UnixStream, decoder: &mut FrameDecoder) -> Option<Message> {
+    read_frame(shim, decoder).expect("a frame or end of file").map(|f| f.message)
+}
+
+/// A ping answered next proves no other frame (a stray cancel) came first.
+fn assert_quiet(host: &mut ScriptedHost, seq: u64) {
+    host.send(STREAM_CONTROL, Message::ControlPing { seq });
+    let frame = host.next();
+    assert!(matches!(frame.message, Message::ControlPong { seq: s, .. } if s == seq), "unexpected {frame:?}");
+}
+
+#[test]
+fn accel_broker_relays_runs_credit_and_cancels_on_disconnect() {
+    let socket = std::env::temp_dir().join(format!("agent-vm-accel-test-{}.sock", std::process::id()));
+    let mut config = GuestConfig::local();
+    config.accel_socket = Some(socket.clone());
+    let mut host = ScriptedHost::start(config);
+    // Agents learn where the broker is.
+    host.send(STREAM_PTY, sh("printf '%s' \"$MAKEPAD_AGENT_VM_ACCEL\""));
+    assert_eq!(host.run_to_exit(STREAM_PTY).0, socket.display().to_string());
+
+    let connect = || {
+        let shim = UnixStream::connect(&socket).unwrap();
+        shim.set_read_timeout(Some(STEP)).unwrap();
+        shim
+    };
+    // A whole run: open, output, credit, done.
+    let mut shim = connect();
+    let mut decoder = FrameDecoder::new();
+    write_frame(&mut shim, 0, &accel_open(&["-n", "fn main"])).unwrap();
+    let open = host.next();
+    assert_eq!(open.message, accel_open(&["-n", "fn main"]));
+    let id = open.stream_id;
+    assert!(id >= STREAM_ACCEL_BASE, "accel ids sit above proxy ids: {id:#x}");
+    host.send(id, Message::AccelEvent(AccelEventKind::Stdout(b"src/main.rs:1:fn main\n".to_vec())));
+    assert_eq!(shim_next(&mut shim, &mut decoder), Some(Message::AccelEvent(AccelEventKind::Stdout(b"src/main.rs:1:fn main\n".to_vec()))));
+    write_frame(&mut shim, 0, &Message::AccelCredit { bytes: 22 }).unwrap();
+    let credit = host.next();
+    assert_eq!((credit.stream_id, credit.message), (id, Message::AccelCredit { bytes: 22 }));
+    host.send(id, Message::AccelEvent(AccelEventKind::Done(0)));
+    assert_eq!(shim_next(&mut shim, &mut decoder), Some(Message::AccelEvent(AccelEventKind::Done(0))));
+    assert_eq!(shim_next(&mut shim, &mut decoder), None, "the broker hangs up after the run");
+    drop(shim);
+    assert_quiet(&mut host, 10);
+    // Events for a finished run go nowhere.
+    host.send(id, Message::AccelEvent(AccelEventKind::Stdout(b"late".to_vec())));
+    assert_quiet(&mut host, 11);
+
+    // A shim that goes away mid-run (`rg foo | head`) cancels the host's run.
+    let mut shim = connect();
+    let mut decoder = FrameDecoder::new();
+    write_frame(&mut shim, 0, &accel_open(&["foo"])).unwrap();
+    let second = host.next().stream_id;
+    assert!(second >= STREAM_ACCEL_BASE && second != id);
+    host.send(second, Message::AccelEvent(AccelEventKind::Stdout(b"x\n".to_vec())));
+    assert!(shim_next(&mut shim, &mut decoder).is_some());
+    drop(shim);
+    let cancel = host.next();
+    assert_eq!((cancel.stream_id, cancel.message), (second, Message::AccelCancel));
+    assert_quiet(&mut host, 12);
+
+    // The shim's own cancel is forwarded once.
+    let mut shim = connect();
+    write_frame(&mut shim, 0, &accel_open(&["bar"])).unwrap();
+    let third = host.next().stream_id;
+    write_frame(&mut shim, 0, &Message::AccelCancel).unwrap();
+    let cancel = host.next();
+    assert_eq!((cancel.stream_id, cancel.message), (third, Message::AccelCancel));
+    drop(shim);
+    assert_quiet(&mut host, 13);
+
+    // The real shim session over the broker: a fallback before any output.
+    let session = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            (run_session(&mut stream, &accel_open(&["-P", "x"]), &mut out, &mut err), out)
+        }
+    });
+    let fourth = host.next().stream_id;
+    host.send(fourth, Message::AccelEvent(AccelEventKind::Fallback));
+    assert_eq!(session.join().unwrap(), (Outcome::Fallback, Vec::new()));
+    assert_quiet(&mut host, 14);
+
+    // A shim that stops reading never stalls the transport: its events
+    // queue, and past ACCEL_QUEUE_BYTES the run is cut off and cancelled,
+    // once, while the guest still answers pings.
+    let mut stalled = connect();
+    write_frame(&mut stalled, 0, &accel_open(&["flood"])).unwrap();
+    let flood = host.next().stream_id;
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..=crate::mux::ACCEL_QUEUE_BYTES / chunk.len() + 8 {
+        host.send(flood, Message::AccelEvent(AccelEventKind::Stdout(chunk.clone())));
+    }
+    let cancel = host.next();
+    assert_eq!((cancel.stream_id, cancel.message), (flood, Message::AccelCancel));
+    assert_quiet(&mut host, 15);
+    drop(stalled);
+    assert_quiet(&mut host, 16);
+
+    // And a run whose stdout reader is gone: the shim reports the broken
+    // pipe and its disconnect becomes the host's cancel.
+    let session = std::thread::spawn({
+        let socket = socket.clone();
+        move || {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            run_session(&mut stream, &accel_open(&["y"]), &mut ClosedPipe, &mut Vec::new())
+        }
+    });
+    let fifth = host.next().stream_id;
+    host.send(fifth, Message::AccelEvent(AccelEventKind::Stdout(b"y\n".to_vec())));
+    assert_eq!(session.join().unwrap(), Outcome::BrokenPipe);
+    let cancel = host.next();
+    assert_eq!((cancel.stream_id, cancel.message), (fifth, Message::AccelCancel));
+
+    host.finish();
+    assert!(!socket.exists(), "the socket is removed when the guest loop ends");
+}
+
+/// Stdout whose reader went away.
+struct ClosedPipe;
+
+impl Write for ClosedPipe {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    move |name| map.get(name).cloned()
+}
+
+fn strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|a| a.to_string()).collect()
+}
+
+#[test]
+fn accel_shim_locale_operands_and_stat_vs_lstat() {
+    assert_eq!(ShimTool::from_argv0("/usr/local/bin/rg"), Some(ShimTool::Rg));
+    assert_eq!(ShimTool::from_argv0("grep"), Some(ShimTool::Grep));
+    assert_eq!(ShimTool::from_argv0("find"), Some(ShimTool::Find));
+    assert_eq!(ShimTool::from_argv0("softvm-accel-shim"), None);
+    assert_eq!(ShimTool::Find.real_path(), std::path::Path::new("/usr/bin/find"));
+
+    // LC_ALL, then LC_CTYPE, then LANG; empty counts as unset.
+    let all = [("LC_ALL", "C"), ("LC_CTYPE", "en_US.UTF-8"), ("LANG", "de_DE.UTF-8")];
+    assert_eq!(resolve_locale(&vars(&all)), "C");
+    assert_eq!(resolve_locale(&vars(&[("LC_ALL", ""), ("LC_CTYPE", "en_US.UTF-8"), ("LANG", "x")])), "en_US.UTF-8");
+    assert_eq!(resolve_locale(&vars(&[("LANG", "de_DE.UTF-8")])), "de_DE.UTF-8");
+    assert_eq!(resolve_locale(&vars(&[])), "");
+
+    let ops = |tool, args: &[&str]| path_operands(tool, &strings(args));
+    let some = |paths: &[&str]| Ok(strings(paths));
+    // rg: the first positional is the pattern unless -e or --files gave one.
+    assert_eq!(ops(ShimTool::Rg, &["-n", "foo", "src", "docs"]), some(&["src", "docs"]));
+    assert_eq!(ops(ShimTool::Rg, &["-e", "pat", "a", "b"]), some(&["a", "b"]));
+    assert_eq!(ops(ShimTool::Rg, &["-epat", "a"]), some(&["a"]));
+    assert_eq!(ops(ShimTool::Rg, &["--regexp=pat", "a"]), some(&["a"]));
+    assert_eq!(ops(ShimTool::Rg, &["--regexp", "pat", "a"]), some(&["a"]));
+    assert_eq!(ops(ShimTool::Rg, &["-m", "5", "foo", "a"]), some(&["a"]));
+    assert_eq!(ops(ShimTool::Rg, &["-m5", "-g", "*.rs", "foo"]), some(&[]));
+    assert_eq!(ops(ShimTool::Rg, &["--files", "src"]), some(&["src"]));
+    assert_eq!(ops(ShimTool::Rg, &["--", "-foo", "a"]), some(&["a"]));
+    // rg -I is --no-filename: it takes no value and needs no fallback.
+    assert_eq!(ops(ShimTool::Rg, &["-I", "foo", "src"]), some(&["src"]));
+    assert_eq!(ops(ShimTool::Rg, &["-nI", "foo", "src", "lib"]), some(&["src", "lib"]));
+    assert_eq!(ops(ShimTool::Rg, &["--no-filename", "foo", "a"]), some(&["a"]));
+    // rg -h is short help: the real rg prints it.
+    assert_eq!(ops(ShimTool::Rg, &["-h"]), Err("rg -h prints help"));
+    assert_eq!(ops(ShimTool::Rg, &["-nh", "foo"]), Err("rg -h prints help"));
+    assert_eq!(ops(ShimTool::Rg, &["--help"]), Err("--help"));
+    assert_eq!(ops(ShimTool::Rg, &["--version"]), Err("--version"));
+    assert_eq!(ops(ShimTool::Rg, &["-V"]), Err("--version"));
+    assert_eq!(ops(ShimTool::Rg, &["foo", "-"]), Err("stdin operand"));
+    assert_eq!(ops(ShimTool::Rg, &["foo", "-A"]), Err("flag missing its value"));
+    // grep: -h is --no-filename, -I skips binaries; neither takes a value.
+    assert_eq!(ops(ShimTool::Grep, &["-rh", "foo", "dir"]), some(&["dir"]));
+    assert_eq!(ops(ShimTool::Grep, &["-rI", "--include", "*.rs", "foo", "d1", "d2"]), some(&["d1", "d2"]));
+    assert_eq!(ops(ShimTool::Grep, &["-r", "--exclude-dir=target", "-e", "x"]), some(&[]));
+    // find: leading options, then the starting points.
+    assert_eq!(ops(ShimTool::Find, &["-P", ".", "-name", "x"]), some(&["."]));
+    assert_eq!(ops(ShimTool::Find, &[".", "src", "(", "-name", "x", ")"]), some(&[".", "src"]));
+    assert_eq!(ops(ShimTool::Find, &["-name", "x"]), some(&[]));
+    assert_eq!(ops(ShimTool::Find, &["--", "a", "!", "-type", "d"]), some(&["a"]));
+    assert_eq!(ops(ShimTool::Find, &["-L", "."]), Err("find -L"));
+    assert_eq!(ops(ShimTool::Find, &["-H", "."]), Err("find -H"));
+    assert_eq!(ops(ShimTool::Find, &["-O3", "."]), Err("find debug/optimisation options"));
+
+    // stat for rg and grep, lstat for find.
+    let dir = std::env::temp_dir().join(format!("agent-vm-shim-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    std::fs::write(dir.join("real/f.txt"), b"x").unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+    let ws = Workspace { root: dir.clone(), dev: std::fs::metadata(&dir).unwrap().dev() };
+    let link = dir.join("link").display().to_string();
+    let link_ino = std::fs::symlink_metadata(&link).unwrap().ino();
+    let real_ino = std::fs::metadata(dir.join("real")).unwrap().ino();
+    assert_ne!(link_ino, real_ino);
+    let target = |ino| Ok(vec![AccelTarget { ino, display: link.clone() }]);
+    assert_eq!(operand_targets(ShimTool::Find, &[link.clone()], &ws), target(link_ino), "find lstats");
+    assert_eq!(operand_targets(ShimTool::Rg, &[link.clone()], &ws), target(real_ino), "rg stats");
+    assert_eq!(operand_targets(ShimTool::Grep, &[link.clone()], &ws), target(real_ino), "grep -r stats");
+    let missing = dir.join("missing").display().to_string();
+    assert_eq!(operand_targets(ShimTool::Rg, &[missing], &ws), Err("operand cannot be statted"));
+    let elsewhere = Workspace { root: dir.clone(), dev: ws.dev.wrapping_add(1) };
+    assert_eq!(operand_targets(ShimTool::Find, &[link.clone()], &elsewhere), Err("operand outside the workspace"));
+    assert_eq!(Workspace::mounted(&dir, false), None, "a plain directory is no workspace mount");
+    assert_eq!(Workspace::mounted(&dir, true), None);
+
+    // The whole AccelOpen: operands, locale, stdio and ignore config.
+    let env = vars(&[("LANG", "C.UTF-8"), ("HOME", dir.to_str().unwrap()), ("RIPGREP_CONFIG_PATH", "")]);
+    let stdio = StdioKind { stdin_is_tty: true, stdout_is_tty: false, stdin_is_pipe_or_file: false };
+    let args = strings(&["-n", "fn", &link]);
+    let open = build_open(ShimTool::Rg, &args, &ws, &env, stdio).unwrap();
+    let cwd = std::fs::metadata(".").unwrap();
+    let cwd_ino = if cwd.dev() == ws.dev { cwd.ino() } else { 0 };
+    assert_eq!(
+        open,
+        Message::AccelOpen(AccelOpen {
+            tool: 1,
+            cwd_ino,
+            args: args.clone(),
+            targets: vec![AccelTarget { ino: real_ino, display: link.clone() }],
+            stdin_is_tty: true,
+            stdout_is_tty: false,
+            stdin_is_pipe_or_file: false,
+            locale: "C.UTF-8".to_string(),
+            has_external_ignore_cfg: false,
+            initial_credit: crate::accel_shim::INITIAL_CREDIT,
+        })
+    );
+    // No operand and a working directory off the workspace: the real tool.
+    assert_eq!(build_open(ShimTool::Rg, &strings(&["fn"]), &elsewhere, &env, stdio), Err("working directory outside the workspace"));
+    // Ignore rules from outside the workspace's own files.
+    assert!(!external_ignore_cfg(&env, &dir));
+    assert!(external_ignore_cfg(&vars(&[("RIPGREP_CONFIG_PATH", "/etc/rg")]), &dir));
+    std::fs::write(dir.join(".gitconfig"), b"[core]\n\texcludesFile = ~/.ignore\n").unwrap();
+    assert!(external_ignore_cfg(&env, &dir), "core.excludesFile in ~/.gitconfig");
+    // Only rg reads ignore rules, so only rg's open says so (each with the
+    // link as a path operand, so the working directory may lie anywhere).
+    let has_cfg = |tool, args: &[&str]| match build_open(tool, &strings(args), &ws, &env, stdio) {
+        Ok(Message::AccelOpen(AccelOpen { has_external_ignore_cfg, .. })) => has_external_ignore_cfg,
+        other => panic!("{other:?}"),
+    };
+    assert!(has_cfg(ShimTool::Rg, &["fn", &link]) && !has_cfg(ShimTool::Find, &[&link]) && !has_cfg(ShimTool::Grep, &["-r", "fn", &link]));
+    // A command line above the protocol's limits runs the real tool.
+    let many = vec!["-n".to_string(); makepad_agent_vm_proto::MAX_ACCEL_ARGS + 1];
+    assert_eq!(build_open(ShimTool::Rg, &many, &ws, &env, stdio), Err("command line above the accel limits"));
+    std::fs::write(dir.join(".gitconfig"), vec![b'#'; 256 * 1024 + 1]).unwrap();
+    assert!(external_ignore_cfg(&env, &dir), "a config longer than what is read may set one past it");
+    std::fs::remove_file(dir.join(".gitconfig")).unwrap();
+    std::fs::create_dir_all(dir.join(".config/git")).unwrap();
+    std::fs::write(dir.join(".config/git/ignore"), b"*.log\n").unwrap();
+    assert!(external_ignore_cfg(&env, &dir), "the XDG global ignore");
+    std::fs::remove_file(dir.join(".config/git/ignore")).unwrap();
+    std::fs::create_dir_all(dir.join(".git/info")).unwrap();
+    std::fs::write(dir.join(".git/config"), [b"[core]\n\texcludesFile = /x\n#".to_vec(), vec![b'#'; 256 * 1024]].concat()).unwrap();
+    assert!(external_ignore_cfg(&vars(&[]), &dir), "the workspace's .git/config, read only up to its bound");
+    std::fs::remove_file(dir.join(".git/config")).unwrap();
+    std::fs::write(dir.join(".git/info/exclude"), b"secret\n").unwrap();
+    assert!(external_ignore_cfg(&vars(&[]), &dir), ".git/info/exclude");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plays the broker's side of one session on `peer`.
+fn fake_broker(peer: UnixStream, script: Vec<Option<AccelEventKind>>) -> std::thread::JoinHandle<Vec<Message>> {
+    std::thread::spawn(move || {
+        let mut peer = peer;
+        peer.set_read_timeout(Some(STEP)).unwrap();
+        let mut decoder = FrameDecoder::new();
+        let mut seen = vec![read_frame(&mut peer, &mut decoder).unwrap().unwrap().message];
+        for step in script {
+            match step {
+                Some(kind) => {
+                    let credit_due = matches!(&kind, AccelEventKind::Stdout(d) if !d.is_empty());
+                    write_frame(&mut peer, 0, &Message::AccelEvent(kind)).unwrap();
+                    if credit_due {
+                        match read_frame(&mut peer, &mut decoder) {
+                            Ok(Some(frame)) => seen.push(frame.message),
+                            _ => break,
+                        }
+                    }
+                }
+                // Hang up.
+                None => break,
+            }
+        }
+        seen
+    })
+}
+
+#[test]
+fn accel_shim_session_relays_output_credit_and_fallback() {
+    let run = |script: Vec<Option<AccelEventKind>>| {
+        let (mut shim, peer) = UnixStream::pair().unwrap();
+        let broker = fake_broker(peer, script);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let outcome = run_session(&mut shim, &accel_open(&["foo"]), &mut out, &mut err);
+        drop(shim);
+        (outcome, out, err, broker.join().unwrap())
+    };
+    use AccelEventKind::*;
+    // Output, a credit per stdout chunk, stderr, and the exit code.
+    let (outcome, out, err, seen) =
+        run(vec![Some(Stdout(b"ab".to_vec())), Some(Stdout(Vec::new())), Some(Stderr(b"warn\n".to_vec())), Some(Stdout(b"c".to_vec())), Some(Done(1))]);
+    assert_eq!((outcome, out, err), (Outcome::Exit(1), b"abc".to_vec(), b"warn\n".to_vec()));
+    assert_eq!(seen, [accel_open(&["foo"]), Message::AccelCredit { bytes: 2 }, Message::AccelCredit { bytes: 1 }]);
+    // The host's fallback before any output: run the real tool.
+    assert_eq!(run(vec![Some(Fallback)]).0, Outcome::Fallback);
+    // A broker that hangs up before any output: the real tool as well.
+    assert_eq!(run(vec![None]).0, Outcome::Fallback);
+    // After output began, neither may fall back: exit 2 with a message.
+    let (outcome, out, err, _) = run(vec![Some(Stdout(b"x".to_vec())), Some(Fallback)]);
+    assert_eq!((outcome, out), (Outcome::Exit(2), b"x".to_vec()));
+    assert!(String::from_utf8_lossy(&err).contains("softvm-accel-shim"));
+    assert_eq!(run(vec![Some(Stderr(b"e".to_vec())), None]).0, Outcome::Exit(2));
+    // A closed stdout: the broken pipe is reported and no credit is sent.
+    let (mut shim, peer) = UnixStream::pair().unwrap();
+    let broker = fake_broker(peer, vec![Some(Stdout(b"y".to_vec()))]);
+    assert_eq!(run_session(&mut shim, &accel_open(&["y"]), &mut ClosedPipe, &mut Vec::new()), Outcome::BrokenPipe);
+    drop(shim);
+    assert_eq!(broker.join().unwrap(), [accel_open(&["y"])]);
+    // The broker sent the last stdout and Done back to back and shut its
+    // side before the shim's credit: the credit fails, the run still ends
+    // with Done(0) and the output whole.
+    let mut events = Vec::new();
+    for kind in [Stdout(b"last line\n".to_vec()), Done(0)] {
+        events.extend(makepad_agent_vm_proto::encode_frame(0, &Message::AccelEvent(kind)).unwrap());
+    }
+    let mut stream = BrokerGone { events: std::io::Cursor::new(events), writes: 0 };
+    let mut out = Vec::new();
+    assert_eq!(run_session(&mut stream, &accel_open(&["z"]), &mut out, &mut Vec::new()), Outcome::Exit(0));
+    assert_eq!((out, stream.writes), (b"last line\n".to_vec(), 2), "the open went out; the one credit failed");
+}
+
+/// A broker that took the open, queued its last events and shut its side:
+/// every write after the first fails.
+struct BrokerGone {
+    events: std::io::Cursor<Vec<u8>>,
+    writes: usize,
+}
+
+impl std::io::Read for BrokerGone {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.events.read(buf)
+    }
+}
+
+impl Write for BrokerGone {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.writes += 1;
+        if self.writes == 1 {
+            Ok(buf.len())
+        } else {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+#[test]
+fn accel_broker_caps_sessions_and_stop_closes_idle_shims() {
+    use crate::accel_broker::{AccelBroker, MAX_ACCEL_SESSIONS};
+    use crate::mux::{FrameSink, StreamTable, SINK_MAX_FRAMES};
+    let socket = std::env::temp_dir().join(format!("agent-vm-accel-cap-{}.sock", std::process::id()));
+    let broker = AccelBroker::start(&socket, FrameSink::new(Box::new(std::io::sink()), Arc::new(|| {})), StreamTable::default()).unwrap();
+    // Shims that connect and never send their open each hold a session.
+    let idle: Vec<UnixStream> = (0..MAX_ACCEL_SESSIONS)
+        .map(|_| {
+            let shim = UnixStream::connect(&socket).unwrap();
+            shim.set_read_timeout(Some(STEP)).unwrap();
+            shim
+        })
+        .collect();
+    // One more is told to run the real tool and hung up on, at once.
+    let mut extra = UnixStream::connect(&socket).unwrap();
+    extra.set_read_timeout(Some(STEP)).unwrap();
+    let mut decoder = FrameDecoder::new();
+    assert_eq!(shim_next(&mut extra, &mut decoder), Some(Message::AccelEvent(AccelEventKind::Fallback)));
+    assert_eq!(shim_next(&mut extra, &mut decoder), None);
+    assert_eq!(broker.sessions(), MAX_ACCEL_SESSIONS);
+    // Stopping shuts every accepted socket, those idle ones included, and
+    // returns once the accept loop has ended.
+    broker.stop();
+    assert_eq!(broker.sessions(), 0);
+    for mut shim in idle {
+        assert_eq!(std::io::Read::read(&mut shim, &mut [0u8; 8]).unwrap(), 0, "the broker hung up");
+    }
+    assert!(!socket.exists());
+
+    // The stream table's side: a cut-off run ends its events and owes the
+    // host one cancel, which the first `cut_off` (or the overflow) claims.
+    let table = StreamTable::default();
+    let (id, mut events) = table.open_accel().unwrap();
+    assert!(table.deliver_accel(id, AccelEventKind::Stdout(b"a".to_vec())));
+    assert!(table.cut_off(id), "the first cut-off owns the cancel");
+    assert!(!table.cut_off(id));
+    assert!(table.deliver_accel(id, AccelEventKind::Done(0)), "events after the cut-off are dropped");
+    assert_eq!(events.next(), Some(AccelEventKind::Stdout(b"a".to_vec())));
+    assert_eq!(events.next(), None);
+    let (other, other_events) = table.open_accel().unwrap();
+    assert_ne!(other, id, "a cut-off id stays taken until it is removed");
+    table.remove(id);
+    assert_eq!(table.len(), 1);
+    // A shim side that already ended (its events dropped) does not spend
+    // the run's cancel: its owner still claims it.
+    drop(other_events);
+    assert!(table.deliver_accel(other, AccelEventKind::Stdout(b"b".to_vec())));
+    assert!(table.cut_off(other), "the owner still owes the host its cancel");
+
+    // The sink's urgent lane never waits on a stuck writer; past
+    // SINK_MAX_FRAMES it and its transport shut down and a bulk sender is
+    // told, not parked.
+    let (_unstick, stuck) = channel::<()>();
+    let (shut, shut_seen) = channel::<()>();
+    let sink = FrameSink::new(Box::new(Stuck(stuck)), Arc::new(move || shut.send(()).unwrap_or_default()));
+    let sent = (0..2 * SINK_MAX_FRAMES).take_while(|_| sink.send_urgent(STREAM_CONTROL, &Message::TemplateReady).is_ok()).count();
+    assert!((SINK_MAX_FRAMES..2 * SINK_MAX_FRAMES).contains(&sent), "{sent} frames went in");
+    assert!(sink.send(STREAM_PTY, &Message::TemplateReady).is_err());
+    assert!(shut_seen.try_recv().is_ok(), "the overflow shuts the transport down");
+    // The closer ends a read or a write that waits: a socket's, and a
+    // character device's (pipes here), which no shutdown reaches.
+    let ((_peer, unix), (pipe, _writer), (_reader, full)) = (UnixStream::pair().unwrap(), std::io::pipe().unwrap(), std::io::pipe().unwrap());
+    let fd = |end: std::os::fd::OwnedFd| GuestTransport::Fd(end.into());
+    for (transport, write) in [(GuestTransport::Unix(unix), false), (fd(pipe.into()), false), (fd(full.into()), true)] {
+        let (mut reader, mut writer, closer) = transport.split().unwrap();
+        let waiting = std::thread::spawn(move || if write { writer.write_all(&vec![0; 1 << 20]) } else { reader.read(&mut [0; 8]).map(drop) });
+        std::thread::sleep(Duration::from_millis(20));
+        closer();
+        assert_eq!(waiting.join().unwrap().map_err(|err| err.kind()), Err(std::io::ErrorKind::ConnectionAborted), "write {write}");
+    }
+}
+
+/// A transport writer that never gets its first frame out.
+struct Stuck(Receiver<()>);
+
+impl Write for Stuck {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        let _ = self.0.recv();
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+#[test]
+fn guest_boot_picks_its_link_checks_busy_mounts_and_never_steps_the_clock_back() {
+    use crate::boot_probe::{await_host_link, host_link, shows_workspace_mount, HostLink, AGENT_PORT_NAME, PORT_DEVICE, PORT_SYSFS};
+    let root = std::env::temp_dir().join(format!("agent-vm-boot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let device = |name: &str, id: &str| {
+        let dir = root.join("sys/bus/virtio/devices").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("device"), id).unwrap();
+    };
+    std::fs::create_dir_all(root.join("proc")).unwrap();
+    std::fs::write(root.join("proc/cmdline"), "console=ttyAMA0 quiet\n").unwrap();
+    assert_eq!(host_link(&root, false), None, "nothing at all is no answer");
+    assert_eq!(host_link(&root, true), Some(HostLink::Vsock), "a guest-to-host vsock transport");
+    // The soft VM's console is there before its agent port appears, but a
+    // console alone is no sure sign until the window has passed.
+    device("virtio0", "0x0003\n");
+    device("virtio1", "0x001a\n");
+    assert_eq!(host_link(&root, false), None, "a generic console is inconclusive");
+    let asked = std::cell::Cell::new(0);
+    let late_vsock = || { asked.set(asked.get() + 1); asked.get() > 2 };
+    assert_eq!(await_host_link(&root, late_vsock, Duration::from_secs(5)), HostLink::Vsock, "vsock that comes up in the window");
+    assert_eq!(await_host_link(&root, || false, Duration::ZERO), HostLink::SoftVm, "after it, a console without vsock");
+    device("virtio2", "0x0013\n");
+    std::fs::create_dir_all(root.join(PORT_SYSFS)).unwrap();
+    std::fs::write(root.join(PORT_SYSFS).join("name"), "org.other.port\n").unwrap();
+    std::fs::create_dir_all(root.join("dev")).unwrap();
+    std::fs::write(root.join(PORT_DEVICE), "").unwrap();
+    assert_eq!(host_link(&root, false), Some(HostLink::Vsock), "a vsock device; a port of another name is not the agent's");
+    std::fs::write(root.join(PORT_SYSFS).join("name"), format!("{AGENT_PORT_NAME}\n")).unwrap();
+    assert_eq!(host_link(&root, true), Some(HostLink::SoftVm), "the agent port, by its name");
+    std::fs::remove_file(root.join(PORT_SYSFS).join("name")).unwrap();
+    assert_eq!(host_link(&root, true), Some(HostLink::SoftVm), "its device, with no name to read");
+    std::fs::remove_file(root.join(PORT_DEVICE)).unwrap();
+    std::fs::write(root.join("proc/cmdline"), "console=ttyAMA0 makepad.softvm=1\n").unwrap();
+    assert_eq!(host_link(&root, true), Some(HostLink::SoftVm), "the command line says so outright");
+    let _ = std::fs::remove_dir_all(&root);
+
+    // A busy mount counts only as this very mount.
+    let mounts = "proc /proc proc rw,nosuid 0 0\nworkspace /workspace virtiofs ro,relatime 0 0\n";
+    assert!(shows_workspace_mount(mounts, "workspace", "/workspace", true));
+    assert!(!shows_workspace_mount(mounts, "workspace", "/workspace", false), "read-only was not asked");
+    assert!(!shows_workspace_mount(mounts, "other", "/workspace", true), "another tag");
+    assert!(!shows_workspace_mount(mounts, "workspace", "/elsewhere", true), "another target");
+    let covered = format!("{mounts}tmpfs /workspace tmpfs rw 0 0\n");
+    assert!(!shows_workspace_mount(&covered, "workspace", "/workspace", true), "covered by a later mount");
+    let spaced = "my\\040tag /my\\040work virtiofs rw 0 0\n";
+    assert!(shows_workspace_mount(spaced, "my tag", "/my work", false), "octal-escaped tags and targets");
+
+    // ClockSync moves the clock forward only, by more than the margin.
+    use crate::sys::{clock_moves_forward, CLOCK_FORWARD_MARGIN_NS};
+    let now = 1_765_000_000_000_000_000;
+    assert!(!clock_moves_forward(now, now - 1));
+    assert!(!clock_moves_forward(now, now + CLOCK_FORWARD_MARGIN_NS), "too close to race backward");
+    assert!(clock_moves_forward(now, now + CLOCK_FORWARD_MARGIN_NS + 1));
+    assert!(!clock_moves_forward(u64::MAX - 5, u64::MAX));
 }

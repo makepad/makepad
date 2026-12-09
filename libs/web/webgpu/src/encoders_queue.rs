@@ -167,21 +167,35 @@ fn enc_noop_debug(cx: &mut JsContext<'_>, this: JsValue, _: &[JsValue]) -> JsRes
     with_state(cx, |vm, s| { s.receiver_id(vm, this, HostClass::GpuCommandEncoder)?; Ok(JsValue::UNDEFINED) })
 }
 
-fn view_to_render_target(state: &mut WebGpuHostState, vid: u64) -> Option<GpuRenderTarget> {
-    let v = state.texture_views.get(&vid)?;
-    match v.backing {
+/// The render target of attachment view `vid` of a pass on device `dev_id`: a view of this
+/// device's texture with RENDER_ATTACHMENT usage, one mip level and one array layer.
+fn view_to_render_target(state: &mut WebGpuHostState, vid: u64, dev_id: u64) -> Result<GpuRenderTarget, String> {
+    let v = state.texture_views.get(&vid).ok_or("unknown GPUTextureView")?;
+    if v.device_id != dev_id {
+        return Err("the view belongs to another device".into());
+    }
+    if !v.texture_usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
+        return Err("the view's texture lacks RENDER_ATTACHMENT usage".into());
+    }
+    if v.mip_level_count != 1 || v.array_layer_count != 1 {
+        return Err(format!(
+            "an attachment view must have 1 mip level and 1 array layer, not {} and {}",
+            v.mip_level_count, v.array_layer_count
+        ));
+    }
+    Ok(match v.backing {
         TextureBacking::CanvasSurface(surf_id) => {
             for ctx in state.canvas_contexts.values_mut() {
                 if ctx.surface_id == Some(surf_id) { ctx.dirty = true; }
             }
-            Some(GpuRenderTarget::Canvas(surf_id))
+            GpuRenderTarget::Canvas(surf_id)
         }
-        TextureBacking::DeviceTexture(tex_id) => Some(GpuRenderTarget::Texture {
+        TextureBacking::DeviceTexture(tex_id) => GpuRenderTarget::Texture {
             texture: tex_id,
             mip_level: v.base_mip_level,
             array_layer: v.base_array_layer,
-        }),
-    }
+        },
+    })
 }
 
 fn enc_begin_render_pass(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
@@ -198,6 +212,7 @@ fn enc_begin_render_pass(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]
         None
     };
 
+    let enc_dev = with_state(cx, |_, s| Ok(s.command_encoders.get(&enc_id).map_or(0, |e| e.device_id)))?;
     let ca_v = prop(cx, desc, "colorAttachments")?;
     let ca_items = collect_sequence(cx, ca_v)?;
     let mut color_attachments = Vec::with_capacity(ca_items.len());
@@ -225,12 +240,20 @@ fn enc_begin_render_pass(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]
             .ok_or_else(|| cx.vm.type_error("colorAttachment.storeOp is required"))?;
         let store_op = parse_store_op(&store_s)
             .ok_or_else(|| cx.vm.type_error(&format!("Invalid storeOp: {store_s}")))?;
-        let (target, resolve_target) = with_state(cx, |_, s| {
-            Ok((view_to_render_target(s, view_id), resolve_id.and_then(|rid| view_to_render_target(s, rid))))
+        let (target, resolve) = with_state(cx, |_, s| {
+            Ok((view_to_render_target(s, view_id, enc_dev), resolve_id.map(|rid| view_to_render_target(s, rid, enc_dev))))
         })?;
+        let resolve_target = match resolve {
+            Some(Err(why)) => {
+                validation_err.get_or_insert_with(|| format!("Invalid colorAttachment resolveTarget texture view: {why}"));
+                None
+            }
+            Some(Ok(rt)) => Some(rt),
+            None => None,
+        };
         match target {
-            Some(t) => color_attachments.push(GpuColorAttachment { target: t, resolve_target, load_op, store_op }),
-            None => { validation_err.get_or_insert_with(|| "Invalid colorAttachment texture view".into()); }
+            Ok(t) => color_attachments.push(GpuColorAttachment { target: t, resolve_target, load_op, store_op }),
+            Err(why) => { validation_err.get_or_insert_with(|| format!("Invalid colorAttachment texture view: {why}")); }
         }
     }
 
@@ -262,7 +285,13 @@ fn enc_begin_render_pass(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]
             None => None,
         };
         let stencil_read_only = opt_bool(cx, ds_v, "stencilReadOnly", false)?;
-        let target = with_state(cx, |_, s| Ok(view_to_render_target(s, view_id)))?;
+        let target = match with_state(cx, |_, s| Ok(view_to_render_target(s, view_id, enc_dev)))? {
+            Ok(t) => Some(t),
+            Err(why) => {
+                validation_err.get_or_insert_with(|| format!("Invalid depthStencilAttachment texture view: {why}"));
+                None
+            }
+        };
         target.map(|t| GpuDepthStencilAttachment {
             target: t,
             depth_load_op,

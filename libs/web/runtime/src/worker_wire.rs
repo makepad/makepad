@@ -12,11 +12,11 @@
 //! Cost: serialization as `structured_wire`, plus one write per shared buffer of the heap (most
 //! heaps have none). Deserialization walks the new graph only when blocks came with it.
 use crate::js_host::with_host;
-use crate::structured_wire::{deserialize_wire, serialize_with_transfer, WireNode, WirePayload, MAX_WIRE_NODES};
+use crate::structured_wire::{deserialize_wire, deserialize_wire_for_worker, serialize_with_transfer, WireNode, WirePayload, MAX_WIRE_NODES};
 use crate::WakeFn;
 use makepad_js::error::JsResult;
 use makepad_js::object::SlotValue;
-use makepad_js::{JsContext, JsException, JsValue, ObjId, ObjectKind, SharedBlock};
+use makepad_js::{JsContext, JsException, JsValue, ObjId, ObjectClass, SharedBlock};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -126,8 +126,7 @@ fn marker_index(bytes: &[u8], nonce: &[u8; 16]) -> Option<usize> {
 }
 
 fn swap_bytes(cx: &mut JsContext, buffer: ObjId, bytes: Vec<u8>) -> Vec<u8> {
-    if cx.vm.shared_block(buffer).is_none() { return Vec::new(); }
-    if let ObjectKind::ArrayBuffer { data, .. } = &mut cx.vm.heap.obj_mut(buffer).kind {
+    if let Some(data) = cx.vm.shared_buffer_placeholder_mut(buffer) {
         std::mem::replace(data, bytes)
     } else {
         Vec::new()
@@ -142,7 +141,7 @@ pub(crate) fn serialize(cx: &mut JsContext, value: JsValue, transfer: JsValue, a
     let result = (|| {
         let shared = cx.vm.shared_buffers();
         for &b in &shared { cx.root(JsValue::from_obj(b)); }
-        if let Some(ObjectKind::Array { elements, .. }) = transfer.as_obj().map(|t| &cx.vm.heap.obj(t).kind) {
+        if let Some(elements) = transfer.as_obj().and_then(|t| cx.vm.array_elements(t)) {
             if elements.iter().any(|e| e.as_obj().is_some_and(|o| shared.contains(&o))) {
                 return clone_error(cx, "A SharedArrayBuffer cannot be transferred");
             }
@@ -175,8 +174,16 @@ pub(crate) fn serialize(cx: &mut JsContext, value: JsValue, transfer: JsValue, a
 /// blocks that came with the message. The ports stay pinned until the caller takes them.
 pub(crate) fn deserialize(cx: &mut JsContext, payload: WorkerPayload) -> JsResult<(JsValue, Vec<JsValue>)> {
     let WorkerPayload { wire, shared, nonce } = payload;
-    let (value, ports) = deserialize_wire(cx, wire)?;
-    if !shared.is_empty() { adopt_shared(cx, value, &shared, &nonce)?; }
+    if shared.is_empty() {
+        return deserialize_wire(cx, wire);
+    }
+    let (value, ports, views) = deserialize_wire_for_worker(cx, wire)?;
+    adopt_shared(cx, value, &shared, &nonce)?;
+    for v in views {
+        if !cx.vm.view_range_valid(v) {
+            return Err(cx.vm.type_error("Corrupt view"));
+        }
+    }
     Ok((value, ports))
 }
 
@@ -189,14 +196,20 @@ fn adopt_shared(cx: &mut JsContext, root: JsValue, shared: &[Arc<SharedBlock>], 
         let Some(o) = v.as_obj() else { continue };
         if !seen.insert(o) { continue; }
         if seen.len() > MAX_WIRE_NODES * 2 { return Err(JsException::BudgetExceeded); }
-        match &cx.vm.heap.obj(o).kind {
-            ObjectKind::ArrayBuffer { data, .. } => {
+        match cx.vm.object_class(o) {
+            ObjectClass::ArrayBuffer => {
+                let data: &[u8] = if cx.vm.is_array_buffer(o) {
+                    cx.vm.array_buffer_raw(o).unwrap().0
+                } else {
+                    cx.vm.shared_buffer_placeholder_mut(o).unwrap()
+                };
                 if let Some(block) = marker_index(data, nonce).and_then(|i| shared.get(i)) { cx.vm.adopt_shared_block(o, block.clone()); }
                 continue;
             }
-            ObjectKind::TypedArray { buffer, .. } | ObjectKind::DataView { buffer, .. } => stack.push(JsValue::from_obj(*buffer)),
-            ObjectKind::Array { elements, .. } => stack.extend(elements.iter().copied()),
-            ObjectKind::Map(d) | ObjectKind::Set(d) => stack.extend(d.entries.iter().flatten().flat_map(|&(k, v)| [k, v])),
+            ObjectClass::TypedArray => stack.push(JsValue::from_obj(cx.vm.typed_array_info(o).unwrap().buffer)),
+            ObjectClass::DataView => stack.push(JsValue::from_obj(cx.vm.data_view_info(o).unwrap().buffer)),
+            ObjectClass::Array => stack.extend(cx.vm.array_elements(o).unwrap().iter().copied()),
+            ObjectClass::Map | ObjectClass::Set => stack.extend(cx.vm.collection_entries(o).unwrap().iter().flatten().flat_map(|&(k, v)| [k, v])),
             _ => {}
         }
         for key in cx.vm.own_keys(o) {

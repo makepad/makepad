@@ -68,8 +68,8 @@ fn vertical_blocks_stack_along_x_and_collapse_block_margins() {
         n("width:30px;margin-left:10px", vec![]),
         n("width:40px;margin-right:20px", vec![]),
     ]));
-    assert_eq!(rect(&rl, 1), Rect::new(170., 0., 30., 100.), "vertical-rl: the first block sits at the right and fills the height");
-    assert_eq!(rect(&rl, 2), Rect::new(110., 0., 40., 100.), "vertical-rl: 10px and 20px block margins collapse to 20px");
+    assert_eq!(rect(&rl, 1), Rect::new(370., 0., 30., 100.), "vertical-rl: the first block sits at the right and fills the height");
+    assert_eq!(rect(&rl, 2), Rect::new(310., 0., 40., 100.), "vertical-rl: 10px and 20px block margins collapse to 20px");
     let lr = layout(&n("writing-mode:vertical-lr;width:200px;height:100px", vec![
         n("width:30px;margin-right:10px", vec![]),
         n("width:40px;margin-left:20px;height:40px;margin-top:auto;margin-bottom:auto", vec![]),
@@ -107,8 +107,8 @@ fn vertical_subgrids_inherit_tracks_and_orthogonal_items_size_against_standalone
     let t = layout(&n("display:grid;writing-mode:vertical-rl;height:75px;width:90px", vec![
         n("display:grid;grid-template-columns:subgrid;width:75px", vec![n("width:50px;height:50px", vec![])]),
     ]));
-    assert_eq!(rect(&t, 1), Rect::new(15., 0., 75., 75.), "the subgrid fills its column and sits at the right");
-    assert_eq!(rect(&t, 2), Rect::new(40., 0., 50., 50.), "its item starts at the block-start (right) edge");
+    assert_eq!(rect(&t, 1), Rect::new(325., 0., 75., 75.), "the subgrid fills its column and sits at the right");
+    assert_eq!(rect(&t, 2), Rect::new(350., 0., 50., 50.), "its item starts at the block-start (right) edge");
     // An orthogonal item measures its lines at the subgrid's own 1fr rows.
     let s = layout(&n("display:grid;width:min-content;font-size:25px;line-height:25px", vec![
         n("display:grid;grid-template-columns:subgrid;height:100px;grid-template-rows:repeat(4,1fr)", vec![

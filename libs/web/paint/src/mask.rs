@@ -48,7 +48,7 @@ pub(crate) struct MaskGroup {
     pub(crate) source: Vec<DisplayItem>,
 }
 
-fn union(a: Rect, b: Rect) -> Rect {
+pub(crate) fn union(a: Rect, b: Rect) -> Rect {
     let (x, y) = (a.x.min(b.x), a.y.min(b.y));
     Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
 }
@@ -69,6 +69,25 @@ pub(crate) fn mask_group_sliced(n: &PaintNode, mask: &MaskStyle, origin_border: 
         (origin_border.height - (border.height - content.height)).max(0.0),
     );
     mask_group_in(n, mask, origin_border, origin_content, Some(clip_box))
+}
+
+/// One mask group over several fragments of a sliced inline box: each slice (`origin_border`,
+/// `clip_box`, as [`mask_group_sliced`]) drawn into one source, so it masks content in any of
+/// them.
+pub(crate) fn mask_group_slices(n: &PaintNode, mask: &MaskStyle, slices: impl IntoIterator<Item = (Rect, Rect)>) -> MaskGroup {
+    let mut out: Option<MaskGroup> = None;
+    for (origin_border, clip_box) in slices {
+        let g = mask_group_sliced(n, mask, origin_border, clip_box);
+        out = Some(match out {
+            None => g,
+            Some(mut o) => {
+                o.bounds = union(o.bounds, g.bounds);
+                o.source.extend(g.source);
+                o
+            }
+        });
+    }
+    out.unwrap_or_else(|| mask_group(n, mask))
 }
 
 fn mask_group_in(n: &PaintNode, mask: &MaskStyle, origin_border: Rect, origin_content: Rect, clip_override: Option<Rect>) -> MaskGroup {

@@ -18,6 +18,144 @@ pub trait PageTableMem {
     unsafe fn table_ref(&self, pa: PhysAddr) -> &[u64; 512];
 }
 
+/// Prepare all intermediate tables for a range without changing the live page table.
+#[cfg(feature = "alloc")]
+pub mod copy_tables {
+    use crate::hal::HalError;
+    use alloc::vec::Vec;
+
+    /// Until publication the caller owns every data frame, including a partially filled one.
+    pub struct Frames {
+        pages: Vec<u64>,
+        populated: usize,
+        free: fn(u64),
+    }
+
+    impl Frames {
+        pub fn populate(count: usize, mut alloc: impl FnMut() -> Option<u64>, free: fn(u64),
+            mut fill: impl FnMut(usize, u64) -> Result<(), HalError>) -> Result<Self, HalError> {
+            let mut pages = Vec::new();
+            pages.try_reserve_exact(count).map_err(|_| HalError::OutOfMemory)?;
+            // Materialize all demand-paged backing pages before allocating physical frames so
+            // recording frame addresses cannot fault after consuming the last free frame.
+            pages.resize(count, 0);
+            let mut frames = Self { pages, populated: 0, free };
+            for i in 0..count {
+                let pa = alloc().ok_or(HalError::OutOfMemory)?;
+                frames.pages[i] = pa;
+                frames.populated = i + 1;
+                fill(i, pa)?;
+            }
+            Ok(frames)
+        }
+
+        pub fn pages(&self) -> &[u64] { &self.pages[..self.populated] }
+        /// Transfer each frame to the page table and retain only displaced frames for
+        /// release after the TLB shootdown. The compacted output never overtakes input.
+        pub fn exchange(&mut self, mut publish: impl FnMut(usize, u64) -> Option<u64>) -> usize {
+            let mut retired = 0;
+            for i in 0..self.populated {
+                if let Some(old) = publish(i, self.pages[i]) {
+                    self.pages[retired] = old;
+                    retired += 1;
+                }
+            }
+            self.populated = retired;
+            retired
+        }
+
+        pub fn published(&mut self) { self.populated = 0; }
+    }
+
+    impl Drop for Frames {
+        fn drop(&mut self) {
+            for &pa in &self.pages[..self.populated] { (self.free)(pa); }
+        }
+    }
+
+    pub trait Tables {
+        /// An existing child table, an empty slot, or an incompatible block mapping.
+        ///
+        /// # Safety
+        /// `parent` must be a live table and `slot` a valid index in it.
+        unsafe fn child(&self, parent: u64, slot: usize) -> Result<Option<u64>, HalError>;
+        fn alloc_zeroed(&mut self) -> Option<u64>;
+        fn free(&mut self, pa: u64);
+        /// # Safety
+        /// Both frames must be live tables. The parent slot must be in bounds and empty.
+        unsafe fn link(&mut self, parent: u64, slot: usize, child: u64);
+    }
+
+    pub struct Plan {
+        links: Vec<(u64, usize, u64)>,
+        shifts: &'static [u32],
+        index_mask: usize,
+        len: u64,
+    }
+
+    impl Plan {
+        /// Reserve the journal before taking the MMU lock. A misaligned range may
+        /// straddle one additional entry per level.
+        pub fn new(len: u64, granule: u64) -> Result<Self, HalError> {
+            let (shifts, index_mask): (&[u32], usize) = match granule {
+                4096 => (&[39, 30, 21], 511),
+                16384 => (&[36, 25], 2047),
+                _ => return Err(HalError::InvalidArg),
+            };
+            if len == 0 || len % granule != 0 { return Err(HalError::InvalidArg); }
+            let count = shifts.iter().map(|&s| len.div_ceil(1 << s) + 1).sum::<u64>();
+            let mut links: Vec<(u64, usize, u64)> = Vec::new();
+            links.try_reserve_exact(count as usize).map_err(|_| HalError::OutOfMemory)?;
+            // The x86 kernel heap is demand-paged. Fault in the journal before the
+            // page-table lock, including the last byte of a potentially unaligned page.
+            let bytes = count as usize * size_of::<(u64, usize, u64)>();
+            if bytes != 0 {
+                let ptr = links.as_mut_ptr().cast::<u8>();
+                for i in (0..bytes).step_by(4096).chain(core::iter::once(bytes - 1)) {
+                    unsafe { ptr.add(i).write_volatile(0); }
+                }
+            }
+            Ok(Self { links, shifts, index_mask, len })
+        }
+
+        /// The caller holds the page-table lock throughout. Children are initialized
+        /// before their parents become visible. Failure only frees private frames.
+        ///
+        /// # Safety
+        /// The root and all linked tables must belong to `mem` and use this geometry.
+        /// The caller serializes the walk and publication against other MMU edits.
+        pub unsafe fn prepare(&mut self, mem: &mut impl Tables, root: u64, base: u64, end: u64) -> Result<(), HalError> {
+            if end.checked_sub(base) != Some(self.len) { return Err(HalError::InvalidArg); }
+            if let Err(e) = self.visit(mem, root, base, end, 0) {
+                for (_, _, pa) in self.links.drain(..) { mem.free(pa); }
+                return Err(e);
+            }
+            for (parent, slot, child) in self.links.drain(..).rev() { mem.link(parent, slot, child); }
+            Ok(())
+        }
+
+        unsafe fn visit(&mut self, mem: &mut impl Tables, parent: u64, mut va: u64, end: u64, level: usize) -> Result<(), HalError> {
+            let shift = self.shifts[level];
+            while va < end {
+                let slot = (va >> shift) as usize & self.index_mask;
+                let next = end.min((va | ((1 << shift) - 1)).saturating_add(1));
+                let child = match mem.child(parent, slot)? {
+                    Some(pa) => pa,
+                    None => {
+                        let pa = mem.alloc_zeroed().ok_or(HalError::OutOfMemory)?;
+                        self.links.push((parent, slot, pa));
+                        pa
+                    }
+                };
+                if level + 1 < self.shifts.len() { self.visit(mem, child, va, next, level + 1)?; }
+                va = next;
+            }
+            Ok(())
+        }
+    }
+}
+
+
 // x86_64 PTE bits (with IA32_PAT = IA32_PAT_MAKEPADOS)
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITABLE: u64 = 1 << 1;
@@ -124,6 +262,14 @@ impl X64PageTable {
     pub unsafe fn map_page<M: PageTableMem>(&mut self, mem: &mut M, va: VirtAddr, pa: PhysAddr, flags: PageFlags) -> Result<(), HalError> {
         let leaf_bits = Self::encode_flags(flags)?;
         self.map_leaf_raw(mem, va, pa, flags.contains(PageFlags::HUGE_2M), leaf_bits)
+    }
+
+    /// Map an inaccessible 4 KiB frame directly into a software-held leaf.
+    ///
+    /// # Safety
+    /// See `map_page`.
+    pub unsafe fn map_held_page<M: PageTableMem>(&mut self, mem: &mut M, va: VirtAddr, pa: PhysAddr) -> Result<(), HalError> {
+        self.map_leaf_raw(mem, va, pa, false, PTE_SW_HELD)
     }
 
     /// Writes one leaf with exactly `leaf_bits` (which carry `PTE_HUGE` when `huge`), in a
@@ -277,6 +423,17 @@ impl X64PageTable {
         }
         mem.table_mut(leaf.table)[leaf.slot] = 0;
         Ok((PhysAddr(leaf.entry & PTE_ADDR_MASK & !(size - 1)), leaf.level == 1))
+    }
+
+    /// Retains a frame in a non-present leaf. Returns whether it was present before.
+    ///
+    /// # Safety
+    /// See `map_page`. Invalidate any formerly present translation before returning to the caller.
+    pub unsafe fn hold_page<M: PageTableMem>(&mut self, mem: &mut M, va: VirtAddr) -> Result<bool, HalError> {
+        let leaf = self.find_leaf(mem, va).ok_or(HalError::NotMapped)?;
+        if leaf.level > 1 { return Err(HalError::Unsupported); }
+        mem.table_mut(leaf.table)[leaf.slot] = (leaf.entry & PTE_ADDR_MASK) | PTE_SW_HELD | if leaf.level == 1 { PTE_HUGE } else { 0 };
+        Ok(leaf.entry & PTE_PRESENT != 0)
     }
 
     /// Replaces the permissions and cache mode of an existing leaf. Refuses WRITE|EXEC.
@@ -454,6 +611,49 @@ mod tests {
         unsafe fn table_ref(&self, pa: PhysAddr) -> &[u64; 512] {
             self.audit();
             &self.frames[(pa.0 >> 12) as usize - 1]
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn private_copy_releases_frames_on_allocation_or_source_failure() {
+        use super::copy_tables::Frames;
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static FREED: AtomicU64 = AtomicU64::new(0);
+        let release = |pa| { FREED.fetch_or(1u64 << pa, Ordering::Relaxed); };
+        for source_fault in [true, false] {
+            FREED.store(0, Ordering::Relaxed);
+            let mut next = 0;
+            let result = Frames::populate(3, || {
+                next += 1;
+                (source_fault || next < 3).then_some(next)
+            }, release, |i, _| if source_fault && i == 2 { Err(HalError::InvalidArg) } else { Ok(()) });
+            assert_eq!(result.err(), Some(if source_fault { HalError::InvalidArg } else { HalError::OutOfMemory }));
+            assert_eq!(FREED.load(Ordering::Relaxed), if source_fault { 0b1110 } else { 0b0110 });
+        }
+    }
+
+    #[test]
+    fn retained_leaf_preserves_frame_until_unmap() {
+        for huge in [false, true] {
+            let mut mem = MockPageTableMem::default();
+            let root = mem.alloc_zeroed_pt_frame().unwrap();
+            let mut pt = X64PageTable::from_pml4(root);
+            let va = VirtAddr(4 << 20);
+            let pa = PhysAddr(8 << 20);
+            let flags = PageFlags::READ.union(if huge { PageFlags::HUGE_2M } else { PageFlags(0) });
+            unsafe {
+                pt.map_page(&mut mem, va, pa, flags).unwrap();
+                assert_eq!(pt.hold_page(&mut mem, va), Ok(true));
+                assert_eq!(pt.hold_page(&mut mem, va), Ok(false));
+                assert_eq!(pt.translate(&mem, va), None);
+                assert_eq!(pt.next_mapped(&mem, va, VirtAddr(va.0 + SIZE_4K)), Some((va, if huge { SIZE_2M } else { SIZE_4K })));
+                let rw = flags.union(PageFlags::WRITE);
+                pt.protect_page(&mut mem, va, rw).unwrap();
+                assert_eq!(pt.translate(&mem, va), Some((pa, X64PageTable::encode_flags(rw).unwrap(), huge)));
+                pt.hold_page(&mut mem, va).unwrap();
+                assert_eq!(pt.unmap_page(&mut mem, va), Ok((pa, huge)));
+            }
         }
     }
 

@@ -12,7 +12,7 @@ use crate::tree_build::{dom_node, layout_id};
 use crate::web_apis::smooth_scroll_requested;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, JsContext, JsValue, ObjectKind, PropFlags};
+use makepad_js::{Atom, JsContext, JsValue, PropFlags};
 use makepad_web_css::{Display, PointerEvents, Visibility};
 use makepad_web_dom::{Dom, Namespace, NodeId, QuirksMode};
 use makepad_web_layout::{LayoutNodeId, LineItem, PaintableTree};
@@ -44,7 +44,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
 }
 
 fn install_css_rule(vm: &mut Vm, h: &mut WebHost) {
-    let proto = vm.alloc_object(Some(vm.realm.object_proto), ObjectKind::Ordinary);
+    let proto = vm.alloc_ordinary(Some(vm.realm.object_proto));
     let tag = vm.new_string("CSSRule");
     vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
     let ctor = vm.new_native_fn("CSSRule", 0, |cx, _, _| Err(cx.vm.type_error("Illegal constructor")), true);
@@ -67,7 +67,7 @@ fn install_css_rule(vm: &mut Vm, h: &mut WebHost) {
 }
 
 fn install_visual_viewport(vm: &mut Vm, h: &mut WebHost) {
-    let proto = vm.alloc_object(Some(h.protos["EventTarget"]), ObjectKind::Ordinary);
+    let proto = vm.alloc_ordinary(Some(h.protos["EventTarget"]));
     let tag = vm.new_string("VisualViewport");
     vm.define_value(proto, Atom::SYM_TO_STRING_TAG, tag, PropFlags(PropFlags::CONFIGURABLE));
     for key in ["width", "height", "offsetLeft", "offsetTop", "pageLeft", "pageTop", "scale"] {
@@ -106,6 +106,11 @@ pub(crate) fn is_viewport_scroller(h: &WebHost, n: NodeId) -> bool {
     }
     // If the scrolling element itself was styled as an independent scroll box (rare), let viewport still win.
     true
+}
+
+/// Whether `n` scrolls its own document's viewport (the page's, or a frame's).
+pub(crate) fn is_document_scroller(h: &WebHost, n: NodeId) -> bool {
+    scrolling_element_for(h, h.owner_document(n)) == Some(n)
 }
 
 fn scroll_coord(cx: &mut JsContext, value: JsValue) -> JsResult<f32> {

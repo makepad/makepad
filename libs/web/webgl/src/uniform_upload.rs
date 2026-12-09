@@ -2,7 +2,7 @@
 
 use makepad_js::error::JsResult;
 use makepad_js::object::TypedArrayKind;
-use makepad_js::{JsContext, JsValue, ObjectKind};
+use makepad_js::{JsContext, JsValue};
 
 use crate::constants as gl;
 use crate::{arg, extract_res_handle, with_ctx_and_state, with_ctx_mut, ResKind};
@@ -10,7 +10,7 @@ use crate::{arg, extract_res_handle, with_ctx_and_state, with_ctx_mut, ResKind};
 fn read_f32_list(cx: &mut JsContext<'_>, val: JsValue, src_off: usize, src_len: usize) -> JsResult<Option<Vec<f32>>> {
     let Some(obj) = val.as_obj() else { return Ok(None); };
     if let Some(bytes) = cx.vm.as_bytes_view(val) {
-        if let ObjectKind::TypedArray { kind: TypedArrayKind::Float32, .. } = cx.vm.heap.obj(obj).kind {
+        if cx.vm.typed_array_info(obj).is_some_and(|view| view.kind == TypedArrayKind::Float32) {
             let total = bytes.len() / 4;
             if src_off > total { return Ok(None); }
             let count = if src_len == 0 { total - src_off } else { src_len };
@@ -40,7 +40,7 @@ fn read_f32_list(cx: &mut JsContext<'_>, val: JsValue, src_off: usize, src_len: 
 fn read_i32_list(cx: &mut JsContext<'_>, val: JsValue, src_off: usize, src_len: usize) -> JsResult<Option<Vec<i32>>> {
     let Some(obj) = val.as_obj() else { return Ok(None); };
     if let Some(bytes) = cx.vm.as_bytes_view(val) {
-        if let ObjectKind::TypedArray { kind: TypedArrayKind::Int32, .. } = cx.vm.heap.obj(obj).kind {
+        if cx.vm.typed_array_info(obj).is_some_and(|view| view.kind == TypedArrayKind::Int32) {
             let total = bytes.len() / 4;
             if src_off > total { return Ok(None); }
             let count = if src_len == 0 { total - src_off } else { src_len };
@@ -70,7 +70,7 @@ fn read_i32_list(cx: &mut JsContext<'_>, val: JsValue, src_off: usize, src_len: 
 fn read_u32_list(cx: &mut JsContext<'_>, val: JsValue, src_off: usize, src_len: usize) -> JsResult<Option<Vec<u32>>> {
     let Some(obj) = val.as_obj() else { return Ok(None); };
     if let Some(bytes) = cx.vm.as_bytes_view(val) {
-        if let ObjectKind::TypedArray { kind: TypedArrayKind::Uint32, .. } = cx.vm.heap.obj(obj).kind {
+        if cx.vm.typed_array_info(obj).is_some_and(|view| view.kind == TypedArrayKind::Uint32) {
             let total = bytes.len() / 4;
             if src_off > total { return Ok(None); }
             let count = if src_len == 0 { total - src_off } else { src_len };

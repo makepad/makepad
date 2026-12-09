@@ -1,7 +1,9 @@
+#![forbid(unsafe_code)]
 //! Serialization of the basis and calculation in a CSS Values 5 calc-size().
 use crate::shorthand::trim;
 use crate::tokenizer::{block_end, serialize, Token};
-use super::{fmt_node, is_math_function, Parser};
+use super::{fmt_node, is_math_function, Parser, SpecNode};
+use crate::calc_simplify::{simplify_product, simplify_sum};
 use crate::values::{comp_function, comp_ident, split_commas};
 
 /// Serialize a <calc-sum> without the outer calc() wrapper. The math
@@ -23,6 +25,33 @@ fn size_sum_css(tokens: &[Token], ctx: Option<&crate::values::LengthCtx>) -> Opt
     wrapped.push(Token::RightParen);
     let s = canonicalize_math_in_tokens_with_idents(&wrapped)?;
     Some(s.strip_prefix("calc(").and_then(|v| v.strip_suffix(')')).unwrap_or(&s).to_owned())
+}
+
+/// `Σ weight · calculation` over calc-size() calculations (each may hold `size`),
+/// simplified and serialized without a `calc()` wrapper. A weight that cancels
+/// a coefficient leaves the bare term: `(4 * size) * 0.25` is `size`. A weight
+/// of exactly 1 keeps its factor, as `size * 1` canonicalizes to `1 * size`.
+pub(crate) fn weighted_size_sum(terms: &[(&[Token], f64)]) -> Option<String> {
+    let mut nodes = Vec::with_capacity(terms.len());
+    for (tokens, weight) in terms {
+        let mut wrapped = Vec::with_capacity(tokens.len() + 2);
+        wrapped.push(Token::Function("calc".into()));
+        wrapped.extend_from_slice(tokens);
+        wrapped.push(Token::RightParen);
+        let mut p = Parser { t: &wrapped, pos: 0, depth: 0, allow_idents: true };
+        let node = p.parse_value()?;
+        p.skip_ws();
+        if p.pos < wrapped.len() {
+            return None;
+        }
+        nodes.push(match simplify_product(vec![node, SpecNode::Num(*weight)]) {
+            SpecNode::Product(mut f) if *weight != 1.0 && f.len() == 2 && matches!(f[0], SpecNode::Num(c) if c == 1.0) => f.pop()?,
+            other => other,
+        });
+    }
+    let mut out = String::new();
+    fmt_node(&simplify_sum(nodes), &mut out, false, false);
+    Some(out)
 }
 
 /// The specified or computed serialization of a validated calc-size() value.

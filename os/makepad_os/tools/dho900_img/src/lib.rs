@@ -11,14 +11,23 @@
 //!   `recovery` partition.
 //! - `store_img`: a `makepad-store` image (the standard-library bundle and the driver sources
 //!   under `/drivers/`) to ride as the boot image's RAM disk.
+//! - `ed25519`, `pkg` (from `makepad-os-dho900-pkg` in `pkg/`): the signed `.mkp-dho900` release
+//!   package; `pkg_cli`: its `keygen`, `pack`, `verify-pkg`, `inspect-pkg` and `install-pkg`.
+
+/// The signed-package code lives in the dependency-free `pkg/` crate so the desktop installer
+/// can link it without this crate's RK3399 driver dependency.
+pub use dho900_pkg::{ed25519, pkg};
 
 pub mod adb_tcp;
 pub mod bootimg;
+pub mod flags;
 pub mod image;
 pub mod install;
+pub mod install_backup;
 pub mod lz4_pack;
 pub mod ota;
 pub mod patch_dtb;
+pub mod pkg_cli;
 pub mod recovery;
 pub mod rsce;
 pub mod sd_make;
@@ -42,10 +51,12 @@ pub(crate) fn c_str(field: &[u8]) -> &[u8] {
     &field[..field.iter().position(|&c| c == 0).unwrap_or(field.len())]
 }
 
-/// Build a sparse regular file beside the destination, then publish the verified image.
+/// Build a sparse regular file beside the destination, then publish the verified image. A
+/// `private` image (one that carries a key) is created `0600` on Unix, before any byte is in it.
 pub(crate) fn write_image<T>(
     path: &std::path::Path,
     len: u64,
+    private: bool,
     build: impl FnOnce(&mut std::fs::File) -> Result<T>,
 ) -> Result<T> {
     use std::{
@@ -65,13 +76,28 @@ pub(crate) fn write_image<T>(
         if temp == path {
             continue;
         }
-        match fs::OpenOptions::new().read(true).write(true).create_new(true).open(&temp) {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&temp) {
             Ok(f) => break (temp, f),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("{}: {e}", temp.display())),
         }
     };
     let result = (|| {
+        #[cfg(unix)]
+        if private {
+            // The umask can only clear bits at creation: pin the mode to exactly 0600.
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|e| format!("protect image: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        let _ = private;
         file.set_len(len).map_err(|e| format!("size image: {e}"))?;
         let result = build(&mut file)?;
         file.sync_all().map_err(|e| format!("flush image: {e}"))?;

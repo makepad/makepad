@@ -498,7 +498,10 @@ fn socket_transport(profile: H2Profile) -> &'static crate::h3::AltSvcTransport<T
         H2Profile::Safari => &ALT,
         H2Profile::Chromium => &CHROMIUM,
     };
-    pool.get_or_init(|| crate::h3::AltSvcTransport::new(TcpTransport::default().with_h2_profile(profile)))
+    pool.get_or_init(|| {
+        crate::h3::AltSvcTransport::new(TcpTransport::default().with_h2_profile(profile))
+            .with_tls_profile(crate::tls_stream::tls_hello_profile(profile))
+    })
 }
 /// HTTP/1.1 and HTTP/2 over TCP and pure-Rust TLS 1.3 (`BrowserStream`), with a per-origin
 /// connection pool. `https` origins are verified against the Web PKI unless `with_tls` says how.
@@ -544,7 +547,9 @@ fn connect(url: &Url, tls: Option<&TlsForHost>, profile: H2Profile, timing: Opti
     let port = url.effective_port().ok_or(NetError::UnsupportedScheme)?;
     let timeout = Duration::from_secs(30);
     let socket = match (url.scheme() == "https", tls) {
-        (true, None) => BrowserStream::connect_https_timed(&host, port, &ALPN, timeout, timing)?,
+        (true, None) => BrowserStream::connect_https_profiled_timed(
+            &host, port, &ALPN, crate::tls_stream::tls_hello_profile(profile), timeout, timing,
+        )?,
         (true, Some(tls)) => {
             let mut cfg = tls(&host);
             cfg.alpn = ALPN.iter().map(|p| p.to_vec()).collect();

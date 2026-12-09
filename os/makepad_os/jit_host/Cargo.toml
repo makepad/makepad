@@ -28,7 +28,14 @@ test = false
 bench = false
 
 [features]
-default = ["relax"]
+default = ["relax", "gpu-pci"]
+# PCIe AMD/Intel GPU drivers and shader compilers (omitted on ARM64 SoCs like Rigol DHO900).
+gpu-pci = [
+    "dep:makepad-os-amd",
+    "dep:makepad-os-amd-isa",
+    "dep:makepad-os-intel",
+    "dep:makepad-os-intel-isa",
+]
 # The provided crates (src/provided_host.rs) and their `#[relax_api]` tables come with the JIT
 # only: a static app image (default-features = false) builds them as plain crates.
 relax = [
@@ -50,10 +57,6 @@ relax = [
     "makepad-cpu-budget/host-shims",
     "makepad-shader/host-shims",
     "makepad-hal/host-shims",
-    "dep:makepad-os-amd",
-    "dep:makepad-os-amd-isa",
-    "dep:makepad-os-intel",
-    "dep:makepad-os-intel-isa",
     "dep:makepad-os-fs-common",
     "dep:makepad-os-fs-part",
     "dep:makepad-draw",
@@ -115,3 +118,24 @@ codegen-units = 1
 debug = false
 strip = "symbols"
 incremental = false
+
+[profile.release.package.relax-compiler]
+opt-level = 3
+
+[profile.release.package.relax-backend]
+opt-level = 2
+
+[profile.release.package.relax-front]
+opt-level = 3
+
+[profile.release.package.relax-base]
+opt-level = 3
+
+[profile.release.package.relax-types]
+opt-level = 3
+
+[profile.release.package.relax-session]
+opt-level = 3
+
+[profile.release.package.relax-codegen]
+opt-level = 2

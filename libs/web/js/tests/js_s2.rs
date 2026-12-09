@@ -434,6 +434,7 @@ fn generators_yield_and_try_finally() {
     );
     let mut atoms = makepad_js::atom::AtomTable::new();
     let mut heap = makepad_js::gc::GcHeap::new();
+    heap.lazy_functions = false;
     let filename = heap.alloc_string("finally.js".into());
     let (ast, script) = makepad_js::parser::parse_script(&source, &mut atoms).unwrap();
     let script = makepad_js::compiler::compile_script(&ast, script, &atoms, &mut heap, filename).unwrap();
@@ -623,17 +624,28 @@ fn real_world_preact_todomvc_workload() {
     let after = rt.heap_stats();
     assert_eq!(after.upvalues, baseline.upvalues, "subscriptions and async continuations release captured bindings");
     assert_eq!(after.strings, baseline.strings, "rendered labels and templates are reclaimed");
+    // The shape and IC tables are engine caches that outlive the workload
+    // (a lookup map built on a built-in prototype's shape, say); every other
+    // byte returns, and so does every shape the workload made.
     assert_eq!(
-        after.allocated_bytes, baseline.allocated_bytes,
+        after.allocated_bytes - after.table_bytes,
+        baseline.allocated_bytes - baseline.table_bytes,
         "the completed workload returns to its live heap budget"
     );
+    assert!(
+        after.table_bytes <= baseline.table_bytes + 4096,
+        "table bytes grew unreasonably ({} -> {})",
+        baseline.table_bytes,
+        after.table_bytes
+    );
+    assert!(after.shapes <= baseline.shapes, "the workload's shapes are reclaimed ({} live, {} before)", after.shapes, baseline.shapes);
     assert_eq!(after.objects, baseline.objects, "store, listeners, promises and virtual nodes are reclaimed");
     assert_eq!(after.functions, baseline.functions, "workload bytecode is reclaimed");
 }
 
 #[test]
 fn browser_host_checkpoint_and_buffer_views() {
-    use makepad_js::{GcTracer, HostClassId, HostTraceHook, JsValue, ObjectKind};
+    use makepad_js::{GcTracer, HostClassId, HostTraceHook, JsValue};
     #[derive(Default)]
     struct Host(Vec<String>);
     impl HostTraceHook for Host {
@@ -686,8 +698,7 @@ fn browser_host_checkpoint_and_buffer_views() {
     rt.with_context(Some(&mut host), |cx| {
         assert_eq!(cx.vm.as_bytes_view(subview), Some(&[2, 3][..]));
         assert_eq!(cx.vm.as_bytes_view(JsValue::UNDEFINED), None);
-        let ObjectKind::ArrayBuffer { detached, .. } = &mut cx.vm.heap.obj_mut(b).kind else { unreachable!() };
-        *detached = true;
+        assert!(cx.vm.mark_array_buffer_detached(b));
         assert_eq!(cx.vm.as_bytes_view(subview), None);
         Ok(())
     }).unwrap();

@@ -18,6 +18,7 @@ use crate::fetch_worker::{FetchCompleted, FetchId, FetchJob, FetchWorkerHandle, 
 use crate::history::{History, HistoryEntry};
 use crate::js_host::WebHost;
 use crate::page::{DocMeta, Page};
+use crate::perf_observer_js::{self, NavDocMeta, ResourceNetSample};
 use crate::scroll_fast::FrameChange;
 use crate::scripts::ReadyState;
 use crate::{PageStats, ResourceOp, RuntimeConfig, RuntimeEvent};
@@ -28,7 +29,7 @@ use makepad_web_net::{NetLimits, NetTransport, ReferrerPolicy, RequestMode, Url}
 use makepad_web_types::{DisplayList, PageCommand, PageEvent, Point, Size, TextMeasurer};
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant};
 
 pub(crate) type Events = Vec<RuntimeEvent>;
@@ -62,6 +63,14 @@ pub(crate) enum Intent {
     Traverse(usize),
 }
 
+fn nav_type_for_intent(intent: Intent) -> &'static str {
+    match intent {
+        Intent::Traverse(_) => "back_forward",
+        Intent::Replace => "reload",
+        Intent::Push | Intent::ReplaceDocument => "navigate",
+    }
+}
+
 /// Where the viewport goes once there is a layout to put it in. While a page
 /// is loading it is applied after every layout, as content moves.
 #[derive(Clone, Debug)]
@@ -83,20 +92,47 @@ pub(crate) struct Dirty {
     /// A sheet arrived: the engine is built again.
     pub engine: bool,
     pub hints: bool,
-    pub layout_approx: bool,
+    /// True when a full-document layout ran with approximate text measurement and must re-run
+    /// with the real measurer at `flush_layout`.
+    pub layout_approx_full: bool,
     pub style: bool,
     pub layout: bool,
     pub paint: bool,
     /// Elements whose attributes changed, restyled incrementally before the next layout.
     pub attr_nodes: Vec<NodeId>,
+    /// Subset of `attr_nodes` whose mutated attribute or form state may feed `build_input` directly.
+    pub attr_layout_input: Vec<NodeId>,
+    /// Parent elements whose children or direct text changed, restyled & locally relaid out when bounded.
+    pub tree_parents: Vec<NodeId>,
+    /// Elements whose interactive pseudo-state (`:hover`, `:active`, `:focus`, `:focus-within`)
+    /// changed while DOM/style/layout was already dirty, queued for incremental restyle.
+    pub pseudo_nodes: Vec<NodeId>,
     /// Elements an incremental restyle left for a layout of their subtree alone.
     pub local_layout_roots: Vec<NodeId>,
+    /// Local layout roots that were measured approximately during a forced sync JS layout,
+    /// so `flush_layout` can re-splice just those with the real measurer instead of full layout.
+    pub approx_roots: Vec<NodeId>,
+    /// Next non-colliding `LayoutNodeId` for generated boxes (`>= PSEUDO_ID_BASE`) created during local splices.
+    pub next_pseudo_id: u32,
+    /// Count of orphaned dead slots left in `paint_tree.nodes` by dynamic local splices (triggers full layout past cap).
+    pub dead_paint_nodes: usize,
+    /// Count of non-grid interactive vertical shifts since the last full layout (caps subpixel `f32` drift).
+    pub vertical_shift_edits: u16,
+    /// Detached DOM nodes whose generated-box entries in `WebHost::owners` will be pruned in one
+    /// batch at the start of the next local relayout (or discarded on the next full layout).
+    pub detached_owners: HashSet<NodeId>,
 }
 
 impl Dirty {
     /// True while the laid-out tree lags the DOM: a full layout or an incremental one is due.
     pub(crate) fn layout_pending(&self) -> bool {
-        self.layout || !self.attr_nodes.is_empty() || !self.local_layout_roots.is_empty()
+        self.layout || !self.attr_nodes.is_empty() || !self.tree_parents.is_empty()
+            || !self.pseudo_nodes.is_empty() || !self.local_layout_roots.is_empty()
+    }
+
+    /// True when any layout (whole-document or local splice) still holds approximate text metrics.
+    pub(crate) fn has_layout_approx(&self) -> bool {
+        self.layout_approx_full || !self.approx_roots.is_empty()
     }
 }
 
@@ -115,13 +151,15 @@ pub struct PageSession {
     pub(crate) pending: Option<Pending>,
     install_depth: usize,
     /// What the arriving document's response said; taken by `install`. Refreshes in a row.
-    next_doc: Option<DocMeta>, pub(crate) refresh_hops: u8,
+    next_doc: Option<DocMeta>, pub(crate) next_nav_meta: Option<NavDocMeta>, pub(crate) refresh_hops: u8,
     pub(crate) popstate_after_load: bool,
     pub(crate) loading: bool,
     pub(crate) load_started: Instant,
     /// Subresources asked for and not yet answered, and asked for in all.
     pub(crate) outstanding: usize,
     pub(crate) requested: usize,
+    /// Frame documents asked for: a budget of their own, so pictures never use it up.
+    pub(crate) frame_requested: usize,
     /// The number of the shown document; zero before the first one.
     pub(crate) document: u64,
     documents: u64,
@@ -136,6 +174,8 @@ pub struct PageSession {
     pub(crate) a11y: crate::a11y::A11yState,
     /// The network log and the frame samples DevTools reads.
     pub(crate) devtools: crate::devtools_perf::DevToolsSessionState,
+    /// The shown document's site icon: its candidates and the load trying one.
+    pub(crate) favicon: crate::favicon::FaviconState,
 }
 
 impl PageSession {
@@ -158,6 +198,7 @@ impl PageSession {
         let local_storage = config.shared_storage.clone().unwrap_or_default();
         let session_storage = Arc::default();
         let mut host = WebHost::new(Page::blank(), viewport, config.clone(), worker.clone(), local_storage.clone(), Arc::clone(&session_storage));
+        host.fonts = crate::fonts_js::DocumentFonts::for_document(&config);
         let js = host.install_realm(false);
         PageSession {
             host, js, local_storage, session_storage, stress_gc: false, in_after_turn: false,
@@ -166,11 +207,11 @@ impl PageSession {
             history: History::default(),
             visited: HashSet::new(),
             nav_id: NavId(0),
-            pending: None, install_depth: 0, popstate_after_load: false, next_doc: None, refresh_hops: 0,
+            pending: None, install_depth: 0, popstate_after_load: false, next_doc: None, next_nav_meta: None, refresh_hops: 0,
             loading: false,
             load_started: Instant::now(),
             outstanding: 0,
-            requested: 0,
+            requested: 0, frame_requested: 0,
             document: 0,
             documents: 0,
             url: String::new(),
@@ -179,7 +220,7 @@ impl PageSession {
             stats: PageStats::default(),
             pending_stylesheets: 0, awaiting_first_paint: false, first_paint_deadline: None,
             holding: false, frame_held: false, deferred_resources: Vec::new(), a11y: Default::default(),
-            devtools: Default::default(),
+            devtools: Default::default(), favicon: Default::default(),
         }
     }
 
@@ -274,10 +315,14 @@ impl PageSession {
 
     pub fn collect_garbage(&mut self) {
         if let Some(js) = &mut self.js { js.collect_garbage(Some(&mut self.host)); }
+        self.host.last_noop_reap = None;
         self.host.reap_detached_dom();
     }
 
     pub fn js_heap_stats(&self) -> Option<makepad_js::HeapStats> { self.js.as_ref().map(JsRuntime::heap_stats) }
+
+    /// Interrupts page JavaScript from another thread, including after navigation.
+    pub fn abort_handle(&self) -> Arc<AtomicBool> { Arc::clone(&self.host.js_abort) }
 
     fn reset_realm(&mut self, page: Page) {
         self.cancel_module_loads();
@@ -291,9 +336,11 @@ impl PageSession {
         self.in_after_turn = false;
         if let Some(js) = &mut self.js { js.clear_microtasks(); }
         let mut host = WebHost::new(page, self.host.viewport, self.config.clone(), self.worker.clone(), self.local_storage.clone(), self.session_storage.clone());
+        host.fonts = crate::fonts_js::DocumentFonts::for_document(&self.config);
         host.xhrs.navigation = Some(self.nav_id);
         (host.dpi, host.dark_mode, host.media_playback.tab_muted) = (self.host.dpi, self.host.dark_mode, self.host.media_playback.tab_muted);
         host.timezone = self.host.timezone.clone();
+        host.js_abort = Arc::clone(&self.host.js_abort);
         self.js = host.install_realm(self.stress_gc);
         // The frame on screen stays readable, and comparable, until the new document's first.
         host.paint_cache.carry_frame_list(self.host.paint_cache.take_frame_list());
@@ -305,6 +352,33 @@ impl PageSession {
         self.turn(None, run_raf, measurer)
     }
 
+    fn resource_net_sample(&self, done: &FetchCompleted) -> Option<ResourceNetSample> {
+        let t = done.telemetry.as_ref()?;
+        if !matches!(done.requested_url.scheme(), "http" | "https") || (done.result.is_err() && t.status.is_none()) {
+            return None;
+        }
+        let initiator_type = match done.kind {
+            ResourceKind::Stylesheet { .. } => "link",
+            ResourceKind::Script { .. } | ResourceKind::Module { .. } => "script",
+            ResourceKind::Image { .. } => "img",
+            ResourceKind::JsFetch { .. } => "fetch",
+            ResourceKind::Xhr { .. } => "xmlhttprequest",
+            ResourceKind::Font { .. } => "css",
+            ResourceKind::Media { .. } => "video",
+            ResourceKind::FrameDoc { .. } => "iframe",
+            ResourceKind::Document | ResourceKind::FrameScript { .. } | ResourceKind::FrameStylesheet { .. } => return None,
+        };
+        let (final_url, same_origin_chain) = match &done.result {
+            Ok(crate::fetch_worker::DecodedPayload::Bytes { final_url, same_origin_chain, .. }) => (final_url.clone(), *same_origin_chain),
+            _ => (done.requested_url.clone(), t.redirect_count == 0 && done.requested_url.origin() == self.host.page.origin),
+        };
+        Some(ResourceNetSample {
+            initiator_type, requested_url: done.requested_url.clone(), final_url, same_origin_chain, headers: t.response_headers.clone(),
+            status: t.status.unwrap_or(0), timing: t.timing, redirect_count: t.redirect_count, decoded_bytes: t.decoded_bytes,
+            wall_elapsed_ms: t.finished.duration_since(t.started).as_secs_f64() * 1000.0,
+        })
+    }
+
     /// One turn: the answers that came, `first` ahead of them, then what is due and the frame.
     pub(crate) fn turn(&mut self, first: Option<FetchCompleted>, run_raf: bool, measurer: &mut dyn TextMeasurer) -> Events {
         self.host.clock.refresh_anim();
@@ -312,13 +386,23 @@ impl PageSession {
         self.step_xhr_deadlines(&mut events);
         let mut next = first;
         while let Some(mut done) = next.take().or_else(|| self.worker.try_recv()) {
-            let doc_timing = if done.kind == ResourceKind::Document && done.nav_id == self.nav_id {
-                done.telemetry.as_ref().map(|t| (t.timing, t.redirect_count))
-            } else {
-                None
-            };
+            let mut document_net = None;
+            let mut resource = None;
+            // The browser's own icon loads are no resource of the page's (no PerformanceResourceTiming).
+            let favicon = matches!(done.kind, ResourceKind::Image { key } if key & crate::favicon::FAVICON_KEY_BIT != 0);
+            if done.nav_id == self.nav_id && !favicon {
+                if done.kind == ResourceKind::Document {
+                    document_net = done.telemetry.as_ref().map(|t| {
+                        let encoded = perf_observer_js::encoded_body_size(&t.response_headers, t.timing.transfer_bytes, t.decoded_bytes);
+                        (t.timing, t.redirect_count, encoded)
+                    });
+                } else {
+                    resource = self.resource_net_sample(&done);
+                }
+            }
             self.devtools_net_answered(&mut done);
-            self.complete(done, doc_timing, &mut events);
+            if let Some(sample) = resource { perf_observer_js::record_resource_from_net(&mut self.host, sample); }
+            self.complete(done, document_net, &mut events);
         }
         self.poll_websockets(&mut events);
         self.step_abort_timeouts(&mut events);
@@ -514,6 +598,7 @@ impl PageSession {
         events: &mut Events,
     ) {
         let meta = self.next_doc.take();
+        let nav_meta = self.next_nav_meta.take();
         if self.install_depth >= 8 {
             self.host.js_errors += 1;
             self.host.console(3, "Synchronous navigation limit exceeded".into());
@@ -522,6 +607,7 @@ impl PageSession {
             return;
         }
         self.install_depth += 1;
+        self.host.fonts.mirror(&ResourceOp::Clear);
         events.push(RuntimeEvent::Resource(ResourceOp::Clear));
         // What a document that never showed a frame held back is void: the `Clear` covers it.
         self.deferred_resources.clear();
@@ -536,11 +622,18 @@ impl PageSession {
         self.host.input.reset(events);
         events.append(&mut self.host.events_out);
         self.reset_realm(Page::new(dom, doc, url));
+        self.reset_favicon(events);
         self.host.page.raw_document_html = Some(raw);
         self.devtools_net_navigated();
         self.host.adopt(meta);
+        if let Some(nt) = self.host.page.timing.net_timing {
+            self.host.clock.set_nav_lead_ms(perf_observer_js::net_lead_ms(&nt));
+        }
+        perf_observer_js::init_navigation(&mut self.host, nav_meta.unwrap_or_else(|| NavDocMeta {
+            initial_url: address, nav_type: nav_type_for_intent(intent), ..NavDocMeta::default()
+        }));
         self.restore = restore;
-        self.requested = 0;
+        (self.requested, self.frame_requested) = (0, 0);
         self.stats = PageStats::default();
         self.history_changed(events);
         let doc = self.document;
@@ -687,6 +780,7 @@ impl PageSession {
         if !self.host.actions.is_empty() || !self.host.events_out.is_empty() {
             self.after_turn(events);
         }
+        self.maybe_fetch_favicon(events);
         self.a11y.track_pending_fetches(&self.host.pending_fetches);
         if self.loading && self.pending.is_none() && self.host.ready_state == ReadyState::Complete && self.outstanding == 0 {
             self.loading = false;
@@ -729,6 +823,7 @@ impl PageSession {
             self.host.intersection_pending |= self.host.dirty.paint;
             self.host.dirty.paint |= paint_before_callbacks;
         }
+        if laid_out || self.host.dirty.paint { crate::lazy_images::release_near(&mut self.host); }
         self.flush_web_3d(events);
         crate::elem_bindings::upload_canvases(&mut self.host,events);
         events.append(&mut self.host.events_out);

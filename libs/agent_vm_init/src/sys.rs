@@ -15,7 +15,69 @@ extern "C" {
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn setsid() -> c_int;
+    fn signal(signum: c_int, handler: usize) -> usize;
+    fn raise(sig: c_int) -> c_int;
+    fn poll(fds: *mut PollFd, nfds: NFds, timeout: c_int) -> c_int;
+    fn shutdown(fd: c_int, how: c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
 }
+
+/// `struct pollfd`.
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: std::os::raw::c_short,
+    revents: std::os::raw::c_short,
+}
+#[cfg(target_os = "linux")]
+type NFds = c_ulong;
+#[cfg(target_os = "macos")]
+type NFds = std::os::raw::c_uint;
+
+/// What [`wait_ready`] waits for: data to read, or room to write.
+pub const POLLIN: std::os::raw::c_short = 1;
+pub const POLLOUT: std::os::raw::c_short = 4;
+
+/// Waits until `fd` is ready for `events` ([`POLLIN`] or [`POLLOUT`]) or
+/// `wake` can be read (it was hung up): `false` once `wake` can, whatever
+/// `fd` is, `true` when only `fd` is ready.
+pub fn wait_ready(fd: c_int, events: std::os::raw::c_short, wake: c_int) -> io::Result<bool> {
+    let mut fds = [PollFd { fd, events, revents: 0 }, PollFd { fd: wake, events: POLLIN, revents: 0 }];
+    loop {
+        // SAFETY: poll reads and writes the two `pollfd`s of `fds`.
+        if unsafe { poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
+            return Ok(fds[1].revents == 0);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// Makes reads and writes on `fd` (its open file, so every descriptor on
+/// it) fail with `WouldBlock` instead of waiting.
+pub fn set_nonblocking(fd: c_int) -> io::Result<()> {
+    const F_GETFL: c_int = 3;
+    const F_SETFL: c_int = 4;
+    // SAFETY: fcntl with F_GETFL and F_SETFL takes and returns plain integers.
+    let flags = check(unsafe { fcntl(fd, F_GETFL) })?;
+    // SAFETY: as above.
+    check(unsafe { fcntl(fd, F_SETFL, flags | consts::O_NONBLOCK) })?;
+    Ok(())
+}
+
+/// Shuts the socket `fd` down both ways (`SHUT_RDWR`); on any other
+/// descriptor this does nothing.
+pub fn shutdown_socket(fd: c_int) {
+    // SAFETY: shutdown takes a descriptor number and no memory.
+    unsafe { shutdown(fd, 2) };
+}
+
+/// `SIGPIPE` on Linux and macOS alike.
+const SIGPIPE: c_int = 13;
+/// `SIG_DFL`.
+const SIG_DFL: usize = 0;
 
 #[cfg(target_os = "linux")]
 mod consts {
@@ -25,6 +87,7 @@ mod consts {
     pub const TIOCGPTN: c_ulong = 0x8004_5430;
     pub const TIOCSPTLCK: c_ulong = 0x4004_5431;
     pub const O_NOCTTY: i32 = 0o400;
+    pub const O_NONBLOCK: i32 = 0o4000;
 }
 
 #[cfg(target_os = "macos")]
@@ -36,6 +99,7 @@ mod consts {
     pub const TIOCPTYUNLK: c_ulong = 0x2000_7452;
     pub const TIOCPTYGNAME: c_ulong = 0x4080_7453;
     pub const O_NOCTTY: i32 = 0x20000;
+    pub const O_NONBLOCK: i32 = 0x0004;
 }
 
 #[repr(C)]
@@ -175,6 +239,51 @@ pub fn wait_any() -> io::Result<(i32, ExitInfo)> {
     }
 }
 
+/// Ends this process the way a tool whose reader went away ends: by
+/// `SIGPIPE` with its default action (Rust starts with it ignored), so the
+/// parent sees a signal death, as with the real tool. If the signal does not
+/// end the process, it exits with the shell's `128 + SIGPIPE`.
+pub fn die_of_sigpipe() -> ! {
+    // SAFETY: `signal` takes an integer and a handler value; `SIG_DFL` is
+    // the default action, not a function pointer. `raise` takes an integer.
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
+        raise(SIGPIPE);
+    }
+    std::process::exit(128 + SIGPIPE)
+}
+
+/// Flushes the file system `path` is on, so writes the guest kernel still
+/// holds reach its server (the soft VM's workspace) before the host reads
+/// it. Linux `syncfs`; elsewhere an `fsync` of `path` itself.
+pub fn syncfs_path(path: &std::path::Path) -> io::Result<()> {
+    let dir = File::open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn syncfs(fd: c_int) -> c_int;
+        }
+        // SAFETY: syncfs takes a descriptor `dir` owns for the call.
+        check(unsafe { syncfs(dir.as_raw_fd()) })?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        dir.sync_all()
+    }
+}
+
+/// How far ahead of the clock a `ClockSync` must be to move it: the clock
+/// runs on between reading it and setting it, and a step smaller than this
+/// could land behind where it got to.
+pub const CLOCK_FORWARD_MARGIN_NS: u64 = 1_000_000;
+
+/// Whether a sync to `epoch_ns` moves a clock reading `now_ns` forward only:
+/// it must be more than [`CLOCK_FORWARD_MARGIN_NS`] ahead.
+pub fn clock_moves_forward(now_ns: u64, epoch_ns: u64) -> bool {
+    epoch_ns > now_ns.saturating_add(CLOCK_FORWARD_MARGIN_NS)
+}
+
 /// A file over a raw descriptor this module just created.
 #[cfg(target_os = "linux")]
 fn file_from_fd(fd: c_int) -> File {
@@ -201,6 +310,9 @@ mod linux {
             flags: c_ulong,
             data: *const c_void,
         ) -> c_int;
+        fn clock_settime(clock: c_int, tp: *const TimeSpec) -> c_int;
+        fn adjtimex(buf: *mut Timex) -> c_int;
+        fn fstatfs(fd: c_int, buf: *mut StatFs) -> c_int;
         fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
         fn connect(fd: c_int, addr: *const c_void, len: u32) -> c_int;
         fn reboot(cmd: c_int) -> c_int;
@@ -219,6 +331,41 @@ mod linux {
     const IFF_UP: i16 = 0x1;
     const IFF_RUNNING: i16 = 0x40;
     const LINUX_REBOOT_CMD_POWER_OFF: c_int = 0x4321_fedc;
+    /// `mount(2)` flag: mount read-only.
+    pub const MS_RDONLY: c_ulong = 1;
+    /// `_IOW('R', 0x03, int[2])`: credit entropy to the kernel pool.
+    const RNDADDENTROPY: c_ulong = 0x4008_5203;
+    /// `_IO('R', 0x07)`: reseed the CRNG from the pool now.
+    const RNDRESEEDCRNG: c_ulong = 0x5207;
+    const CLOCK_REALTIME: c_int = 0;
+
+    /// The `long` of the kernel's `struct timespec` and `struct timex`: 64
+    /// bits on 64-bit Linux and on x32 (32-bit pointers, 64-bit fields), 32
+    /// bits on other 32-bit Linux.
+    #[cfg(any(target_pointer_width = "64", target_arch = "x86_64"))]
+    type KLong = i64;
+    #[cfg(not(any(target_pointer_width = "64", target_arch = "x86_64")))]
+    type KLong = i32;
+
+    #[repr(C)]
+    struct TimeSpec {
+        tv_sec: KLong,
+        tv_nsec: KLong,
+    }
+
+    /// `CLOCK_REALTIME` now, in nanoseconds after the epoch.
+    fn realtime_ns() -> u64 {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.map_or(0, |d| d.as_nanos().min(u128::from(u64::MAX)) as u64)
+    }
+
+    /// `struct rand_pool_info` with room for one resume seed.
+    #[repr(C)]
+    struct RandPoolInfo {
+        entropy_count: c_int,
+        buf_size: c_int,
+        buf: [u8; 64],
+    }
 
     fn cstring(s: &str) -> io::Result<CString> {
         CString::new(s).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in a path"))
@@ -226,6 +373,17 @@ mod linux {
 
     /// `mount(2)` with no flags: `source` of type `fstype` onto `target`.
     pub fn mount_fs(source: &str, target: &str, fstype: &str, data: Option<&str>) -> io::Result<()> {
+        mount_fs_with_flags(source, target, fstype, 0, data)
+    }
+
+    /// `mount(2)` with `flags` (such as [`MS_RDONLY`]).
+    pub fn mount_fs_with_flags(
+        source: &str,
+        target: &str,
+        fstype: &str,
+        flags: c_ulong,
+        data: Option<&str>,
+    ) -> io::Result<()> {
         let source = cstring(source)?;
         let target = cstring(target)?;
         let fstype = cstring(fstype)?;
@@ -233,8 +391,171 @@ mod linux {
         let data_ptr = data.as_ref().map_or(std::ptr::null(), |d| d.as_ptr() as *const c_void);
         // SAFETY: every pointer is a NUL-terminated string that lives across
         // the call, or null for the optional data.
-        check(unsafe { mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), 0, data_ptr) })?;
+        check(unsafe { mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr(), flags, data_ptr) })?;
         Ok(())
+    }
+
+    /// Mixes `seed` into the kernel's entropy pool, crediting all 512 bits,
+    /// then reseeds the CRNG from it at once: after this, every clone of one
+    /// template draws different random numbers. Needs `CAP_SYS_ADMIN`.
+    pub fn seed_kernel_rng(seed: &[u8; 64]) -> io::Result<()> {
+        let random = File::open("/dev/urandom")?;
+        let info = RandPoolInfo { entropy_count: 512, buf_size: 64, buf: *seed };
+        // SAFETY: RNDADDENTROPY reads one `rand_pool_info` header and then
+        // `buf_size` (64) bytes, all inside `info`, valid for the call.
+        check(unsafe { ioctl(random.as_raw_fd(), RNDADDENTROPY, &info as *const RandPoolInfo) })?;
+        // SAFETY: RNDRESEEDCRNG takes no argument.
+        check(unsafe { ioctl(random.as_raw_fd(), RNDRESEEDCRNG, 0 as c_int) })?;
+        Ok(())
+    }
+
+    /// Sets `CLOCK_REALTIME` to `epoch_ns` nanoseconds after the epoch; a
+    /// time whose seconds do not fit the kernel's `long` is refused, never
+    /// wrapped to another date.
+    pub fn set_realtime(epoch_ns: u64) -> io::Result<()> {
+        if epoch_ns == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no wall clock given"));
+        }
+        let tv_sec = KLong::try_from(epoch_ns / 1_000_000_000)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the wall clock is past this system's time range"))?;
+        let ts = TimeSpec { tv_sec, tv_nsec: (epoch_ns % 1_000_000_000) as KLong };
+        // SAFETY: clock_settime reads one `timespec` through the pointer.
+        check(unsafe { clock_settime(CLOCK_REALTIME, &ts as *const TimeSpec) })?;
+        Ok(())
+    }
+
+    /// `struct timex` (its size is checked per target below); only `modes`
+    /// and `time` are filled in.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Timex {
+        modes: std::os::raw::c_uint,
+        offset: KLong,
+        freq: KLong,
+        maxerror: KLong,
+        esterror: KLong,
+        status: c_int,
+        constant: KLong,
+        precision: KLong,
+        tolerance: KLong,
+        time_sec: KLong,
+        /// Nanoseconds with `ADJ_NANO`.
+        time_usec: KLong,
+        tick: KLong,
+        ppsfreq: KLong,
+        jitter: KLong,
+        shift: c_int,
+        stabil: KLong,
+        jitcnt: KLong,
+        calcnt: KLong,
+        errcnt: KLong,
+        stbcnt: KLong,
+        tai: c_int,
+        reserved: [c_int; 11],
+    }
+
+    /// Moves `CLOCK_REALTIME` forward to `epoch_ns`, never back: a time not
+    /// clearly ahead of the clock ([`clock_moves_forward`]) is left alone,
+    /// and the step is an offset the kernel adds to the clock as it reads
+    /// at that moment (`adjtimex` with `ADJ_SETOFFSET | ADJ_NANO`), so
+    /// however late the call runs, the clock only moves ahead. `Ok(true)`
+    /// when it moved.
+    pub fn set_realtime_forward(epoch_ns: u64) -> io::Result<bool> {
+        let now = realtime_ns();
+        if !clock_moves_forward(now, epoch_ns) {
+            return Ok(false);
+        }
+        step_realtime(epoch_ns, epoch_ns - now).map(|()| true)
+    }
+
+    /// Steps the clock ahead by `delta_ns`, toward `epoch_ns`. A step whose
+    /// seconds do not fit [`KLong`] sets the clock to `epoch_ns` instead,
+    /// only while that is still ahead of it ([`set_realtime`] refuses a
+    /// time it cannot hold).
+    fn step_realtime(epoch_ns: u64, delta_ns: u64) -> io::Result<()> {
+        const ADJ_SETOFFSET: std::os::raw::c_uint = 0x0100;
+        const ADJ_NANO: std::os::raw::c_uint = 0x2000;
+        let Ok(time_sec) = KLong::try_from(delta_ns / 1_000_000_000) else {
+            return if epoch_ns > realtime_ns() { set_realtime(epoch_ns) } else { Ok(()) };
+        };
+        let mut tx = Timex {
+            modes: ADJ_SETOFFSET | ADJ_NANO,
+            time_sec,
+            time_usec: (delta_ns % 1_000_000_000) as KLong,
+            ..Timex::default()
+        };
+        // SAFETY: adjtimex reads and writes one `struct timex`, all of `tx`.
+        check(unsafe { adjtimex(&mut tx) })?;
+        Ok(())
+    }
+
+    /// Whether the kernel has a guest-to-host vsock transport: `/dev/vsock`
+    /// names a guest context id (3 and up) for this machine. The vsock core
+    /// alone, or only its loopback, answers `VMADDR_CID_ANY` or 1.
+    pub fn vsock_available() -> bool {
+        const IOCTL_VM_SOCKETS_GET_LOCAL_CID: c_ulong = 0x7b9;
+        let Ok(dev) = File::open("/dev/vsock") else { return false };
+        let mut cid: u32 = u32::MAX;
+        // SAFETY: the ioctl writes one `u32` through the pointer.
+        let ret = unsafe { ioctl(dev.as_raw_fd(), IOCTL_VM_SOCKETS_GET_LOCAL_CID, &mut cid as *mut u32) };
+        ret >= 0 && (3..u32::MAX).contains(&cid)
+    }
+
+    /// The start of `struct statfs`, the same on every Linux ABI: `f_type`
+    /// and `f_bsize`, a kernel `long` each.
+    #[repr(C)]
+    struct StatFsPrefix {
+        f_type: KLong,
+        f_bsize: KLong,
+    }
+
+    /// `struct statfs`: only `f_type` is read; the rest is room for the
+    /// kernel to fill.
+    #[repr(C)]
+    struct StatFs {
+        prefix: StatFsPrefix,
+        rest: [u64; 32],
+    }
+
+    // The sizes the kernel ABI fixes, stated per target rather than derived
+    // from `KLong`, so a wrong width for a target fails to build: 64-bit
+    // Linux and x32 (`x86_64` with 32-bit pointers) have 64-bit fields,
+    // other 32-bit Linux 32-bit ones.
+    #[cfg(any(target_pointer_width = "64", target_arch = "x86_64"))]
+    const _: () = {
+        assert!(size_of::<KLong>() == 8, "the kernel's long is 64 bits here");
+        assert!(size_of::<Timex>() == 208, "struct timex");
+        assert!(size_of::<TimeSpec>() == 16, "struct timespec");
+        assert!(size_of::<StatFsPrefix>() == 16, "f_type and f_bsize of struct statfs");
+    };
+    #[cfg(all(target_pointer_width = "32", not(target_arch = "x86_64")))]
+    const _: () = {
+        assert!(size_of::<KLong>() == 4, "the kernel's long is 32 bits here");
+        assert!(size_of::<Timex>() == 128, "struct timex");
+        assert!(size_of::<TimeSpec>() == 8, "struct timespec");
+        assert!(size_of::<StatFsPrefix>() == 8, "f_type and f_bsize of struct statfs");
+    };
+
+    /// The `f_type` of a FUSE file system (virtio-fs is one).
+    pub const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+
+    /// The file system type (`statfs` `f_type`) `path` is on.
+    pub fn fs_magic(path: &std::path::Path) -> io::Result<i64> {
+        let dir = File::open(path)?;
+        let mut buf = StatFs { prefix: StatFsPrefix { f_type: 0, f_bsize: 0 }, rest: [0; 32] };
+        // SAFETY: fstatfs writes one `struct statfs`, which fits in `buf`,
+        // for the descriptor `dir` owns.
+        check(unsafe { fstatfs(dir.as_raw_fd(), &mut buf) })?;
+        Ok(buf.prefix.f_type as i64)
+    }
+
+    /// PID 1's resume order (Plan §4.2): seed and reseed the kernel CSPRNG,
+    /// then set the wall clock. `(clock_ok, rng_ok)` for the `ResumeAck`.
+    /// An all-zero seed is refused: it would make clones share a stream.
+    pub fn apply_resume_seed(entropy: &[u8; 64], epoch_ns: u64) -> (bool, bool) {
+        let rng_ok = entropy.iter().any(|b| *b != 0) && seed_kernel_rng(entropy).is_ok();
+        let clock_ok = set_realtime(epoch_ns).is_ok();
+        (clock_ok, rng_ok)
     }
 
     #[repr(C)]

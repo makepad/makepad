@@ -22,6 +22,8 @@ pub use cssom::{
 };
 pub mod layout_props;
 mod transform;
+pub mod font_units;
+pub use font_units::{FaceUnitEntry, FaceUnitMetrics, FontUnitTable};
 pub mod font_face;
 pub use font_face::*;
 pub mod charset_css;
@@ -90,10 +92,14 @@ pub use devtools_rules::{
 };
 mod engine;
 mod fast_hash;
+mod nth_cache;
+mod prepared_fast;
 mod scratch;
 mod media_cache;
 pub use scratch::StyleScratch;
 mod cssom_serialize;
+mod custom_props;
+pub use custom_props::Iter as CustomPropertiesIter;
 mod cssom_serialize_bg;
 mod cssom_serialize_fx;
 pub use cssom_serialize_fx::basic_shape_css;
@@ -115,12 +121,13 @@ pub mod style_ext;
 
 pub use bloom::AncestorBloom;
 pub use cascade::{RuleSet, StyleEngine};
+pub use engine::{extract_subject_keys, SubjectKey};
 pub use parallel::{StyleRequest, PARALLEL_STYLE_THRESHOLD};
 pub use transform::{invert_affine, map_point, mul_affine, resolve_transform_matrix, resolve_transform_matrix3d, TransformOp, TransformOrigin};
 pub use layout_props::{
     AspectRatio, BackgroundClip, BorderCollapse, GridArea, GridAutoFlow,
     GridLine, JustifyItems, JustifySelf, LineName, ObjectFit, ObjectPosition, TableLayout, TrackBreadth, TrackEntry, TrackRepeat,
-    TrackSize, MAX_GRID_TRACKS,
+    TrackSize, MAX_GRID_LINE, MAX_GRID_TRACKS,
 };
 pub use parser::{
     parse_declaration_list, parse_inline_style, parse_media_query_list, parse_stylesheet, CssRule,
@@ -129,7 +136,7 @@ pub use parser::{
 };
 pub use selector::{
     parse_selector_list, parse_selector_str, AttrCase, ComplexSelector, CssError, PseudoElement, RelativeSelector,
-    PseudoState, SelectorElement, SelectorList, Specificity,
+    PseudoState, SelectorElement, SelectorList, Specificity, TargetRel,
 };
 pub use style::{
     forms_stacking_context, AlignContent, AlignItems, AlignSelf, BackgroundImage, BackgroundPosition, BackgroundRepeat,
@@ -147,3 +154,10 @@ pub use values::{
     parse_color, parse_color_ctx, parse_color_str, CalcNode, ColorCtx, LengthCtx, LengthOrAuto, LengthPercentage,
     NAMED_COLORS,
 };
+
+#[cfg(test)]
+mod c3p2_tests;
+#[cfg(test)]
+mod dod_tests;
+#[cfg(test)]
+mod dod12a_tests;

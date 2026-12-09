@@ -3,9 +3,21 @@
 use super::*;
 
 impl PageSession {
+    /// Moves every document's module graphs on: the page's, and those of its frames that have any.
     pub(crate) fn advance_module_graphs(&mut self, events: &mut Events) {
+        let page = self.host.page.doc;
+        let docs: Vec<NodeId> = self.host.module_maps()
+            .filter(|(doc, m)| *doc == page || !m.graphs.is_empty()).map(|(doc, _)| doc).collect();
         let nav = self.nav_id;
-        for fetch in self.update_module_graphs(events) {
+        for doc in docs {
+            if self.nav_id != nav { break; }
+            self.advance_doc_modules(doc, events);
+        }
+    }
+
+    pub(super) fn advance_doc_modules(&mut self, doc: NodeId, events: &mut Events) {
+        let nav = self.nav_id;
+        for fetch in self.update_module_graphs(doc, events) {
             if self.nav_id != nav { break; }
             self.submit_module_fetch(fetch.id, fetch.url, fetch.credentials, fetch.blocks_load, None, events);
         }
@@ -13,20 +25,24 @@ impl PageSession {
 
     /// Reserve each missing URL once, even when several roots share a frontier.
     /// Submit after the walk so immediate worker failures cannot reenter it.
-    pub(super) fn update_module_graphs(&mut self, events: &mut Events) -> Vec<ModuleFetch> {
+    fn update_module_graphs(&mut self, doc: NodeId, events: &mut Events) -> Vec<ModuleFetch> {
         let mut fetches = Vec::new();
-        if self.host.modules.advancing {
-            self.host.modules.advance_again = true;
+        let Some(mods) = doc_mods!(self.host, doc) else { return fetches };
+        if mods.advancing {
+            mods.advance_again = true;
             return fetches;
         }
-        self.host.modules.advancing = true;
+        mods.advancing = true;
         let nav = self.nav_id;
+        let (limit, max_depth) = (self.config.max_modules_per_document, self.config.max_module_graph_depth);
         loop {
-            self.host.modules.advance_again = false;
-            let ids: Vec<_> = self.host.modules.graphs.keys().copied().collect();
+            // A frame that navigated away took its map, and the fetches reserved in it, along.
+            let Some(mods) = doc_mods!(self.host, doc) else { return Vec::new() };
+            mods.advance_again = false;
+            let ids: Vec<_> = mods.graphs.keys().copied().collect();
             for id in ids {
                 if self.nav_id != nav { return Vec::new(); }
-                let mods = &self.host.modules;
+                let Some(mods) = doc_mods!(self.host, doc) else { return Vec::new() };
                 let Some(graph) = mods.graphs.get(&id) else { continue };
                 if graph.ready_to_run { continue; }
                 let credentials = graph.credentials;
@@ -34,14 +50,15 @@ impl PageSession {
                 let blocks_load = target.node().is_some();
                 let state = match &graph.error {
                     Some(e) => Err(e.clone()),
-                    None => mods.inspect(&graph.root_url, self.config.max_module_graph_depth),
+                    None => mods.inspect(&graph.root_url, max_depth),
                 };
                 let error = match state {
                     Ok(GraphState::Loading(missing)) => {
-                        if missing.len() <= self.config.max_modules_per_document.saturating_sub(mods.entries.len()) {
+                        if missing.len() <= limit.saturating_sub(mods.entries.len()) {
                             for (key, url) in missing {
                                 let url_id = self.host.fresh_id();
-                                if self.host.modules.reserve(&key, url_id, self.config.max_modules_per_document) == Ok(true) {
+                                let Some(mods) = doc_mods!(self.host, doc) else { return Vec::new() };
+                                if mods.reserve(&key, url_id, limit) == Ok(true) {
                                     fetches.push(ModuleFetch { id: url_id, url, credentials, blocks_load });
                                 }
                             }
@@ -56,7 +73,7 @@ impl PageSession {
                     }
                     Err(e) => Some(e),
                 };
-                let graph = self.host.modules.graphs.get_mut(&id).unwrap();
+                let Some(graph) = doc_mods!(self.host, doc).and_then(|m| m.graphs.get_mut(&id)) else { continue };
                 graph.ready_to_run = true;
                 graph.error = error;
                 if !matches!(target, GraphTarget::DeferredScript { .. } | GraphTarget::OrderedScript { .. }) { self.run_graph(id, events); }
@@ -64,31 +81,61 @@ impl PageSession {
             if self.nav_id != nav { return Vec::new(); }
             self.drain_ordered(events);
             if self.nav_id != nav { return Vec::new(); }
-            self.drain_defer(events);
+            if doc == self.host.page.doc { self.drain_defer(events); } else { self.frame_module_progress(doc, events); }
             if self.nav_id != nav { return Vec::new(); }
-            if !self.host.modules.advance_again { break; }
+            match doc_mods!(self.host, doc) {
+                Some(mods) if mods.advance_again => {}
+                Some(mods) => { mods.advancing = false; break; }
+                None => return Vec::new(),
+            }
         }
-        self.host.modules.advancing = false;
         fetches
     }
 
     pub(crate) fn run_deferred_module(&mut self, id: u64, node: NodeId, events: &mut Events) -> bool {
-        debug_assert_eq!(self.host.modules.graphs[&id].target.node(), Some(node));
-        self.host.modules.evaluating_defer = true;
+        let Some(doc) = self.host.modules_doc(|m| m.graphs.contains_key(&id)) else { return true };
+        let mods = doc_mods!(self.host, doc).expect("the graph's document");
+        debug_assert_eq!(mods.graphs[&id].target.node(), Some(node));
+        mods.evaluating_defer = true;
         self.run_graph(id, events);
-        !self.host.modules.evaluating_defer
+        doc_mods!(self.host, doc).is_none_or(|m| !m.evaluating_defer)
+    }
+
+    /// A frame document's module script ran, settled or failed: once its parser is done, its
+    /// remaining deferred scripts, then `DOMContentLoaded` and `load`, may go on.
+    pub(crate) fn frame_module_progress(&mut self, doc: NodeId, events: &mut Events) {
+        let Some(iframe) = self.host.frames.frame_of_doc(doc) else { return };
+        let Some(load_id) = self.host.frames.by_iframe.get(&iframe).filter(|f| f.parser.is_none()).map(|f| f.load_id) else { return };
+        self.finish_frame_load(iframe, load_id, self.document, events);
+    }
+
+    /// Makes `to`'s realm (`None` = the page's) the running one and returns the one before.
+    /// The closures that the code of the realm being left (`None` = the page's) put on its
+    /// window are wrapped first, so they switch back when called from elsewhere.
+    fn module_realm(&mut self, to: Option<NodeId>, leaving: Option<NodeId>) -> Option<NodeId> {
+        let js = self.js.as_mut()?;
+        js.with_context(Some(&mut self.host), |cx| {
+            let _ = crate::frames::wrap_frame_globals(cx, leaving);
+            with_host(cx, |vm, h| Ok(crate::frames::switch_frame(vm, h, to)))
+        }).ok().flatten()
     }
 
     pub(crate) fn run_graph(&mut self, id: u64, events: &mut Events) {
+        let Some(doc) = self.host.modules_doc(|m| m.graphs.contains_key(&id)) else { return };
+        let frame = if doc == self.host.page.doc { None } else { self.host.frames.frame_of_doc(doc) };
         self.set_fuel(self.config.script_ops_budget);
+        // A frame document's module links and runs in the frame's realm, and so do the
+        // reactions its evaluation queues right away.
+        let prev = frame.map(|iframe| self.module_realm(Some(iframe), None));
         // Keep the graph (including its promise capability or DOM node) rooted
         // through Link, namespace creation and Evaluate, all of which may fail.
-        let graph = &self.host.modules.graphs[&id];
+        let mods = doc_mods!(self.host, doc).expect("the graph's document");
+        let graph = &mods.graphs[&id];
         let target = graph.target;
         let result = if let Some(e) = graph.error.clone() { Err(e) } else {
-            let Some(ModuleEntry::Ready { id: root, .. }) = self.host.modules.entries.get(&graph.root_url) else { unreachable!() };
+            let Some(ModuleEntry::Ready { id: root, .. }) = mods.entries.get(&graph.root_url) else { unreachable!() };
             let root = *root;
-            let root_url = self.host.modules.url_by_module.get(&root).map(ToString::to_string);
+            let root_url = mods.url_by_module.get(&root).map(ToString::to_string);
             let js = self.js.as_mut().unwrap();
             (|| -> JsResult<()> {
                 if let Err(e) = js.link_module(root, Some(&mut self.host)) {
@@ -113,12 +160,13 @@ impl PageSession {
                 match target {
                     GraphTarget::DynamicImport { cap } => {
                         let ns = js.module_namespace(root)?;
-                        self.host.modules.dynamic_waiters.insert(id, (cap, ns));
+                        if let Some(mods) = doc_mods!(self.host, doc) { mods.dynamic_waiters.insert(id, (cap, ns)); }
                     }
                     GraphTarget::AsyncScript { node, external }
                     | GraphTarget::OrderedScript { node, external }
                     | GraphTarget::DeferredScript { node, external } => {
-                        self.host.modules.script_waiters.insert(id, (node, matches!(target, GraphTarget::DeferredScript { .. }), external));
+                        let deferred = matches!(target, GraphTarget::DeferredScript { .. });
+                        if let Some(mods) = doc_mods!(self.host, doc) { mods.script_waiters.insert(id, (node, deferred, external)); }
                         self.stats.scripts_executed += 1;
                     }
                 }
@@ -134,15 +182,21 @@ impl PageSession {
                 Ok(())
             })().map_err(|e| LoadError::Exception(e, root_url))
         };
-        if let Err(error) = result { self.fail_graph(id, target, error, events); }
-        else { self.host.modules.graphs.remove(&id); }
+        let failed = result.is_err();
+        if let Err(error) = result { self.fail_graph(doc, id, target, error, events); }
+        else if let Some(mods) = doc_mods!(self.host, doc) { mods.graphs.remove(&id); }
         self.microtasks(events);
+        if let Some(prev) = prev { self.module_realm(prev, frame); }
+        // A failed frame module script settles nothing: its document moves on from here.
+        if failed && frame.is_some() && target.node().is_some() { self.host.actions.push(HostAction::ModuleFrameProgress(doc)); }
         self.after_turn(events);
     }
 
-    fn fail_graph(&mut self, id: u64, target: GraphTarget, error: LoadError, events: &mut Events) {
-        self.host.modules.dynamic_waiters.remove(&id);
-        self.host.modules.script_waiters.remove(&id);
+    fn fail_graph(&mut self, doc: NodeId, id: u64, target: GraphTarget, error: LoadError, events: &mut Events) {
+        if let Some(mods) = doc_mods!(self.host, doc) {
+            mods.dynamic_waiters.remove(&id);
+            mods.script_waiters.remove(&id);
+        }
         let (is_js_err, err_url) = match &error {
             LoadError::Exception(_, u) => (true, u.clone()),
             LoadError::Message(_) => (false, None),
@@ -166,7 +220,7 @@ impl PageSession {
                     JsException::Thrown(v) if is_js_err => {
                         let url = match err_url.as_deref() {
                             Some(u) => u.to_owned(),
-                            None => with_host(cx, |_, h| Ok(h.page.url.to_string()))?,
+                            None => with_host(cx, |_, h| Ok(if doc == h.page.doc { h.page.url.to_string() } else { h.document_url(doc).to_string() }))?,
                         };
                         crate::events_extra::report_exception_at(cx, v, &url, 1, 1)
                     }
@@ -178,8 +232,10 @@ impl PageSession {
             reported
         });
         if let Err(e) = result { self.report_error(e); }
-        self.host.modules.graphs.remove(&id);
-        if matches!(target, GraphTarget::DeferredScript { .. }) { self.host.modules.evaluating_defer = false; }
+        if let Some(mods) = doc_mods!(self.host, doc) {
+            mods.graphs.remove(&id);
+            if matches!(target, GraphTarget::DeferredScript { .. }) { mods.evaluating_defer = false; }
+        }
         if let Some(node) = target.node() {
             if !is_js_err {
                 self.fire(Some(node), "error", "Event", false, false, Default::default(), events);
@@ -201,7 +257,8 @@ impl PageSession {
         mods.advance_again = false;
         self.host.page.ordered_scripts.retain(|item| matches!(item, DeferItem::Classic { .. }));
         self.host.page.defer_queue.retain(|item| matches!(item, DeferItem::Classic { .. }));
-        self.host.actions.retain(|a| !matches!(a, HostAction::ModuleFetch { .. } | HostAction::ModuleAdvance | HostAction::ModuleDeferContinue));
+        self.host.actions.retain(|a| !matches!(a, HostAction::ModuleFetch { .. } | HostAction::ModuleAdvance
+            | HostAction::ModuleDeferContinue | HostAction::ModuleFrameProgress(_)));
         if mods.graphs.is_empty() && mods.dynamic_waiters.is_empty() { return; }
         let Some(js) = &mut self.js else { return };
         let result = js.with_context(Some(&mut self.host), |cx| {

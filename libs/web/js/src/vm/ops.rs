@@ -63,10 +63,10 @@ impl JsContext<'_> {
     pub(super) fn is_strict(&self) -> bool {
         self.vm.frames.last().is_some_and(|f| {
             let code = self.vm.heap.func(f.func);
-            code.strict
-                || (!code.strict_ranges.is_empty() && {
+            code.strict()
+                || (!code.strict_ranges().is_empty() && {
                     let pc = f.pc.saturating_sub(1);
-                    code.strict_ranges.iter().any(|&(lo, hi)| pc >= lo && pc < hi)
+                    code.strict_ranges().iter().any(|&(lo, hi)| pc >= lo && pc < hi)
                 })
         })
     }
@@ -185,8 +185,8 @@ impl JsContext<'_> {
         let (obj, key) = (self.vm.stack[len - 2], self.vm.stack[len - 1]);
         let mut fast = None;
         if let (Some(o), Some(i)) = (obj.as_obj(), key.as_int()) {
-            if let ObjectKind::Array { elements, .. } = &self.vm.heap.obj(o).kind {
-                fast = elements.get(i as usize).copied().filter(|v| i >= 0 && !v.is_hole());
+            if let Some(a) = self.vm.heap.array(o) {
+                fast = a.elements.get(i as usize).copied().filter(|v| i >= 0 && !v.is_hole());
             }
         }
         let v = match fast {
@@ -211,8 +211,8 @@ impl JsContext<'_> {
         let (obj, key, val) = (self.vm.stack[len - 3], self.vm.stack[len - 2], self.vm.stack[len - 1]);
         let mut done = false;
         if let (Some(o), Some(i)) = (obj.as_obj(), key.as_int()) {
-            if let ObjectKind::Array { elements, .. } = &mut self.vm.heap.obj_mut(o).kind {
-                if let Some(slot) = elements.get_mut(i as usize).filter(|slot| !slot.is_hole()) {
+            if let Some(a) = self.vm.heap.array_mut(o) {
+                if let Some(slot) = a.elements.get_mut(i as usize).filter(|slot| !slot.is_hole()) {
                     *slot = val;
                     done = true;
                 }
@@ -238,7 +238,7 @@ impl JsContext<'_> {
         let name: Option<Rc<str>> = if let Some(a) = key.as_private_key() {
             (!self.vm.atoms.is_symbol(a)).then(|| self.vm.atoms.to_rc(a))
         } else if let Some(s) = key.as_str_id() {
-            Some(self.vm.heap.str(s).clone())
+            Some(self.vm.heap.str_rc(s))
         } else if let Some(n) = key.as_number() {
             Some(Rc::from(crate::value::number_to_string(n)))
         } else if let Some(b) = key.as_bool() {
@@ -285,19 +285,6 @@ impl JsContext<'_> {
         Ok(ok)
     }
 
-    pub(crate) fn is_constructor(&self, v: JsValue) -> bool {
-        let Some(mut o) = v.as_obj() else { return false };
-        loop {
-            match &self.vm.heap.obj(o).kind {
-                ObjectKind::Closure { func, .. } => return self.vm.heap.func(*func).is_constructor(),
-                ObjectKind::NativeFn { is_ctor, .. } => return *is_ctor,
-                ObjectKind::Proxy { constructable, .. } => return *constructable,
-                ObjectKind::BoundFn { target, .. } => o = *target,
-                _ => return false,
-            }
-        }
-    }
-
     /// `[superclass? ctor] -> [ctor prototype]`
     pub(super) fn make_class(&mut self, has_super: bool) -> JsResult<()> {
         let len = self.vm.stack.len();
@@ -324,9 +311,7 @@ impl JsContext<'_> {
         vm.define_value(proto, Atom::CONSTRUCTOR, ctor_val, PropFlags::HIDDEN);
         vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
         vm.set_object_proto(ctor, Some(ctor_parent));
-        if let ObjectKind::Closure { home_object, .. } = &mut vm.heap.obj_mut(ctor).kind {
-            *home_object = Some(proto);
-        }
+        vm.heap.set_closure_home(ctor, Some(proto));
         if has_super {
             vm.stack.remove(len - 2);
         }
@@ -343,9 +328,7 @@ impl JsContext<'_> {
         let f = *vm.stack.last().expect("method");
         let target = vm.stack[vm.stack.len() - 2].as_obj().expect("method target");
         let fid = f.as_obj().expect("method closure");
-        if let ObjectKind::Closure { home_object, .. } = &mut vm.heap.obj_mut(fid).kind {
-            *home_object = Some(target);
-        }
+        vm.heap.set_closure_home(fid, Some(target));
         let enumerable = kind & 0x80 != 0;
         let kind = kind & 0x7f;
         // A plain method compiled under its own key already carries that
@@ -377,10 +360,7 @@ impl JsContext<'_> {
 
     pub(super) fn super_base(&mut self) -> JsResult<Option<ObjId>> {
         let closure = self.vm.frames.last().expect("frame").closure;
-        let home = match &self.vm.heap.obj(closure).kind {
-            ObjectKind::Closure { home_object, .. } => *home_object,
-            _ => None,
-        };
+        let home = self.vm.heap.closure_home(closure);
         match home {
             Some(h) => self.mop_get_proto(h),
             None => Err(self.vm.throw_error(ErrorKind::SyntaxError, "'super' keyword unexpected here")),
@@ -471,14 +451,14 @@ pub(crate) fn build_frame_arguments(vm: &mut Vm, frame_idx: usize, unmapped: boo
         let code = vm.heap.func(func).clone();
         let limit = args.len().min(code.param_count as usize);
         map = vec![None; limit];
-        for &pi in &code.mapped_params {
+        for &pi in code.mapped_params() {
             if (pi as usize) < limit {
                 map[pi as usize] = Some(vm.capture_upvalue(base + pi as usize));
             }
         }
         vm.heap.note_alloc(map.len() * std::mem::size_of::<Option<UpvalueId>>());
     }
-    let obj = vm.alloc_object(Some(vm.realm.object_proto), ObjectKind::Arguments { map });
+    let obj = vm.alloc_object(Some(vm.realm.object_proto), ObjectKind::Arguments(Box::new(map)));
     for (i, v) in args.iter().enumerate() {
         if let Some(key) = Atom::from_index(i as u32) {
             vm.define_value(obj, key, *v, PropFlags::DEFAULT);
@@ -516,10 +496,10 @@ impl Vm {
 
 impl Vm {
     fn append_dense_literal(&mut self, arr: ObjId, val: JsValue) -> bool {
-        if let ObjectKind::Array { elements, len, .. } = &mut self.heap.obj_mut(arr).kind {
-            if let Some(next) = len.checked_add(1) {
-                elements.push(val);
-                *len = next;
+        if let Some(a) = self.heap.array_mut(arr) {
+            if let Some(next) = a.len.checked_add(1) {
+                a.elements.push(val);
+                a.len = next;
                 return true;
             }
         }
@@ -717,7 +697,7 @@ impl JsContext<'_> {
             let add_fn = self.vm.new_native_fn("addInitializer", 1, decor_add_initializer, false);
             let bound = self.vm.alloc_object(
                 Some(self.vm.realm.function_proto),
-                ObjectKind::BoundFn { target: add_fn, bound_this: init_arr, bound_args: Vec::new() },
+                ObjectKind::new_bound_fn(add_fn, init_arr, Vec::new()),
             );
             let k_add = self.vm.atoms.intern("addInitializer");
             self.vm.define_value(ctx, k_add, JsValue::from_obj(bound), PropFlags::DEFAULT);

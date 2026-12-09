@@ -18,12 +18,18 @@ extern crate alloc;
 
 pub mod dma;
 pub mod ecam;
+pub mod gen4;
+pub mod gpio;
 pub mod rc;
 pub mod regs;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_m4;
 
 pub use dma::{ApplePciDmaAlloc, ApplePciDmaBuf, DartDomain, IovaPool, SharedDart};
 pub use ecam::{AppleEcam, OutboundAllocator, PcieRange};
+pub use gen4::{apply_tunables_rw, RcGen, Tunable32};
+pub use gpio::T8101Gpio;
 pub use rc::{ApplePciBar, ApplePciEndpoint, ApplePcie, PcieConfig, PciePlatform, PortState};

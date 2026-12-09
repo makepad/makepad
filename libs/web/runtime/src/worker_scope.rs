@@ -14,7 +14,7 @@ use crate::worker_js::{WorkerScope, WorkerType};
 use crate::worker_wire::{serialize, WorkerToMain};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{ErrorKind, JsContext, JsException, JsValue, ObjectKind, PropFlags};
+use makepad_js::{ErrorKind, JsContext, JsException, JsValue, PropFlags};
 use makepad_web_net::{CredentialsMode, RequestMode, Url};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -52,7 +52,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost, scope: &Arc<WorkerScope>) {
     method(vm, global, "importScripts", 0, import_scripts);
     let reader = define_interface(vm, h, "FileReaderSync", "", |cx, _, _| {
         let proto = new_proto(cx, "FileReaderSync")?;
-        Ok(JsValue::from_obj(cx.vm.alloc_object(Some(proto), ObjectKind::Ordinary)))
+        Ok(JsValue::from_obj(cx.vm.alloc_ordinary(Some(proto))))
     });
     method(vm, reader, "readAsArrayBuffer", 1, |cx, _, a| read_sync(cx, arg(a, 0), 0));
     method(vm, reader, "readAsText", 1, |cx, _, a| read_sync(cx, arg(a, 0), 1));
@@ -63,7 +63,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost, scope: &Arc<WorkerScope>) {
 /// A `WorkerLocation`: the script URL's parts, read-only.
 fn worker_location(vm: &mut Vm, h: &mut WebHost, url: &Url) -> JsValue {
     let proto = define_interface(vm, h, "WorkerLocation", "", illegal);
-    let obj = vm.alloc_object(Some(proto), ObjectKind::Ordinary);
+    let obj = vm.alloc_ordinary(Some(proto));
     let host = url.host().map(|host| host.to_string()).unwrap_or_default();
     let port = url.port().map(|p| p.to_string()).unwrap_or_default();
     let parts = [
@@ -92,9 +92,7 @@ pub(crate) fn eval_classic(cx: &mut JsContext, source: &str, url: &str) -> JsRes
     let compiled = makepad_js::parser::parse_script(source, &mut vm.atoms)
         .and_then(|(ast, root)| makepad_js::compiler::compile_script(&ast, root, &vm.atoms, &mut vm.heap, name));
     let func = compiled.map_err(|e| vm.throw_error(ErrorKind::SyntaxError, &format!("{} ({url}:{})", e.message, e.line)))?;
-    let script = vm.alloc_object(Some(vm.realm.function_proto), ObjectKind::Closure {
-        func, upvalues: vec![], home_object: None, field_init: None, is_arrow: false,
-    });
+    let script = vm.alloc_script_closure(func);
     let global = JsValue::from_obj(vm.global);
     cx.call(JsValue::from_obj(script), global, &[]).map(|_| ())
 }

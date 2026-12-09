@@ -14,6 +14,8 @@ use makepad_web_css::{BoxStyle, Direction, LengthOrAuto};
 use makepad_web_types::{EdgeSizes, Point};
 use std::ops::Range;
 
+#[path = "grid_lane_baseline.rs"]
+mod lane_baseline;
 #[path = "grid_lane_wm.rs"]
 pub(super) mod lane_wm;
 #[path = "grid_lane_packing.rs"]
@@ -51,7 +53,12 @@ pub(crate) fn intrinsic_stacking_widths(
                 .map(|v| (v - box_edges(&it.node.style, 0.0).pb_height()).max(0.0));
             let area = lane_wm::physical([0..1, span.clone()], g.vertical);
             let (lo, hi) = subgrid::measure_in_area(g, it, &area, lane_wm::physical([None, Some(&p)], g.vertical), || {
-                crate::grid_wm::orthogonal_width(ctx, it.node, h, forced).map_or_else(
+                // While measuring the stacking axis, an indefinite container
+                // gives an auto-height orthogonal item its intrinsic inline size.
+                let ortho = if !g.vertical && height.is_none() && it.node.style.box_style.height.is_auto() {
+                    (None, None)
+                } else { (h, forced) };
+                crate::grid_wm::orthogonal_width(ctx, it.node, ortho.0, ortho.1).map_or_else(
                     || crate::sizing::outer_intrinsic_widths_with_height(ctx, it.node, h, forced), |w| (w, w))
             });
             // An auto-sized item in the stacking direction is laid out at
@@ -392,6 +399,7 @@ pub(crate) fn layout<'a>(
     // every lane, including items spanning the entire grid.
     let mut first: Vec<Option<usize>> = vec![None; tracks.len()];
     let mut last: Vec<Option<usize>> = vec![None; tracks.len()];
+    let mut lane_items = (!vertical && track_x).then(|| vec![Vec::new(); tracks.len()]);
     let mut visual_order = Vec::new();
     if flow.dense {
         visual_order.extend(0..placed.len());
@@ -401,6 +409,7 @@ pub(crate) fn layout<'a>(
         let i = visual_order.get(k).copied().unwrap_or(k);
         let next_limit = placed[i].at - gap;
         for lane in placed[i].span.clone() {
+            if let Some(lanes) = &mut lane_items { lanes[lane].push(i); }
             first[lane].get_or_insert(i);
             if let Some(prev) = last[lane].replace(i) {
                 placed[prev].limit = placed[prev].limit.min(next_limit);
@@ -448,6 +457,9 @@ pub(crate) fn layout<'a>(
         aligned_offsets(stack_align.0, room, 1, stack_align.1).0
     };
     let stack_offset = if flow.fill_reverse { room - offset } else { offset };
+    let vertical_sources = vertical.then(|| lane_baseline::Sources::new(
+        &placed, axis, flow.fill_reverse, map.block_rev, &vertical_baselines,
+    ));
     let mut inner = Inner::empty();
     inner.content_min_height = if track_x {
         intrinsic
@@ -542,31 +554,6 @@ pub(crate) fn layout<'a>(
         frag.grid_area_size = Some(makepad_web_types::Size::new(w, h));
         inner.children.push(frag);
     }
-    let baseline = |i: usize, last: bool| {
-        let f = &inner.children[i];
-        let v = super::baseline::row_baseline(f, last);
-        let clips = f.style.box_style.overflow_y != makepad_web_css::Overflow::Visible;
-        f.pos.y + if clips { v.clamp(0.0, f.size.height) } else { v }
-    };
-    if (track_x && flow.fill_reverse) || (!track_x && flow.track_reverse) {
-        std::mem::swap(&mut first, &mut last);
-    }
-    let mut first = first.into_iter().flatten();
-    let last = last.into_iter().flatten();
-    if track_x {
-        let real = |i: usize, last| {
-            let f = &inner.children[i];
-            (f.style.inherited.writing_space().inline_is_y()
-                || (if last { f.last_baseline } else { f.first_baseline }).is_some()).then(|| baseline(i, last))
-        };
-        inner.first_baseline = first.clone().filter_map(|i| real(i, false)).reduce(f32::min)
-            .or_else(|| first.map(|i| baseline(i, false)).reduce(f32::min));
-        inner.last_baseline = last.clone().filter_map(|i| real(i, true)).reduce(f32::max)
-            .or_else(|| last.map(|i| baseline(i, true)).reduce(f32::max));
-    } else {
-        inner.first_baseline = first_participant.or_else(|| first.next()).map(|i| baseline(i, false));
-        inner.last_baseline = last_participant.or_else(|| last.last()).map(|i| baseline(i, true));
-    }
     let stack = Positions {
         spacing: 0.0,
         start: vec![offset],
@@ -580,11 +567,40 @@ pub(crate) fn layout<'a>(
     g.names[1 - axis].clear();
 
     let (x, y) = if track_x { (&p, &stack) } else { (&stack, &p) };
-    if vertical {
+    if let Some(sources) = vertical_sources {
         let exported = inline.align(&g, &mut inner);
+        let block_baselines = sources.export(&mut inner, &g, map, [&first, &last], flow.fill_reverse);
         crate::grid_wm::abspos(&mut inner, b, map, x, y, &g, padding, used_tracks);
-        if let Some(info) = &mut inner.grid_abspos { info.inline = exported; }
+        if let Some(info) = &mut inner.grid_abspos {
+            info.inline = exported;
+            info.block_baselines = block_baselines;
+        }
         return inner;
+    }
+    let baseline = |i: usize, last: bool| {
+        let f = &inner.children[i];
+        let v = super::baseline::row_baseline(f, last);
+        let clips = f.style.box_style.overflow_y != makepad_web_css::Overflow::Visible;
+        f.pos.y + if clips { v.clamp(0.0, f.size.height) } else { v }
+    };
+    if (track_x && flow.fill_reverse) || (!track_x && flow.track_reverse) {
+        std::mem::swap(&mut first, &mut last);
+    }
+    let mut first = first.into_iter().flatten();
+    let last = last.into_iter().flatten();
+    if let Some(lanes) = lane_items {
+        let real = |i: usize, last| {
+            let f = &inner.children[i];
+            (f.style.inherited.writing_space().inline_is_y()
+                || (if last { f.last_baseline } else { f.first_baseline }).is_some()).then(|| baseline(i, last))
+        };
+        inner.first_baseline = lane_baseline::natural(&lanes, flow.fill_reverse, false, |i| real(i, false))
+            .or_else(|| first.map(|i| baseline(i, false)).reduce(f32::min));
+        inner.last_baseline = lane_baseline::natural(&lanes, flow.fill_reverse, true, |i| real(i, true))
+            .or_else(|| last.map(|i| baseline(i, true)).reduce(f32::max));
+    } else {
+        inner.first_baseline = first_participant.or_else(|| first.next()).map(|i| baseline(i, false));
+        inner.last_baseline = last_participant.or_else(|| last.last()).map(|i| baseline(i, true));
     }
     let inline = inline.align(&g, &mut inner);
     grid_abspos(&mut inner, b, x, y, used_tracks, g.explicit, g.names, padding, inline);

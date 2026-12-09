@@ -10,6 +10,7 @@ pub(crate) struct AxisProjection {
     pub child_axis: usize,
     pub reverse: bool,
     pub mbp: [f32; 2],
+    pub inherited_gap: bool,
     pub half_gap_delta: f32,
 }
 
@@ -35,8 +36,13 @@ pub(crate) fn project_subgrid_axis(
     };
     if high { mbp.swap(0, 1); }
     let s = &child.style.box_style;
-    let gap = if child_axis == 0 { &s.column_gap } else { &s.row_gap };
-    let half_gap_delta = if *gap == makepad_web_css::LengthPercentage::ZERO { 0.0 }
+    // Only the keyword normal inherits the parent gutter.
+    let (gap, inherited_gap) = if child_axis == 0 {
+        (&s.column_gap, s.column_gap_is_normal())
+    } else {
+        (&s.row_gap, s.row_gap_is_normal())
+    };
+    let half_gap_delta = if inherited_gap { 0.0 }
         else { (gap.resolve(0.0).max(0.0) - parent.gaps[parent_axis]) * 0.5 };
-    Some(AxisProjection { parent_axis, child_axis, reverse, mbp, half_gap_delta })
+    Some(AxisProjection { parent_axis, child_axis, reverse, mbp, inherited_gap, half_gap_delta })
 }

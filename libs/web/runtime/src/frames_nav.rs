@@ -10,7 +10,7 @@ use crate::session::{about_blank, Events, PageSession};
 use crate::shadow_js::node_id;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{ErrorKind, JsContext, JsException, JsValue, ObjId, ObjectKind, PropFlags};
+use makepad_js::{ErrorKind, JsContext, JsException, JsValue, ObjId, ObjectClass, PropFlags};
 use makepad_web_dom::{Dom, Namespace, NodeId};
 use makepad_web_net::Url;
 
@@ -66,7 +66,7 @@ pub(crate) fn ensure_frame_static(h: &mut WebHost, iframe: NodeId) -> bool {
         defer_scripts: Default::default(), async_scripts: Default::default(), script_sources: Default::default(),
         pending_defer_drain: false, dcl_fired: true, charset_name: "UTF-8",
         ready_state: ReadyState::Complete, trampolines: Default::default(), loaded_key: None,
-        render: Default::default(),
+        render: Default::default(), modules: Default::default(),
     };
     h.frames.by_doc.insert(doc, iframe);
     h.frames.by_iframe.insert(iframe, state);
@@ -132,8 +132,9 @@ pub(crate) fn navigate_iframe_job(session: &mut PageSession, iframe: NodeId, job
     session.host.frames.pending_images.remove(&iframe);
     if job.method == "GET" && job.url.as_str().eq_ignore_ascii_case("about:blank") {
         session.install_frame_doc(iframe, load_id, "", job.url, "text/html", "UTF-8", false, None, events);
-    } else {
-        session.submit_frame_doc(iframe, load_id, job, events);
+    } else if !session.submit_frame_doc(iframe, load_id, job, events) {
+        // Never sent: the frame keeps no load key, so a later reconciliation may try again.
+        if let Some(f) = session.host.frames.by_iframe.get_mut(&iframe) { f.loaded_key = None; }
     }
 }
 
@@ -168,16 +169,7 @@ pub(crate) fn eval_in_frame_value(
                 let _ = with_host(cx, |vm, h| { tag_func_tree(h, vm, func, doc, win); Ok(()) });
             }
             let vm = &mut *cx.vm;
-            let script = vm.alloc_object(
-                Some(vm.realm.function_proto),
-                ObjectKind::Closure {
-                    func,
-                    upvalues: vec![],
-                    home_object: None,
-                    field_init: None,
-                    is_arrow: false,
-                },
-            );
+            let script = vm.alloc_script_closure(func);
             let global = JsValue::from_obj(vm.global);
             cx.call(JsValue::from_obj(script), global, &[])
         }
@@ -282,7 +274,7 @@ pub(crate) fn set_frame_location(
 pub(crate) fn install_frame_constructors(vm: &mut Vm, h: &mut WebHost, root: ObjId, window: ObjId, iframe: NodeId, doc: NodeId) {
     let mark = vm.temp_roots.len();
     if let Some(root_obj) = crate::js_host::own(vm, root, "AbortSignal").as_obj() {
-        let facade = vm.alloc_object(Some(root_obj), ObjectKind::Ordinary);
+        let facade = vm.alloc_ordinary(Some(root_obj));
         vm.temp_roots.push(JsValue::from_obj(facade));
         let k = vm.atoms.intern("__makepadFrameId");
         vm.define_value(facade, k, JsValue::number(u64::from(iframe.0.get()) as f64), PropFlags::HIDDEN);
@@ -316,9 +308,7 @@ pub(crate) fn install_frame_constructors(vm: &mut Vm, h: &mut WebHost, root: Obj
                 .and_then(|(ast, r)| makepad_js::compiler::compile_script(&ast, r, &vm.atoms, &mut vm.heap, name_s))
             {
                 let child = vm.heap.func(func).children.first().copied().unwrap_or(func);
-                let redir = vm.alloc_object(Some(vm.realm.function_proto), ObjectKind::Closure {
-                    func: child, upvalues: vec![], home_object: None, field_init: None, is_arrow: false,
-                });
+                let redir = vm.alloc_script_closure(child);
                 vm.temp_roots.push(JsValue::from_obj(redir));
                 let rk = vm.atoms.intern("redirect");
                 vm.define_value(ctor, rk, JsValue::from_obj(redir), PropFlags::HIDDEN);
@@ -380,7 +370,7 @@ fn install_frame_binary_ctors(
     doc_atom: makepad_js::Atom,
     doc_id: f64,
 ) {
-    let ab_proto = vm.alloc_object(Some(vm.realm.object_proto), ObjectKind::Ordinary);
+    let ab_proto = vm.alloc_ordinary(Some(vm.realm.object_proto));
     vm.temp_roots.push(JsValue::from_obj(ab_proto));
     if let Some(root_ab) = crate::js_host::own(vm, root, "ArrayBuffer").as_obj() {
         if let Some(root_ab_proto) = crate::js_host::own(vm, root_ab, "prototype").as_obj() {
@@ -406,7 +396,7 @@ fn install_frame_binary_ctors(
     let ta_base = root_u8_proto
         .and_then(|p| vm.object_proto(p))
         .unwrap_or(vm.realm.object_proto);
-    let u8_proto = vm.alloc_object(Some(ta_base), ObjectKind::Ordinary);
+    let u8_proto = vm.alloc_ordinary(Some(ta_base));
     vm.temp_roots.push(JsValue::from_obj(u8_proto));
     if let Some(p) = root_u8_proto {
         copy_proto_slots(vm, p, u8_proto);
@@ -491,7 +481,7 @@ pub(crate) fn complete_frame_load(
     // Once per document, after parsing, the deferred and async scripts and `DOMContentLoaded`.
     if let Some(f) = session.host.frames.by_iframe.get_mut(&iframe).filter(|f| {
         f.active && f.load_id == load_id && f.ready_state != ReadyState::Complete && f.parser.is_none()
-            && f.defer_scripts.is_empty() && f.async_scripts.is_empty() && f.dcl_fired
+            && f.defer_scripts.is_empty() && f.async_scripts.is_empty() && f.dcl_fired && !f.modules.has_script_loads()
     }) {
         f.ready_state = ReadyState::Complete;
         if f.responsive_opted_in {
@@ -546,15 +536,10 @@ pub(crate) fn callback_realm(vm: &Vm, h: &WebHost, mut obj: ObjId) -> Option<(No
         if let Some(&r) = h.frames.obj_realms.get(&obj) {
             return Some(r);
         }
-        match vm.heap.obj(obj).kind {
-            ObjectKind::Closure { func, .. } => {
-                if let Some(&r) = h.frames.func_realms.get(&func) {
-                    return Some(r);
-                }
-                return None;
-            }
-            ObjectKind::BoundFn { target, .. } => { obj = target; }
-            ObjectKind::Proxy { target, .. } => { obj = target?; }
+        match vm.object_class(obj) {
+            ObjectClass::Closure => return h.frames.func_realms.get(&vm.closure_func(obj)?).copied(),
+            ObjectClass::BoundFn => obj = vm.bound_fn_parts(obj)?.0,
+            ObjectClass::Proxy => obj = vm.proxy_info(obj)?.target?,
             _ => return None,
         }
     }
@@ -604,7 +589,7 @@ fn frame_new_object(cx: &mut JsContext<'_>, _: JsValue, a: &[JsValue]) -> JsResu
     let root_obj = with_host(cx, |vm, h| Ok(crate::js_host::own(vm, h.frames.root_global_or(vm), "Object")))?;
     let res = if !cx.vm.native_new_target.is_undefined() && a.is_empty() {
         let proto = cx.vm.realm.object_proto;
-        JsValue::from_obj(cx.vm.alloc_object(Some(proto), ObjectKind::Ordinary))
+        JsValue::from_obj(cx.vm.alloc_ordinary(Some(proto)))
     } else {
         cx.call(root_obj, JsValue::UNDEFINED, a)?
     };
@@ -651,7 +636,7 @@ fn frame_new_function(cx: &mut JsContext<'_>, this: JsValue, a: &[JsValue]) -> J
     let intrinsic = JsValue::from_obj(cx.vm.realm.function_ctor);
     let raw_fn = cx.call(intrinsic, JsValue::UNDEFINED, a)?;
     let Some((doc, Some(iframe), win)) = realm else { return Ok(raw_fn) };
-    if let ObjectKind::Closure { func, .. } = cx.vm.heap.obj(raw_fn.as_obj().unwrap()).kind {
+    if let Some(func) = cx.vm.closure_func(raw_fn.as_obj().unwrap()) {
         with_host(cx, |vm, h| { tag_func_tree(h, vm, func, doc, win); Ok(()) })?;
     }
     let factory = with_host(cx, |_, h| Ok(h.frames.wrap_factory))?;
@@ -751,6 +736,9 @@ pub(crate) fn location_frame_id(vm: &Vm, h: &WebHost, receiver: JsValue) -> Opti
 pub(crate) fn stop_window(session: &mut crate::session::PageSession, _events: &mut Events) {
     session.host.page.parser = None;
     session.host.page.parser_blocked_on = None;
+    session.host.page.style_blocked = None;
+    session.host.page.parser_sheets.clear();
+    session.host.page.parser_sheet_script = None;
     session.host.page.blocking_script = None;
     session.host.page.written_scripts.clear();
     session.host.page.defer_queue.clear();

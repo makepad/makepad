@@ -18,7 +18,7 @@ use crate::session::{Events, PageSession};
 use crate::WakeFn;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId, ObjectKind};
+use makepad_js::{GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId};
 use makepad_web_net::Origin;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -210,7 +210,7 @@ pub(crate) fn is_opaque(h: &WebHost) -> bool { matches!(h.page.origin, Origin::O
 /// `target` with `args` bound in front of the call's own (`Function.prototype.bind`).
 pub(crate) fn bound(vm: &mut Vm, target: ObjId, args: Vec<JsValue>) -> JsValue {
     let proto = vm.realm.function_proto;
-    JsValue::from_obj(vm.alloc_object(Some(proto), ObjectKind::BoundFn { target, bound_this: JsValue::UNDEFINED, bound_args: args }))
+    JsValue::from_obj(vm.alloc_bound_fn(Some(proto), target, JsValue::UNDEFINED, args))
 }
 
 /// `Promise.resolve(value).then(ok, err)` with the realm's own intrinsics.
@@ -305,7 +305,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost, registry: Arc<LockRegistry>)
     let mgr = define_interface(vm, h, "LockManager", "", illegal);
     method(vm, mgr, "request", 2, request);
     method(vm, mgr, "query", 0, query);
-    let obj = vm.alloc_object(Some(mgr), ObjectKind::Ordinary);
+    let obj = vm.alloc_ordinary(Some(mgr));
     crate::navigator_js::navigator_getter(vm, h, "locks", JsValue::from_obj(obj));
 }
 
@@ -504,7 +504,7 @@ fn run_task_inner(cx: &mut JsContext, task: Task) -> JsResult<()> {
                     return Ok(None);
                 };
                 let (n, m) = (vm.new_string(&r.name), vm.new_string(r.mode.as_str()));
-                let lock = vm.alloc_object(Some(proto), ObjectKind::Host { class_id: class, data_id: req, internal: vec![n, m] });
+                let lock = vm.alloc_host_object(Some(proto), class, req, vec![n, m]);
                 r.lock = Some(lock);
                 Ok(Some((r.callback, lock, st.settled_fn)))
             })?;

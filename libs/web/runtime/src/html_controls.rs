@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! HTMLTableElement / HTMLTableSectionElement / HTMLTableRowElement,
 //! HTMLFormElement / control constraint validation (`checkValidity`, `validity`),
 //! HTMLScriptElement `crossOrigin` / `referrerPolicy`, `HTMLFrameElement`,
@@ -658,8 +659,24 @@ fn text_sel_set(cx: &mut JsContext, t: JsValue, v: JsValue, slot: u8) -> JsResul
             }
         }
         h.attrs.text_selection.insert(n, (start, end, dir));
+        caret_to_selection(h, n, start, end, dir);
         Ok(JsValue::UNDEFINED)
     })
+}
+
+/// Moves the caret of `n`, when it has focus, to the focus end of its new selection (its start
+/// when backward): the selection is in UTF-16 units, the caret in chars.
+fn caret_to_selection(h: &mut WebHost, n: NodeId, start: usize, end: usize, dir: &str) {
+    if h.input.focus != Some(n) {
+        return;
+    }
+    let value = crate::tree_build::control_value(&h.page.dom, n);
+    let at = if dir == "backward" { start } else { end };
+    h.input.caret = value[..crate::editable::byte_at16(&value, at)].chars().count();
+    // A focused `<textarea>` lays its caret out with its text.
+    if h.page.dom.element_data(n).is_some_and(|e| e.is_html("textarea")) {
+        h.dirty.layout = true;
+    }
 }
 
 fn set_selection_range(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
@@ -687,7 +704,7 @@ fn set_selection_range(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResul
             _ => "none",
         };
         h.attrs.text_selection.insert(n, (start, end, dir));
-        h.input.caret = end;
+        caret_to_selection(h, n, start, end, dir);
         Ok(JsValue::UNDEFINED)
     })
 }
@@ -801,5 +818,31 @@ pub(crate) fn sync_select_after_change(h: &mut WebHost, old_parent: Option<NodeI
                 .last()
         };
         ensure_select_reset(h, new_select, preferred);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{PageSession, RuntimeConfig};
+    use makepad_web_types::{FixedTextMeasurer, PageCommand, Size};
+
+    fn caret_after(p: &mut PageSession, source: &str) -> usize {
+        p.handle_command(PageCommand::EvalJs { id: 1, source: source.into() }, &mut FixedTextMeasurer);
+        p.host.input.caret
+    }
+
+    #[test]
+    fn selection_setters_move_only_the_focused_caret_in_chars() {
+        let mut p = PageSession::new(Size::new(200., 100.), RuntimeConfig::default());
+        let html = "<textarea id=t>\u{1F600}ab</textarea><input id=u value=xyz>";
+        p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html.into() }, &mut FixedTextMeasurer);
+        let find = "window.t = document.getElementById('t'); window.u = document.getElementById('u');";
+        assert_eq!(caret_after(&mut p, &format!("{find} t.focus(); t.setSelectionRange(2, 2)")), 1,
+            "UTF-16 offset 2 stands after the emoji, one char in");
+        assert_eq!(caret_after(&mut p, "t.setSelectionRange(2, 4, 'backward')"), 1, "a backward selection's caret is at its start");
+        assert_eq!(caret_after(&mut p, "t.setSelectionRange(0, 4)"), 3, "a forward selection's caret is at its end");
+        assert_eq!(caret_after(&mut p, "u.setSelectionRange(1, 1)"), 3, "an unfocused control's selection leaves the caret alone");
+        assert_eq!(caret_after(&mut p, "t.selectionEnd = 2"), 1, "the selectionEnd setter moves the focused caret too");
+        assert_eq!(caret_after(&mut p, "u.selectionStart = 0"), 1, "and leaves it alone for an unfocused control");
     }
 }

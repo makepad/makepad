@@ -7,9 +7,12 @@
 //! The cache answers "does this node's host-including root equal the
 //! document" in O(1) between tree mutations; one DFS rebuilds it after one.
 
+use std::collections::HashMap;
 use std::ops::{BitOr, BitOrAssign};
 
 use crate::node::{AttrNamespace, ElementData, Namespace, NodeData, NodeId};
+use crate::snapshot::ElementSnapshotStore;
+use crate::soa::{shrink_vec_if_sparse, NodeIdHashBuilder};
 use crate::tree::Dom;
 
 /// What a run of DOM mutations may have changed.
@@ -37,12 +40,16 @@ impl DomDirtyFlags {
     pub const TABLE_HINT: Self = Self(1 << 7);
     /// An inline `style` attribute changed (its text feeds the page's CSS traits).
     pub const INLINE_STYLE: Self = Self(1 << 8);
-    pub const ALL: Self = Self(0x01FF);
+    /// A presentational sizing/wrapping attribute (`width`/`height` on sized elements,
+    /// `frameborder` on `<iframe>`, `wrap` on `<textarea>`, `type` on `<input>`) changed.
+    pub const PRES_HINT: Self = Self(1 << 9);
+    pub const ALL: Self = Self(0x03FF);
     /// The aspects only a walk over the whole document can bring up to date.
     pub const RECONCILE_WALK: Self =
         Self(Self::STYLE_SHEET.0 | Self::META_HEAD.0 | Self::MEDIA_IMG.0 | Self::FRAME_SHADOW.0);
     /// Every aspect a subtree can carry, for a subtree too big to classify.
-    const SUBTREE_ASPECTS: Self = Self(Self::RECONCILE_WALK.0 | Self::TABLE_HINT.0 | Self::INLINE_STYLE.0);
+    const SUBTREE_ASPECTS: Self =
+        Self(Self::RECONCILE_WALK.0 | Self::TABLE_HINT.0 | Self::INLINE_STYLE.0 | Self::PRES_HINT.0);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -91,8 +98,8 @@ const TABLE_HINT_ATTRS: [&str; 6] = ["bgcolor", "cellspacing", "cellpadding", "b
 /// The aspect an element's tag stands for.
 fn tag_flags(e: &ElementData) -> DomDirtyFlags {
     match (e.ns, e.tag.as_str()) {
-        (_, "style" | "link") => DomDirtyFlags::STYLE_SHEET,
-        (_, "base" | "meta" | "title") => DomDirtyFlags::META_HEAD,
+        (Namespace::Html, "style" | "link") => DomDirtyFlags::STYLE_SHEET,
+        (Namespace::Html, "base" | "meta" | "title") => DomDirtyFlags::META_HEAD,
         (Namespace::Svg, "svg") => DomDirtyFlags::MEDIA_IMG,
         (Namespace::Html, "img" | "picture" | "source" | "video" | "audio" | "embed" | "object" | "canvas") => {
             DomDirtyFlags::MEDIA_IMG
@@ -109,6 +116,54 @@ fn is_generic_attr(name: &str) -> bool {
         || name.starts_with("data-")
 }
 
+fn is_sized_hint_tag(e: &ElementData) -> bool {
+    match e.ns {
+        Namespace::Html => matches!(
+            e.tag.as_str(),
+            "img" | "video" | "iframe" | "embed" | "object" | "table" | "td" | "th" | "hr" | "input"
+        ),
+        Namespace::Svg => e.tag == "svg",
+        Namespace::MathMl => false,
+    }
+}
+
+fn is_pres_hint_attr(e: &ElementData, name: &str) -> bool {
+    if e.is_html("iframe") && name == "frameborder" {
+        return true;
+    }
+    if e.is_html("textarea") && name == "wrap" {
+        return true;
+    }
+    if e.is_html("input") && name == "type" {
+        return true;
+    }
+    is_sized_hint_tag(e) && matches!(name, "width" | "height")
+}
+
+/// True when mutating `(ns, name)` on `e` may directly alter the layout-input
+/// representation (beyond its CSS computed style). Generic metadata/ARIA/event
+/// attributes (`aria-*`, `data-*`, `class`, `id`, `style`, `role`, `title`,
+/// `tabindex`, `js*`, etc.) and `disabled` on `<button>` never feed `build_input`
+/// directly.
+pub(crate) fn attr_affects_layout_input(e: &ElementData, ns: AttrNamespace, name: &str) -> bool {
+    if ns != AttrNamespace::None {
+        return true;
+    }
+    if is_generic_attr(name)
+        || matches!(
+            name,
+            "title" | "autocomplete" | "autocapitalize" | "autocorrect" | "spellcheck" | "autofocus"
+                | "jsaction" | "jsname" | "jscontroller" | "jsmodel" | "jsdata" | "jslog"
+        )
+    {
+        return false;
+    }
+    if e.is_html("button") && name == "disabled" {
+        return false;
+    }
+    true
+}
+
 /// The aspects one element carries into or out of the document.
 fn element_flags(e: &ElementData) -> DomDirtyFlags {
     let mut flags = tag_flags(e);
@@ -120,6 +175,9 @@ fn element_flags(e: &ElementData) -> DomDirtyFlags {
             flags |= DomDirtyFlags::INLINE_STYLE;
         } else if TABLE_HINT_ATTRS.contains(&attr.name.as_str()) {
             flags |= DomDirtyFlags::TABLE_HINT;
+        }
+        if is_pres_hint_attr(e, &attr.name) {
+            flags |= DomDirtyFlags::PRES_HINT;
         }
     }
     flags
@@ -133,6 +191,9 @@ pub(crate) fn attr_flags(e: &ElementData, ns: AttrNamespace, name: &str) -> DomD
             flags |= DomDirtyFlags::INLINE_STYLE;
         } else if TABLE_HINT_ATTRS.contains(&name) {
             flags |= DomDirtyFlags::TABLE_HINT;
+        }
+        if is_pres_hint_attr(e, name) {
+            flags |= DomDirtyFlags::PRES_HINT;
         }
     }
     if !is_generic_attr(name) {
@@ -163,63 +224,229 @@ impl InDocCache {
             *mark = false;
         }
     }
+
+    /// Drops the marks of slots the arena truncated (they read as `false`).
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.marks.truncate(len);
+    }
+
+    pub(crate) fn shrink_if_sparse(&mut self) {
+        shrink_vec_if_sparse(&mut self.marks);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn marks_len(&self) -> usize {
+        self.marks.len()
+    }
 }
 
 /// The most elements whose attribute or state changes are listed one by one
-/// between two [`Dom::take_dirty`] calls; past it the list overflows.
-pub const MAX_DIRTY_ATTR_NODES: usize = 32;
+/// between two [`Dom::take_dirty`] calls; past it the list overflows. Each
+/// change is O(1) to record (a hash set, not a list scan). It matches the
+/// runtime's incremental restyle budget (`MAX_PATCH_SUBTREE_NODES`): a longer
+/// list would only be queued and then restyled in full. Element snapshots
+/// have no such bound.
+pub const MAX_DIRTY_ATTR_NODES: usize = 256;
+
+/// The most parent elements whose structural/text edits are tracked between
+/// two [`Dom::take_dirty`] calls; past it the list overflows.
+pub const MAX_DIRTY_TREE_PARENTS: usize = 32;
 
 /// The elements whose attributes or state alone changed since the last take,
 /// or an overflow when there were too many or another kind of mutation came.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DirtyAttrSet {
     nodes: Vec<NodeId>,
+    layout_input: Vec<NodeId>,
+    /// Which list each recorded element is in: `IN_NODES | IN_LAYOUT_INPUT`.
+    seen: HashMap<NodeId, u8, NodeIdHashBuilder>,
     overflow: bool,
+    /// The overflow came from the bound alone: every element changed since the last take has
+    /// its pre-change state in the element snapshots ([`Dom::dirty_attr_overflow_by_count`]).
+    by_count: bool,
+    /// True when snapshots were dropped or consumed while this set already held changes, so a
+    /// subsequent count overflow cannot claim complete snapshot coverage.
+    snapshot_cover_lost: bool,
 }
+
+const IN_NODES: u8 = 1;
+const IN_LAYOUT_INPUT: u8 = 2;
 
 impl DirtyAttrSet {
     /// An overflowed set: what a fresh document starts with.
     pub(crate) fn overflowed() -> Self {
-        Self { nodes: Vec::new(), overflow: true }
+        Self { overflow: true, ..Self::default() }
     }
 
-    pub(crate) fn record(&mut self, node: NodeId) {
-        if self.overflow || self.nodes.contains(&node) {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.overflow && self.nodes.is_empty()
+    }
+
+    pub(crate) fn record(&mut self, node: NodeId, touches_layout_input: bool) {
+        if self.overflow {
+            return;
+        }
+        let seen = self.seen.entry(node).or_insert(0);
+        let lists = *seen;
+        if touches_layout_input && lists & IN_LAYOUT_INPUT == 0 {
+            *seen |= IN_LAYOUT_INPUT;
+            self.layout_input.push(node);
+        }
+        if lists & IN_NODES != 0 {
             return;
         }
         if self.nodes.len() >= MAX_DIRTY_ATTR_NODES {
+            let cover_ok = !self.snapshot_cover_lost;
             self.mark_overflow();
+            self.by_count = cover_ok;
         } else {
+            *self.seen.entry(node).or_insert(0) |= IN_NODES;
             self.nodes.push(node);
         }
     }
 
+    /// Past an overflow nothing is listed until the next take: the lists'
+    /// memory goes now.
     pub(crate) fn mark_overflow(&mut self) {
-        self.nodes.clear();
+        let lost = self.snapshot_cover_lost;
+        *self = Self::overflowed();
+        self.snapshot_cover_lost = lost;
+    }
+
+    /// An overflow by the bound alone turns into a full one: the element snapshots no
+    /// longer hold every changed element's pre-change state.
+    pub(crate) fn drop_snapshot_cover(&mut self) {
+        self.by_count = false;
+        if !self.is_empty() {
+            self.snapshot_cover_lost = true;
+        }
+    }
+
+    /// The listed elements (and subset whose layout-input attrs/state changed),
+    /// or `(None, Vec::new())` after an overflow; clears the set.
+    pub(crate) fn take(&mut self) -> (Option<Vec<NodeId>>, Vec<NodeId>) {
+        self.by_count = false;
+        self.snapshot_cover_lost = false;
+        let overflow = std::mem::take(&mut self.overflow);
+        let nodes = std::mem::take(&mut self.nodes);
+        let layout_input = std::mem::take(&mut self.layout_input);
+        self.seen = HashMap::default();
+        if overflow {
+            (None, Vec::new())
+        } else {
+            (Some(nodes), layout_input)
+        }
+    }
+}
+
+/// The aspects an attribute change may carry and still list its element alone.
+const LOCAL_ATTR_FLAGS: u16 = DomDirtyFlags::ATTR.0
+    | DomDirtyFlags::INLINE_STYLE.0
+    | DomDirtyFlags::MEDIA_IMG.0
+    | DomDirtyFlags::META_HEAD.0
+    | DomDirtyFlags::PRES_HINT.0;
+
+/// Parent elements whose child lists or direct text descendants changed since
+/// the last `take_dirty`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DirtyTreeSet {
+    parents: Vec<NodeId>,
+    overflow: bool,
+}
+
+impl DirtyTreeSet {
+    pub(crate) fn overflowed() -> Self {
+        Self { parents: Vec::new(), overflow: true }
+    }
+
+    pub(crate) fn record(&mut self, parent: NodeId) {
+        if self.overflow || self.parents.contains(&parent) {
+            return;
+        }
+        if self.parents.len() >= MAX_DIRTY_TREE_PARENTS {
+            self.mark_overflow();
+        } else {
+            self.parents.push(parent);
+        }
+    }
+
+    pub(crate) fn mark_overflow(&mut self) {
+        self.parents.clear();
         self.overflow = true;
     }
 
-    /// The listed elements, or `None` after an overflow; clears the set.
     pub(crate) fn take(&mut self) -> Option<Vec<NodeId>> {
         let overflow = std::mem::take(&mut self.overflow);
-        let nodes = std::mem::take(&mut self.nodes);
-        (!overflow).then_some(nodes)
+        let parents = std::mem::take(&mut self.parents);
+        (!overflow).then_some(parents)
     }
 }
 
 /// What the mutations since the last [`Dom::take_dirty`] changed: the aspects,
-/// and the elements when only attributes or element state changed on at most
-/// [`MAX_DIRTY_ATTR_NODES`] of them (`None` otherwise).
+/// the attribute-changed elements when bounded, the subset of those whose
+/// layout-input attributes/state were touched, and the bounded parent elements
+/// whose children or text changed.
 #[derive(Clone, Debug, Default)]
 pub struct DomDirtyDelta {
     pub flags: DomDirtyFlags,
     pub attr_nodes: Option<Vec<NodeId>>,
+    pub attr_layout_input: Vec<NodeId>,
+    pub tree_parents: Option<Vec<NodeId>>,
+}
+
+/// Saved dirty-tracking state for internal operations (like `parse_fragment`)
+/// that build and discard temporary detached scaffolding without mutating any
+/// live document.
+pub(crate) struct DirtySnapshot {
+    generation: u64,
+    dirty_flags: DomDirtyFlags,
+    dirty_attr_nodes: DirtyAttrSet,
+    dirty_tree_parents: DirtyTreeSet,
+    element_snapshots: ElementSnapshotStore,
 }
 
 impl Dom {
+    /// Moves the dirty state out (no copy); the operation runs on empty sets
+    /// whose records [`Self::restore_dirty`] discards.
+    pub(crate) fn snapshot_dirty(&mut self) -> DirtySnapshot {
+        DirtySnapshot {
+            generation: self.generation,
+            dirty_flags: self.dirty_flags,
+            dirty_attr_nodes: std::mem::take(&mut self.dirty_attr_nodes),
+            dirty_tree_parents: std::mem::take(&mut self.dirty_tree_parents),
+            element_snapshots: std::mem::take(&mut self.element_snapshots),
+        }
+    }
+
+    pub(crate) fn restore_dirty(&mut self, snap: DirtySnapshot) {
+        // Sound only for detached fragment parsing that never mutates live document/shadow nodes.
+        self.generation = snap.generation;
+        self.dirty_flags = snap.dirty_flags;
+        self.dirty_attr_nodes = snap.dirty_attr_nodes;
+        self.dirty_tree_parents = snap.dirty_tree_parents;
+        self.element_snapshots = snap.element_snapshots;
+    }
+
     /// The aspects changed since the last [`Self::take_dirty_flags`].
     pub fn dirty_flags(&self) -> DomDirtyFlags {
         self.dirty_flags
+    }
+
+    /// True when the changed-element list overflowed by its bound alone (read before
+    /// [`Self::take_dirty`], which clears it): every element whose attributes or state
+    /// changed since the last take is then in [`Self::element_snapshot_nodes`] with its
+    /// pre-change state, so a restyle can recover the list from the snapshots. False when it
+    /// did not overflow, or overflowed for a change no snapshot records (a tree, focus,
+    /// definedness or non-local attribute change), or when snapshots were dropped since.
+    pub fn dirty_attr_overflow_by_count(&self) -> bool {
+        self.dirty_attr_nodes.overflow && self.dirty_attr_nodes.by_count
+    }
+
+    /// Whether mutating `(ns, name)` on `el` may feed the layout input directly (beyond its
+    /// computed style), as the changed-element list records it: for a restyle that recovers
+    /// an overflowed list from the snapshots. False for a node that is not an element.
+    pub fn attr_affects_layout_input_on(&self, el: NodeId, ns: AttrNamespace, name: &str) -> bool {
+        self.element_data(el).is_some_and(|e| attr_affects_layout_input(e, ns, name))
     }
 
     /// Returns and clears the aspects changed since the last call (and the
@@ -228,33 +455,92 @@ impl Dom {
         self.take_dirty().flags
     }
 
-    /// Returns and clears the aspects and the changed-element list.
+    /// Returns and clears the aspects and the changed-element lists, and ends
+    /// a dirty cycle of the element snapshots (see
+    /// [`Self::take_element_snapshots`]).
     pub fn take_dirty(&mut self) -> DomDirtyDelta {
-        DomDirtyDelta { flags: std::mem::take(&mut self.dirty_flags), attr_nodes: self.dirty_attr_nodes.take() }
+        self.take_dirty_with_snapshot_cover().0
+    }
+
+    /// Like [`Self::take_dirty`], also returning whether an overflowed attribute list
+    /// retains complete snapshot coverage after ending the dirty cycle.
+    pub fn take_dirty_with_snapshot_cover(&mut self) -> (DomDirtyDelta, bool) {
+        let retired = self.element_snapshots.end_dirty_cycle();
+        let by_count = self.dirty_attr_nodes.overflow && self.dirty_attr_nodes.by_count && !retired;
+        let (attr_nodes, attr_layout_input) = self.dirty_attr_nodes.take();
+        let delta = DomDirtyDelta {
+            flags: std::mem::take(&mut self.dirty_flags),
+            attr_nodes,
+            attr_layout_input,
+            tree_parents: self.dirty_tree_parents.take(),
+        };
+        (delta, by_count)
     }
 
     /// Counts one mutation and records what it touched. Without the element
-    /// it touched, the changed-element list overflows.
+    /// it touched, the changed-element lists overflow.
     #[inline]
     pub(crate) fn bump(&mut self, flags: DomDirtyFlags) {
         self.dirty_attr_nodes.mark_overflow();
+        self.dirty_tree_parents.mark_overflow();
+        self.bump_flags(flags);
+    }
+
+    /// True when `node`'s shadow-including root ([`Self::composed_root`]) is
+    /// not a `Document`: a detached element or `DocumentFragment` subtree, a
+    /// shadow tree of a detached host, or template contents (which stop the
+    /// walk). None of them affects a rendered document until connected.
+    #[inline]
+    pub(crate) fn is_detached_subtree(&self, node: NodeId) -> bool {
+        let root = self.composed_root(node);
+        !matches!(self.node(root).map(|n| &n.data), Some(NodeData::Document { .. }))
+    }
+
+    /// Records a character-data edit on `parent` without overflowing the bounded
+    /// tree-parent or attribute-node lists.
+    #[inline]
+    pub(crate) fn bump_text(&mut self, parent: Option<NodeId>, flags: DomDirtyFlags) {
+        if let Some(p) = parent {
+            if !self.is_detached_subtree(p) {
+                if self.element_data(p).is_some() {
+                    self.dirty_tree_parents.record(p);
+                } else {
+                    self.dirty_tree_parents.mark_overflow();
+                }
+            }
+        }
         self.bump_flags(flags);
     }
 
     /// [`Self::bump`] for a change of `el`'s attributes or state: `el` joins the
-    /// changed-element list unless the change touched more than attributes.
+    /// changed-element list unless the change touched more than local attributes.
     #[inline]
     pub(crate) fn bump_attr(&mut self, el: NodeId, flags: DomDirtyFlags) {
-        if flags.0 & !(DomDirtyFlags::ATTR.0 | DomDirtyFlags::INLINE_STYLE.0) != 0 {
+        self.bump_attr_layout(el, flags, true);
+    }
+
+    /// Like [`Self::bump_attr`], recording whether this mutation can affect
+    /// layout-input building directly (beyond CSS computed style).
+    #[inline]
+    pub(crate) fn bump_attr_layout(&mut self, el: NodeId, flags: DomDirtyFlags, touches_layout_input: bool) {
+        let attached = flags.0 & !LOCAL_ATTR_FLAGS == 0 && !self.is_detached_subtree(el);
+        self.bump_attr_known(el, flags, touches_layout_input, attached);
+    }
+
+    /// [`Self::bump_attr_layout`] for a caller that already knows whether
+    /// `el` is attached (see [`Self::is_detached_subtree`]).
+    #[inline]
+    pub(crate) fn bump_attr_known(&mut self, el: NodeId, flags: DomDirtyFlags, touches_layout_input: bool, attached: bool) {
+        if flags.0 & !LOCAL_ATTR_FLAGS != 0 {
             self.dirty_attr_nodes.mark_overflow();
-        } else {
-            self.dirty_attr_nodes.record(el);
+        } else if attached {
+            self.dirty_attr_nodes.record(el, touches_layout_input);
         }
         self.bump_flags(flags);
     }
 
     #[inline]
-    fn bump_flags(&mut self, flags: DomDirtyFlags) {
+    pub(crate) fn bump_flags(&mut self, flags: DomDirtyFlags) {
         self.generation += 1;
         self.dirty_flags |= flags;
         if flags.intersects(DomDirtyFlags::TREE | DomDirtyFlags::FRAME_SHADOW) {
@@ -270,7 +556,14 @@ impl Dom {
             flags |= self.text_container_flags(Some(parent));
         }
         self.dirty_flags |= flags | DomDirtyFlags::TREE;
-        self.dirty_attr_nodes.mark_overflow();
+        self.tree_generation += 1;
+        if !self.is_detached_subtree(parent) {
+            if self.element_data(parent).is_some() {
+                self.dirty_tree_parents.record(parent);
+            } else {
+                self.dirty_tree_parents.mark_overflow();
+            }
+        }
         self.in_doc.invalidate();
     }
 
@@ -282,15 +575,17 @@ impl Dom {
         }
     }
 
-    /// `<style>` and `<title>` read the text of all their descendants.
+    /// HTML `<style>` and `<title>` read the text of all their descendants.
     fn text_container_flags(&self, mut at: Option<NodeId>) -> DomDirtyFlags {
         let mut flags = DomDirtyFlags::NONE;
         while let Some(id) = at {
             if let Some(e) = self.element_data(id) {
-                match e.tag.as_str() {
-                    "style" => flags |= DomDirtyFlags::STYLE_SHEET,
-                    "title" => flags |= DomDirtyFlags::META_HEAD,
-                    _ => {}
+                if e.ns == Namespace::Html {
+                    match e.tag.as_str() {
+                        "style" => flags |= DomDirtyFlags::STYLE_SHEET,
+                        "title" => flags |= DomDirtyFlags::META_HEAD,
+                        _ => {}
+                    }
                 }
             }
             at = self.parent(id);
@@ -472,7 +767,9 @@ mod tests {
         assert_eq!(dom.take_dirty().attr_nodes, Some(vec![]), "take clears the list");
         dom.set_attr(a, "class", "w");
         dom.set_text_content(p, "u");
-        assert_eq!(dom.take_dirty().attr_nodes, None, "a text change overflows the list");
+        let td = dom.take_dirty();
+        assert_eq!(td.attr_nodes, Some(vec![a]), "text change keeps bounded attr_nodes intact");
+        assert_eq!(td.tree_parents, Some(vec![p]), "text change records dirty parent");
         dom.set_attr(a, "bgcolor", "red");
         assert_eq!(dom.take_dirty().attr_nodes, None, "a table-hint attribute is more than an attribute");
         dom.set_pseudo_state(a, PseudoState::FOCUS, true);

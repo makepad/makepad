@@ -5,7 +5,10 @@
 //! 2. Verify root ADB (`id -u == 0`), read `parameter` (8 KiB), verify `ParmTable::verify_dho900()`
 //!    and `verify_dho900_for_boot_control()`.
 //! 3. Back up `idb`, `parameter`, `uboot`, `trust`, `boot`, `recovery`, `backup[0..32 MiB]`,
-//!    `misc` (plus optional `rigol`) with remote-vs-local SHA-256 parity and `manifest.sha256`.
+//!    `misc` (plus optional `rigol`) with remote-vs-local SHA-256 parity and `manifest.sha256`
+//!    into a folder that holds no backup yet. A folder that already holds this scope's verified
+//!    stock backup is kept as it is: the live PARM table and `backup` partition are checked
+//!    against it instead. Any other backup files refuse the install (`install_backup`).
 //! 4. Hard Safety Interlock: verify `backup[0..4] == b"KRNL"`, payload size >= 0x1000, and
 //!    `boot[4..] == backup[4..]` (allowing `boot[0..4]` to be `KRNL` or `MKPB`). Refuse with zero
 //!    writes if violated!
@@ -15,6 +18,7 @@
 //! 8. Final atomic 4-byte flip of `boot` sector 0 (`KRNL` -> `MKPB`) with 512 B readback verify.
 
 use crate::adb_tcp::{AdbClient, AdbError};
+use crate::install_backup::{self, BackupState};
 use crate::{bootimg, lz4_pack::sha256_hex};
 use makepad_os_core::hal::HalError;
 use makepad_os_core::store::{workspace_len, BlockDevice, Store, STORE_BLOCK_SIZE};
@@ -25,18 +29,13 @@ use makepad_os_rk3399_soc::{
     },
     dwmmc::{dho900_card::*, ParmTable, SECTOR},
 };
-use std::{
-    collections::BTreeMap,
-    fmt,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fmt, path::PathBuf};
 
-const IDB_LBA: u64 = 64;
+pub(crate) const IDB_LBA: u64 = 64;
 const IDB_SECTORS: u64 = 7104; // 64..7168 (3.5 MiB)
-const UBOOT_LBA: u64 = 16_384;
+pub(crate) const UBOOT_LBA: u64 = 16_384;
 const UBOOT_SECTORS: u64 = 0x2000;
-const TRUST_LBA: u64 = 24_576;
+pub(crate) const TRUST_LBA: u64 = 24_576;
 const TRUST_SECTORS: u64 = 0x2000;
 const RIGOL_SECTORS: u64 = 0xFA000; // 500 MiB
 
@@ -66,12 +65,16 @@ pub struct InstallSummary {
     pub boot_flipped: bool,
     pub internal_store_mib: u32,
     pub dry_run: bool,
+    /// The backup folder already held this scope's stock backup, which was kept as it was.
+    pub backup_kept: bool,
 }
 
 #[derive(Debug)]
 pub enum InstallError {
     Adb(AdbError),
     Io(String),
+    /// The backup folder cannot be written or trusted.
+    Backup(String),
     InvalidParm(String),
     InvalidBackupPartition(String),
     InvalidRecoveryImage(String),
@@ -84,6 +87,7 @@ impl fmt::Display for InstallError {
         match self {
             Self::Adb(e) => write!(f, "{e}"),
             Self::Io(s) => write!(f, "I/O error: {s}"),
+            Self::Backup(s) => write!(f, "backup folder: {s}"),
             Self::InvalidParm(s) => write!(f, "invalid PARM partition table: {s}"),
             Self::InvalidBackupPartition(s) => write!(f, "safety interlock refused write: {s}"),
             Self::InvalidRecoveryImage(s) => write!(f, "invalid recovery image: {s}"),
@@ -140,25 +144,55 @@ fn parse_sha256_output(output: &str) -> Option<String> {
 }
 
 fn remote_sha256(adb: &mut AdbClient, remote_path: &str) -> core::result::Result<String, InstallError> {
-    let cmd = format!("sha256sum {remote_path} 2>/dev/null || toybox sha256sum {remote_path} 2>/dev/null");
+    let cmd = format!(
+        "sha256sum {remote_path} 2>/dev/null || toybox sha256sum {remote_path} 2>/dev/null || busybox sha256sum {remote_path} 2>/dev/null"
+    );
     let out = adb.shell(&cmd)?;
     parse_sha256_output(&out).ok_or_else(|| {
         InstallError::VerifyFailed(format!("failed to parse remote sha256sum for {remote_path}: {:?}", out.trim()))
     })
 }
 
-fn cleanup_remote_tmp(adb: &mut AdbClient) {
+/// Legacy ADB shell returns output even when the program exits unsuccessfully.
+/// Stock Rigol Android 7.1.2 toolbox `dd` rejects `conv=fsync`, while `busybox dd` supports it.
+fn remote_dd(adb: &mut AdbClient, label: &str, args: &str) -> core::result::Result<(), InstallError> {
+    let fallback = if let Some(no_fsync) = args.strip_suffix(" conv=fsync") {
+        format!("(dd {args} 2>/dev/null || (dd {no_fsync} 2>/dev/null && sync))")
+    } else {
+        format!("dd {args} 2>/dev/null")
+    };
+    let cmd = format!(
+        "if command -v busybox >/dev/null 2>&1; then busybox dd {args} 2>/dev/null; else {fallback}; fi && echo __OK__"
+    );
+    let output = adb.shell(&cmd)?;
+    if output.lines().any(|line| line.trim() == "__OK__") {
+        Ok(())
+    } else {
+        Err(InstallError::VerifyFailed(format!("{label}: remote dd did not confirm success")))
+    }
+}
+
+pub(crate) fn cleanup_remote_tmp(adb: &mut AdbClient) {
     let _ = adb.shell(&format!("rm -f {TMP_PREFIX}*"));
 }
 
-fn pull_sectors_verified(
+/// Removes temporary files, flushes dirty buffers, and triggers a clean Android reboot so
+/// `/data` unmounts and clears `EXT4_FEATURE_INCOMPAT_RECOVER` (`DirtyJournal`) before U-Boot
+/// starts MakepadOS. Cutting power while stock Android is running leaves `/data` dirty.
+fn clean_android_reboot(adb: &mut AdbClient) {
+    cleanup_remote_tmp(adb);
+    let _ = adb.shell("sync");
+    // A clean reboot drops the ADB TCP stream as adbd stops; disconnect I/O is expected.
+    let _ = adb.shell("svc power reboot || setprop sys.powerctl reboot || reboot");
+}
+
+pub(crate) fn pull_sectors_verified(
     adb: &mut AdbClient,
     label: &str,
     lba: u64,
     sectors: u64,
 ) -> core::result::Result<(Vec<u8>, String), InstallError> {
-    let cmd = format!("dd if={MMC_DEV} of={TMP_PULL} bs=512 skip={lba} count={sectors} 2>/dev/null");
-    let _ = adb.shell(&cmd)?;
+    remote_dd(adb, label, &format!("if={MMC_DEV} of={TMP_PULL} bs=512 skip={lba} count={sectors}"))?;
     let remote_digest = remote_sha256(adb, TMP_PULL)?;
     let bytes = adb.sync_recv(TMP_PULL)?;
     let expected_len = (sectors as usize)
@@ -204,10 +238,8 @@ fn push_sectors_verified(
             actual: uploaded_digest,
         });
     }
-    let write_cmd = format!("dd if={TMP_REC} of={MMC_DEV} bs=512 seek={lba} count={sectors} conv=fsync 2>/dev/null");
-    let _ = adb.shell(&write_cmd)?;
-    let read_cmd = format!("dd if={MMC_DEV} of={TMP_VERIFY} bs=512 skip={lba} count={sectors} 2>/dev/null");
-    let _ = adb.shell(&read_cmd)?;
+    remote_dd(adb, label, &format!("if={TMP_REC} of={MMC_DEV} bs=512 seek={lba} count={sectors} conv=fsync"))?;
+    remote_dd(adb, label, &format!("if={MMC_DEV} of={TMP_VERIFY} bs=512 skip={lba} count={sectors}"))?;
     let verify_digest = remote_sha256(adb, TMP_VERIFY)?;
     if verify_digest != local_digest {
         return Err(InstallError::Sha256Mismatch {
@@ -226,7 +258,7 @@ fn write_single_sector_verified(
     sector: &[u8; SECTOR],
 ) -> core::result::Result<(), InstallError> {
     adb.sync_send(sector, TMP_SEC, FILE_MODE_600)?;
-    let _ = adb.shell(&format!("dd if={TMP_SEC} of={MMC_DEV} bs=512 seek={lba} count=1 conv=fsync 2>/dev/null"))?;
+    remote_dd(adb, label, &format!("if={TMP_SEC} of={MMC_DEV} bs=512 seek={lba} count=1 conv=fsync"))?;
     let (readback, _) = pull_sectors_verified(adb, label, lba, 1)?;
     if readback.as_slice() != sector {
         return Err(InstallError::VerifyFailed(format!(
@@ -236,7 +268,7 @@ fn write_single_sector_verified(
     Ok(())
 }
 
-fn read_and_verify_parm(adb: &mut AdbClient) -> core::result::Result<(Vec<u8>, String, ParmTable), InstallError> {
+pub(crate) fn read_and_verify_parm(adb: &mut AdbClient) -> core::result::Result<(Vec<u8>, String, ParmTable), InstallError> {
     let (parm_bytes, parm_sha) = pull_sectors_verified(adb, "parameter.bin", PARM_LBA, PARM_READ_SECTORS as u64)?;
     let table = ParmTable::parse(&parm_bytes, PARM_LBA)
         .map_err(|e| InstallError::InvalidParm(format!("PARM parse failed: {e:?}")))?;
@@ -350,75 +382,17 @@ fn provision_internal_store(adb: &mut AdbClient, mib: u32) -> core::result::Resu
     let disk = store.into_device();
 
     // Fully zero-allocate with conv=fsync (never fallocate/unwritten extents!).
-    let _ = adb.shell(&format!(
-        "dd if=/dev/zero of={INTERNAL_STORE_PATH} bs=1048576 count={mib} conv=fsync 2>/dev/null"
+    remote_dd(adb, "internal store", &format!(
+        "if=/dev/zero of={INTERNAL_STORE_PATH} bs=1048576 count={mib} conv=fsync"
     ))?;
     for (block_idx, block_bytes) in &disk.written {
         adb.sync_send(block_bytes, TMP_STORE_HDR, FILE_MODE_600)?;
-        let _ = adb.shell(&format!(
-            "dd if={TMP_STORE_HDR} of={INTERNAL_STORE_PATH} bs={STORE_BLOCK_SIZE} seek={block_idx} count=1 conv=notrunc,fsync 2>/dev/null"
+        remote_dd(adb, "internal store", &format!(
+            "if={TMP_STORE_HDR} of={INTERNAL_STORE_PATH} bs={STORE_BLOCK_SIZE} seek={block_idx} count=1 conv=notrunc,fsync"
         ))?;
     }
     let _ = adb.shell(&format!("chmod 600 {INTERNAL_STORE_PATH} && sync"))?;
     Ok(())
-}
-
-pub fn run_backup(
-    adb: &mut AdbClient,
-    backup_dir: &Path,
-    include_rigol: bool,
-) -> core::result::Result<Vec<(String, String)>, InstallError> {
-    run_backup_with_geometry(adb, backup_dir, include_rigol, BackupGeometry::default())
-}
-
-pub(crate) fn run_backup_with_geometry(
-    adb: &mut AdbClient,
-    backup_dir: &Path,
-    include_rigol: bool,
-    geo: BackupGeometry,
-) -> core::result::Result<Vec<(String, String)>, InstallError> {
-    adb.ensure_root()?;
-    fs::create_dir_all(backup_dir)
-        .map_err(|e| InstallError::Io(format!("{}: {e}", backup_dir.display())))?;
-    let result = (|| -> core::result::Result<Vec<(String, String)>, InstallError> {
-        let (parm_bytes, parm_sha, _table) = read_and_verify_parm(adb)?;
-        let mut manifest = Vec::new();
-        let mut save = |name: &str, data: &[u8], sha: String| -> core::result::Result<(), InstallError> {
-            let path = backup_dir.join(name);
-            fs::write(&path, data).map_err(|e| InstallError::Io(format!("{}: {e}", path.display())))?;
-            manifest.push((name.to_owned(), sha));
-            Ok(())
-        };
-        save("parameter.bin", &parm_bytes, parm_sha)?;
-
-        let mut parts: Vec<(&str, u64, u64)> = vec![
-            ("idb.bin", IDB_LBA, geo.idb_sectors),
-            ("uboot.bin", UBOOT_LBA, geo.uboot_sectors),
-            ("trust.bin", TRUST_LBA, geo.trust_sectors),
-            ("boot.bin", BOOT_LBA, geo.boot_sectors),
-            ("recovery.bin", RECOVERY_LBA, geo.recovery_sectors),
-            ("backup_boot.bin", BACKUP_LBA, geo.backup_sectors),
-            ("misc.bin", MISC_LBA, geo.misc_sectors),
-        ];
-        if include_rigol {
-            parts.push(("rigol.bin", RIGOL_LBA, geo.rigol_sectors));
-        }
-        for (name, lba, sectors) in parts {
-            let (bytes, sha) = pull_sectors_verified(adb, name, lba, sectors)?;
-            save(name, &bytes, sha)?;
-        }
-
-        let mut text = String::new();
-        for (name, sha) in &manifest {
-            text.push_str(&format!("{sha}  {name}\n"));
-        }
-        let manifest_path = backup_dir.join("manifest.sha256");
-        fs::write(&manifest_path, text.as_bytes())
-            .map_err(|e| InstallError::Io(format!("{}: {e}", manifest_path.display())))?;
-        Ok(manifest)
-    })();
-    cleanup_remote_tmp(adb);
-    result
 }
 
 pub fn run_install(adb: &mut AdbClient, plan: &InstallPlan) -> core::result::Result<InstallSummary, InstallError> {
@@ -445,14 +419,25 @@ pub(crate) fn run_install_with_geometry(
         )));
     }
 
+    // The backup folder: empty (back up into it), this scope's stock backup (keep it), or
+    // refused before the scope is touched.
+    let kept = match install_backup::inspect(&plan.backup_dir)? {
+        BackupState::Empty => None,
+        BackupState::Stock(b) => Some(b),
+        BackupState::Unusable(why) => return Err(install_backup::refused(&plan.backup_dir, &why)),
+    };
+
     adb.ensure_root()?;
     let result = (|| -> core::result::Result<InstallSummary, InstallError> {
-        // Step 1: Full pre-flight backup & PARM verification.
-        let _manifest = run_backup_with_geometry(adb, &plan.backup_dir, false, geo)?;
-        let boot_bytes = fs::read(plan.backup_dir.join("boot.bin"))
-            .map_err(|e| InstallError::Io(format!("read boot.bin: {e}")))?;
-        let backup_bytes = fs::read(plan.backup_dir.join("backup_boot.bin"))
-            .map_err(|e| InstallError::Io(format!("read backup_boot.bin: {e}")))?;
+        // Step 1: Full pre-flight backup & PARM verification, or the live PARM and `backup`
+        // partition checked against the kept stock backup.
+        let (boot_bytes, backup_bytes) = match &kept {
+            None => {
+                let pulled = install_backup::backup_into(adb, &plan.backup_dir, false, geo)?;
+                (pulled.boot, pulled.backup_boot)
+            }
+            Some(b) => install_backup::check_device(adb, b, geo)?,
+        };
 
         // Step 2: Hard safety interlock (refuses before any write if backup is not pristine KRNL).
         verify_backup_interlock(&boot_bytes, &backup_bytes)?;
@@ -465,6 +450,7 @@ pub(crate) fn run_install_with_geometry(
                 boot_flipped: false,
                 internal_store_mib: plan.internal_store_mib,
                 dry_run: true,
+                backup_kept: kept.is_some(),
             });
         }
 
@@ -505,30 +491,33 @@ pub(crate) fn run_install_with_geometry(
             ));
         }
 
-        let _ = adb.shell("sync");
         Ok(InstallSummary {
             backup_dir: plan.backup_dir.clone(),
             recovery_sha256,
             boot_flipped: true,
             internal_store_mib: plan.internal_store_mib,
             dry_run: false,
+            backup_kept: kept.is_some(),
         })
     })();
-    cleanup_remote_tmp(adb);
+    if result.as_ref().is_ok_and(|s| !s.dry_run) {
+        clean_android_reboot(adb);
+    } else {
+        cleanup_remote_tmp(adb);
+    }
     result
 }
 
+/// Flips `boot` back to `KRNL` and resets the strike records; with `restore_recovery`, also
+/// flashes the stock recovery, which must pass `install_backup::check_restore_recovery` (a
+/// valid boot image, not a MakepadOS loader) before the scope is touched.
 pub fn run_uninstall(
     adb: &mut AdbClient,
     restore_recovery: Option<&[u8]>,
     remove_internal_store: bool,
 ) -> core::result::Result<(), InstallError> {
     if let Some(rec) = restore_recovery {
-        if rec.is_empty() || rec.len() % SECTOR != 0 || rec.len() > (RECOVERY_SECTORS as usize) * SECTOR {
-            return Err(InstallError::InvalidRecoveryImage(
-                "restore-recovery blob must be non-empty, sector-aligned, and fit the 64 MiB recovery partition".into(),
-            ));
-        }
+        install_backup::check_restore_recovery(rec)?;
     }
     adb.ensure_root()?;
     let result = (|| -> core::result::Result<(), InstallError> {
@@ -567,302 +556,16 @@ pub fn run_uninstall(
         if remove_internal_store {
             let _ = adb.shell(&format!("rm -f {INTERNAL_STORE_PATH}"));
         }
-        let _ = adb.shell("sync");
         Ok(())
     })();
-    cleanup_remote_tmp(adb);
+    if result.is_ok() {
+        clean_android_reboot(adb);
+    } else {
+        cleanup_remote_tmp(adb);
+    }
     result
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::adb_tcp::test_server::{MockAdbServer, MockAdbState};
-    use crate::{recovery, sd_make, test_kernel};
-    use std::{
-        sync::{Arc, Mutex},
-        time::Duration,
-    };
-
-    const STOCK_PARM_TEXT: &str = "FIRMWARE_VER:6.0.1\nMACHINE_MODEL:DHO900\nCMDLINE: console=ttyS2,115200n8 mtdparts=rk29xxnand:0x00002000@0x00000000(parameter),0x00002000@0x00002000(uboot),0x00002000@0x00004000(trust),0x00002000@0x00006000(misc),0x00008000@0x00008000(resource),0x0000C000@0x00010000(kernel),0x00010000@0x0001C000(boot),0x00020000@0x0002C000(recovery),0x00038000@0x0004C000(backup),0x00040000@0x00084000(cache),0x00400000@0x000C4000(system),0x00008000@0x004C4000(metadata),0x00000040@0x004CC000(verity_mode),0x00002000@0x004CC040(baseparamer),0x00000400@0x004CE040(frp),0x000FA000@0x004CE440(rigol),-@0x00600000(userdata)\n";
-
-    /// Sparse 32 GiB virtual `mmcblk0` backing our loopback mock ADB server.
-    #[derive(Default)]
-    struct VirtualMmc {
-        sectors: BTreeMap<u64, [u8; SECTOR]>,
-        written_lbas: Vec<u64>,
-        corrupt_recovery_readback: bool,
-    }
-
-    impl VirtualMmc {
-        fn new_stock() -> Self {
-            let mut mmc = Self::default();
-            let parm = sd_make::encode_parm_block(STOCK_PARM_TEXT).unwrap();
-            mmc.write_bytes(PARM_LBA, &parm);
-            mmc.write_bytes(IDB_LBA, &[0x11; 4 * SECTOR]);
-            mmc.write_bytes(UBOOT_LBA, &[0x22; 4 * SECTOR]);
-            mmc.write_bytes(TRUST_LBA, &[0x33; 4 * SECTOR]);
-
-            let mut stock_boot = vec![0x5Au8; 8 * SECTOR];
-            stock_boot[..4].copy_from_slice(&KRNL_MAGIC);
-            stock_boot[4..8].copy_from_slice(&0x10_0000u32.to_le_bytes());
-            mmc.write_bytes(BOOT_LBA, &stock_boot);
-            mmc.write_bytes(BACKUP_LBA, &stock_boot);
-
-            let stock_rec = vec![0x7Cu8; 32 * SECTOR];
-            mmc.write_bytes(RECOVERY_LBA, &stock_rec);
-            mmc
-        }
-
-        fn write_bytes(&mut self, start_lba: u64, data: &[u8]) {
-            for (i, chunk) in data.chunks(SECTOR).enumerate() {
-                let mut sec = [0u8; SECTOR];
-                sec[..chunk.len()].copy_from_slice(chunk);
-                self.sectors.insert(start_lba + i as u64, sec);
-            }
-        }
-
-        fn read_bytes(&self, start_lba: u64, sectors: u64) -> Vec<u8> {
-            let mut out = vec![0u8; (sectors as usize) * SECTOR];
-            for i in 0..sectors {
-                if let Some(sec) = self.sectors.get(&(start_lba + i)) {
-                    out[i as usize * SECTOR..(i as usize + 1) * SECTOR].copy_from_slice(sec);
-                }
-            }
-            out
-        }
-    }
-
-    fn test_geo() -> BackupGeometry {
-        BackupGeometry {
-            idb_sectors: 4,
-            uboot_sectors: 4,
-            trust_sectors: 4,
-            boot_sectors: 8,
-            recovery_sectors: 32,
-            backup_sectors: 8,
-            misc_sectors: 16,
-            rigol_sectors: 4,
-        }
-    }
-
-    fn test_recovery_img() -> Vec<u8> {
-        let mut dtb = Vec::new();
-        for n in [0xd00dfeedu32, 72, 56, 72, 40, 17, 16, 0, 0, 16] {
-            dtb.extend(n.to_be_bytes());
-        }
-        dtb.extend([0; 16]);
-        for n in [1u32, 0, 2, 9] {
-            dtb.extend(n.to_be_bytes());
-        }
-        let stage1 = test_kernel(4096);
-        let stage2 = test_kernel(4096);
-        recovery::build(stage1, stage2, &dtb, recovery::NetworkOptions::default()).unwrap()
-    }
-
-    fn parse_dd_arg<'a>(cmd: &'a str, key: &str) -> Option<&'a str> {
-        cmd.split_whitespace().find_map(|tok| tok.strip_prefix(key))
-    }
-
-    fn start_mock_scope(mmc: Arc<Mutex<VirtualMmc>>) -> MockAdbServer {
-        let mut st = MockAdbState::default();
-        let mmc_ref = Arc::clone(&mmc);
-        st.shell_handler = Some(Box::new(move |adb_st, cmd| {
-            let cmd = cmd.trim();
-            if cmd.starts_with("sha256sum ") {
-                let path = cmd.split_whitespace().nth(1).unwrap();
-                if let Some(bytes) = adb_st.files.get(path) {
-                    return format!("{}  {path}\n", sha256_hex(bytes));
-                }
-                return String::new();
-            }
-            if cmd.starts_with("dd ") {
-                let if_path = parse_dd_arg(cmd, "if=").unwrap();
-                let of_path = parse_dd_arg(cmd, "of=").unwrap();
-                let bs: usize = parse_dd_arg(cmd, "bs=").and_then(|v| v.parse().ok()).unwrap_or(512);
-                let skip: u64 = parse_dd_arg(cmd, "skip=").and_then(|v| v.parse().ok()).unwrap_or(0);
-                let seek: u64 = parse_dd_arg(cmd, "seek=").and_then(|v| v.parse().ok()).unwrap_or(0);
-                let count: u64 = parse_dd_arg(cmd, "count=").and_then(|v| v.parse().ok()).unwrap_or(0);
-                if if_path == MMC_DEV {
-                    assert_eq!(bs, 512);
-                    let mut data = mmc_ref.lock().unwrap().read_bytes(skip, count);
-                    if of_path == TMP_VERIFY && skip == RECOVERY_LBA && mmc_ref.lock().unwrap().corrupt_recovery_readback {
-                        data[0] ^= 0xFF;
-                    }
-                    adb_st.files.insert(of_path.to_owned(), data);
-                } else if of_path == MMC_DEV {
-                    assert_eq!(bs, 512);
-                    let src = adb_st.files.get(if_path).expect("dd input missing").clone();
-                    let need = (count as usize) * bs;
-                    assert_eq!(src.len(), need);
-                    let mut guard = mmc_ref.lock().unwrap();
-                    guard.write_bytes(seek, &src);
-                    for i in 0..count {
-                        guard.written_lbas.push(seek + i);
-                    }
-                } else if if_path == "/dev/zero" {
-                    adb_st.files.insert(of_path.to_owned(), vec![0u8; (count as usize) * bs]);
-                } else {
-                    let src = adb_st.files.get(if_path).unwrap().clone();
-                    let dst = adb_st.files.entry(of_path.to_owned()).or_default();
-                    let start = (seek as usize) * bs;
-                    let end = start + src.len();
-                    if dst.len() < end {
-                        dst.resize(end, 0);
-                    }
-                    dst[start..end].copy_from_slice(&src);
-                }
-                return String::new();
-            }
-            if let Some(rest) = cmd.strip_prefix("rm -f ") {
-                for pat in rest.split_whitespace() {
-                    if let Some(prefix) = pat.strip_suffix('*') {
-                        adb_st.files.retain(|k, _| !k.starts_with(prefix));
-                    } else {
-                        adb_st.files.remove(pat);
-                    }
-                }
-                return String::new();
-            }
-            String::new()
-        }));
-        MockAdbServer::start(st)
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("dho900-install-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
-    #[test]
-    fn aborts_with_zero_writes_if_backup_partition_not_krnl() {
-        let mut stock = VirtualMmc::new_stock();
-        // Corrupt backup[0..4] so it is no longer KRNL.
-        stock.sectors.get_mut(&BACKUP_LBA).unwrap()[0] = b'X';
-        let mmc = Arc::new(Mutex::new(stock));
-        let server = start_mock_scope(Arc::clone(&mmc));
-        let mut adb = AdbClient::connect(server.addr, Duration::from_secs(5)).unwrap();
-        let backup_dir = temp_dir("bad-backup");
-        let plan = InstallPlan {
-            recovery_img: test_recovery_img(),
-            backup_dir: backup_dir.clone(),
-            max_strikes: 3,
-            internal_store_mib: 0,
-            dry_run: false,
-        };
-        let err = run_install_with_geometry(&mut adb, &plan, test_geo()).unwrap_err();
-        assert!(matches!(err, InstallError::InvalidBackupPartition(_)), "expected InvalidBackupPartition, got {err}");
-        assert!(mmc.lock().unwrap().written_lbas.is_empty(), "ZERO sectors may be written when backup is invalid");
-        let _ = fs::remove_dir_all(&backup_dir);
-    }
-
-    #[test]
-    fn aborts_before_boot_flip_if_recovery_verify_fails() {
-        let mut stock = VirtualMmc::new_stock();
-        stock.corrupt_recovery_readback = true;
-        let mmc = Arc::new(Mutex::new(stock));
-        let server = start_mock_scope(Arc::clone(&mmc));
-        let mut adb = AdbClient::connect(server.addr, Duration::from_secs(5)).unwrap();
-        let backup_dir = temp_dir("rec-fail");
-        let plan = InstallPlan {
-            recovery_img: test_recovery_img(),
-            backup_dir: backup_dir.clone(),
-            max_strikes: 3,
-            internal_store_mib: 0,
-            dry_run: false,
-        };
-        let err = run_install_with_geometry(&mut adb, &plan, test_geo()).unwrap_err();
-        assert!(matches!(err, InstallError::Sha256Mismatch { .. }), "expected Sha256Mismatch, got {err}");
-        let boot0 = mmc.lock().unwrap().read_bytes(BOOT_LBA, 1);
-        assert_eq!(&boot0[..4], &KRNL_MAGIC, "boot[0..4] MUST remain KRNL when recovery verify fails");
-        assert!(!mmc.lock().unwrap().written_lbas.contains(&BOOT_LBA));
-        let _ = fs::remove_dir_all(&backup_dir);
-    }
-
-    #[test]
-    fn dry_run_verifies_and_writes_zero_sectors() {
-        let mmc = Arc::new(Mutex::new(VirtualMmc::new_stock()));
-        let server = start_mock_scope(Arc::clone(&mmc));
-        let mut adb = AdbClient::connect(server.addr, Duration::from_secs(5)).unwrap();
-        let backup_dir = temp_dir("dry-run");
-        let plan = InstallPlan {
-            recovery_img: test_recovery_img(),
-            backup_dir: backup_dir.clone(),
-            max_strikes: 3,
-            internal_store_mib: 0,
-            dry_run: true,
-        };
-        let summary = run_install_with_geometry(&mut adb, &plan, test_geo()).unwrap();
-        assert!(summary.dry_run && !summary.boot_flipped);
-        assert!(mmc.lock().unwrap().written_lbas.is_empty(), "dry-run must write zero sectors");
-        assert!(backup_dir.join("manifest.sha256").is_file());
-        let _ = fs::remove_dir_all(&backup_dir);
-    }
-
-    #[test]
-    fn full_install_and_uninstall_roundtrip() {
-        let initial = VirtualMmc::new_stock();
-        let orig_boot = initial.read_bytes(BOOT_LBA, 8);
-        let orig_backup = initial.read_bytes(BACKUP_LBA, 8);
-        let orig_rec = initial.read_bytes(RECOVERY_LBA, 32);
-
-        let mmc = Arc::new(Mutex::new(initial));
-        let server = start_mock_scope(Arc::clone(&mmc));
-        let mut adb = AdbClient::connect(server.addr, Duration::from_secs(5)).unwrap();
-        let backup_dir = temp_dir("full-roundtrip");
-        let rec_img = test_recovery_img();
-        let plan = InstallPlan {
-            recovery_img: rec_img.clone(),
-            backup_dir: backup_dir.clone(),
-            max_strikes: 3,
-            internal_store_mib: 0,
-            dry_run: false,
-        };
-        let summary = run_install_with_geometry(&mut adb, &plan, test_geo()).unwrap();
-        assert!(summary.boot_flipped && !summary.dry_run);
-        assert_eq!(summary.recovery_sha256, sha256_hex(&rec_img));
-
-        // Verify backup manifest & files.
-        let manifest = fs::read_to_string(backup_dir.join("manifest.sha256")).unwrap();
-        for name in ["parameter.bin", "idb.bin", "uboot.bin", "trust.bin", "boot.bin", "recovery.bin", "backup_boot.bin", "misc.bin"] {
-            let bytes = fs::read(backup_dir.join(name)).unwrap();
-            let expected_line = format!("{}  {name}", sha256_hex(&bytes));
-            assert!(manifest.contains(&expected_line), "manifest missing {name}");
-        }
-
-        // Verify installed device state: recovery SHA-256, misc A/B CRC-32, boot[0..4]==MKPB, boot[4..]==backup[4..], backup untouched!
-        {
-            let guard = mmc.lock().unwrap();
-            let rec_on_disk = guard.read_bytes(RECOVERY_LBA, (rec_img.len() / SECTOR) as u64);
-            assert_eq!(rec_on_disk, rec_img);
-            let slot_a = guard.read_bytes(MISC_LBA + MISC_STRIKE_SLOT_A_REL_SECTOR, 1);
-            let slot_b = guard.read_bytes(MISC_LBA + MISC_STRIKE_SLOT_B_REL_SECTOR, 1);
-            let dec_a = BootStrikeRecord::decode_sector(&slot_a).unwrap();
-            let dec_b = BootStrikeRecord::decode_sector(&slot_b).unwrap();
-            assert_eq!(dec_a, dec_b);
-            assert_eq!((dec_a.strikes, dec_a.max_strikes, dec_a.seq), (0, 3, 1));
-            let boot_on_disk = guard.read_bytes(BOOT_LBA, 8);
-            assert_eq!(&boot_on_disk[..4], &MKPB_MAGIC);
-            assert_eq!(&boot_on_disk[4..], &orig_backup[4..]);
-            assert_eq!(guard.read_bytes(BACKUP_LBA, 8), orig_backup, "backup must never be written");
-            assert!(!guard.written_lbas.iter().any(|&lba| lba >= BACKUP_LBA && lba < BACKUP_LBA + BACKUP_SECTORS));
-        }
-
-        // Uninstall restoring original recovery -> boot & recovery return bit-for-bit to factory state!
-        let backed_up_rec = fs::read(backup_dir.join("recovery.bin")).unwrap();
-        run_uninstall(&mut adb, Some(&backed_up_rec), true).unwrap();
-        {
-            let guard = mmc.lock().unwrap();
-            assert_eq!(guard.read_bytes(BOOT_LBA, 8), orig_boot, "boot restored bit-for-bit");
-            assert_eq!(guard.read_bytes(RECOVERY_LBA, 32), orig_rec, "recovery restored bit-for-bit");
-            let slot_a = guard.read_bytes(MISC_LBA + MISC_STRIKE_SLOT_A_REL_SECTOR, 1);
-            let slot_b = guard.read_bytes(MISC_LBA + MISC_STRIKE_SLOT_B_REL_SECTOR, 1);
-            let (rec, _) = boot_control::resolve_ab_sectors(&slot_a, &slot_b);
-            assert_eq!(rec.strikes, 0);
-            assert_eq!(rec.reverts_total, 1);
-            assert_eq!(rec.last_reason, BootReason::UserRequestedRevert as u8);
-        }
-        let _ = fs::remove_dir_all(&backup_dir);
-    }
-}
+#[path = "install_tests.rs"]
+mod tests;

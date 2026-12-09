@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Selectors Level 4 parser for DOM selector APIs (`querySelector`,
 //! `querySelectorAll`, `Element.matches`, `Element.closest`).
 //!
@@ -59,7 +60,7 @@ pub(crate) enum Pseudo {
     Hover, Active, Focus, FocusWithin,
     Checked, Disabled, Enabled, Required, Optional, ReadOnly, ReadWrite,
     Link, Visited, AnyLink, Root, Scope, Empty, Defined,
-    Target, Modal, PopoverOpen, Valid, Invalid,
+    Target, TargetCurrent, TargetBefore, TargetAfter, Modal, PopoverOpen, Valid, Invalid,
     Dir(String),
     Host(Option<Compound>),
     Lang(Vec<String>),
@@ -98,6 +99,9 @@ pub(crate) fn parse_query_selector(input: &str) -> Result<QueryList, ()> {
     }
     Ok(QueryList { selectors })
 }
+
+#[derive(Clone, Copy)]
+enum PostState { Ordinary, Marker, Button }
 
 struct Parser<'a> {
     t: &'a [Token],
@@ -231,12 +235,16 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     if self.peek() == Some(&Token::Colon) {
                         self.pos += 1;
-                        self.parse_pseudo_element()?;
+                        let kind = self.parse_pseudo_element()?;
+                        self.parse_post_states(kind)?;
                         *has_pe = true;
                         break;
                     }
                     self.parse_pseudo_class(&mut simples, has_pe)?;
-                    if *has_pe { break; }
+                    if *has_pe {
+                        self.parse_post_states(PostState::Ordinary)?;
+                        break;
+                    }
                 }
                 _ => break,
             }
@@ -247,31 +255,84 @@ impl<'a> Parser<'a> {
         Ok(Compound { simples, comb: Comb::Descendant })
     }
 
-    fn parse_pseudo_element(&mut self) -> Result<(), ()> {
+    fn parse_pseudo_element(&mut self) -> Result<PostState, ()> {
         match self.peek() {
             Some(Token::Ident(name)) => {
                 self.pos += 1;
                 let low = name.to_ascii_lowercase();
+                if low == "scroll-marker" { return Ok(PostState::Marker); }
+                if low == "column" && matches!(self.t.get(self.pos..self.pos + 3),
+                    Some([Token::Colon, Token::Colon, Token::Ident(n)]) if n.eq_ignore_ascii_case("scroll-marker")) {
+                    self.pos += 3;
+                    return Ok(PostState::Marker);
+                }
                 if matches!(
                     low.as_str(),
-                    "before" | "after" | "first-line" | "first-letter" | "marker" | "placeholder"
+                    "column" | "scroll-marker-group" | "before" | "after" | "first-line" | "first-letter" | "marker" | "placeholder"
                         | "selection" | "backdrop" | "file-selector-button" | "cue"
                 ) || low.starts_with("-webkit-") || low.starts_with("-moz-") {
-                    Ok(())
+                    Ok(PostState::Ordinary)
                 } else {
                     Err(())
                 }
             }
             Some(Token::Function(name)) => {
                 let low = name.to_ascii_lowercase();
+                if low == "scroll-button" {
+                    let end = block_end(self.t, self.pos);
+                    if self.t.get(end) != Some(&Token::RightParen) { return Err(()); }
+                    match trim_ws(&self.t[self.pos + 1..end]) {
+                        [Token::Delim('*')] => {}
+                        [Token::Ident(n)] if matches!(n.to_ascii_lowercase().as_str(),
+                            "up" | "down" | "left" | "right" | "block-start" | "block-end" | "inline-start" | "inline-end") => {}
+                        _ => return Err(()),
+                    }
+                    self.pos = end + 1;
+                    return Ok(PostState::Button);
+                }
                 if !matches!(low.as_str(), "part" | "slotted" | "highlight" | "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new") {
                     return Err(());
                 }
                 self.pos = (block_end(self.t, self.pos) + 1).min(self.t.len());
-                Ok(())
+                Ok(PostState::Ordinary)
             }
             _ => Err(()),
         }
+    }
+
+    /// Validate the state tests on a pseudo-element. It cannot itself be returned by a DOM query.
+    fn parse_post_states(&mut self, kind: PostState) -> Result<(), ()> {
+        while self.peek() == Some(&Token::Colon) {
+            self.pos += 1;
+            match self.peek() {
+                Some(Token::Ident(n)) => {
+                    let allowed = match n.to_ascii_lowercase().as_str() {
+                        "hover" | "active" | "focus" | "focus-visible" | "focus-within" => true,
+                        "enabled" | "disabled" => matches!(kind, PostState::Button),
+                        "target-current" | "target-before" | "target-after" => matches!(kind, PostState::Marker),
+                        _ => false,
+                    };
+                    if !allowed { return Err(()); }
+                    self.pos += 1;
+                }
+                Some(Token::Function(n)) if matches!(n.to_ascii_lowercase().as_str(), "not" | "is" | "where") => {
+                    self.pos += 1;
+                    loop {
+                        self.skip_ws();
+                        if self.peek() != Some(&Token::Colon) { return Err(()); }
+                        self.parse_post_states(kind)?;
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(Token::Comma) => self.pos += 1,
+                            Some(Token::RightParen) => { self.pos += 1; break; }
+                            _ => return Err(()),
+                        }
+                    }
+                }
+                _ => return Err(()),
+            }
+        }
+        Ok(())
     }
 
     fn parse_pseudo_class(&mut self, simples: &mut Vec<Simple>, has_pe: &mut bool) -> Result<(), ()> {
@@ -306,6 +367,9 @@ impl<'a> Parser<'a> {
                     "empty" => P::Empty,
                     "defined" => P::Defined,
                     "target" => P::Target,
+                    "target-current" => P::TargetCurrent,
+                    "target-before" => P::TargetBefore,
+                    "target-after" => P::TargetAfter,
                     "modal" => P::Modal,
                     "popover-open" => P::PopoverOpen,
                     "valid" => P::Valid,
@@ -536,4 +600,24 @@ fn parse_an_plus_b(tokens: &[Token]) -> Result<(i32, i32), ()> {
         compact.parse::<i32>().map_err(|_| ())?
     };
     Ok((a, b))
+}
+
+#[cfg(test)]
+#[test]
+fn carousel_pseudo_elements_parse_and_reject() {
+    for s in ["::scroll-marker", "::scroll-marker-group", "::column", "::column::scroll-marker",
+        "::scroll-button(*)", "::scroll-button( UP )", "::scroll-button(inline-end):hover",
+        "::scroll-button(up):disabled", "::scroll-marker:target-current", "::scroll-marker:not(:focus)",
+        "::column::scroll-marker:where(:target-before,:is(:hover:active,:focus-visible))"] {
+        assert!(parse_query_selector(s).is_ok(), "{s}");
+    }
+    for s in ["::scroll-button()", "::scroll-button(up down)", "::scroll-button(foo)",
+        "::scroll-marker:checked", "::scroll-button(up):target-current", "::scroll-marker:is(:focus,:checked)"] {
+        assert!(parse_query_selector(s).is_err(), "{s}");
+    }
+    let mut p = crate::PageSession::new(makepad_web_types::Size::new(100.,100.), Default::default());
+    use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent};
+    p.handle_command(PageCommand::LoadHtml { base_url: "about:blank".into(), html: "<div></div>".into() }, &mut FixedTextMeasurer);
+    let events = p.handle_command(PageCommand::EvalJs { id: 1, source: "document.querySelector('div::scroll-marker') === null".into() }, &mut FixedTextMeasurer);
+    assert!(events.iter().any(|e| matches!(e, crate::RuntimeEvent::Page(PageEvent::EvalResult { ok: true, value, .. }) if value == "true")));
 }

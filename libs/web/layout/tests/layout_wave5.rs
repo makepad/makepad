@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Wave 5 layout conformance tests: CSS Grid areas/baselines/ratio relayout,
 //! CSS Text transforms/letter-spacing/white-space-trim/text-justify/word-break,
 //! CSS Overflow line-clamp abspos/fixed-pos & auto clamp points & string ellipsis,
@@ -58,6 +59,7 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
             children: Vec::new(),
             table_span: TableSpan::ONE,
             intrinsic_size: Some(Size::new(*w, *h)),
+            natural: None,
             image: Some(ImageHandle(1)),
             svg: None,
             canvas: None,
@@ -72,6 +74,7 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
             children: Vec::new(),
             table_span: TableSpan::ONE,
             intrinsic_size: None,
+            natural: None,
             image: None,
             svg: None,
             canvas: None,

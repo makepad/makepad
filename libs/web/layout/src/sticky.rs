@@ -461,7 +461,8 @@ mod tests {
         ]);
         let mut tree = compute_layout(&root, Size::new(300.0, 200.0), &mut FixedTextMeasurer);
         let inner = tree.index_of(LayoutNodeId(20)).unwrap();
-        tree.nodes[inner].scroll_offset.x = 35.0;
+        tree.nodes[inner].overflow_rect.width = tree.nodes[inner].padding_box.width + 35.0;
+        assert_eq!(tree.set_scroll_offset(LayoutNodeId(20), Point::new(35., 0.)), Some(Point::new(35., 0.)));
         for id in [3, 4, 13, 21] {
             let i = tree.index_of(LayoutNodeId(id)).unwrap();
             let dep = tree.sticky_scroll_dep(i);
@@ -543,6 +544,11 @@ mod tests {
             bs.height = LengthOrAuto::px(80.0);
             bs.overflow_x = Overflow::Hidden;
             bs.overflow_y = Overflow::Hidden;
+            if rtl && mode == "horizontal-tb" {
+                // Both physical axes must allow negative scrolling to reach the padded start corner.
+                bs.display = Display::Flex;
+                bs.flex_direction = makepad_web_css::FlexDirection::ColumnReverse;
+            }
             bs.padding.left = LengthPercentage::Px(12.0);
             bs.padding.top = LengthPercentage::Px(20.0);
             let mut child = root.clone();
@@ -551,6 +557,8 @@ mod tests {
             bs.width = LengthOrAuto::px(10.0);
             bs.height = LengthOrAuto::px(10.0);
             if rtl {
+                bs.width = LengthOrAuto::px(80.);
+                bs.height = LengthOrAuto::px(80.);
                 bs.inset.right = LengthOrAuto::px(0.0);
                 bs.inset.bottom = LengthOrAuto::px(0.0);
             } else {
@@ -565,7 +573,8 @@ mod tests {
             let node = &mut tree.nodes[port];
             let content = node.content_box;
             node.overflow_rect = Rect::new(content.x - 100.0, content.y - 120.0, 400.0, 420.0);
-            node.scroll_offset = if rtl { Point::new(-300.0, -300.0) } else { Point::new(0.0, 50.0) };
+            let request = if rtl { Point::new(-300.0, -300.0) } else { Point::new(0.0, 50.0) };
+            tree.set_scroll_offset(LayoutNodeId(1), request).unwrap();
             let pos = tree.nodes[child].border_box;
             let off = tree.sticky_offset(child);
             if rtl {

@@ -19,7 +19,7 @@ impl JsContext<'_> {
         match op {
             Op::BigIntFromStr => {
                 let top = vm.stack.len() - 1;
-                let text = vm.stack[top].as_str_id().map(|s| vm.heap.str(s).clone());
+                let text = vm.stack[top].as_str_id().map(|s| vm.heap.str_buf(s));
                 let Some(big) = vm.parse_bigint(text.as_deref().unwrap_or(""))? else {
                     return Err(vm.throw_error(ErrorKind::SyntaxError, "Invalid BigInt syntax"));
                 };
@@ -30,7 +30,7 @@ impl JsContext<'_> {
                 let obj = crate::builtins::regexp::instance(vm, vm.realm.regexp_proto, re.clone());
                 vm.stack.push(obj);
             }
-            Op::ImportMeta => { let v = crate::module::exec_import_meta(self, code.module_id.expect("module"))?; self.vm.stack.push(v); }
+            Op::ImportMeta => { let v = crate::module::exec_import_meta(self, code.module_id().expect("module"))?; self.vm.stack.push(v); }
             Op::DynamicImport(flags) => {
                 let options = if flags & 1 != 0 { vm.stack.pop() } else { None };
                 let phase = match (flags >> 1) & 3 {
@@ -39,7 +39,7 @@ impl JsContext<'_> {
                     _ => crate::module::ImportPhase::Evaluation,
                 };
                 let spec = *vm.stack.last().unwrap();
-                let v = crate::module::exec_dynamic_import(self, code.module_id, spec, options, phase)?;
+                let v = crate::module::exec_dynamic_import(self, code.module_id(), spec, options, phase)?;
                 *self.vm.stack.last_mut().unwrap() = v;
             }
             Op::GetGlobal(name) => { let v = self.get_global(name)?; self.vm.stack.push(v); }
@@ -78,18 +78,18 @@ impl JsContext<'_> {
             }
             Op::InitEvalEnv(slot) => { let env = vm.alloc_object(None, ObjectKind::Ordinary); vm.stack[base + slot as usize] = JsValue::from_obj(env); }
             Op::DeclareEvalVar(name) => {
-                let env = vm.upvalue_value(code.eval_var_env_upvalue).as_obj().unwrap();
+                let env = vm.upvalue_value(code.eval_var_env_upvalue()).as_obj().unwrap();
                 if vm.get_own(env, name).is_none() { vm.define_value(env, name, JsValue::UNDEFINED, PropFlags::DEFAULT); }
             }
             Op::StoreAnnexBEvalVar(name) => {
-                let env = vm.upvalue_value(code.eval_var_env_upvalue).as_obj().unwrap();
+                let env = vm.upvalue_value(code.eval_var_env_upvalue()).as_obj().unwrap();
                 let v = *vm.stack.last().unwrap();
                 vm.define_value(env, name, v, PropFlags::DEFAULT);
             }
             Op::GetDynamic(i) | Op::SetDynamic(i) | Op::TypeofDynamic(i) | Op::DeleteDynamic(i) | Op::GetDynamicCall(i) => {
-                self.dynamic_op(op, &code.dynamic_vars[i as usize], base, false)?;
+                self.dynamic_op(op, &code.dynamic_vars()[i as usize], base, false)?;
             }
-            Op::ResolveWith(i) | Op::GetResolved(i) | Op::SetResolved(i) => self.resolved_op(op, &code.dynamic_vars[i as usize], base)?,
+            Op::ResolveWith(i) | Op::GetResolved(i) | Op::SetResolved(i) => self.resolved_op(op, &code.dynamic_vars()[i as usize], base)?,
             Op::StoreAnnexBGlobal(name) => self.store_annex_b_global(name)?,
             Op::InitGlobal(name) => {
                 let v = vm.stack[vm.stack.len() - 1];
@@ -142,7 +142,7 @@ impl JsContext<'_> {
                 let obj = if let Some(&obj) = vm.template_cache.get(&key) {
                     obj
                 } else {
-                    let (c, r) = &code.template_sites[i as usize];
+                    let (c, r) = &code.template_sites()[i as usize];
                     let cooked = c.iter().map(|s| s.map_or(JsValue::UNDEFINED, JsValue::from_str_id)).collect();
                     let raw = vm.new_array(r.iter().copied().map(JsValue::from_str_id).collect());
                     let cooked = vm.new_array(cooked);
@@ -317,12 +317,12 @@ impl JsContext<'_> {
             Op::SetHome => {
                 let len = vm.stack.len();
                 let (home, f) = (vm.stack[len - 2].as_obj(), vm.stack[len - 1].as_obj().unwrap());
-                if let ObjectKind::Closure { home_object, .. } = &mut vm.heap.obj_mut(f).kind { *home_object = home; }
+                vm.heap.set_closure_home(f, home);
             }
             Op::AttachFieldInit => {
                 let init = vm.stack.pop().unwrap().as_obj();
                 let ctor = vm.stack[vm.stack.len() - 2].as_obj().unwrap();
-                if let ObjectKind::Closure { field_init, .. } = &mut vm.heap.obj_mut(ctor).kind { *field_init = init; }
+                vm.heap.set_closure_field_init(ctor, init);
             }
             Op::HasPrivate => {
                 let target = vm.stack.pop().unwrap();
@@ -354,7 +354,7 @@ impl JsContext<'_> {
             }
             Op::InitInstanceFields => {
                 let ctor = vm.stack.pop().unwrap().as_obj().unwrap();
-                if let ObjectKind::Closure { field_init: Some(init), .. } = vm.heap.obj(ctor).kind {
+                if let Some(init) = vm.heap.closure_field_init(ctor) {
                     let this = std::mem::replace(vm.stack.last_mut().unwrap(), JsValue::from_obj(init));
                     vm.stack.push(this);
                     self.invoke(0, None)?;

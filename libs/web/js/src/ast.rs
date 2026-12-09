@@ -348,12 +348,28 @@ pub struct Ast {
     pub sources: Vec<Rc<str>>,
     /// The source span of each function that has one, by function index.
     pub func_spans: Vec<Option<FnSource>>,
+    /// How to parse each function again for a deferred compile, by function
+    /// index (`lazy.rs`); `None` for one that cannot be.
+    pub lazy_parse: Vec<Option<crate::lazy::LazyParse>>,
     /// Expression indices wrapped in parentheses (suppresses `IsIdentifierRef`
     /// and destructuring-literal reinterpretation).
     pub parenthesized: std::collections::HashSet<u32>,
+    /// Byte span `start..end`, in the text being parsed, of each callee of a
+    /// call, `new` or tagged template, by callee expression index; a call
+    /// inside an optional chain is keyed by `chain_callee_key`. A compiled
+    /// function names a callee by its span when the text reads as the
+    /// "not a function" message would (`compiler/diag.rs`).
+    pub callee_spans: crate::fast_hash::FastHashMap<u64, (u32, u32)>,
 }
 
 impl Ast {
+    /// The `callee_spans` key of the call that is part `part` of the optional
+    /// chain over `base` (callee keys stay below `1 << 32`).
+    #[inline]
+    pub fn chain_callee_key(base: ExprId, part: usize) -> u64 {
+        ((base.0 as u64 + 1) << 32) | (part as u64 + 1)
+    }
+
     pub fn add_expr(&mut self, e: Expr, line: u32) -> ExprId {
         self.exprs.push(e);
         self.expr_lines.push(line);
@@ -378,6 +394,18 @@ impl Ast {
             self.func_spans.resize(at + 1, None);
         }
         self.func_spans[at] = Some(FnSource::Span { source, start: start as u32, end: end as u32 });
+    }
+
+    pub fn set_lazy_parse(&mut self, id: FuncNodeId, info: crate::lazy::LazyParse) {
+        let at = id.0 as usize;
+        if self.lazy_parse.len() <= at {
+            self.lazy_parse.resize(at + 1, None);
+        }
+        self.lazy_parse[at] = Some(info);
+    }
+
+    pub fn lazy_parse(&self, id: FuncNodeId) -> Option<crate::lazy::LazyParse> {
+        self.lazy_parse.get(id.0 as usize).copied().flatten()
     }
 
     /// Where `Function.prototype.toString` finds the text of function `id`.

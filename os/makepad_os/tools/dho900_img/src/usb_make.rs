@@ -163,10 +163,12 @@ pub fn build(out: &Path, inputs: UsbInputs) -> Result<()> {
         kv.push(("/boot/kernel.Image".into(), kernel));
         kv.push(("/boot/kernel.sha256".into(), digest.into_bytes()));
     }
+    // An image that carries the OTA key is readable by its owner only (0600 on Unix).
+    let ota_key_set = ota_key.is_some();
     if let Some(key) = ota_key {
         kv.push(("/sys/ota_key".into(), parse_ota_key(&key).ok_or("invalid 64-hex OTA key")?.to_vec()));
     }
-    crate::write_image(out, disk_len, |file| {
+    crate::write_image(out, disk_len, ota_key_set, |file| {
         let ns = NsGeometry { lba_count: disk_len / SECTOR, lba_shift: 9 };
         let seed = format!("{}-{out:?}-{:?}", std::process::id(), std::time::SystemTime::now());
         let guid = |id| {

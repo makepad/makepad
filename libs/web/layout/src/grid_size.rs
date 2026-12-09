@@ -363,6 +363,21 @@ fn distribute_extra(
         }
     }
 
+    // Grid 2 §12.5.1, distribution to non-affected tracks. A fixed
+    // minimum with an unresolved intrinsic maximum has unlimited headroom.
+    // If these are the only other tracks with room, they absorb the entire
+    // remainder equally, without changing any established growth limit.
+    if !for_limits && remaining > EPS && affected.len() < span.len() {
+        let others = span.iter().enumerate().filter(|(k, t)| {
+            !t.collapsed && t.limit > t.base && affected.binary_search(k).is_err()
+        });
+        let count = others.clone().count();
+        if count > 0 && others.clone().all(|(_, t)| t.min == Minimum::Fixed && t.max.is_intrinsic() && t.limit.is_infinite()) {
+            for (k, _) in others { inc[k] += remaining / count as f32; }
+            return inc;
+        }
+    }
+
     if !for_limits && remaining > EPS {
         let targets = if beyond.is_empty() { affected } else { beyond };
         let share = remaining / targets.len() as f32;

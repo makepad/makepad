@@ -13,6 +13,10 @@
 //!
 //! [`WptReport`] scores a run per module and per test kind, as JSON and
 //! Markdown, and [`compare_reports`] diffs two runs (fixed and regressed).
+//!
+//! The `cts-web` runner (`cts_web_core`, enabled via `--features cts-3d`) runs the external
+//! WebAudio (WPT), WebGL 1/2 (Khronos) and WebGPU CTS suites headless, on a loopback
+//! `http://localhost` origin.
 
 mod corpus_core;
 mod corpus_hard;
@@ -21,6 +25,18 @@ mod corpus_real_pages;
 mod corpus_wave3;
 mod corpus_wave4;
 mod corpus_wave5;
+#[cfg(feature = "cts-3d")]
+pub mod cts_web_core;
+#[cfg(feature = "cts-3d")]
+pub mod cts_web_report;
+#[cfg(feature = "cts-3d")]
+pub mod cts_web_server;
+#[cfg(feature = "cts-3d")]
+pub mod cts_webaudio;
+#[cfg(feature = "cts-3d")]
+pub mod cts_webgl;
+#[cfg(feature = "cts-3d")]
+pub mod cts_webgpu;
 mod discovery;
 mod http_pipes;
 mod http_server;

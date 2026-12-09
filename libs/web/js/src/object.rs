@@ -9,6 +9,12 @@ use crate::vm::{JsContext, Vm};
 use std::rc::Rc;
 
 pub use crate::object_slots::{MapData, ModuleNamespaceData, RegExpIterData, SetData};
+pub use crate::object_api::{DataViewInfo, ProxyInfo, TypedArrayInfo};
+pub use crate::object_class::ObjectClass;
+pub(crate) use crate::object_data::{
+    ArrayBufferData, ArrayData, ArrayId, ArrayIterData, AsyncFromSyncData, BoundFnData, ClosureData, ClosureId,
+    HostSlotsData, PromiseAllElemData,
+};
 pub use crate::shape::PropFlags;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,11 +42,15 @@ pub struct JsObject {
     pub(crate) shape_flags: u32,
     pub(crate) inline_slots: [JsValue; crate::object_slots::INLINE_SLOTS],
     pub(crate) overflow: Option<Box<Vec<JsValue>>>,
-    // --- Bytes 48..96 ---
-    pub kind: ObjectKind,
+    // --- Bytes 48..64 ---
+    pub(crate) kind: ObjectKind,
 }
 
-const _: () = assert!(std::mem::size_of::<JsObject>() <= 96);
+const _: () = assert!(std::mem::size_of::<ObjectKind>() <= 16);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<JsObject>() == 64 && std::mem::size_of::<Option<JsObject>>() == 64);
+#[cfg(not(target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<JsObject>() <= 64 && std::mem::size_of::<Option<JsObject>>() <= 64);
 const _: () = assert!(std::mem::size_of::<Option<JsObject>>() == std::mem::size_of::<JsObject>());
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,22 +65,29 @@ pub use crate::builtins::iterator_helpers::HelperData;
 pub use crate::builtins::weak_ref::RegistryData;
 pub use crate::builtins::intl::IntlObject;
 pub use crate::builtins::{async_driver::AsyncState, disposable::DisposableData};
+/// What kind of object a `JsObject` is, in 16 bytes so the object is one
+/// 64-byte cache line. Payloads that do not fit live in side arenas
+/// (arrays, closures) or boxes (`object_data.rs`).
 pub enum ObjectKind {
     ModuleNamespace(Box<ModuleNamespaceData>),
-    Proxy { target: Option<ObjId>, handler: Option<ObjId>, callable: bool, constructable: bool },
+    /// `ObjId::NONE` in both once revoked; `flags` holds
+    /// `PROXY_CALLABLE` / `PROXY_CONSTRUCTABLE` (`ObjectKind::proxy`).
+    Proxy { target: ObjId, handler: ObjId, flags: u8 },
     ProxyRevoker(ObjId),
     Generator(Box<GeneratorData>),
     AsyncContext { promise: ObjId, frame: Option<Box<SuspendedFrame>> },
     AsyncResume {target:ObjId,is_reject:bool},
-    AsyncFromSync { iterator:JsValue,next:JsValue },
+    AsyncFromSync(Box<AsyncFromSyncData>),
     Promise(Box<PromiseData>),
     PromiseResolver { promise: ObjId, is_reject: bool, resolved: std::rc::Rc<std::cell::Cell<bool>> },
-    PromiseAllElement { state: ObjId, index: usize, mode: PromiseElemMode, called: std::rc::Rc<std::cell::Cell<bool>> },
+    PromiseAllElement(Box<PromiseAllElemData>),
     PromiseFinallyThunk { on_finally: ObjId, ctor: ObjId, is_reject: bool },
     PromiseValueThunk { value: JsValue, is_throw: bool },
-    ArrayBuffer { data: Vec<u8>, detached: bool },
-    DataView { buffer: ObjId, byte_offset: usize, byte_len: usize },
-    TypedArray { kind: TypedArrayKind, buffer: ObjId, byte_offset: usize, len: usize },
+    ArrayBuffer(Box<ArrayBufferData>),
+    /// Ranges are `u32`: no buffer exceeds `MAX_BUFFER_BYTES`
+    /// (`ObjectKind::data_view` widens them).
+    DataView { buffer: ObjId, byte_offset: u32, byte_len: u32 },
+    TypedArray { kind: TypedArrayKind, buffer: ObjId, byte_offset: u32, len: u32 },
     Date(f64),
     RegExp(Rc<crate::regexp::CompiledRegExp>),
     RegExpStringIterator(Box<RegExpIterData>),
@@ -90,22 +107,23 @@ pub enum ObjectKind {
     DisposableStack(Box<DisposableData>),
     /// What `JSON.rawJSON` makes: `stringify` writes its text as it is.
     RawJson,
-    MapIterator { target: Option<ObjId>, index: usize, kind: IterKind },
-    SetIterator { target: Option<ObjId>, index: usize, kind: IterKind },
-    ArrayIterator { target: Option<ObjId>, index: usize, kind: IterKind },
+    /// `target` is `ObjId::NONE` once exhausted.
+    MapIterator { target: ObjId, index: u32, kind: IterKind },
+    SetIterator { target: ObjId, index: u32, kind: IterKind },
+    ArrayIterator(Box<ArrayIterData>),
     StringIterator { string: StrId, byte_offset: usize },
     Ordinary,
-    /// `elements` is the dense prefix (`JsValue::HOLE` marks a hole) and never
-    /// longer than `len`. An array whose shape is a dictionary keeps all its
-    /// elements as ordinary index properties and `elements` empty.
-    Array { elements: Vec<JsValue>, len: u32, length_writable: bool },
-    Closure { field_init: Option<ObjId>, func: FuncId, upvalues: Vec<UpvalueId>, home_object: Option<ObjId>, is_arrow: bool },
+    /// Its indexed storage is `GcHeap::arrays[id]` (`ArrayData`).
+    Array(ArrayId),
+    /// What it captured is `GcHeap::closures[extra]` (`ClosureData`), or
+    /// nothing when `extra` is `ClosureId::NONE`.
+    Closure { func: FuncId, extra: ClosureId, is_arrow: bool },
     NativeFn { func: NativeFnId, name: Atom, length: u16, is_ctor: bool },
-    BoundFn { target: ObjId, bound_this: JsValue, bound_args: Vec<JsValue> },
+    BoundFn(Box<BoundFnData>),
     /// `map[i]` links a mapped `arguments` index to its parameter's cell
     /// until the index is deleted, redefined as an accessor or made
     /// read-only; an unmapped object has an empty map.
-    Arguments { map: Vec<Option<UpvalueId>> },
+    Arguments(Box<Vec<Option<UpvalueId>>>),
     /// `new Number/String/Boolean` and `Object(symbol)`.
     BoxedPrimitive(JsValue),
     /// Marks an error instance; `message` and `stack` are own properties.
@@ -116,8 +134,10 @@ pub enum ObjectKind {
     WrappedFunction { target: ObjId, realm: crate::vm::realm::RealmId },
     ModuleSource(StrId),
     Temporal(Box<crate::builtins::temporal::TemporalObj>),
-    /// A wrapper for an object the embedder owns (a DOM node, later).
-    Host { class_id: HostClassId, data_id: u64, internal: Vec<JsValue> },
+    /// A wrapper for an object the embedder owns (a DOM node, later),
+    /// without internal slots; it becomes `HostWithSlots` when it gets some.
+    Host { class_id: HostClassId, data_id: u64 },
+    HostWithSlots(Box<HostSlotsData>),
 }
 
 /// How far past the dense prefix an indexed write may land and still grow it.
@@ -148,13 +168,13 @@ impl Vm {
     }
 
     pub fn new_array(&mut self, elements: Vec<JsValue>) -> ObjId {
-        let len = elements.len() as u32;
+        let len = u32::try_from(elements.len()).expect("an array's length fits u32");
         self.heap.note_alloc(elements.len() * 8);
-        self.alloc_object(Some(self.realm.array_proto), ObjectKind::Array { elements, len, length_writable: true })
+        self.alloc_array(Some(self.realm.array_proto), ArrayData { elements, len, length_writable: true })
     }
 
     #[inline]
-    pub fn str_of(&self, id: StrId) -> &Rc<str> {
+    pub fn str_of(&self, id: StrId) -> &str {
         self.heap.str(id)
     }
 
@@ -174,7 +194,7 @@ impl Vm {
         v.as_obj().is_some_and(|o| {
             matches!(
                 self.heap.obj(o).kind,
-                ObjectKind::Proxy { callable: true, .. } | ObjectKind::ProxyRevoker(_) |
+                ObjectKind::Proxy { flags: 1 | 3, .. } | ObjectKind::ProxyRevoker(_) |
                 ObjectKind::Closure { .. } | ObjectKind::NativeFn { .. } | ObjectKind::BoundFn { .. } | ObjectKind::PromiseResolver { .. } | ObjectKind::PromiseAllElement { .. } | ObjectKind::PromiseFinallyThunk { .. } | ObjectKind::AsyncResume {..} | ObjectKind::PromiseValueThunk { .. } | ObjectKind::HtmlDda | ObjectKind::WrappedFunction { .. }
             )
         })
@@ -225,23 +245,17 @@ impl Vm {
     /// The dense elements of an array without holes or slow index
     /// properties: the fast path of the array built-ins.
     pub fn dense_elements(&self, id: ObjId) -> Option<&Vec<JsValue>> {
-        match &self.heap.obj(id).kind {
-            ObjectKind::Array { elements, len, .. } if elements.len() == *len as usize => Some(elements),
-            _ => None,
-        }
+        self.heap.array(id).filter(|a| a.elements.len() == a.len as usize).map(|a| &a.elements)
     }
 
     pub fn dense_elements_mut(&mut self, id: ObjId) -> Option<&mut Vec<JsValue>> {
-        match &mut self.heap.obj_mut(id).kind {
-            ObjectKind::Array { elements, len, length_writable: true } if elements.len() == *len as usize => Some(elements),
-            _ => None,
-        }
+        self.heap.array_mut(id).filter(|a| a.length_writable && a.elements.len() == a.len as usize).map(|a| &mut a.elements)
     }
 
     /// Keeps an array's `len` equal to its dense prefix after a fast-path edit.
     pub fn sync_array_len(&mut self, id: ObjId) {
-        if let ObjectKind::Array { elements, len, .. } = &mut self.heap.obj_mut(id).kind {
-            *len = elements.len() as u32;
+        if let Some(a) = self.heap.array_mut(id) {
+            a.len = u32::try_from(a.elements.len()).expect("an array's length fits u32");
         }
     }
 
@@ -302,16 +316,17 @@ impl Vm {
     fn stored_own(&self, id: ObjId, key: Atom) -> Option<(SlotValue, PropFlags)> {
         let o = self.heap.obj(id);
         match &o.kind {
-            ObjectKind::Array { elements, len, length_writable } => {
+            &ObjectKind::Array(a) => {
+                let a = self.heap.arrays.get_live(a.0);
                 if let Some(i) = key.as_index() {
-                    if let Some(v) = elements.get(i as usize) {
+                    if let Some(v) = a.elements.get(i as usize) {
                         if !v.is_hole() {
                             return Some((SlotValue::Data(*v), PropFlags::DEFAULT));
                         }
                     }
                 } else if key == Atom::LENGTH {
-                    let flags = if *length_writable { PropFlags(PropFlags::WRITABLE) } else { PropFlags::NONE };
-                    return Some((SlotValue::Data(JsValue::number(*len as f64)), flags));
+                    let flags = if a.length_writable { PropFlags(PropFlags::WRITABLE) } else { PropFlags::NONE };
+                    return Some((SlotValue::Data(JsValue::number(a.len as f64)), flags));
                 }
             }
             ObjectKind::BoxedPrimitive(v) if key == Atom::LENGTH => {
@@ -324,7 +339,7 @@ impl Vm {
         }
         let shape = self.heap.shapes.get(o.shape());
         let (raw, flags) = shape.find(key).map(|i| (o.get_slot_raw(i), shape.props[i].flags))?;
-        if let ObjectKind::Arguments { map } = &o.kind {
+        if let ObjectKind::Arguments(map) = &o.kind {
             if let Some(Some(up)) = key.as_index().and_then(|i| map.get(i as usize)) {
                 return Some((SlotValue::Data(self.mapped_value(*up)), flags));
             }
@@ -345,7 +360,7 @@ impl Vm {
     /// the link.
     fn write_mapped(&mut self, id: ObjId, key: Atom, value: SlotValue, flags: PropFlags) {
         let Some(i) = key.as_index().map(|i| i as usize) else { return };
-        let ObjectKind::Arguments { map } = &mut self.heap.obj_mut(id).kind else { return };
+        let ObjectKind::Arguments(map) = &mut self.heap.obj_mut(id).kind else { return };
         let Some(up) = map.get(i).copied().flatten() else { return };
         let unmap = match value {
             SlotValue::Accessor { .. } => true,
@@ -358,7 +373,7 @@ impl Vm {
             }
         };
         if unmap {
-            if let ObjectKind::Arguments { map } = &mut self.heap.obj_mut(id).kind {
+            if let ObjectKind::Arguments(map) = &mut self.heap.obj_mut(id).kind {
                 map[i] = None;
             }
         }
@@ -366,7 +381,7 @@ impl Vm {
 
     /// Ends the link of a mapped `arguments` index.
     pub fn unmap_argument(&mut self, id: ObjId, key: Atom) {
-        if let (ObjectKind::Arguments { map }, Some(i)) = (&mut self.heap.obj_mut(id).kind, key.as_index()) {
+        if let (ObjectKind::Arguments(map), Some(i)) = (&mut self.heap.obj_mut(id).kind, key.as_index()) {
             if let Some(entry) = map.get_mut(i as usize) {
                 *entry = None;
             }
@@ -384,8 +399,8 @@ impl Vm {
         let o = self.heap.obj_mut(id);
         let was_proto = o.is_proto();
         o.set_shape(dict);
-        let moved = match &mut o.kind {
-            ObjectKind::Array { elements, .. } => std::mem::take(elements),
+        let moved = match o.kind {
+            ObjectKind::Array(a) => std::mem::take(&mut self.heap.arrays.get_live_mut(a.0).elements),
             _ => Vec::new(),
         };
         if was_proto {
@@ -440,36 +455,36 @@ impl Vm {
                 self.write_mapped(id, key, value, flags);
             }
             let is_dict = self.heap.shapes.is_dictionary(self.heap.obj(id).shape());
-            if let ObjectKind::Array { elements, len, length_writable } = &mut self.heap.obj_mut(id).kind {
+            if let Some(a) = self.heap.array_mut(id) {
                 if key == Atom::LENGTH {
                     let SlotValue::Data(v) = value else { return false };
                     let n = v.as_number().unwrap_or(0.0) as u32;
-                    if !*length_writable {
-                        return n == *len && !flags.writable();
+                    if !a.length_writable {
+                        return n == a.len && !flags.writable();
                     }
                     let success = self.set_array_length(id, n);
-                    if let ObjectKind::Array { length_writable, .. } = &mut self.heap.obj_mut(id).kind {
-                        *length_writable = flags.writable();
+                    if let Some(a) = self.heap.array_mut(id) {
+                        a.length_writable = flags.writable();
                     }
                     if is_proto { self.bump_proto_epoch(); }
                     return success;
                 }
                 if let Some(i) = self.atoms.array_index(key) {
-                    if i >= *len && !*length_writable {
+                    if i >= a.len && !a.length_writable {
                         return false;
                     }
                     let i = i as usize;
                     if let (false, SlotValue::Data(v), true) = (is_dict, value, flags == PropFlags::DEFAULT) {
-                        if i < elements.len() {
-                            elements[i] = v;
+                        if i < a.elements.len() {
+                            a.elements[i] = v;
                             if is_proto { self.bump_proto_epoch(); }
                             return true;
                         }
-                        if i <= elements.len() + ARRAY_GROW_GAP {
-                            let grown = i + 1 - elements.len();
-                            elements.resize(i, JsValue::HOLE);
-                            elements.push(v);
-                            *len = (*len).max(i as u32 + 1);
+                        if i <= a.elements.len() + ARRAY_GROW_GAP {
+                            let grown = i + 1 - a.elements.len();
+                            a.elements.resize(i, JsValue::HOLE);
+                            a.elements.push(v);
+                            a.len = a.len.max(i as u32 + 1);
                             self.heap.note_alloc(grown * 8);
                             if is_proto { self.bump_proto_epoch(); }
                             return true;
@@ -484,7 +499,7 @@ impl Vm {
         }
         let shape_id = self.heap.obj(id).shape();
         let shape = self.heap.shapes.get(shape_id);
-        match shape.find(key) {
+        match shape.find_existing(key) {
             Some(i) => {
                 let flags_changed = shape.props[i].flags != flags;
                 if flags_changed {
@@ -512,8 +527,8 @@ impl Vm {
             }
         }
         if let Some(i) = index_key {
-            if let ObjectKind::Array { len, .. } = &mut self.heap.obj_mut(id).kind {
-                *len = (*len).max(i + 1);
+            if let Some(a) = self.heap.array_mut(id) {
+                a.len = a.len.max(i + 1);
             }
         }
         true
@@ -526,7 +541,7 @@ impl Vm {
     /// `array.length = n`: shrinking drops the elements past the new length.
     pub fn set_array_length(&mut self, id: ObjId, requested: u32) -> bool {
         let o = self.heap.obj(id);
-        let ObjectKind::Array { len, length_writable: true, .. } = o.kind else { return false };
+        let Some(&ArrayData { len, length_writable: true, .. }) = self.heap.array(id) else { return false };
         let shape_id = o.shape();
         let shape = self.heap.shapes.get(shape_id);
         let shrink_dict = shape.is_dictionary && requested < len;
@@ -538,9 +553,9 @@ impl Vm {
         } else {
             requested
         };
-        if let ObjectKind::Array { elements, len, .. } = &mut self.heap.obj_mut(id).kind {
-            *len = new_len;
-            elements.truncate(new_len as usize);
+        if let Some(a) = self.heap.array_mut(id) {
+            a.len = new_len;
+            a.elements.truncate(new_len as usize);
         }
         if shrink_dict {
             let is_proto = self.heap.obj(id).is_proto();
@@ -566,11 +581,11 @@ impl Vm {
             return false;
         }
         let is_proto = self.heap.obj(id).is_proto();
-        if let ObjectKind::Array { elements, .. } = &mut self.heap.obj_mut(id).kind {
+        if let Some(a) = self.heap.array_mut(id) {
             if key == Atom::LENGTH {
                 return false;
             }
-            if let Some(slot) = key.as_index().and_then(|i| elements.get_mut(i as usize)) {
+            if let Some(slot) = key.as_index().and_then(|i| a.elements.get_mut(i as usize)) {
                 *slot = JsValue::HOLE;
                 if is_proto { self.bump_proto_epoch(); }
                 return true;
@@ -601,10 +616,10 @@ impl Vm {
         let mut symbols = Vec::new();
         let mut has_length = false;
         match &o.kind {
-            ObjectKind::TypedArray { buffer,len,.. } if self.buffer_len(*buffer).is_some() => indices.extend(0..*len as u32),
-            ObjectKind::Array { elements, .. } => {
+            ObjectKind::TypedArray { buffer,len,.. } if self.buffer_len(*buffer).is_some() => indices.extend(0..*len),
+            &ObjectKind::Array(a) => {
                 has_length = true;
-                indices.extend(elements.iter().enumerate().filter(|(_, v)| !v.is_hole()).map(|(i, _)| i as u32));
+                indices.extend(self.heap.arrays.get_live(a.0).elements.iter().enumerate().filter(|(_, v)| !v.is_hole()).map(|(i, _)| i as u32));
             }
             ObjectKind::BoxedPrimitive(v) => {
                 if let Some(s) = v.as_str_id() {
@@ -887,10 +902,10 @@ impl JsContext<'_> {
         if let Some(o) = v.as_obj() {
             let once = self.vm.typed_length_once == Some(o);
             match &self.vm.heap.obj(o).kind {
-                ObjectKind::Array { len, .. } => return Ok(*len as usize),
+                &ObjectKind::Array(a) => return Ok(self.vm.heap.arrays.get_live(a.0).len as usize),
                 &ObjectKind::TypedArray { len, .. } if once => {
                     self.vm.typed_length_once = None;
-                    return Ok(len);
+                    return Ok(len as usize);
                 }
                 _ => {}
             }

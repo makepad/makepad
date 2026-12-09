@@ -67,7 +67,7 @@ pub enum GpuClockPlan {
     UseExistingNpll600,
     /// `NPLL` locked in normal integer mode at another rate where `NPLL / div_n` is in `500..=600 MHz`.
     UseNpllDiv { div_n: u8, hz: u64 },
-    /// `NPLL` is dead (`pwrdown && !locked && work_mode == 1`, matching `con3_aux`) -> program `600 MHz`.
+    /// NPLL is powered down in normal mode or bypassed in cold-boot slow mode.
     ReprogramNpll600,
     /// Fail closed: leave `NPLL` and `CLKSEL_CON13` untouched.
     KeepBootClock { hz: u64 },
@@ -202,9 +202,9 @@ fn capture_telemetry<M: MmioSpace>(cru: &Cru<M>) -> OppTelemetry {
 ///    rate in `594..=600 MHz` (zero writes to `NPLL`).
 /// 2. `UseNpllDiv`: `NPLL` locked, normal integer mode, `con3_aux == gpll.con3_aux`, smallest
 ///    `div_n = ceil(npll.hz / 600 MHz)` in `1..=32` with `npll.hz / div_n >= 500 MHz`.
-/// 3. `ReprogramNpll600`: `npll.pwrdown && !npll.locked && npll.work_mode == 1 && npll.con3_aux == gpll.con3_aux`.
-/// 4. `KeepBootClock`: every other state (including all `work_mode == 0` slow-mode states,
-///    `work_mode == 2`, `!dsmpd`, unlocked active PLL, or mismatched `con3_aux`).
+/// 3. `ReprogramNpll600`: integer mode with matching auxiliary bits, either powered down
+///    and unlocked in normal mode, or on 24 MHz bypass with consistent power/lock status.
+/// 4. `KeepBootClock`: every other state.
 pub fn plan_gpu_clock<M: MmioSpace>(cru: &Cru<M>) -> GpuClockPlan {
     let gpll = cru.pll_status(PllId::Gpll);
     let npll = cru.pll_status(PllId::Npll);
@@ -230,23 +230,25 @@ pub fn plan_gpu_clock<M: MmioSpace>(cru: &Cru<M>) -> GpuClockPlan {
         return GpuClockPlan::KeepBootClock { hz: boot_hz };
     }
 
-    if npll.pwrdown && !npll.locked && npll.work_mode == 1 {
+    let npll_dead_normal = npll.work_mode == 1 && npll.pwrdown && !npll.locked && npll.dsmpd;
+    let npll_cold_slow = npll.work_mode == 0 && npll.dsmpd && !(npll.pwrdown && npll.locked);
+    if npll_dead_normal || npll_cold_slow {
         return GpuClockPlan::ReprogramNpll600;
     }
 
     GpuClockPlan::KeepBootClock { hz: boot_hz }
 }
 
-fn verify_syr82x(bus: &mut impl I2cBus, addr: u8, min_uv: u32, max_uv: u32) -> SocResult<((u8, u8), u32)> {
+fn verify_syr82x(bus: &mut impl I2cBus, addr: u8, min_uv: u32, max_uv: u32, require_enabled: bool) -> SocResult<((u8, u8), Option<u32>)> {
     let (id1, id2) = syr82x::id(bus, addr)?;
     if (id1 >> 5) != 0b100 || id1 == 0xFF || id2 == 0xFF {
         return Err(SocError::NoDevice);
     }
     let (uv, enabled) = syr82x::voltage_uv(bus, addr, syr82x::VSEL0)?;
-    if !enabled || !(min_uv..=max_uv).contains(&uv) {
+    if (require_enabled && !enabled) || (enabled && !(min_uv..=max_uv).contains(&uv)) {
         return Err(SocError::NoDevice);
     }
-    Ok(((id1, id2), uv))
+    Ok(((id1, id2), enabled.then_some(uv)))
 }
 
 /// Ramps a rail upward to `target_uv` in `<= 100 mV` steps (`>= 200 us` + readback per
@@ -309,6 +311,46 @@ fn ramp_syr82x_vsel0<M: MmioSpace>(
         }
         Ok(readback)
     })
+}
+
+/// Park NPLL consumers before changing the VCO. On lock timeout they stay on GPLL.
+fn reprogram_npll_600<M: MmioSpace>(cru: &Cru<M>, vdd_center_uv: Option<u32>) -> SocResult<u64> {
+    let io = cru.mmio();
+    let con5 = cru.clksel(5)?;
+    let cci_was_npll = (con5 >> 6) & 3 == 2;
+    let cci_old_div = (con5 & 0x1f) as u16;
+    if (con5 >> 14) & 3 == 2 && (con5 >> 8) & 0x1f < 5 {
+        cru.clksel_write_hiword(CruUnit::Cru, 5, 0x1f00, 0x0500)?; // CoreSight at most 100 MHz
+        io.delay_us(1);
+    }
+    if cci_was_npll {
+        cru.clkgate_write_hiword(CruUnit::Cru, 2, 0x0006, 0)?;
+        io.delay_us(1);
+        if cci_old_div == 0 {
+            cru.clksel_write_hiword(CruUnit::Cru, 5, 0x001f, 1)?;
+            io.delay_us(2);
+        }
+        cru.clksel_write_hiword(CruUnit::Cru, 5, 0x00c0, 0x0040)?;
+        io.delay_us(2);
+    }
+    let con13 = cru.clksel(13)?;
+    if (con13 >> 5) & 7 == 3 {
+        if con13 & 0x1f == 0 {
+            cru.clksel_write_hiword(CruUnit::Cru, 13, 0x001f, 1)?;
+            io.delay_us(2);
+        }
+        cru.clksel_write_hiword(CruUnit::Cru, 13, 0x00e0, 2 << 5)?;
+        io.delay_us(2);
+    }
+    let hz = cru.set_pll_integer(PllId::Npll, PllParams::NPLL_600M, PLL_LOCK_TIMEOUT_US)?;
+    if cci_was_npll && vdd_center_uv.is_some_and(|uv| uv >= 900_000) {
+        cru.clksel_write_hiword(CruUnit::Cru, 5, 0x00c0, 0x0080)?;
+        io.delay_us(2);
+        if cci_old_div == 0 {
+            cru.clksel_write_hiword(CruUnit::Cru, 5, 0x001f, cci_old_div)?;
+        }
+    }
+    Ok(hz)
 }
 
 fn switch_gpu_con13_glitch_free<M: MmioSpace>(cru: &Cru<M>, div_n: u8) -> SocResult<()> {
@@ -430,11 +472,13 @@ pub fn bring_up_dho924s<M: MmioSpace>(mmio: M, target: OppTarget) -> Result<OppR
 
     let settle_us = target.settle_us.max(MIN_FINAL_SETTLE_US);
     let mut first_err: Option<SocError> = None;
+    let mut vdd_center_uv = None;
 
     // 3. Cluster L (Cortex-A53: 1416 MHz @ 1125 mV via RK808 BUCK2).
     if allow_a53 {
         let res = (|| -> SocResult<u64> {
-            let (id, _buck1_uv, buck2_uv) = rk808::verify_live(&mut i2c)?;
+            let (id, buck1_uv, buck2_uv) = rk808::verify_live(&mut i2c)?;
+            vdd_center_uv = Some(buck1_uv);
             report.rk808_id = id;
             report.cpu_l_uv_before = buck2_uv;
             report.cpu_l_uv_after = buck2_uv;
@@ -479,7 +523,8 @@ pub fn bring_up_dho924s<M: MmioSpace>(mmio: M, target: OppTarget) -> Result<OppR
     // 4. Cluster B (Cortex-A72: 1800 MHz @ 1200 mV via SYR827 0x40 VSEL0).
     if allow_a72 {
         let res = (|| -> SocResult<u64> {
-            let (id, uv_before) = verify_syr82x(&mut i2c, syr82x::ADDR_SYR827, CPU_B_VERIFY_MIN_UV, CPU_B_VERIFY_MAX_UV)?;
+            let (id, uv_before) = verify_syr82x(&mut i2c, syr82x::ADDR_SYR827, CPU_B_VERIFY_MIN_UV, CPU_B_VERIFY_MAX_UV, true)?;
+            let uv_before = uv_before.ok_or(SocError::NoDevice)?;
             report.syr827_id = id;
             report.cpu_b_uv_before = uv_before;
             report.cpu_b_uv_after = uv_before;
@@ -533,16 +578,28 @@ pub fn bring_up_dho924s<M: MmioSpace>(mmio: M, target: OppTarget) -> Result<OppR
     // 5. Mali-T860 GPU (600 MHz @ 925 mV via SYR828 0x41 VSEL0 + NPLL / CLKSEL_CON13).
     if !matches!(gpu_plan, GpuClockPlan::KeepBootClock { .. }) {
         let res = (|| -> SocResult<u64> {
-            let (id, uv_before) = verify_syr82x(&mut i2c, syr82x::ADDR_SYR828, GPU_MIN_UV, GPU_MAX_UV)?;
+            let (id, uv_before) = verify_syr82x(&mut i2c, syr82x::ADDR_SYR828, GPU_MIN_UV, GPU_MAX_UV, false)?;
             report.syr828_id = id;
-            report.gpu_uv_before = uv_before;
-            report.gpu_uv_after = uv_before;
+            report.gpu_uv_before = uv_before.unwrap_or(0);
+            let gpu_uv = if let Some(uv) = uv_before {
+                uv
+            } else {
+                let wrote = syr82x::set_voltage_and_enable_uv(
+                    &mut i2c, syr82x::ADDR_SYR828, syr82x::VSEL0, 800_000.min(target.gpu_uv), GPU_MIN_UV, GPU_MAX_UV,
+                )?;
+                if syr82x::voltage_uv(&mut i2c, syr82x::ADDR_SYR828, syr82x::VSEL0)? != (wrote, true) {
+                    return Err(SocError::Io);
+                }
+                mmio.delay_us(1_000);
+                wrote
+            };
+            report.gpu_uv_after = gpu_uv;
 
             let after_uv = ramp_syr82x_vsel0(
                 &mmio,
                 &mut i2c,
                 syr82x::ADDR_SYR828,
-                uv_before,
+                gpu_uv,
                 target.gpu_uv,
                 GPU_MIN_UV,
                 GPU_MAX_UV,
@@ -554,15 +611,10 @@ pub fn bring_up_dho924s<M: MmioSpace>(mmio: M, target: OppTarget) -> Result<OppR
                 GpuClockPlan::UseExistingNpll600 => (1u8, cru.pll_status(PllId::Npll).hz),
                 GpuClockPlan::UseNpllDiv { div_n, hz } => (div_n, hz),
                 GpuClockPlan::ReprogramNpll600 => {
-                    // Protect warm-kexec re-entry if GPU mux currently points to NPLL.
-                    let con13 = cru.clksel(13)?;
-                    if ((con13 >> 5) & 0x7) == 3 {
-                        cru.clksel_write_hiword(CruUnit::Cru, 13, 0x001F, 1)?;
-                        mmio.delay_us(2);
-                        cru.clksel_write_hiword(CruUnit::Cru, 13, 0x00E0, 2 << 5)?;
-                        mmio.delay_us(2);
+                    if !allow_a53 {
+                        vdd_center_uv = rk808::verify_live(&mut i2c).ok().map(|(_, buck1, _)| buck1);
                     }
-                    match cru.set_pll_integer(PllId::Npll, PllParams::NPLL_600M, PLL_LOCK_TIMEOUT_US) {
+                    match reprogram_npll_600(&cru, vdd_center_uv) {
                         Ok(hz) => (1u8, hz),
                         Err(e) => {
                             let cur_hz = current_gpu_hz(&cru);
@@ -815,30 +867,30 @@ mod tests {
         }
     }
 
+    use core::cell::RefCell;
+
+    struct TimedMmio<'a, M: MmioSpace> {
+        inner: &'a M,
+        timed_writes: RefCell<Vec<(u64, u64, u32)>>,
+    }
+    impl<M: MmioSpace> MmioSpace for TimedMmio<'_, M> {
+        fn read32(&self, addr: u64) -> u32 {
+            self.inner.read32(addr)
+        }
+        fn write32(&self, addr: u64, value: u32) {
+            self.timed_writes.borrow_mut().push((self.inner.now_us(), addr, value));
+            self.inner.write32(addr, value);
+        }
+        fn delay_us(&self, us: u64) {
+            self.inner.delay_us(us);
+        }
+        fn now_us(&self) -> u64 {
+            self.inner.now_us()
+        }
+    }
+
     #[test]
     fn voltage_written_and_settled_before_any_cru_write() {
-        use core::cell::RefCell;
-
-        struct TimedMmio<'a, M: MmioSpace> {
-            inner: &'a M,
-            timed_writes: RefCell<Vec<(u64, u64, u32)>>,
-        }
-        impl<M: MmioSpace> MmioSpace for TimedMmio<'_, M> {
-            fn read32(&self, addr: u64) -> u32 {
-                self.inner.read32(addr)
-            }
-            fn write32(&self, addr: u64, value: u32) {
-                self.timed_writes.borrow_mut().push((self.inner.now_us(), addr, value));
-                self.inner.write32(addr, value);
-            }
-            fn delay_us(&self, us: u64) {
-                self.inner.delay_us(us);
-            }
-            fn now_us(&self) -> u64 {
-                self.inner.now_us()
-            }
-        }
-
         let m = boot_mock();
         let tm = TimedMmio { inner: &m, timed_writes: RefCell::new(Vec::new()) };
         // Leave I2C0 CLKDIV == 0 to verify conservative 100 kHz init path.
@@ -1064,10 +1116,15 @@ mod tests {
         assert_eq!(r_reprog.gpu_hz, 600_000_000);
         assert_eq!(m_reprog.get(CRU_BASE + CRU_CLKSEL_CON0 + 13 * 4), 0x8360);
 
+        for (con3, locked) in [(0x0008, false), (0x0009, false), (0x0008, true)] {
+            seed_pll(&m, CRU_BASE + 0x0a0, npll_800, locked, con3);
+            assert_eq!(plan_gpu_clock(&cru), GpuClockPlan::ReprogramNpll600);
+        }
+
         // Rule 4 fail-closed cases: ZERO NPLL_CON* and ZERO CLKSEL_CON13 writes!
         let fail_closed_cases: &[(&str, bool, u32)] = &[
-            ("work_mode=0, pwrdown=false", true, 0x0008),
-            ("work_mode=0, pwrdown=true", false, 0x0009),
+            ("slow mode powered down yet locked", true, 0x0009),
+            ("slow mode fractional", false, 0x0000),
             ("work_mode=2 (deep slow)", false, 0x0208),
             ("pwrdown && locked inconsistent", true, 0x0109),
             ("fractional mode (!dsmpd)", true, 0x0100),
@@ -1094,6 +1151,82 @@ mod tests {
                 label
             );
         }
+    }
+
+    #[test]
+    fn npll_cold_boot_slow_mode_reprograms_600mhz_and_guards_con5() {
+        let npll = CRU_BASE + 0xa0;
+        let cs5 = CRU_BASE + CRU_CLKSEL_CON0 + 5 * 4;
+        let cs13 = CRU_BASE + CRU_CLKSEL_CON0 + 13 * 4;
+        let gate = CRU_BASE + CRU_CLKGATE_CON0 + 2 * 4;
+        for (con3, buck_sel, expected_cs5) in [(0x0008, 15, 0x8580), (0x0009, 7, 0x8541)] {
+            let m = boot_mock();
+            let cru = Cru::new(&m);
+            seed_pll(&m, npll, PllParams::NPLL_600M, false, con3);
+            m.set(cs13, 0x8361);
+            m.set(cs5, 0x8080);
+            m.set(gate, 6);
+            m.dev.borrow_mut().targets.get_mut(&rk808::ADDR).unwrap()[rk808::BUCK1_ON_VSEL as usize] = buck_sel;
+            assert_eq!(current_gpu_hz(&cru), 12_000_000);
+            assert_eq!(plan_gpu_clock(&cru), GpuClockPlan::ReprogramNpll600);
+            let report = bring_up_dho924s(&m, OppTarget::DHO924S).unwrap();
+            let writes = m.writes();
+            let pos = |reg, val| writes.iter().position(|&w| w == (reg, val)).unwrap();
+            let cs_clamp = pos(cs5, hiword(0x1f00, 0x0500));
+            let ungate = pos(gate, hiword(6, 0));
+            let divide = pos(cs5, hiword(0x1f, 1));
+            let park = pos(cs5, hiword(0xc0, 0x40));
+            let gpu_park = pos(cs13, hiword(0xe0, 0x40));
+            let power_down = pos(npll + 12, hiword(PLL_CON3_PWRDOWN, PLL_CON3_PWRDOWN));
+            assert!(ungate < divide && divide < park && park < power_down);
+            assert!(cs_clamp < power_down && gpu_park < power_down);
+            assert_eq!(m.get(gate), 0);
+            assert!(cru.pll_status(PllId::Npll).locked);
+            assert_eq!((cru.pll_status(PllId::Npll).hz, report.gpu_hz), (600_000_000, 600_000_000));
+            assert_eq!((m.get(cs5), m.get(cs13)), (expected_cs5, 0x8360));
+            if buck_sel == 15 {
+                let normal = pos(npll + 12, hiword(0x0300, 0x0100));
+                let restore = pos(cs5, hiword(0xc0, 0x80));
+                assert!(normal < restore && restore < pos(cs5, hiword(0x1f, 0)));
+            } else {
+                assert!(!m.writes_to(cs5).contains(&hiword(0xc0, 0x80)));
+            }
+        }
+
+        // A failed lock leaves both consumers at their existing safe divisors on GPLL.
+        let m = boot_mock();
+        seed_pll(&m, npll, PllParams::NPLL_600M, false, 0x0008);
+        m.dev.borrow_mut().stuck_pll = Some(npll);
+        m.set(cs5, 0x8082);
+        m.set(cs13, 0x8363);
+        let (report, err) = bring_up_dho924s(&m, OppTarget::DHO924S).unwrap_err();
+        assert_eq!(err, SocError::Timeout);
+        assert_eq!((m.get(cs5), m.get(cs13)), (0x8542, 0x8343));
+        assert_eq!(report.gpu_plan, GpuClockPlan::KeepBootClock { hz: 200_000_000 });
+        assert_eq!(m.writes_to(cs13), [hiword(0xe0, 0x40)]);
+    }
+
+    #[test]
+    fn syr828_disabled_on_cold_boot_soft_starts_before_npll_and_con13() {
+        let m = boot_mock();
+        let npll = CRU_BASE + 0xa0;
+        let cs13 = CRU_BASE + CRU_CLKSEL_CON0 + 13 * 4;
+        seed_pll(&m, npll, PllParams::NPLL_600M, false, 0x0008);
+        m.set(cs13, 0x8361);
+        m.dev.borrow_mut().targets.get_mut(&syr82x::ADDR_SYR828).unwrap()[0] = 0x3f;
+        let tm = TimedMmio { inner: &m, timed_writes: RefCell::new(Vec::new()) };
+        let report = bring_up_dho924s(&tm, OppTarget::DHO924S).unwrap();
+        assert_eq!((report.gpu_uv_before, report.gpu_uv_after), (0, 925_000));
+        let timed = tm.timed_writes.borrow();
+        let rail: Vec<_> = m.dev.borrow().i2c_writes.iter()
+            .filter(|&&(_, addr, reg, _)| addr == syr82x::ADDR_SYR828 && reg == syr82x::VSEL0)
+            .map(|&(idx, _, _, val)| (timed[idx].0, val)).collect();
+        assert_eq!(rail.iter().map(|&(_, val)| val).collect::<Vec<_>>(), [0x87, 0x8f, 0x91]); // 800, 900, 925 mV
+        assert!(rail[1].0 >= rail[0].0 + 1_000);
+        assert!(rail[2].0 >= rail[1].0 + 200);
+        let first_clock = timed.iter().find(|&&(_, addr, _)| addr == cs13 || (npll..npll + 16).contains(&addr)).unwrap();
+        assert!(first_clock.0 >= rail[2].0 + 600);
+        assert_eq!(report.gpu_hz, 600_000_000);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSS Nesting 1: a style rule's block may hold nested style rules and
 //! nested `@media`, `@supports`, `@container` and `@layer` rules. They are desugared while
 //! parsing into flat rules: `&` becomes `:is(<parent>)` (so it carries the
@@ -7,10 +8,9 @@
 //!
 //! Cost: one pass over the block's tokens per nesting level; a nested
 //! selector is copied once with the parent's prelude spliced in.
-#![forbid(unsafe_code)]
 
 use crate::parser::{
-    layer_name, parse_declaration, parse_declaration_list, parse_keyframes, parse_media_query_list,
+    layer_name, parse_declaration, parse_declaration_list_in, Source, parse_keyframes, parse_media_query_list,
     parse_scope_prelude, trim_ws, ContainerRule, CssRule, Declaration, FontFaceRule, LayerBlockRule,
     LayerStatementRule, MediaRule, ScopeRule, StyleRule, SupportsRule,
 };
@@ -60,7 +60,7 @@ pub(crate) fn desugar_scope_selector(tokens: &[Token], for_end: bool) -> Vec<Tok
 }
 
 /// Parses the body of an `@scope` rule (which allows both style/at-rules AND direct declarations).
-pub(crate) fn parse_scoped_block(parent: &[Token], selectors: &SelectorList, block: &[Token], out: &mut Vec<CssRule>) {
+pub(crate) fn parse_scoped_block(parent: &[Token], selectors: &SelectorList, block: &[Token], out: &mut Vec<CssRule>, src: Option<Source>) {
     let mut decls = Vec::new();
     let mut i = 0;
     while i < block.len() {
@@ -87,7 +87,7 @@ pub(crate) fn parse_scoped_block(parent: &[Token], selectors: &SelectorList, blo
                 match name.as_str() {
                     "keyframes" | "-webkit-keyframes" | "-moz-keyframes" => {
                         flush(selectors, &mut decls, out);
-                        out.push(CssRule::Keyframes(parse_keyframes(prelude, inner)));
+                        out.push(CssRule::Keyframes(parse_keyframes(prelude, inner, src)));
                         continue;
                     }
                     "property" => {
@@ -100,7 +100,7 @@ pub(crate) fn parse_scoped_block(parent: &[Token], selectors: &SelectorList, blo
                     "font-face" => {
                         flush(selectors, &mut decls, out);
                         out.push(CssRule::FontFace(FontFaceRule {
-                            declarations: parse_declaration_list(inner),
+                            declarations: parse_declaration_list_in(inner, src),
                         }));
                         continue;
                     }
@@ -124,7 +124,7 @@ pub(crate) fn parse_scoped_block(parent: &[Token], selectors: &SelectorList, blo
                 };
                 let Some(mut wrap) = wrap else { continue };
                 flush(selectors, &mut decls, out);
-                parse_scoped_block(parent, selectors, inner, &mut rules);
+                parse_scoped_block(parent, selectors, inner, &mut rules, src);
                 match &mut wrap {
                     CssRule::Media(m) => m.rules = rules,
                     CssRule::Supports(s) => s.rules = rules,
@@ -138,7 +138,7 @@ pub(crate) fn parse_scoped_block(parent: &[Token], selectors: &SelectorList, blo
             _ => {
                 let semi = find(block, i, |t| *t == Token::Semicolon);
                 if is_declaration(&block[i..semi]) {
-                    if let Some(d) = parse_declaration(&block[i..semi]) {
+                    if let Some(d) = parse_declaration(&block[i..semi], src) {
                         decls.push(d);
                     }
                     i = (semi + 1).min(block.len());
@@ -154,7 +154,7 @@ pub(crate) fn parse_scoped_block(parent: &[Token], selectors: &SelectorList, blo
                 i = next;
                 if let Ok(sel) = parse_selector_list(&prelude) {
                     flush(selectors, &mut decls, out);
-                    style_block(trim_ws(&prelude), &sel, inner, 0, out);
+                    style_block(trim_ws(&prelude), &sel, inner, 0, out, src);
                 }
             }
         }
@@ -163,9 +163,14 @@ pub(crate) fn parse_scoped_block(parent: &[Token], selectors: &SelectorList, blo
 }
 
 /// Parses a top-level style rule and everything nested in it into `out`.
-pub(crate) fn parse_style_rule(prelude: &[Token], block: &[Token], out: &mut Vec<CssRule>) {
+pub(crate) fn parse_style_rule(prelude: &[Token], block: &[Token], out: &mut Vec<CssRule>, src: Option<Source>) {
+    let expanded;
+    let prelude = if prelude.contains(&Token::Delim('&')) {
+        expanded = desugar_scope_selector(prelude, false);
+        &expanded
+    } else { prelude };
     if let Ok(selectors) = parse_selector_list(prelude) {
-        style_block(trim_ws(prelude), &selectors, block, 0, out);
+        style_block(trim_ws(prelude), &selectors, block, 0, out, src);
     }
 }
 
@@ -252,7 +257,7 @@ fn flush(selectors: &SelectorList, decls: &mut Vec<Declaration>, out: &mut Vec<C
 
 /// Parses the contents of a style block whose selector is `parent` (as
 /// tokens) / `selectors` (parsed), pushing the rules it yields in order.
-fn style_block(parent: &[Token], selectors: &SelectorList, block: &[Token], depth: usize, out: &mut Vec<CssRule>) {
+fn style_block(parent: &[Token], selectors: &SelectorList, block: &[Token], depth: usize, out: &mut Vec<CssRule>, src: Option<Source>) {
     let mut decls = Vec::new();
     let mut i = 0;
     while i < block.len() {
@@ -289,7 +294,7 @@ fn style_block(parent: &[Token], selectors: &SelectorList, block: &[Token], dept
                 };
                 let Some(mut wrap) = wrap else { continue };
                 flush(selectors, &mut decls, out);
-                style_block(parent, selectors, inner, depth + 1, &mut rules);
+                style_block(parent, selectors, inner, depth + 1, &mut rules, src);
                 match &mut wrap {
                     CssRule::Media(m) => m.rules = rules,
                     CssRule::Supports(s) => s.rules = rules,
@@ -303,7 +308,7 @@ fn style_block(parent: &[Token], selectors: &SelectorList, block: &[Token], dept
             _ => {
                 let semi = find(block, i, |t| *t == Token::Semicolon);
                 if is_declaration(&block[i..semi]) {
-                    if let Some(d) = parse_declaration(&block[i..semi]) {
+                    if let Some(d) = parse_declaration(&block[i..semi], src) {
                         decls.push(d);
                     }
                     i = semi + 1;
@@ -329,7 +334,7 @@ fn style_block(parent: &[Token], selectors: &SelectorList, block: &[Token], dept
                 };
                 if let Ok(nested) = parse_selector_list(&tokens) {
                     flush(selectors, &mut decls, out);
-                    style_block(&tokens, &nested, inner, depth + 1, out);
+                    style_block(&tokens, &nested, inner, depth + 1, out, src);
                 }
             }
         }

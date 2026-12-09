@@ -258,13 +258,21 @@ fn parse_media_query(tokens: &[Token]) -> MediaQuery {
 }
 
 pub(crate) fn parse_feature_condition(tokens: &[Token]) -> Condition<MediaFeature> {
+    feature_condition(tokens, false)
+}
+
+pub(crate) fn parse_container_condition(tokens: &[Token]) -> Condition<MediaFeature> {
+    feature_condition(tokens, true)
+}
+
+fn feature_condition(tokens: &[Token], in_container: bool) -> Condition<MediaFeature> {
     parse_condition(tokens, &|src| match src {
-        LeafSource::Parens(inner) => parse_media_range(inner),
+        LeafSource::Parens(inner) => parse_media_range(inner, in_container),
         LeafSource::Function => None,
     })
 }
 
-fn has_viewport_unit(tokens: &[Token]) -> bool {
+pub(crate) fn has_viewport_unit(tokens: &[Token]) -> bool {
     const VP: [&str; 24] = [
         "vw", "vh", "vi", "vb", "vmin", "vmax",
         "svw", "svh", "svi", "svb", "svmin", "svmax",
@@ -282,9 +290,11 @@ fn needs_element(tokens: &[Token]) -> bool {
 }
 
 fn eval_media_value(tokens: &[Token], ctx: &LengthCtx) -> Option<MediaValue> {
-    if needs_element(tokens) {
-        return None;
-    }
+    if needs_element(tokens) { return None; }
+    eval_value(tokens, ctx)
+}
+
+pub(crate) fn eval_value(tokens: &[Token], ctx: &LengthCtx) -> Option<MediaValue> {
     let comps = crate::values::split_components(trim_ws(tokens));
     match comps.as_slice() {
         [a, [Token::Delim('/')], b] => {
@@ -313,7 +323,11 @@ fn eval_media_value(tokens: &[Token], ctx: &LengthCtx) -> Option<MediaValue> {
     }
 }
 
-fn media_value(tokens: &[Token]) -> Option<MediaValue> {
+fn media_value(tokens: &[Token], in_container: bool) -> Option<MediaValue> {
+    if needs_element(tokens) {
+        let random = tokens.iter().any(|t| matches!(t, Token::Function(n) if n.eq_ignore_ascii_case("random") || n.eq_ignore_ascii_case("random-item")));
+        return (in_container && !random).then(|| MediaValue::Dynamic(trim_ws(tokens).to_vec()));
+    }
     let ctx = LengthCtx { viewport_width: 800.0, viewport_height: 600.0, ..LengthCtx::default() };
     let val = eval_media_value(tokens, &ctx)?;
     if has_viewport_unit(tokens) {
@@ -369,8 +383,8 @@ fn top_tokens(inner: &[Token]) -> Vec<usize> {
 /// One parenthesised media feature, or a Media Queries 4 double-sided
 /// range `(400px <= width < 800px)`: both operators point the same way and
 /// it desugars to two single-sided features joined by `and`.
-fn parse_media_range(inner: &[Token]) -> Option<Condition<MediaFeature>> {
-    if let Some(f) = parse_media_feature(inner) {
+fn parse_media_range(inner: &[Token], in_container: bool) -> Option<Condition<MediaFeature>> {
+    if let Some(f) = parse_media_feature(inner, in_container) {
         return Some(Condition::Leaf(f));
     }
     let idx = top_tokens(inner);
@@ -389,13 +403,13 @@ fn parse_media_range(inner: &[Token]) -> Option<Condition<MediaFeature>> {
         return None;
     }
     let name = raw.to_ascii_lowercase();
-    let low = MediaFeature { name: name.clone(), cmp: flip(left), value: media_value(&inner[..idx[op_at]])? };
+    let low = MediaFeature { name: name.clone(), cmp: flip(left), value: media_value(&inner[..idx[op_at]], in_container)? };
     let hi_start = *idx.get(name_at + 1 + n2)?;
-    let high = MediaFeature { name, cmp: right, value: media_value(&inner[hi_start..])? };
+    let high = MediaFeature { name, cmp: right, value: media_value(&inner[hi_start..], in_container)? };
     Some(Condition::And(vec![Condition::Leaf(low), Condition::Leaf(high)]))
 }
 
-fn parse_media_feature(inner: &[Token]) -> Option<MediaFeature> {
+fn parse_media_feature(inner: &[Token], in_container: bool) -> Option<MediaFeature> {
     let idx = top_tokens(inner);
     let t: Vec<&Token> = idx.iter().map(|&i| &inner[i]).collect();
     // `name`, `name: value` or `name <op> value`.
@@ -413,14 +427,14 @@ fn parse_media_feature(inner: &[Token]) -> Option<MediaFeature> {
                 (lower, MediaCmp::Eq)
             };
             let val_start = *idx.get(2)?;
-            return Some(MediaFeature { name, cmp, value: media_value(&inner[val_start..])? });
+            return Some(MediaFeature { name, cmp, value: media_value(&inner[val_start..], in_container)? });
         }
         if let Some((cmp, n)) = media_op(&t[1..]) {
             let val_start = *idx.get(1 + n)?;
             return Some(MediaFeature {
                 name: lower,
                 cmp,
-                value: media_value(&inner[val_start..])?,
+                value: media_value(&inner[val_start..], in_container)?,
             });
         }
         return None;
@@ -440,7 +454,7 @@ fn parse_media_feature(inner: &[Token]) -> Option<MediaFeature> {
     Some(MediaFeature {
         name: raw.to_ascii_lowercase(),
         cmp: flip(cmp),
-        value: media_value(&inner[..idx[op_at]])?,
+        value: media_value(&inner[..idx[op_at]], in_container)?,
     })
 }
 

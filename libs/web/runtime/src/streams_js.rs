@@ -7,7 +7,7 @@ use crate::js_host::{accessor, arg, field, method, prop, with_host, HostClass, W
 use makepad_js::error::JsResult;
 use makepad_js::object::TypedArrayKind;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectKind};
+use makepad_js::{GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -199,7 +199,7 @@ fn new_stream(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue
             collector: None,
         });
         let stream = h.alloc_with_proto(vm, HostClass::ReadableStream, proto, id, vec![]);
-        if let ObjectKind::Host { internal, .. } = &mut vm.heap.obj_mut(ctrl_obj).kind { internal.push(stream); }
+        if let Some(internal) = vm.host_internal_mut(ctrl_obj) { internal.push(stream); }
         Ok((id, stream, ctrl))
     })?;
     let mark = cx.root_mark();
@@ -253,11 +253,7 @@ fn bound_stream_cb(vm: &mut Vm, stream_id: u64, tag: u32) -> JsValue {
         }
         Ok(JsValue::UNDEFINED)
     }, false);
-    JsValue::from_obj(vm.alloc_object(Some(vm.realm.function_proto), ObjectKind::BoundFn {
-        target: cb,
-        bound_this: JsValue::UNDEFINED,
-        bound_args: vec![JsValue::number(stream_id as f64), JsValue::number(f64::from(tag))],
-    }))
+    JsValue::from_obj(vm.alloc_bound_fn(Some(vm.realm.function_proto), cb, JsValue::UNDEFINED, vec![JsValue::number(stream_id as f64), JsValue::number(f64::from(tag))]))
 }
 
 fn alloc_stream(vm: &mut Vm, h: &mut WebHost, state: impl FnOnce(ObjId) -> StreamState) -> ObjId {
@@ -265,7 +261,7 @@ fn alloc_stream(vm: &mut Vm, h: &mut WebHost, state: impl FnOnce(ObjId) -> Strea
     let ctrl = h.alloc(vm, HostClass::ReadableStreamController, id, vec![]).as_obj().unwrap();
     h.host_streams.insert(id, state(ctrl));
     let stream = h.alloc(vm, HostClass::ReadableStream, id, vec![]);
-    if let ObjectKind::Host { internal, .. } = &mut vm.heap.obj_mut(ctrl).kind { internal.push(stream); }
+    if let Some(internal) = vm.host_internal_mut(ctrl) { internal.push(stream); }
     stream.as_obj().unwrap()
 }
 
@@ -803,19 +799,8 @@ pub(crate) fn consume_stream(
 }
 
 fn extract_uint8_chunk(vm: &Vm, chunk: JsValue) -> Option<Vec<u8>> {
-    let obj = chunk.as_obj()?;
-    match &vm.heap.obj(obj).kind {
-        ObjectKind::TypedArray { buffer, byte_offset, len, kind: TypedArrayKind::Uint8 } => {
-            match &vm.heap.obj(*buffer).kind {
-                ObjectKind::ArrayBuffer { data, detached } if !*detached => {
-                    let end = byte_offset.checked_add(*len)?;
-                    data.get(*byte_offset..end).map(|s| s.to_vec())
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+    if vm.typed_array_info(chunk.as_obj()?)?.kind != TypedArrayKind::Uint8 { return None; }
+    vm.as_bytes_view(chunk).map(<[u8]>::to_vec)
 }
 
 fn drive_collector(cx: &mut JsContext, sid: u64) -> JsResult<()> {

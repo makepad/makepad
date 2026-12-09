@@ -1,8 +1,12 @@
-//! `JsString` with cached UTF-16 length / ASCII flag, strictly iterative `Rope`
-//! flattening, permanent string caches, stack-buffered integer formatting, and
-//! zero-alloc UTF-8 string search helpers (`Slice 5`).
+//! `JsString`: 24 bytes per arena slot. A string of up to `INLINE_STR_MAX`
+//! UTF-8 bytes lives inside the slot (no `Rc` allocation); a longer one is
+//! a flat `Rc<str>` or a lazy rope whose node lives in `GcHeap::ropes`.
+//! Strictly iterative rope flattening, permanent string caches,
+//! stack-buffered integer formatting, and zero-alloc UTF-8 string search
+//! helpers (`Slice 5`, DOD-10B).
 
-use crate::gc::GcHeap;
+use crate::gc::{GcHeap, ROPE_NODE_BYTES, STRING_BYTES};
+use crate::paged_arena::PagedArena;
 use crate::value::StrId;
 use crate::vm::Vm;
 use std::cell::OnceCell;
@@ -10,126 +14,345 @@ use std::rc::Rc;
 
 pub const ROPE_MIN_BYTES: usize = 32;
 
-/// Heap-allocated JS string: either flat UTF-8 (`flat` populated) or a lazy
-/// binary `Rope` flattened iteratively on first `&str` access.
+/// The longest string, in UTF-8 bytes, stored inside its slot: what fits
+/// beside the tag and the two lengths in the slot of a flat string.
+#[cfg(target_pointer_width = "64")]
+pub(crate) const INLINE_STR_MAX: usize = 21;
+#[cfg(not(target_pointer_width = "64"))]
+pub(crate) const INLINE_STR_MAX: usize = 13;
+
+/// The two halves of a rope string and, once read as `&str`, its text.
+/// One per live `JsString::Rope`, in `GcHeap::ropes`; a sweep that finds
+/// `flat` set turns the string flat and frees the node.
 #[derive(Clone)]
-pub(crate) struct JsString {
-    pub(crate) byte_len: u32,
-    pub(crate) utf16_len: u32,
-    pub(crate) is_ascii: bool,
-    flat: OnceCell<Rc<str>>,
-    rope: Option<(StrId, StrId)>,
+pub(crate) struct RopeNode {
+    pub(crate) left: StrId,
+    pub(crate) right: StrId,
+    pub(crate) flat: OnceCell<Rc<str>>,
+}
+
+/// A heap string. Its UTF-16 length is cached; it is ASCII exactly when
+/// its UTF-8 and UTF-16 lengths agree, since every non-ASCII character
+/// (U+FFFD standing in for a lone surrogate included) takes more UTF-8
+/// bytes than UTF-16 code units. Both lengths fit a `u32` (see `len_u32`).
+#[derive(Clone)]
+pub(crate) enum JsString {
+    /// UTF-8 text of `0..=INLINE_STR_MAX` bytes, in the slot itself.
+    Inline { byte_len: u8, utf16_len: u8, bytes: [u8; INLINE_STR_MAX] },
+    Flat { utf16_len: u32, text: Rc<str> },
+    Rope { byte_len: u32, utf16_len: u32, rope_idx: u32 },
+}
+
+// 24 bytes on a 64-bit target (an `Rc<str>` is two words); 16 on a 32-bit one.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<JsString>() == 24 && std::mem::size_of::<Option<JsString>>() == 24);
+#[cfg(not(target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<JsString>() <= 16 && std::mem::size_of::<Option<JsString>>() <= 16);
+
+/// A heap string's byte length as its `u32` field. Script strings stop at
+/// `MAX_STRING_BYTES`; a host string of 4 GiB or more panics here rather
+/// than get a truncated `length` (its UTF-16 length is never longer).
+#[inline]
+pub(crate) fn len_u32(byte_len: usize) -> u32 {
+    u32::try_from(byte_len).expect("a JS string is shorter than 4 GiB")
+}
+
+/// The text of an inline string. Its bytes were copied from a `&str`, so
+/// they are UTF-8; the check is over at most `INLINE_STR_MAX` bytes.
+#[inline]
+fn inline_str(bytes: &[u8; INLINE_STR_MAX], byte_len: u8) -> &str {
+    std::str::from_utf8(&bytes[..byte_len as usize]).expect("inline UTF-8")
+}
+
+#[inline]
+fn utf16_len_of(s: &str) -> u32 {
+    let bytes = len_u32(s.len());
+    if s.is_ascii() { bytes } else { len_u32(s.encode_utf16().count()) }
 }
 
 impl JsString {
+    /// `s` in the slot, if it fits; `utf16_len` is its UTF-16 length.
+    #[inline]
+    pub(crate) fn inline(s: &str, utf16_len: u32) -> Option<Self> {
+        if s.len() > INLINE_STR_MAX {
+            return None;
+        }
+        let mut bytes = [0u8; INLINE_STR_MAX];
+        bytes[..s.len()].copy_from_slice(s.as_bytes());
+        Some(JsString::Inline { byte_len: s.len() as u8, utf16_len: utf16_len as u8, bytes })
+    }
+
+    /// `s` in the slot when it fits, else flat in a new `Rc<str>`.
+    #[inline]
+    pub(crate) fn from_str_meta(s: &str, utf16_len: u32) -> Self {
+        Self::inline(s, utf16_len).unwrap_or_else(|| JsString::Flat { utf16_len, text: Rc::from(s) })
+    }
+
+    /// `rc`'s text in the slot when it fits (dropping `rc`), else flat
+    /// sharing `rc`.
+    #[inline]
+    pub(crate) fn from_rc_meta(rc: Rc<str>, utf16_len: u32) -> Self {
+        Self::inline(&rc, utf16_len).unwrap_or(JsString::Flat { utf16_len, text: rc })
+    }
+
     #[inline]
     pub fn from_rc(rc: Rc<str>) -> Self {
-        let byte_len = rc.len() as u32;
-        let is_ascii = rc.is_ascii();
-        let utf16_len = if is_ascii { byte_len } else { rc.encode_utf16().count() as u32 };
-        Self::from_rc_meta(rc, utf16_len, is_ascii)
+        let utf16_len = utf16_len_of(&rc);
+        Self::from_rc_meta(rc, utf16_len)
     }
 
+    #[inline] pub fn byte_len(&self) -> usize {
+        match self {
+            JsString::Inline { byte_len, .. } => *byte_len as usize,
+            JsString::Flat { text, .. } => text.len(),
+            JsString::Rope { byte_len, .. } => *byte_len as usize,
+        }
+    }
+    #[inline] pub fn utf16_len(&self) -> usize {
+        match self {
+            JsString::Inline { utf16_len, .. } => *utf16_len as usize,
+            JsString::Flat { utf16_len, .. } | JsString::Rope { utf16_len, .. } => *utf16_len as usize,
+        }
+    }
+    #[inline] pub fn is_empty(&self) -> bool { self.byte_len() == 0 }
+    #[inline] pub fn is_ascii(&self) -> bool { self.byte_len() == self.utf16_len() }
+
+    /// Heap bytes the string's text holds beyond its slot: none inline.
     #[inline]
-    pub fn from_rc_meta(rc: Rc<str>, utf16_len: u32, is_ascii: bool) -> Self {
-        let byte_len = rc.len() as u32;
-        let flat = OnceCell::new();
-        let _ = flat.set(rc);
-        Self { byte_len, utf16_len, is_ascii, flat, rope: None }
+    pub(crate) fn text_bytes(&self) -> usize {
+        match self {
+            JsString::Inline { .. } => 0,
+            JsString::Flat { text, .. } => text.len(),
+            JsString::Rope { .. } => ROPE_NODE_BYTES,
+        }
     }
 
+    /// The rope's halves while it is unflattened: once flat, the GC lets
+    /// them go.
     #[inline]
-    pub fn from_rope(left: StrId, right: StrId, byte_len: u32, utf16_len: u32, is_ascii: bool) -> Self {
-        Self { byte_len, utf16_len, is_ascii, flat: OnceCell::new(), rope: Some((left, right)) }
+    pub fn unflattened_rope(&self, ropes: &PagedArena<RopeNode>) -> Option<(StrId, StrId)> {
+        let JsString::Rope { rope_idx, .. } = self else { return None };
+        let node = ropes.get_live(*rope_idx);
+        node.flat.get().is_none().then_some((node.left, node.right))
     }
 
-    #[inline] pub fn is_empty(&self) -> bool { self.byte_len == 0 }
-    #[inline] pub fn byte_len(&self) -> usize { self.byte_len as usize }
-    #[inline] pub fn utf16_len(&self) -> usize { self.utf16_len as usize }
-    #[inline] pub fn is_ascii(&self) -> bool { self.is_ascii }
-    #[inline] pub fn is_flat(&self) -> bool { self.flat.get().is_some() }
-
-    /// Returns rope children ONLY while unflattened so GC can collect
-    /// intermediate nodes as soon as a rope has been flattened.
+    /// The text, flattening a rope into its node on first access.
     #[inline]
-    pub fn unflattened_rope(&self) -> Option<(StrId, StrId)> {
-        self.flat.get().is_none().then_some(self.rope).flatten()
-    }
-
-    /// Returns `&Rc<str>`, flattening iteratively into `self.flat` if this is a Rope.
-    #[inline]
-    pub fn as_rc<'a>(&'a self, arena: &'a [Option<JsString>]) -> &'a Rc<str> {
-        if let Some(s) = self.flat.get() { return s; }
-        self.flatten_iterative(arena)
-    }
-
-    /// Strictly iterative DFS flatten using an explicit `Vec<StrId>` stack.
-    /// Never recurses, so 100k+ deep ropes never overflow the native stack.
-    #[cold]
-    #[inline(never)]
-    fn flatten_iterative<'a>(&'a self, arena: &'a [Option<JsString>]) -> &'a Rc<str> {
-        self.flat.get_or_init(|| {
-            let (left, right) = self.rope.expect("unflattened JsString must hold rope children");
-            let mut buf = String::with_capacity(self.byte_len as usize);
-            let mut stack = Vec::with_capacity(32);
-            stack.push(right);
-            stack.push(left);
-            while let Some(id) = stack.pop() {
-                let node = arena[id.0 as usize].as_ref().expect("live rope child");
-                if let Some(s) = node.flat.get() {
-                    buf.push_str(s);
-                } else if let Some((l, r)) = node.rope {
-                    stack.push(r);
-                    stack.push(l);
+    pub fn as_str<'a>(&'a self, strings: &'a PagedArena<JsString>, ropes: &'a PagedArena<RopeNode>) -> &'a str {
+        match self {
+            JsString::Inline { byte_len, bytes, .. } => inline_str(bytes, *byte_len),
+            JsString::Flat { text, .. } => text,
+            JsString::Rope { byte_len, rope_idx, .. } => {
+                let node = ropes.get_live(*rope_idx);
+                match node.flat.get() {
+                    Some(text) => text,
+                    None => flatten_iterative(node, *byte_len as usize, strings, ropes),
                 }
             }
-            Rc::<str>::from(buf)
-        })
+        }
+    }
+
+    /// The same string, flat or inline: a rope must have been flattened
+    /// already.
+    pub(crate) fn flattened_clone(&self, ropes: &PagedArena<RopeNode>) -> JsString {
+        match self {
+            JsString::Inline { .. } | JsString::Flat { .. } => self.clone(),
+            JsString::Rope { utf16_len, rope_idx, .. } => JsString::Flat {
+                utf16_len: *utf16_len,
+                text: ropes.get_live(*rope_idx).flat.get().expect("flattened rope").clone(),
+            },
+        }
     }
 }
 
-struct SharedStringPool {
-    empty: Rc<str>,
-    ascii: [Rc<str>; 128],
-    small_ints: [Rc<str>; 256],
-}
-
-thread_local! {
-    static SHARED_POOL: SharedStringPool = {
-        let empty: Rc<str> = Rc::from("");
-        let ascii: [Rc<str>; 128] = std::array::from_fn(|b| {
-            let byte = [b as u8];
-            Rc::from(std::str::from_utf8(&byte).unwrap())
-        });
-        let small_ints: [Rc<str>; 256] = std::array::from_fn(|n| {
-            if n < 10 {
-                ascii[b'0' as usize + n].clone()
-            } else {
-                let mut buf = [0u8; 16];
-                Rc::from(format_i32_buf(n as i32, &mut buf))
+/// Strictly iterative DFS flatten using an explicit `Vec<StrId>` stack.
+/// Never recurses, so 100k+ deep ropes never overflow the native stack.
+#[cold]
+#[inline(never)]
+fn flatten_iterative<'a>(
+    node: &'a RopeNode,
+    byte_len: usize,
+    strings: &PagedArena<JsString>,
+    ropes: &PagedArena<RopeNode>,
+) -> &'a Rc<str> {
+    node.flat.get_or_init(|| {
+        let mut buf = String::with_capacity(byte_len);
+        let mut stack = Vec::with_capacity(32);
+        stack.push(node.right);
+        stack.push(node.left);
+        while let Some(id) = stack.pop() {
+            match strings.get(id.0).expect("live rope child") {
+                JsString::Inline { byte_len, bytes, .. } => buf.push_str(inline_str(bytes, *byte_len)),
+                JsString::Flat { text, .. } => buf.push_str(text),
+                JsString::Rope { rope_idx, .. } => {
+                    let child = ropes.get_live(*rope_idx);
+                    match child.flat.get() {
+                        Some(text) => buf.push_str(text),
+                        None => {
+                            stack.push(child.right);
+                            stack.push(child.left);
+                        }
+                    }
+                }
             }
-        });
-        SharedStringPool { empty, ascii, small_ints }
-    };
-}
-
-/// Populates the per-VM rooted string caches (`""`, ASCII 0..128, ints 0..256)
-/// reusing immutable thread-local `Rc<str>` storage with zero heap mallocs.
-pub(crate) fn init_string_caches(heap: &mut GcHeap) -> (StrId, [StrId; 128], [StrId; 256]) {
-    SHARED_POOL.with(|pool| {
-        let empty = heap.alloc_string_meta(pool.empty.clone(), 0, true);
-        let ascii = std::array::from_fn(|i| heap.alloc_string_meta(pool.ascii[i].clone(), 1, true));
-        let small_ints = std::array::from_fn(|i| {
-            if i < 10 {
-                ascii[b'0' as usize + i]
-            } else {
-                let rc = pool.small_ints[i].clone();
-                let len = rc.len() as u32;
-                heap.alloc_string_meta(rc, len, true)
-            }
-        });
-        (empty, ascii, small_ints)
+        }
+        Rc::<str>::from(buf)
     })
+}
+
+/// A string's text held apart from the heap, so the heap can be borrowed
+/// mutably while it is read: inline up to `INLINE_STR_MAX` bytes, else a
+/// shared `Rc<str>`. Making one never allocates.
+#[derive(Clone)]
+pub(crate) enum StrBuf {
+    Inline(u8, [u8; INLINE_STR_MAX]),
+    Shared(Rc<str>),
+}
+
+impl std::ops::Deref for StrBuf {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        match self {
+            StrBuf::Inline(len, bytes) => inline_str(bytes, *len),
+            StrBuf::Shared(text) => text,
+        }
+    }
+}
+
+impl GcHeap {
+    fn insert_string(&mut self, s: JsString) -> StrId {
+        self.note_alloc(STRING_BYTES + s.text_bytes());
+        let idx = self.strings.insert(s);
+        self.alloc_strings.set_grow(idx as usize);
+        StrId(idx)
+    }
+
+    /// A string of `s`: inline when short, else flat sharing `s`. Panics
+    /// when `s` is 4 GiB or longer (`len_u32`).
+    pub fn alloc_string(&mut self, s: Rc<str>) -> StrId {
+        self.insert_string(JsString::from_rc(s))
+    }
+
+    /// A string of `s`, allocating only when it does not fit inline.
+    pub fn alloc_str(&mut self, s: &str) -> StrId {
+        let utf16_len = utf16_len_of(s);
+        self.insert_string(JsString::from_str_meta(s, utf16_len))
+    }
+
+    /// A string whose UTF-16 length the caller knows; `is_ascii` must
+    /// agree with it (`s.len() == utf16_len`). Panics at 4 GiB (`len_u32`).
+    pub(crate) fn alloc_string_meta(&mut self, s: Rc<str>, utf16_len: u32, is_ascii: bool) -> StrId {
+        len_u32(s.len());
+        debug_assert_eq!(is_ascii, s.len() == utf16_len as usize, "string metadata of {s:?}");
+        self.insert_string(JsString::from_rc_meta(s, utf16_len))
+    }
+
+    /// `alloc_string_meta` of a borrowed `s`: no allocation when it fits inline.
+    pub(crate) fn alloc_str_meta(&mut self, s: &str, utf16_len: u32, is_ascii: bool) -> StrId {
+        len_u32(s.len());
+        debug_assert_eq!(is_ascii, s.len() == utf16_len as usize, "string metadata of {s:?}");
+        self.insert_string(JsString::from_str_meta(s, utf16_len))
+    }
+
+    pub(crate) fn alloc_rope(&mut self, left: StrId, right: StrId, byte_len: u32, utf16_len: u32, is_ascii: bool, charge: usize) -> StrId {
+        debug_assert_eq!(is_ascii, byte_len == utf16_len, "rope metadata");
+        self.has_ropes = true;
+        self.note_alloc(charge);
+        let rope_idx = self.ropes.insert(RopeNode { left, right, flat: std::cell::OnceCell::new() });
+        self.insert_string(JsString::Rope { byte_len, utf16_len, rope_idx })
+    }
+
+    /// Allocates a string from UTF-16 code units: folds well-formed sequences
+    /// into pure UTF-8 and stores lone-surrogate sequences in `ill_formed`.
+    pub(crate) fn alloc_utf16(&mut self, units: &[u16]) -> StrId {
+        let utf16_len = len_u32(units.len());
+        if crate::wtf16::is_well_formed_utf16(units) {
+            let s = String::from_utf16(units).expect("well-formed utf16");
+            let is_ascii = s.is_ascii();
+            return match s.len() <= INLINE_STR_MAX {
+                true => self.alloc_str_meta(&s, utf16_len, is_ascii),
+                false => self.alloc_string_meta(Rc::from(s), utf16_len, is_ascii),
+            };
+        }
+        let lossy = String::from_utf16_lossy(units);
+        let id = match lossy.len() <= INLINE_STR_MAX {
+            true => self.alloc_str_meta(&lossy, utf16_len, false),
+            false => self.alloc_string_meta(Rc::from(lossy), utf16_len, false),
+        };
+        self.note_alloc(units.len().saturating_mul(2));
+        self.ill_formed.insert(id.0, Rc::from(units));
+        id
+    }
+
+    #[inline]
+    pub(crate) fn is_ill_formed(&self, id: StrId) -> bool {
+        !self.ill_formed.is_empty() && self.ill_formed.contains_key(&id.0)
+    }
+
+    #[inline]
+    pub(crate) fn js_str(&self, id: StrId) -> crate::wtf16::JsStr<'_> {
+        if !self.ill_formed.is_empty() {
+            if let Some(units) = self.ill_formed.get(&id.0) {
+                return crate::wtf16::JsStr::Utf16(units);
+            }
+        }
+        crate::wtf16::JsStr::Utf8(self.str(id))
+    }
+
+    /// A string's text. The first read of an unflattened rope flattens it:
+    /// O(its length), once.
+    #[inline]
+    pub fn str(&self, id: StrId) -> &str {
+        self.str_entry(id).as_str(&self.strings, &self.ropes)
+    }
+
+    /// A string's text as an owned `Rc<str>`: shared for a flat string or
+    /// a flattened rope, a new allocation for an inline one.
+    pub fn str_rc(&self, id: StrId) -> Rc<str> {
+        match self.str_entry(id) {
+            JsString::Flat { text, .. } => text.clone(),
+            JsString::Inline { byte_len, bytes, .. } => Rc::from(inline_str(bytes, *byte_len)),
+            s @ JsString::Rope { .. } => {
+                let _ = s.as_str(&self.strings, &self.ropes);
+                let JsString::Flat { text, .. } = s.flattened_clone(&self.ropes) else { unreachable!() };
+                text
+            }
+        }
+    }
+
+    /// A string's text held apart from the heap, without allocating.
+    pub(crate) fn str_buf(&self, id: StrId) -> StrBuf {
+        match self.str_entry(id) {
+            &JsString::Inline { byte_len, bytes, .. } => StrBuf::Inline(byte_len, bytes),
+            _ => StrBuf::Shared(self.str_rc(id)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn str_entry(&self, id: StrId) -> &JsString {
+        self.strings.get(id.0).expect("live string")
+    }
+}
+
+/// Populates the per-VM rooted string caches (`""`, ASCII 0..128, ints
+/// 0..256), every one inline in its slot: no heap allocation.
+pub(crate) fn init_string_caches(heap: &mut GcHeap) -> (StrId, [StrId; 128], [StrId; 256]) {
+    let empty = heap.alloc_str_meta("", 0, true);
+    let ascii: [StrId; 128] = std::array::from_fn(|b| {
+        let byte = [b as u8];
+        heap.alloc_str_meta(std::str::from_utf8(&byte).expect("ascii"), 1, true)
+    });
+    let small_ints = std::array::from_fn(|i| {
+        if i < 10 {
+            ascii[b'0' as usize + i]
+        } else {
+            let mut buf = [0u8; 16];
+            let s = format_i32_buf(i as i32, &mut buf);
+            heap.alloc_str_meta(s, s.len() as u32, true)
+        }
+    });
+    (empty, ascii, small_ints)
 }
 
 /// Formats `n` in base 10 into a stack buffer with zero heap allocations.
@@ -199,6 +422,8 @@ pub(crate) fn write_number_to_buf(n: f64, out: &mut String) {
 }
 
 impl Vm {
+    /// A string value of `s`; no heap allocation for one that fits inline.
+    /// Panics when `s` is 4 GiB or longer (`len_u32`).
     pub fn new_string(&mut self, s: &str) -> crate::value::JsValue {
         if s.is_empty() {
             return crate::value::JsValue::from_str_id(self.empty_str);
@@ -209,9 +434,11 @@ impl Vm {
                 return crate::value::JsValue::from_str_id(self.ascii_chars[b as usize]);
             }
         }
-        crate::value::JsValue::from_str_id(self.heap.alloc_string(Rc::from(s)))
+        crate::value::JsValue::from_str_id(self.heap.alloc_str(s))
     }
 
+    /// As `new_string`, sharing the caller's allocation when the text does
+    /// not fit inline.
     pub fn new_string_rc(&mut self, s: Rc<str>) -> crate::value::JsValue {
         if s.is_empty() {
             return crate::value::JsValue::from_str_id(self.empty_str);
@@ -235,7 +462,8 @@ impl Vm {
         Some(self.new_string_utf16(&[unit]))
     }
 
-    /// Returns a `StrId` for `i`, hitting `small_int_strs` for `0..=255` with zero allocs.
+    /// Returns a `StrId` for `i`: `small_int_strs` for `0..=255`, else an
+    /// inline string (at most 11 bytes), with no heap allocation either way.
     #[inline]
     pub(crate) fn int_to_str_id(&mut self, i: i32) -> StrId {
         if (0..=255).contains(&i) {
@@ -243,8 +471,7 @@ impl Vm {
         }
         let mut buf = [0u8; 16];
         let s = format_i32_buf(i, &mut buf);
-        let len = s.len() as u32;
-        self.heap.alloc_string_meta(Rc::from(s), len, true)
+        self.heap.alloc_str_meta(s, s.len() as u32, true)
     }
 
     #[inline]

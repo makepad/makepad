@@ -28,6 +28,7 @@ struct Validator<'a> {
     consts_v128: Vec<crate::V128>,
     branches: Vec<BrTarget>,
     br_tables: Vec<Box<[BrTarget]>>,
+    mem_args: Vec<(u32, u32)>,
 }
 
 impl Validator<'_> {
@@ -70,7 +71,7 @@ impl Validator<'_> {
             Some(0x40) => { r.byte()?; (vec![], vec![]) }
             Some(t) if value_type(t).is_ok() => (vec![], vec![r.ty()?]),
             _ => {
-                let idx = usize::try_from(r.signed(33)?).map_err(|_| WasmError::CompileError("block type"))?;
+                let idx = usize::try_from(r.signed(33)?).map_err(|_| malformed!("malformed block type"))?;
                 let t = self.module.types.get(idx).ok_or(WasmError::CompileError("unknown block type"))?;
                 (t.params.clone(), t.results.clone())
             }
@@ -89,7 +90,7 @@ impl Validator<'_> {
         let mut c = self.controls.pop().unwrap();
         if self.stack.len() != c.height { return invalid("excess operands at end"); }
         if is_else {
-            if c.kind != 4 || c.otherwise.is_some() { return invalid("unexpected else"); }
+            if c.kind != 4 || c.otherwise.is_some() { return Err(malformed!("unexpected else")); }
             c.otherwise = Some(self.code.len());
             self.code.push(Instr::Jump(0));
             self.code[c.start - 1] = Instr::If(self.code.len() as u32);
@@ -118,13 +119,22 @@ impl Validator<'_> {
         if self.controls.is_empty() { self.code.push(Instr::Return); }
         Ok(())
     }
-    fn memarg(&self, r: &mut Reader<'_>, align: u32) -> Result<u32> {
-        if self.module.memories.is_empty() || r.u32()? > align { return invalid("invalid memory alignment or index"); }
-        r.u32()
+    /// (memory index, offset). Flag bit 6 says a memory index follows the alignment. The offset is
+    /// encoded as a u64 (up to 10 LEB128 bytes); a memory32 offset must fit in 32 bits.
+    fn memarg(&self, r: &mut Reader<'_>, align: u32) -> Result<(u32, u32)> {
+        let flags = r.u32()?;
+        if flags >= 0x80 { return Err(malformed!("malformed memop flags")); }
+        let mem = if flags & 0x40 != 0 { r.u32()? } else { 0 };
+        let offset = r.u64()?;
+        if mem as usize >= self.module.memories.len() || flags & 0x3f > align {
+            return invalid("invalid memory alignment or index");
+        }
+        Ok((mem, u32::try_from(offset).map_err(|_| WasmError::CompileError("offset out of range"))?))
     }
-    fn memory(&self, r: &mut Reader<'_>) -> Result<()> {
-        if r.byte()? != 0 || self.module.memories.is_empty() { return invalid("unknown memory"); }
-        Ok(())
+    fn memory(&self, r: &mut Reader<'_>) -> Result<u32> {
+        let mem = r.u32()?;
+        if mem as usize >= self.module.memories.len() { return invalid("unknown memory"); }
+        Ok(mem)
     }
     fn table(&self, r: &mut Reader<'_>) -> Result<(u32, ValType)> {
         let i = r.u32()?;
@@ -176,18 +186,28 @@ impl Validator<'_> {
                 self.br_tables.push(targets.into_boxed_slice());
                 Instr::BrTableIdx(i)
             }
-            16 | 17 => {
+            // call, call_indirect, return_call, return_call_indirect
+            0x10..=0x13 => {
                 let idx = r.u32()?;
-                let (ty, instr) = if op == 16 {
-                    (self.module.func_type(idx), Instr::Call(idx))
-                } else {
-                    let (table, element) = self.table(r)?;
-                    if element != FuncRef { return invalid("call_indirect needs funcref table"); }
-                    self.pop(Some(I32))?;
-                    (self.module.signature(idx), Instr::Indirect(idx, table))
+                let (ty, instr) = match op {
+                    0x10 => (self.module.func_type(idx), Instr::Call(idx)),
+                    0x12 => (self.module.func_type(idx), Instr::TailCall(idx)),
+                    _ => {
+                        let (table, element) = self.table(r)?;
+                        if element != FuncRef { return invalid("call_indirect needs funcref table"); }
+                        self.pop(Some(I32))?;
+                        let instr = if op == 0x11 { Instr::Indirect(idx, table) } else { Instr::TailIndirect(idx, table) };
+                        (self.module.signature(idx), instr)
+                    }
                 };
                 let ty = ty.ok_or(WasmError::CompileError("unknown call signature"))?;
-                self.inputs(&ty.params)?; self.outputs(&ty.results); instr
+                self.inputs(&ty.params)?;
+                if op < 0x12 { self.outputs(&ty.results); } else {
+                    // A tail call returns the callee's results as this function's own.
+                    if ty.results != self.controls[0].results { return invalid("tail call result type"); }
+                    self.unreachable();
+                }
+                instr
             }
             26 => { self.pop(None)?; Instr::Drop }
             27 | 28 => {
@@ -225,17 +245,19 @@ impl Validator<'_> {
             }
             0x28..=0x3e => {
                 let (ty, align) = memory_type(op);
-                let offset = self.memarg(r, align)?;
+                let (mem, offset) = self.memarg(r, align)?;
                 if op >= 0x36 { self.pop(Some(ty))?; }
                 self.pop(Some(I32))?;
                 if op < 0x36 { self.outputs(&[ty]); }
-                match op { 0x28 => Instr::I32Load(offset), 0x36 => Instr::I32Store(offset),
-                    0x2d => Instr::I32Load8U(offset), 0x3a => Instr::I32Store8(offset), _ => Instr::Memory(op, offset) }
+                if mem != 0 { Instr::MemoryAt(op, mem, offset) } else {
+                    match op { 0x28 => Instr::I32Load(offset), 0x36 => Instr::I32Store(offset),
+                        0x2d => Instr::I32Load8U(offset), 0x3a => Instr::I32Store8(offset), _ => Instr::Memory(op, offset) }
+                }
             }
             0x3f | 0x40 => {
-                self.memory(r)?;
+                let mem = self.memory(r)?;
                 if op == 0x40 { self.pop(Some(I32))?; }
-                self.outputs(&[I32]); Instr::Memory(op, 0)
+                self.outputs(&[I32]); Instr::Memory(op, mem)
             }
             0x41..=0x44 => {
                 let (ty, instr) = match op {
@@ -246,7 +268,7 @@ impl Validator<'_> {
                         let (ty, bits) = if op == 0x42 { (I64, r.signed(64)? as u64) }
                             else { (F64, u64::from_le_bytes(r.array()?)) };
                         self.consts_u64.push(bits);
-                        (ty, Instr::Const64Idx(i))
+                        (ty, if ty == I64 { Instr::ConstI64Idx(i) } else { Instr::ConstF64Idx(i) })
                     }
                 };
                 self.outputs(&[ty]); instr
@@ -273,7 +295,7 @@ impl Validator<'_> {
             }
             0xfc => return self.bulk(r),
             0xfd => return self.vector(r),
-            _ => return invalid("unknown instruction"),
+            _ => return Err(malformed!("illegal opcode")),
         };
         self.code.push(ins);
         Ok(())
@@ -289,11 +311,13 @@ impl Validator<'_> {
             }
             8 | 9 => {
                 a = r.u32()?;
-                if a >= self.module.data_count.unwrap_or(0) { return invalid("unknown data segment"); }
-                if op == 8 { self.memory(r)?; self.inputs(&[I32; 3])?; }
+                let count = self.module.data_count.ok_or(malformed!("data count section required"))?;
+                if a >= count { return invalid("unknown data segment"); }
+                if op == 8 { b = self.memory(r)?; self.inputs(&[I32; 3])?; }
             }
+            // memory.copy: destination and source memory; memory.fill: memory.
             10 | 11 => {
-                self.memory(r)?; if op == 10 { self.memory(r)?; }
+                a = self.memory(r)?; if op == 10 { b = self.memory(r)?; }
                 self.inputs(&[I32; 3])?;
             }
             12 | 13 => {
@@ -318,17 +342,18 @@ impl Validator<'_> {
                     _ => self.inputs(&[I32, t, I32])?,
                 }
             }
-            _ => return invalid("unknown bulk opcode"),
+            _ => return Err(malformed!("illegal opcode")),
         }
         self.code.push(Instr::Bulk(op as u8, a, b)); Ok(())
     }
     fn vector(&mut self, r: &mut Reader<'_>) -> Result<()> {
-        let op = u8::try_from(r.u32()?).map_err(|_| WasmError::CompileError("unknown vector opcode"))?;
-        let (args, ret) = simd::signature(op).ok_or(WasmError::CompileError("unknown vector opcode"))?;
+        let op = u16::try_from(r.u32()?).ok().and_then(simd::deterministic).ok_or(malformed!("illegal opcode"))?;
+        let (args, ret) = simd::signature(op).ok_or(malformed!("illegal opcode"))?;
 
         let mut offset = 0;
         let mut lane = 0;
-        if let Some(align) = simd::alignment(op) { offset = self.memarg(r, align)?; }
+        let mut mem = 0;
+        if let Some(align) = simd::alignment(op) { (mem, offset) = self.memarg(r, align)?; }
         if matches!(op, 12 | 13) {
             let imm: crate::V128 = r.array()?;
             if op == 13 && imm.iter().any(|&i| i >= 32) { return invalid("shuffle index"); }
@@ -341,6 +366,11 @@ impl Validator<'_> {
         }
         self.inputs(args)?; self.outputs(ret);
         let form = match (op, args, ret) {
+            _ if mem != 0 => {
+                self.mem_args.push((mem, offset));
+                offset = self.mem_args.len() as u32 - 1;
+                SimdForm::MemoryAt
+            }
             (0, _, _) => SimdForm::Load,
             (_, [V128], [V128]) => SimdForm::UnaryVector,
             (_, [V128, V128], [V128]) => SimdForm::BinaryVector,
@@ -352,14 +382,19 @@ impl Validator<'_> {
     }
 }
 
-pub(crate) fn memory_type(op: u8) -> (ValType, u32) {
+/// The one-byte opcodes `Validator::instr` decodes, with `end`; any other byte is an illegal opcode.
+pub(crate) fn is_opcode(op: u8) -> bool {
+    matches!(op, 0x00..=0x05 | 0x0b..=0x13 | 0x1a..=0x1c | 0x20..=0x26 | 0x28..=0xc4 | 0xd0..=0xd2 | 0xfc | 0xfd)
+}
+
+pub fn memory_type(op: u8) -> (ValType, u32) {
     match op {
         0x28 | 0x36 => (I32, 2), 0x29 | 0x37 => (I64, 3), 0x2a | 0x38 => (F32, 2), 0x2b | 0x39 => (F64, 3),
         0x2c | 0x2d | 0x3a => (I32, 0), 0x2e | 0x2f | 0x3b => (I32, 1),
         0x30 | 0x31 | 0x3c => (I64, 0), 0x32 | 0x33 | 0x3d => (I64, 1), _ => (I64, 2),
     }
 }
-pub(crate) fn numeric_type(op: u8) -> (ValType, ValType, bool) {
+pub fn numeric_type(op: u8) -> (ValType, ValType, bool) {
     match op {
         0x45..=0x4f => (I32, I32, op != 0x45), 0x50..=0x5a => (I64, I32, op != 0x50),
         0x5b..=0x60 => (F32, I32, true), 0x61..=0x66 => (F64, I32, true),
@@ -374,37 +409,36 @@ pub(crate) fn numeric_type(op: u8) -> (ValType, ValType, bool) {
 }
 
 pub(crate) fn function(r: &mut Reader<'_>, module: &CompiledModule, ty: &Arc<FuncType>, limits: WasmLimits) -> Result<CompiledFunc> {
+    // Fewer than 2^32 declared locals is a binary-format rule; the value stack bounds the rest.
+    let decls = r.vector(|r| Ok((r.u32()?, r.ty()?)))?;
+    let declared = decls.iter().map(|&(n, _)| u64::from(n)).sum::<u64>();
+    if declared > u64::from(u32::MAX) { return Err(malformed!("too many locals")); }
+    if ty.params.len() as u64 + declared > limits.max_value_stack as u64 { return Err(limit!("local count")); }
     let mut locals = ty.params.clone();
-    for _ in 0..r.count()? {
-        let n = r.u32()? as usize;
-        let t = r.ty()?;
-        let end = locals.len().checked_add(n).filter(|&n| n <= limits.max_value_stack)
-            .ok_or(WasmError::CompileError("local limit"))?;
-        locals.resize(end, t);
-    }
+    for (n, t) in decls { locals.resize(locals.len() + n as usize, t); }
     let root = Control { kind: 0, start: 0, height: 0, params: vec![], results: ty.results.clone(),
         unreachable: false, otherwise: None, branches: vec![] };
     let mut v = Validator { module, locals, controls: vec![root], code: vec![], stack: vec![], limit: limits.max_value_stack, saw_ref: false, saw_vector: false,
-        consts_u64: vec![], consts_v128: vec![], branches: vec![], br_tables: vec![] };
+        consts_u64: vec![], consts_v128: vec![], branches: vec![], br_tables: vec![], mem_args: vec![] };
     // A body is length-prefixed with a u32; each emitted instruction consumes an opcode.
     let mut max_operands = 0;
     while !v.controls.is_empty() {
         let op = r.byte()?;
         v.instr(r, op)?;
         max_operands = max_operands.max(v.stack.len());
-        if v.locals.len() + v.stack.len() > v.limit { return invalid("value stack limit"); }
+        if v.locals.len() + v.stack.len() > v.limit { return Err(limit!("value stack")); }
     }
     let has_ref_locals = v.locals.iter().any(|t| t.is_ref());
     let has_v128_locals = v.locals.contains(&V128);
     let uses_vectors = has_v128_locals || v.saw_vector;
     Ok(CompiledFunc {
         ty: ty.clone(), non_param_locals: u32::try_from(v.locals.len() - ty.params.len())
-            .map_err(|_| WasmError::CompileError("too many locals"))?,
+            .map_err(|_| malformed!("too many locals"))?,
         has_ref_locals, has_v128_locals, uses_vectors, uses_tagged: uses_vectors || has_ref_locals || v.saw_ref, local_types: v.locals.into_boxed_slice(),
         word_result: matches!(ty.results.as_slice(), [I32 | I64 | F32 | F64]),
-        can_call: v.code.iter().any(|op| matches!(op, Instr::Call(_) | Instr::Indirect(..))),
+        can_call: v.code.iter().any(|op| matches!(op, Instr::Call(_) | Instr::Indirect(..) | Instr::TailCall(_) | Instr::TailIndirect(..))),
         max_operands, code: v.code.into_boxed_slice(), consts_u64: v.consts_u64.into_boxed_slice(),
         consts_v128: v.consts_v128.into_boxed_slice(), branches: v.branches.into_boxed_slice(),
-        br_tables: v.br_tables.into_boxed_slice(),
+        br_tables: v.br_tables.into_boxed_slice(), mem_args: v.mem_args.into_boxed_slice(),
     })
 }

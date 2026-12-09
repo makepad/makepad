@@ -29,7 +29,7 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use makepad_os_core::abi::{
-    BootInfo, CpuTopoEntry, FramebufferInfo, IrqInject, KernelPalTable, PalFaultHandler, PciDeviceDesc, RtThreadConfig, VcpuRunState, VirtioInputEvent, BOOT_FLAG_KVM,
+    BootInfo, CpuTopoEntry, FramebufferInfo, IrqInject, KernelPalTable, StoreKvSnap, PalFaultHandler, PciDeviceDesc, RtThreadConfig, VcpuRunState, VirtioInputEvent, BOOT_FLAG_KVM,
     JIT_STACK_MAX, KERNEL_PAL_MAGIC, KERNEL_PAL_VERSION, PAL_MAP_DECOMMIT, PAL_MAP_FIXED, PAL_MAP_FIXED_NOREPLACE, PAL_PROT_EXEC, PAL_PROT_READ, PAL_PROT_WRITE,
     VA_JIT_HOST_BASE, VA_JIT_HOST_END, VA_WC_BASE, WALL_CLOCK_FALLBACK_SECS, WX_ALIAS_DELTA,
 };
@@ -41,7 +41,8 @@ use crate::arch::x86_64::{acpi_reader, rtc, KLock};
 use makepad_os_core::net_proto::{Endpoint, ETH_MAX_FRAME};
 use makepad_os_core::ota::{OtaPatchMeta, OtaStatus};
 use makepad_os_core::rt::RtError;
-use makepad_os_core::store::{BlockDevice, STORE_BLOCK_SIZE};
+use makepad_os_core::store::{BlockDevice, STORE_BLOCK_SIZE, STORE_MAX_KEY_LEN};
+use makepad_os_core::crc32::Crc32;
 
 /// Linux's error numbers, which is what the image's C library layer speaks.
 const EPERM: i32 = 1;
@@ -49,6 +50,7 @@ const ENOENT: i32 = 2;
 const ESRCH: i32 = 3;
 const EINTR: i32 = 4;
 const EIO: i32 = 5;
+const EBADF: i32 = 9;
 const EAGAIN: i32 = 11;
 const ENOMEM: i32 = 12;
 const EACCES: i32 = 13;
@@ -183,6 +185,26 @@ fn anon_flags(prot: u32) -> PageFlags {
         flags = flags.union(PageFlags::EXEC);
     }
     flags
+}
+
+extern "C" fn vm_map_copy(hint: u64, len: usize, prot: u32, flags: u32, src: *const u8, src_len: usize) -> u64 {
+    probe_stack();
+    if !makepad_os_core::abi::valid_map_copy(len, prot, flags, src, src_len)
+        || (src_len != 0 && !uaccess::user_range_ok(src as usize, src_len)) { return 0; }
+    let Some(span) = (len as u64).checked_next_multiple_of(PAGE_SIZE) else { return 0 };
+    let Ok(mut frames) = makepad_os_core::paging::copy_tables::Frames::populate((span / PAGE_SIZE) as usize,
+        || mm::alloc_zeroed_frame().map(|p| p.0), |pa| { let _ = mm::free_order(makepad_os_core::hal::PhysAddr(pa), 0); },
+        |i, pa| {
+            let off = i * PAGE_SIZE as usize;
+            let n = (PAGE_SIZE as usize).min(src_len.saturating_sub(off));
+            if n != 0 {
+                let buf = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(pa), n) };
+                unsafe { uaccess::try_copy_from_user(buf, src as usize + off) }.map_err(|_| HalError::InvalidArg)?;
+            }
+            Ok(())
+        }) else { return 0 };
+    let hint = if flags == 0 { hint & !(PAGE_SIZE - 1) } else { hint };
+    vmm::vma_map_copy(hint, span, anon_flags(prot), flags != 0, flags == PAL_MAP_FIXED_NOREPLACE, &mut frames).unwrap_or(0)
 }
 
 extern "C" fn vm_map_anon(hint: u64, len: usize, prot: u32, flags: u32) -> u64 {
@@ -404,6 +426,18 @@ extern "C" fn thread_set_sched(class: u32, core_pref: u32) -> i32 {
 }
 
 extern "C" fn thread_current_cpu() -> u32 { sched::current_core() }
+extern "C" fn reboot_mode(mode: u32) -> i32 {
+    if mode > makepad_os_core::abi::REBOOT_SAFE_MODE { -EINVAL } else { -ENOSYS }
+}
+
+extern "C" fn boot_notify(event: u32) -> i32 {
+    use makepad_os_core::abi::{BOOT_NOTIFY_APP_FIRST_FRAME, BOOT_NOTIFY_APP_EXITED, BOOT_NOTIFY_APP_FAILED, BOOT_NOTIFY_APP_VERIFIED};
+    match event {
+        BOOT_NOTIFY_APP_FIRST_FRAME | BOOT_NOTIFY_APP_EXITED | BOOT_NOTIFY_APP_FAILED | BOOT_NOTIFY_APP_VERIFIED => 0,
+        _ => -EINVAL,
+    }
+}
+
 extern "C" fn thread_cpu_ns() -> u64 { pal_monotonic_ns() }
 
 extern "C" fn pal_monotonic_ns() -> u64 {
@@ -509,6 +543,9 @@ extern "C" fn kernel_exit(code: i32) -> ! {
 // makepad-store
 // ---------------------------------------------------------------------------------------------
 
+extern "C" fn store_seq() -> u64 { store::store_seq() }
+extern "C" fn store_source_seq() -> u64 { store::store_source_seq() }
+
 extern "C" fn store_get(key: *const u8, key_len: usize, out: *mut u8, cap: usize) -> i64 {
     probe_stack();
     let key = unsafe { bytes(key, key_len) };
@@ -522,9 +559,107 @@ extern "C" fn store_get(key: *const u8, key_len: usize, out: *mut u8, cap: usize
     result.map_or_else(|e| -i64::from(errno(e)), |len| len as i64)
 }
 
+extern "C" fn store_kv_stat(key: *const u8, key_len: usize, len: *mut u64, ident: *mut u64) -> i32 {
+    probe_stack();
+    if key_len == 0 || key_len > STORE_MAX_KEY_LEN { return -ENOENT; }
+    let mut name = [0; STORE_MAX_KEY_LEN];
+    if let Err(e) = unsafe { uaccess::try_copy_from_user(&mut name[..key_len], key as usize) } { return e; }
+    let (n, id) = match store::kv_stat(&name[..key_len]) { Ok(meta) => meta, Err(e) => return -errno(e) };
+    for (out, value) in [(len, n), (ident, id)] {
+        if !out.is_null() {
+            if let Err(e) = unsafe { uaccess::try_copy_to_user(out as usize, &value.to_ne_bytes()) } { return e; }
+        }
+    }
+    0
+}
+
+extern "C" fn store_kv_open(key: *const u8, key_len: usize, out: *mut StoreKvSnap) -> i32 {
+    probe_stack();
+    if key_len == 0 || key_len > STORE_MAX_KEY_LEN { return -ENOENT; }
+    if !uaccess::user_range_ok(out as usize, size_of::<StoreKvSnap>()) { return -EFAULT; }
+    let mut name = [0; STORE_MAX_KEY_LEN];
+    let name = &mut name[..key_len];
+    if let Err(e) = unsafe { uaccess::try_copy_from_user(name, key as usize) } { return e; }
+    let result = store::with(|s| {
+        let snap = s.snapshot_kv(name)?;
+        let handle = store::pins().lock().open(snap, store::mount_seq(), name).ok_or(HalError::OutOfMemory)?;
+        Ok(StoreKvSnap { handle, byte_len: u64::from(snap.byte_len), ident: snap.ident() })
+    });
+    let meta = match result { Ok(meta) => meta, Err(e) => return -errno(e) };
+    // repr(C), three initialized u64s, and no padding.
+    let bytes = unsafe { core::slice::from_raw_parts((&raw const meta).cast(), size_of::<StoreKvSnap>()) };
+    if let Err(e) = unsafe { uaccess::try_copy_to_user(out as usize, bytes) } {
+        store::pins().lock().close(meta.handle);
+        return e;
+    }
+    0
+}
+
+extern "C" fn store_read_kv_range(handle: u64, off: u64, out: *mut u8, len: usize) -> i64 {
+    probe_stack();
+    // Keep an extra reference until the copy finishes, even if another thread closes the handle.
+    let Some((snap, mount)) = store::pins().lock().inc_reader(handle) else { return -i64::from(EBADF) };
+    let read = || -> Result<usize, i32> {
+        if store::mount_seq() != mount { return Err(EIO); }
+        let count = len.min(u64::from(snap.byte_len).saturating_sub(off) as usize);
+        if count == 0 { return Ok(0); }
+        if !uaccess::user_range_ok(out as usize, count) { return Err(EFAULT); }
+        let mut bounce = [0; STORE_BLOCK_SIZE];
+        let whole = off == 0 && count == snap.byte_len as usize;
+        let mut crc = Crc32::new();
+        let mut copied = 0;
+        while copied < count {
+            let n = bounce.len().min(count - copied);
+            store::with(|s| {
+                if store::mount_seq() != mount { return Err(HalError::Io); }
+                s.read_snapshot(&snap, off + copied as u64, &mut bounce[..n])
+            }).map_err(errno)?;
+            if whole { crc.update(&bounce[..n]); }
+            unsafe { uaccess::try_copy_to_user(out as usize + copied, &bounce[..n]) }.map_err(|e| -e)?;
+            copied += n;
+        }
+        if whole && crc.finish() != snap.payload_crc32 { return Err(EIO); }
+        Ok(copied)
+    };
+    let result = read();
+    store::pins().lock().dec_reader(handle);
+    result.map_or_else(|e| -i64::from(e), |n| n as i64)
+}
+
+extern "C" fn store_kv_close(handle: u64) -> i32 {
+    probe_stack();
+    if store::pins().lock().close(handle) { 0 } else { -EBADF }
+}
+
+extern "C" fn vm_map_store_kv(_: u64, _: u64, _: usize, _: u32, _: u32, _: u64) -> u64 { 0 }
+
 extern "C" fn store_put(key: *const u8, key_len: usize, data: *const u8, data_len: usize) -> i32 {
     probe_stack();
     status(store::with(|s| s.put_kv(unsafe { bytes(key, key_len) }, unsafe { bytes(data, data_len) })))
+}
+
+extern "C" fn store_put_ident(key: *const u8, key_len: usize, data: *const u8, data_len: usize, out: *mut u64) -> i32 {
+    probe_stack();
+    if key_len == 0 || key_len > STORE_MAX_KEY_LEN || data_len > u32::MAX as usize { return -EINVAL; }
+    // Fault in the result while the caller can still page it in, before committing.
+    if !out.is_null() {
+        let mut original = [0; size_of::<u64>()];
+        if let Err(e) = unsafe { uaccess::try_copy_from_user(&mut original, out as usize) } { return e; }
+        if let Err(e) = unsafe { uaccess::try_copy_to_user(out as usize, &original) } { return e; }
+    }
+    let mut name = [0; STORE_MAX_KEY_LEN];
+    if let Err(e) = unsafe { uaccess::try_copy_from_user(&mut name[..key_len], key as usize) } { return e; }
+    // A caller's pages may fault. Complete the copy before taking the store lock.
+    let mut value = Vec::new();
+    if value.try_reserve_exact(data_len).is_err() { return -ENOMEM; }
+    value.resize(data_len, 0);
+    if let Err(e) = unsafe { uaccess::try_copy_from_user(&mut value, data as usize) } { return e; }
+    store::with(|s| {
+        let id = s.put_kv_ident(&name[..key_len], &value)?;
+        Ok(if out.is_null() { 0 } else {
+            unsafe { uaccess::try_copy_to_user(out as usize, &id.to_ne_bytes()) }.err().unwrap_or(0)
+        })
+    }).unwrap_or_else(|e| -errno(e))
 }
 
 extern "C" fn store_delete(key: *const u8, key_len: usize) -> i32 {
@@ -1267,6 +1402,8 @@ static KERNEL_PAL: RacyCell<KernelPalTable> = RacyCell::new(KernelPalTable {
     kernel_self_update_commit: crate::self_update::kernel_self_update_commit,
     kernel_self_update_status: crate::self_update::kernel_self_update_status,
     thread_set_sched, thread_current_cpu, thread_cpu_ns,
+    reboot_mode, boot_notify,
+    store_kv_open, store_read_kv_range, vm_map_store_kv, store_kv_close, store_seq, store_source_seq, vm_map_copy, store_put_ident, store_kv_stat,
 });
 
 /// The image file read from the store into anonymous memory of its own, which `release`

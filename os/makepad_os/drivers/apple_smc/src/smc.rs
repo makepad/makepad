@@ -99,6 +99,9 @@ impl<L: SmcLink, C: Clock> Smc<L, C> {
     pub fn link(&self) -> &L {
         &self.link
     }
+    pub fn link_mut(&mut self) -> &mut L {
+        &mut self.link
+    }
     pub fn shmem_addr(&self) -> Option<u64> {
         self.shmem
     }
@@ -201,7 +204,8 @@ impl<L: SmcLink, C: Clock> Smc<L, C> {
     pub fn key_count(&mut self) -> Result<u32, SmcError> {
         let mut b = [0u8; 4];
         self.read_key(key::KEY_COUNT, &mut b)?;
-        Ok(u32::from_le_bytes(b))
+        // `#KEY` is big-endian `ui32` on Apple Silicon SMC (e.g. M4 returns `[0x00, 0x00, 0x04, 0x48]` = 1096).
+        Ok(u32::from_be_bytes(b))
     }
 
     /// Every key whose name starts with `prefix`. Cost: one request per key of the SMC.
@@ -365,7 +369,7 @@ mod tests {
             m.put(b"MBSE", SmcType::Ch8, b"\0\0\0\0", KeyInfo::FLAG_WRITABLE);
             m.put(b"RPlt", SmcType::Raw8, b"J314sMac", KeyInfo::FLAG_READABLE);
             let n = m.keys.len() as u32 + 1;
-            m.put(b"#KEY", SmcType::Ui32, &n.to_le_bytes(), KeyInfo::FLAG_READABLE);
+            m.put(b"#KEY", SmcType::Ui32, &n.to_be_bytes(), KeyInfo::FLAG_READABLE);
             m
         }
         fn put(&mut self, k: &[u8; 4], ty: SmcType, v: &[u8], flags: u8) {
@@ -556,5 +560,15 @@ mod tests {
         let mut dead = Smc::new(MockSmc::with_keys(), FakeClock::default());
         dead.link.silent = true;
         assert_eq!(dead.init(), Err(SmcError::Timeout), "a silent SMC times out");
+    }
+
+    #[test]
+    fn key_count_decodes_big_endian_m4_wire_bytes() {
+        let mut mock = MockSmc::with_keys();
+        // Live M4 (t8132) SMC returns `#KEY` as big-endian `ui32` (`[0x00, 0x00, 0x04, 0x48]` = 1096).
+        mock.put(b"#KEY", SmcType::Ui32, &[0x00, 0x00, 0x04, 0x48], KeyInfo::FLAG_READABLE);
+        let mut smc = Smc::new(mock, FakeClock::default());
+        smc.init().unwrap();
+        assert_eq!(smc.key_count(), Ok(1096));
     }
 }

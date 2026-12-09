@@ -1,0 +1,13 @@
+[package]
+name = "makepad-os-arm64-softvm-accel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Zero-escape no_std in-sandbox native tool accelerator (rg, grep -r, find) over ReadOnlyVfs for arm64_softvm"
+publish = false
+
+[lib]
+name = "makepad_os_arm64_softvm_accel"
+
+# Zero dependencies, by rule: crate-graph confinement ensures this crate cannot name std::fs.
+[dependencies]

@@ -3,7 +3,7 @@ use super::iterator::{result, IteratorRecord};
 use super::{arg, methods};
 use crate::atom::Atom;
 use crate::error::{JsException, JsResult};
-use crate::object::{ObjectKind, PropFlags};
+use crate::object::{AsyncFromSyncData, ObjectKind, PropFlags};
 use crate::value::{JsValue, ObjId};
 use crate::vm::async_gen::GenResumeKind::{self, *};
 use crate::vm::{JsContext, Vm};
@@ -92,10 +92,10 @@ fn request<const K: usize, const ASYNC: bool>(cx: &mut JsContext, t: JsValue, a:
 }
 fn adapt<const K: usize>(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let run = (|| {
-        let Some(ObjectKind::AsyncFromSync { iterator, next }) = t.as_obj().map(|o| &cx.vm.heap.obj(o).kind) else {
+        let Some(ObjectKind::AsyncFromSync(adapter)) = t.as_obj().map(|o| &cx.vm.heap.obj(o).kind) else {
             return Err(cx.vm.type_error("Incompatible async iterator"));
         };
-        let (iterator, next) = (*iterator, *next);
+        let (iterator, next) = (adapter.iterator, adapter.next);
         let method = match K {
             0 => next,
             1 => cx.get_v(iterator, Atom::RETURN)?,
@@ -137,7 +137,7 @@ fn adapt<const K: usize>(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsRes
         };
         cx.root(JsValue::from_obj(p));
         let bound = |vm: &mut Vm, target, bound_this| {
-            vm.alloc_object(Some(vm.realm.function_proto), ObjectKind::BoundFn { target, bound_this, bound_args: vec![] })
+            vm.alloc_object(Some(vm.realm.function_proto), ObjectKind::new_bound_fn(target, bound_this, vec![]))
         };
         let handler = bound(cx.vm, cx.vm.realm.iter_result_fn, JsValue::from_bool(done));
         cx.root(JsValue::from_obj(handler));
@@ -166,7 +166,7 @@ impl JsContext<'_> {
             let record = IteratorRecord::from_method(self, source, sync)?;
             let id = self.vm.alloc_object(
                 Some(self.vm.realm.async_from_sync_proto),
-                ObjectKind::AsyncFromSync { iterator: record.object, next: record.next },
+                ObjectKind::AsyncFromSync(Box::new(AsyncFromSyncData { iterator: record.object, next: record.next })),
             );
             let object = self.root(JsValue::from_obj(id));
             let next = self.get_v(object, Atom::NEXT)?;

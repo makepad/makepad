@@ -18,8 +18,6 @@ use crate::session::{Events, PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{Atom, GcTracer, JsContext, JsValue, ObjId, PropFlags};
-#[cfg(not(feature = "audio"))]
-use makepad_js::ObjectKind;
 use makepad_web_dom::NodeId;
 use std::collections::{HashMap, HashSet};
 
@@ -91,10 +89,9 @@ fn install_performance(vm: &mut Vm, h: &mut WebHost) {
     h.host_event_targets.insert(perf_id, Vec::new());
     let perf_proto = h.protos["Performance"];
     let perf_val = h.alloc_with_proto(vm, HostClass::EventTargetObj, perf_proto, perf_id, Vec::new());
-    let perf = perf_val.as_obj().unwrap();
 
     accessor(vm, perf_proto, "timeOrigin", Some(|cx, _, _| {
-        with_host(cx, |_, h| Ok(JsValue::number(h.clock.date_now() - h.clock.now())))
+        with_host(cx, |_, h| Ok(JsValue::number(h.clock.time_origin_ms())))
     }), None);
     method(vm, perf_proto, "now", 0, |cx, _, _| {
         with_host(cx, |_, h| Ok(JsValue::number(h.clock.coarsened_now())))
@@ -113,10 +110,6 @@ fn install_performance(vm: &mut Vm, h: &mut WebHost) {
     });
     method(vm, perf_proto, "clearMarks", 0, |cx, _, a| perf_clear(cx, a, "mark"));
     method(vm, perf_proto, "clearMeasures", 0, |cx, _, a| perf_clear(cx, a, "measure"));
-    // Also expose `now` directly on the instance for backwards compatibility.
-    method(vm, perf, "now", 0, |cx, _, _| {
-        with_host(cx, |_, h| Ok(JsValue::number(h.clock.coarsened_now())))
-    });
     field(vm, vm.global, "performance", perf_val);
 }
 
@@ -427,7 +420,7 @@ fn audio_context_ctor(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult
         return Err(cx.vm.type_error("AudioContext requires new"));
     }
     let proto = with_host(cx, |_, h| Ok(h.protos.get("AudioContext").copied()))?;
-    let obj = cx.vm.alloc_object(proto.or(Some(cx.vm.realm.object_proto)), ObjectKind::Ordinary);
+    let obj = cx.vm.alloc_ordinary(proto.or(Some(cx.vm.realm.object_proto)));
     let state = cx.vm.new_string("running");
     field(cx.vm, obj, "state", state);
     field(cx.vm, obj, "sampleRate", JsValue::number(48_000.0));
@@ -440,7 +433,7 @@ fn audio_context_ctor(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult
 
 #[cfg(not(feature = "audio"))]
 fn install_audio_context(vm: &mut Vm, h: &mut WebHost) {
-    let proto = vm.alloc_object(Some(h.protos["EventTarget"]), ObjectKind::Ordinary);
+    let proto = vm.alloc_ordinary(Some(h.protos["EventTarget"]));
     h.protos.insert("AudioContext", proto);
     accessor(vm, proto, "currentTime", Some(|cx, _, _| {
         with_host(cx, |_, h| Ok(JsValue::number(h.clock.now() / 1000.0)))

@@ -18,26 +18,27 @@
 #![forbid(unsafe_code)]
 
 use crate::{wt, WebResourceStore};
-use makepad_widgets::makepad_draw::text::{font::FontId, font_family::FontFamilyId, fonts::Fonts, layouter::LaidoutText};
+use makepad_widgets::makepad_draw::text::{font::{Font, FontId}, font_family::FontFamilyId, fonts::Fonts, layouter::LaidoutText};
 use makepad_widgets::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::task::Poll;
 
 /// CSS px to typographic points.
 pub const PT_PER_CSS_PX: f32 = 0.75;
 
 /// Named families tried before the bundled face. A longer list keeps its first ones.
 const MAX_NAMED_FAMILIES: usize = 6;
-const MAX_STYLE_CACHE: usize = 512;
-const MAX_METRICS_CACHE: usize = 512;
-const MAX_WIDTH_CACHE: usize = 32_768;
+pub(crate) const MAX_STYLE_CACHE: usize = 512;
+pub(crate) const MAX_METRICS_CACHE: usize = 512;
+pub(crate) const MAX_WIDTH_CACHE: usize = 32_768;
 
 #[derive(Clone, Copy, Default)]
-struct FnvBuildHasher;
+pub(crate) struct FnvBuildHasher;
 
-struct FnvHasher(u64);
+pub(crate) struct FnvHasher(u64);
 
 impl BuildHasher for FnvBuildHasher {
     type Hasher = FnvHasher;
@@ -72,9 +73,9 @@ pub(crate) fn font_hash(font: &wt::FontSpec) -> u64 {
     h.finish()
 }
 
-type FastMap<K, V> = HashMap<K, V, FnvBuildHasher>;
+pub(crate) type FastMap<K, V> = HashMap<K, V, FnvBuildHasher>;
 
-trait StyleKey {
+pub(crate) trait StyleKey {
     fn families(&self) -> &[String];
     fn weight(&self) -> u16;
     fn italic(&self) -> bool;
@@ -103,7 +104,7 @@ impl Hash for dyn StyleKey + '_ {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct OwnedStyleKey {
+pub(crate) struct OwnedStyleKey {
     families: Box<[String]>,
     weight: u16,
     italic: bool,
@@ -129,12 +130,24 @@ impl<'a> std::borrow::Borrow<dyn StyleKey + 'a> for OwnedStyleKey {
     fn borrow(&self) -> &(dyn StyleKey + 'a) { self }
 }
 
-struct BorrowedStyleKey<'a> {
+pub(crate) struct BorrowedStyleKey<'a> {
     families: &'a [String],
     weight: u16,
     italic: bool,
     opsz_display: bool,
     res_fonts_gen: u64,
+}
+
+impl<'a> BorrowedStyleKey<'a> {
+    pub(crate) fn new(font: &'a wt::FontSpec, res_fonts_gen: u64) -> Self {
+        Self { families: &font.families, weight: font.weight, italic: font.italic,
+            opsz_display: font.size_px.is_finite() && font.size_px >= 20.0, res_fonts_gen }
+    }
+
+    pub(crate) fn owned(&self) -> OwnedStyleKey {
+        OwnedStyleKey { families: self.families.into(), weight: self.weight, italic: self.italic,
+            opsz_display: self.opsz_display, res_fonts_gen: self.res_fonts_gen }
+    }
 }
 
 impl StyleKey for BorrowedStyleKey<'_> {
@@ -223,6 +236,26 @@ pub(crate) fn word_spacing_segments(text: &str) -> impl Iterator<Item = (&str, b
     })
 }
 
+/// Applies CSS spacing to each unit using its intrinsic (unwrapped) width.
+pub(crate) fn width_with_spacing(font: &wt::FontSpec, text: &str, mut width: impl FnMut(&str) -> f32) -> f32 {
+    if font.letter_spacing.is_finite() && font.letter_spacing != 0.0 {
+        // CSS Text 3 §8.2: non-zero letter-spacing disables cross-cluster ligatures/kerning;
+        // measure cluster-by-cluster so layout and GPU rendering match exactly.
+        wt::spacing_clusters(text)
+            .map(|c| width(c) + font.cluster_spacing(c))
+            .sum()
+    } else if font.word_spacing.is_finite() && font.word_spacing != 0.0 {
+        // CSS Text 3 §8.1: word-spacing keeps intra-word kerning/ligatures intact.
+        word_spacing_segments(text)
+            .map(|(seg, is_space)| {
+                width(seg) + if is_space { font.word_spacing } else { 0.0 }
+            })
+            .sum()
+    } else {
+        width(text)
+    }
+}
+
 script_mod! {
     use mod.prelude.widgets_internal.*
 
@@ -305,6 +338,92 @@ struct NamedKey {
     italic: bool,
     /// The display optical size (20 px and up) rather than the text one.
     opsz_display: bool,
+}
+
+/// An installed face before a webfont needs its FontId in the ordered prefix.
+/// A family containing just that system member uses the draw layer's usual async lookup.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PrefixFace {
+    name: String,
+    weight: u16,
+    italic: bool,
+    opsz_display: bool,
+}
+
+#[derive(Default)]
+struct PrefixFaces {
+    pending: HashMap<PrefixFace, TextStyle>,
+    settled: HashMap<PrefixFace, Option<Rc<Font>>>,
+}
+
+impl PrefixFace {
+    fn resolve(self, cx: &mut Cx) -> Poll<Option<FontId>> {
+        self.resolve_font(cx).map(|font| font.map(|f| f.id()))
+    }
+
+    fn resolve_font(self, cx: &mut Cx) -> Poll<Option<Rc<Font>>> {
+        let faces = PrefixFaces::get(cx);
+        if let Some(font) = faces.settled.get(&self) { return Poll::Ready(font.clone()); }
+        if faces.pending.contains_key(&self) { return Poll::Pending; }
+
+        let name = self.name.clone();
+        let asc = system_font_ascent_fudge_in_ems(&name);
+        let weight = self.weight as f32;
+        let italic = self.italic;
+        let axes = if self.opsz_display { "opsz 28" } else { "opsz 17" };
+        let style = cx.with_vm(|vm| {
+            let value = script_eval!(vm, {
+                use mod.prelude.widgets_internal.*
+                TextStyle{font_family: FontFamily{
+                    face := FontMember{system: #(name) asc: #(asc) weight: #(weight) italic: #(italic) axes: #(axes)}
+                }}
+            });
+            TextStyle::script_from_value(vm, value)
+        });
+        PrefixFaces::collect(cx, self, style)
+    }
+}
+
+impl PrefixFaces {
+    fn get(cx: &mut Cx) -> &mut Self {
+        if !cx.has_global::<Self>() {
+            cx.signal_hooks.push(Self::on_signal);
+        }
+        cx.global::<Self>()
+    }
+
+    fn collect(cx: &mut Cx, key: PrefixFace, style: TextStyle) -> Poll<Option<Rc<Font>>> {
+        style.ensure_fonts_loaded(cx);
+        let family = style.font_family_id();
+        let mut fonts = cx.get_global::<Rc<RefCell<Fonts>>>().borrow_mut();
+        if fonts.is_font_family_loading(family) {
+            drop(fonts);
+            cx.get_global::<Self>().pending.insert(key, style);
+            return Poll::Pending;
+        }
+        // Only the explicit face is eager. An unavailable face leaves the family empty.
+        let font = fonts.get_or_load_font_family(family).fonts().first().cloned();
+        drop(fonts);
+        const MAX_SETTLED_PREFIX_FACES: usize = 256;
+        let faces = cx.get_global::<Self>();
+        if faces.settled.len() >= MAX_SETTLED_PREFIX_FACES {
+            faces.settled.retain(|_, v| v.is_some());
+            if faces.settled.len() >= MAX_SETTLED_PREFIX_FACES {
+                faces.settled.clear();
+            }
+        }
+        faces.settled.insert(key, font.clone());
+        Poll::Ready(font)
+    }
+
+    fn on_signal(cx: &mut Cx) {
+        // Completing a family advances the same font generation that invalidates painted text.
+        let mut face_arrived = false;
+        for (key, style) in std::mem::take(&mut cx.get_global::<Self>().pending) {
+            face_arrived |= matches!(Self::collect(cx, key, style), Poll::Ready(Some(_)));
+        }
+        if face_arrived { cx.redraw_all(); }
+    }
 }
 
 /// What a family list asks for: the named families to try, in order, and the bundled face
@@ -420,6 +539,14 @@ impl WebFonts {
         cx.with_vm(|vm| Self::script_new_with_default(vm))
     }
 
+    pub(crate) fn bundled_styles(&self) -> [&TextStyle; 5] {
+        [&self.sans, &self.sans_bold, &self.sans_italic, &self.sans_bold_italic, &self.mono]
+    }
+
+    pub(crate) fn resolved_system_face(cx: &mut Cx, name: String, weight: u16, italic: bool) -> Poll<Option<Rc<Font>>> {
+        PrefixFace { name, weight, italic, opsz_display: false }.resolve_font(cx)
+    }
+
     fn bundled(&self, mono: bool, bold: bool, italic: bool) -> &TextStyle {
         match (mono, bold, italic) {
             (true, _, _) => &self.mono,
@@ -462,12 +589,31 @@ impl WebFonts {
         res_fonts_gen: u64,
     ) -> TextStyle {
         let choice = choose_families(&font.families);
+        let mut settled = true;
         let style = if choice.names.is_empty() {
             self.bundled(choice.mono, font.weight >= 600, font.italic).clone()
         } else {
-            let ids = res.map_or_else(Vec::new, |r| r.matching_names_with_cx(cx, &choice.names, font));
+            let matches = res.map_or_else(Vec::new, |r| r.matching_names_with_cx(cx, &choice.names, font));
+            let prefix_len = matches.last().map_or(0, |&(slot, _)| slot + 1);
+            let mut matches = matches.into_iter().peekable();
+            let mut ids = Vec::new();
+            let mut families = choice.names.into_iter();
+            for (slot, name) in families.by_ref().take(prefix_len).enumerate() {
+                if matches.peek().is_some_and(|&(web_slot, _)| web_slot == slot) {
+                    while let Some((_, id)) = matches.next_if(|&(web_slot, _)| web_slot == slot) {
+                        ids.push(id);
+                    }
+                } else {
+                    let face = PrefixFace { name, weight: font.weight, italic: font.italic, opsz_display };
+                    match face.resolve(cx) {
+                        Poll::Ready(Some(id)) => ids.push(id),
+                        Poll::Ready(None) => {}
+                        Poll::Pending => settled = false,
+                    }
+                }
+            }
             let mut names: [String; MAX_NAMED_FAMILIES] = Default::default();
-            for (slot, name) in names.iter_mut().zip(choice.names) {
+            for (slot, name) in names.iter_mut().zip(families) {
                 *slot = name;
             }
             let key = NamedKey { names, mono: choice.mono, weight: font.weight, italic: font.italic, opsz_display };
@@ -478,7 +624,11 @@ impl WebFonts {
                 if let Some(style) = self.web_styles.get(&key) {
                     style.clone()
                 } else {
-                    let mut style = self.named_style(cx, &key.1);
+                    let mut style = if key.1.names[0].is_empty() {
+                        self.bundled(choice.mono, font.weight >= 600, font.italic).clone()
+                    } else {
+                        self.named_style(cx, &key.1)
+                    };
                     style.font_family = style.font_family.with_prepended_fonts(&key.0);
                     const MAX_WEB_STYLES: usize = 256;
                     if self.web_styles.len() >= MAX_WEB_STYLES {
@@ -489,16 +639,12 @@ impl WebFonts {
                 }
             }
         };
+        // Rebuild the prefix when an earlier installed face finishes loading.
+        if !settled { return style; }
         if self.style_cache.len() >= MAX_STYLE_CACHE {
             self.style_cache.clear();
         }
-        let owned = OwnedStyleKey {
-            families: font.families.clone().into_boxed_slice(),
-            weight: font.weight,
-            italic: font.italic,
-            opsz_display,
-            res_fonts_gen,
-        };
+        let owned = BorrowedStyleKey::new(font, res_fonts_gen).owned();
         self.style_cache.insert(owned, style.clone());
         style
     }
@@ -507,13 +653,7 @@ impl WebFonts {
         let size_px = if font.size_px.is_finite() { font.size_px.max(0.0) } else { 0.0 };
         let opsz_display = size_px >= 20.0;
         let res_fonts_gen = res.filter(|r| r.has_fonts()).map_or(0, |r| r.fonts_generation());
-        let lookup = BorrowedStyleKey {
-            families: &font.families,
-            weight: font.weight,
-            italic: font.italic,
-            opsz_display,
-            res_fonts_gen,
-        };
+        let lookup = BorrowedStyleKey::new(font, res_fonts_gen);
         if let Some(style) = self.style_cache.get(&lookup as &dyn StyleKey) {
             self.cache_stats[2][0] += 1;
             return (style.font_family_id(), size_px);
@@ -528,13 +668,7 @@ impl WebFonts {
         let size_px = if font.size_px.is_finite() { font.size_px.max(0.0) } else { 0.0 };
         let opsz_display = size_px >= 20.0;
         let res_fonts_gen = res.filter(|r| r.has_fonts()).map_or(0, |r| r.fonts_generation());
-        let lookup = BorrowedStyleKey {
-            families: &font.families,
-            weight: font.weight,
-            italic: font.italic,
-            opsz_display,
-            res_fonts_gen,
-        };
+        let lookup = BorrowedStyleKey::new(font, res_fonts_gen);
         let mut style = if let Some(cached) = self.style_cache.get(&lookup as &dyn StyleKey) {
             self.cache_stats[2][0] += 1;
             cached.clone()
@@ -762,28 +896,10 @@ impl wt::TextMeasurer for MakepadTextMeasurer<'_> {
         if text.is_empty() {
             return 0.0;
         }
-        let letter = if font.letter_spacing.is_finite() { font.letter_spacing } else { 0.0 };
-        let word = if font.word_spacing.is_finite() { font.word_spacing } else { 0.0 };
         let valid = font.size_px.is_finite() && font.size_px > 0.;
         let family = valid.then(|| self.family(font));
-        let mut width = |text: &str| family.map_or(0., |id|
-            self.fonts.width_resolved(self.cx, font, text, self.resources, id, font.size_px));
-        if letter != 0.0 {
-            // CSS Text 3 §8.2: non-zero letter-spacing disables cross-cluster ligatures/kerning;
-            // measure cluster-by-cluster so layout and GPU rendering match exactly.
-            wt::spacing_clusters(text)
-                .map(|c| width(c) + font.cluster_spacing(c))
-                .sum()
-        } else if word != 0.0 {
-            // CSS Text 3 §8.1: word-spacing keeps intra-word kerning/ligatures intact.
-            word_spacing_segments(text)
-                .map(|(seg, is_space)| {
-                    width(seg) + if is_space { word } else { 0.0 }
-                })
-                .sum()
-        } else {
-            width(text)
-        }
+        width_with_spacing(font, text, |text| family.map_or(0., |id|
+            self.fonts.width_resolved(self.cx, font, text, self.resources, id, font.size_px)))
     }
 }
 
@@ -809,6 +925,51 @@ mod tests {
 
     fn width(cx: &mut Cx, fonts: &mut WebFonts, store: &WebResourceStore, spec: &wt::FontSpec) -> f32 {
         MakepadTextMeasurer::with_resources(cx, fonts, store).measure_width(spec, "HELLO WORLD")
+    }
+
+    #[test]
+    fn loaded_webfonts_keep_their_css_slots_and_skip_system_lookup() {
+        on_test_cx(|| {
+            let mut cx = checkout_test_cx(register);
+            let mut fonts = WebFonts::new(&mut cx);
+            let mut store = WebResourceStore::new();
+            let anton = fixture(ANTON);
+            store.put_font(&mut cx, 1, "google sans", 400, 400, false, vec![], &anton).unwrap();
+            let spec = wt::FontSpec {
+                families: vec!["\"Google Sans\"".into(), "Helvetica Neue".into(), "Arial".into(), "sans-serif".into()],
+                ..Default::default()
+            };
+            let web = store.matching_fonts(&spec)[0];
+            let style = fonts.style_for_with(&mut cx, &spec, &store);
+            let key = fonts.named.keys().next().unwrap();
+            assert_eq!(key.names.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["Helvetica Neue", "Arial", "", "", "", ""], "only installed fallbacks get system slots");
+            let members: Vec<_> = style.font_family.member_ids().take(3).collect();
+            assert_eq!(members, [format!("web:{web:?}"), "n0".into(), "n1".into()]);
+
+            store.put_font(&mut cx, 2, "WebSecond", 400, 400, false, vec![], &anton).unwrap();
+            let mixed = wt::FontSpec {
+                families: vec!["LocalFirst".into(), "WebSecond".into(), "LocalLast".into()], ..spec
+            };
+            let web = store.matching_fonts(&mixed)[0];
+            // Supply a known local face when its lookup completes, independent of OS font inventory.
+            let local = PrefixFace { name: "LocalFirst".into(), weight: mixed.weight, italic: mixed.italic,
+                opsz_display: mixed.size_px >= 20.0 };
+            let local_style = fonts.sans.clone();
+            PrefixFaces::get(&mut cx).pending.insert(local.clone(), local_style);
+            let loading = fonts.layout_with(&mut cx, &mixed, "A", &store);
+            assert_eq!(loading.rows[0].glyphs[0].font.id(), web, "WebSecond covers a pending LocalFirst");
+            PrefixFaces::on_signal(&mut cx);
+            let local_id = cx.get_global::<PrefixFaces>().settled[&local].as_ref().unwrap().id();
+            let style = fonts.style_for_with(&mut cx, &mixed, &store);
+            let members: Vec<_> = style.font_family.member_ids().take(3).collect();
+            assert_eq!(members, [format!("web:{local_id:?}"), format!("web:{web:?}"), "n0".into()]);
+            assert!(fonts.named.keys().any(|key| key.names[0] == "LocalLast" && key.names[1..].iter().all(String::is_empty)));
+            let loaded = fonts.layout_with(&mut cx, &mixed, "A", &store);
+            assert_eq!(loaded.rows[0].glyphs[0].font.id(), local_id, "LocalFirst wins overlapping coverage");
+            cx.get_global::<PrefixFaces>().settled.remove(&local);
+            store.clear_with_cx(&mut cx);
+        });
     }
 
     #[test]
@@ -907,8 +1068,9 @@ mod tests {
                 let names = choose_families(&spec(weight).families).names;
                 let id = store.matching_names_with_cx(&mut cx, &names, &spec(weight));
                 assert_eq!(id.len(), 1, "weight {weight}: {id:?}");
-                assert!(!ids.contains(&id[0]) && id[0] != base, "weight {weight} did not get its own instance");
-                ids.push(id[0]);
+                let [(0, face)] = id[..] else { panic!("unexpected family slots: {id:?}") };
+                assert!(!ids.contains(&face) && face != base, "weight {weight} did not get its own instance");
+                ids.push(face);
                 widths.push(MakepadTextMeasurer::with_resources(&mut cx, &mut fonts, &store)
                     .measure_width(&spec(weight), "HAMBURGEFONTS"));
             }

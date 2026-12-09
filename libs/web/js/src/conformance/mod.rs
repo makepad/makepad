@@ -109,6 +109,7 @@ pub struct Test262CaseResult {
 
 #[derive(Clone, Debug)]
 pub struct Test262RunConfig {
+    pub jit_backend: Option<std::sync::Arc<dyn crate::jit::JsJitBackend>>,
     /// An official TC39 Test262 checkout (`MAKEPAD_TEST262_ROOT`).
     pub test262_root: Option<PathBuf>,
     /// Worker threads (`1` in unit tests; up to 8 in the CLI).
@@ -133,6 +134,7 @@ pub struct Test262RunConfig {
 impl Default for Test262RunConfig {
     fn default() -> Self {
         Test262RunConfig {
+            jit_backend: None,
             test262_root: None,
             threads: 1,
             ops_budget: 250_000,

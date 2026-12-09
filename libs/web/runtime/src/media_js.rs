@@ -10,12 +10,12 @@ use crate::fetch_js::Capability;
 use crate::fetch_worker::DecodedPayload;
 use crate::js_host::{accessor, arg, field, method, with_host, HostClass, WebHost};
 use crate::session::{console, Events, PageSession};
-use crate::tree_build::{layout_id, ImageState};
+use crate::tree_build::{layout_id, ImageState, Pictures};
 use crate::{ResourceOp, RuntimeEvent};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{GcTracer, JsContext, JsException, JsValue};
-use makepad_web_dom::{Namespace, NodeId, PseudoState};
+use makepad_web_dom::{Namespace, NodeId};
 use makepad_web_net::Url;
 use makepad_web_types::{ImageHandle, Size, SvgHandle};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -26,14 +26,17 @@ const MAX_CACHED_IMAGE_RGBA_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct MediaState {
     pub responsive_images: HashSet<NodeId>,
+    /// Connected `<img loading=lazy>` held back until they come near the view.
+    pub lazy_images: HashSet<NodeId>,
     /// Image index -> `<img>` nodes waiting for `load` / `error`.
     pub img_waiters: HashMap<usize, Vec<NodeId>>,
     /// Image index -> `<link rel="preload" as="image">` nodes waiting for `load` / `error`.
     pub link_waiters: HashMap<usize, Vec<NodeId>>,
-    /// Stylesheet URL -> `<link rel="stylesheet">` nodes waiting for `load` / `error`.
+    /// Stylesheet cache key -> `<link rel="stylesheet">` nodes waiting for `load` / `error`.
     pub sheet_waiters: HashMap<String, Vec<NodeId>>,
-    /// `<style>` node -> pending `@import` URL keys before firing `load`.
-    pub style_waiters: HashMap<NodeId, HashSet<String>>,
+    /// `<style>` node -> pending `@import` cache keys before firing `load`, and whether
+    /// one of its imports already failed.
+    pub style_waiters: HashMap<NodeId, (HashSet<String>, bool)>,
     /// `<style>` node -> last notified text content.
     pub style_notified: HashMap<NodeId, String>,
     /// Image index -> `img.decode()` promise capabilities waiting on decode.
@@ -53,6 +56,12 @@ pub(crate) struct MediaState {
 }
 
 impl MediaState {
+    pub(crate) fn top_layer_set(&self) -> Option<crate::dom_adapter::TopLayerSet<'_>> {
+        (!self.modal_dialogs.is_empty() || !self.open_popovers.is_empty()).then_some(crate::dom_adapter::TopLayerSet {
+            modal: &self.modal_dialogs, popovers: &self.open_popovers,
+        })
+    }
+
     pub fn trace(&self, tr: &mut GcTracer<'_>) {
         for caps in self.decode_waiters.values() {
             for cap in caps {
@@ -79,6 +88,7 @@ impl MediaState {
         self.style_waiters.retain(|n, _| !freed.contains(n));
         self.style_notified.retain(|n, _| !freed.contains(n));
         self.responsive_images.retain(|n| !freed.contains(n));
+        self.lazy_images.retain(|n| !freed.contains(n));
         self.node_image.retain(|n, _| !freed.contains(n));
         self.notified.retain(|n, _| !freed.contains(n));
         self.pending_events.retain(|(n, _)| !freed.contains(n));
@@ -348,11 +358,12 @@ fn new_option_element(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult
 /// `drawImage()` while they fit the cache.
 pub(crate) fn decoded_picture_state(h: &mut WebHost, idx: usize, payload: DecodedPayload) -> (ImageState, Option<ResourceOp>) {
     match payload {
-        DecodedPayload::ImageRgba { width, height, rgba, exif_orientation } => {
+        DecodedPayload::ImageRgba { width, height, rgba, exif_orientation, opaque } => {
             let handle = ImageHandle(h.worker.handle());
-            if exif_orientation > 1 {
+            if !opaque && exif_orientation > 1 {
                 h.page.pictures.exif.insert(idx, exif_orientation);
             }
+            if opaque { h.page.pictures.opaque.insert(idx); } else { h.page.pictures.opaque.remove(&idx); }
             if h.media.cached_rgba_bytes.saturating_add(rgba.len()) <= MAX_CACHED_IMAGE_RGBA_BYTES {
                 h.media.cached_rgba_bytes += rgba.len();
                 h.page.pictures.raster_rgba.insert(idx, (width, height, rgba.clone()));
@@ -430,6 +441,7 @@ fn img_decode(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue
     cap.root(cx);
     let outcome = with_host(cx, |vm, h| {
         let n = h.node(vm, t, HostClass::Node)?;
+        start_held_image(h, n);
         let Some((idx, state)) = img_state(h, n) else {
             return Ok(Some(Err(h.dom_exception(vm, "EncodingError", "Image has no source"))));
         };
@@ -451,7 +463,7 @@ fn img_decode(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue
     out
 }
 
-fn selected_image_url(h: &WebHost, n: NodeId) -> Option<Url> {
+pub(crate) fn selected_image_url(h: &WebHost, n: NodeId) -> Option<Url> {
     selected_image_source(h, n).map(|(url, _)| url)
 }
 
@@ -521,6 +533,17 @@ pub(crate) fn image_src_changed(h: &mut WebHost, n: NodeId) {
         h.dirty.layout = true;
         return;
     };
+    if crate::lazy_images::defer(h, n) { return; }
+    load_image(h, n, url, density);
+}
+
+/// Starts held lazy `<img>` `n` now, wherever it is: its `decode()` waits for the picture.
+fn start_held_image(h: &mut WebHost, n: NodeId) {
+    if !h.media.lazy_images.remove(&n) { return; }
+    if let Some((url, density)) = selected_image_source(h, n) { load_image(h, n, url, density); }
+}
+
+fn load_image(h: &mut WebHost, n: NodeId, url: Url, density: f32) {
     let key = url.to_string();
     let cors = crate::session_ext::CorsSetting::from_attr(h.page.dom.get_attr(n, "crossorigin"));
     let idx = h.request_image_for(h.owner_document(n), url, cors);
@@ -563,67 +586,20 @@ pub(crate) fn register_img_waiter(h: &mut WebHost, n: NodeId, idx: usize, resolv
     }
 }
 
-pub(crate) fn register_link_preload_image(h: &mut WebHost, n: NodeId, url: Url) {
-    let key = url.to_string();
-    if h.media.notified.get(&n).is_some_and(|prev| prev == &key) {
-        return;
-    }
-    h.media.notified.insert(n, key);
-    let cors = crate::session_ext::CorsSetting::from_attr(h.page.dom.get_attr(n, "crossorigin"));
-    let idx = h.request_image_for(h.owner_document(n), url, cors);
-    match h.page.pictures.states.get(idx).copied() {
-        Some(ImageState::Pending) => {
-            let list = h.media.link_waiters.entry(idx).or_default();
-            if !list.contains(&n) { list.push(n); }
-        }
-        Some(ImageState::Raster { .. } | ImageState::Svg { .. }) => {
-            h.media.pending_events.push_back((n, "load"));
-        }
-        Some(ImageState::Failed) => {
-            h.media.pending_events.push_back((n, "error"));
-        }
-        None => {}
-    }
-}
-
-pub(crate) fn register_link_stylesheet(h: &mut WebHost, n: NodeId, url: &Url) {
-    let key = url.to_string();
-    if h.media.notified.get(&n).is_some_and(|prev| prev == &key) {
-        return;
-    }
-    h.media.notified.insert(n, key.clone());
-    if h.page.sheet_cache.contains_key(&key) {
-        h.media.pending_events.push_back((n, "load"));
-    } else {
-        let list = h.media.sheet_waiters.entry(key).or_default();
-        if !list.contains(&n) { list.push(n); }
-    }
-}
-
-pub(crate) fn register_style_element(h: &mut WebHost, n: NodeId, css: String) {
-    if h.media.style_notified.get(&n).is_some_and(|prev| prev == &css) {
-        return;
-    }
-    h.media.style_notified.insert(n, css.clone());
-    let sheet = makepad_web_css::parse_stylesheet(&css);
-    let mut pending = HashSet::new();
-    for import in sheet.imports() {
-        if let Ok(url) = Url::parse_with_base(&import.url, &h.page.base) {
-            let key = url.to_string();
-            if !h.page.sheet_cache.contains_key(&key) {
-                pending.insert(key);
-            }
-        }
-    }
-    if pending.is_empty() {
-        h.media.style_waiters.remove(&n);
-        h.media.pending_events.push_back((n, "load"));
-    } else {
-        h.media.style_waiters.insert(n, pending);
-    }
-}
 
 // ----- CanvasRenderingContext2D.drawImage -----
+
+/// Restores a CORS-same-origin raster's stored pixel order from its decoded, upright pixels.
+pub(crate) fn stored_rgba(pictures: &Pictures, idx: usize) -> Option<(u32, u32, Vec<u8>)> {
+    let orientation = *pictures.exif.get(&idx)?;
+    let (w, h, rgba) = pictures.raster_rgba.get(&idx)?;
+    let upright = makepad_image_decode::Decoded {
+        width: *w as usize, height: *h as usize, frames: vec![rgba.clone()], ..Default::default()
+    };
+    let stored = makepad_image_decode::apply_exif_orientation(upright,
+        makepad_image_decode::inverse_exif_orientation(u16::from(orientation)));
+    Some((stored.width as u32, stored.height as u32, stored.into_first_frame()))
+}
 
 fn canvas_draw_image(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     if a.len() < 3 {
@@ -643,22 +619,40 @@ fn canvas_draw_image(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<
         }
     }
     with_host(cx, |vm, h| {
-        let src_node = h.node(vm, a[0], HostClass::Node)?;
-        let src_data: Option<(u32, u32, Vec<u8>)> = if h.page.dom.element_data(src_node).is_some_and(|e| e.is_html("canvas")) {
-            if let Some(c) = h.canvases.get(&src_node) {
-                Some((c.width, c.height, c.rgba.clone()))
-            } else if let Some(read) = crate::gpu_bridge::readback(h, src_node) {
-                Some(read)
+        // An `ImageBitmap` or a `VideoFrame` hands over its own pixels. A source the page may
+        // not read taints the destination: it can no longer be read back.
+        let mut src_clean = true;
+        let bitmap = crate::webcodecs_js::bitmap_rgba(vm, h, a[0]).map(|(w, ht, px, clean)| { src_clean = clean; (w, ht, px) });
+        let src_data: Option<(u32, u32, Vec<u8>)> = if bitmap.is_some() { bitmap } else {
+            let src_node = h.node(vm, a[0], HostClass::Node)?;
+            if h.page.dom.element_data(src_node).is_some_and(|e| e.is_html("canvas")) {
+                src_clean = crate::gpu_bridge::canvas_origin_clean(h, src_node);
+                if let Some(c) = h.canvases.get(&src_node) {
+                    Some((c.width, c.height, c.rgba.clone()))
+                } else if let Some(read) = crate::gpu_bridge::readback(h, src_node) {
+                    Some(read)
+                } else {
+                    let (w, ht) = crate::canvas2d::canvas_dimensions(h.page.dom.element_data(src_node).unwrap());
+                    Some((w, ht, vec![0; w as usize * ht as usize * 4]))
+                }
+            } else if h.page.dom.element_data(src_node).is_some_and(|e| e.is_html("img")) {
+                img_state(h, src_node).and_then(|(idx, _)| {
+                    src_clean = crate::gpu_bridge::picture_clean(h, h.owner_document(src_node), src_node, idx);
+                    if h.page.pictures.exif.contains_key(&idx) {
+                        h.update_animated_styles();
+                        if crate::cssom_js::element_style(h, dst_node).is_some_and(|s|
+                            s.inherited.image_orientation() == makepad_web_css::ImageOrientation::None) {
+                            return stored_rgba(&h.page.pictures, idx);
+                        }
+                    }
+                    h.page.pictures.raster_rgba.get(&idx).cloned()
+                })
+            } else if h.page.dom.element_data(src_node).is_some_and(|e| e.is_html("video")) {
+                src_clean = crate::gpu_bridge::video_clean(h, src_node);
+                h.media_playback.video_frame_rgba(src_node)
             } else {
-                let (w, ht) = crate::canvas2d::canvas_dimensions(h.page.dom.element_data(src_node).unwrap());
-                Some((w, ht, vec![0; w as usize * ht as usize * 4]))
+                return Err(vm.type_error("Unsupported drawImage source"));
             }
-        } else if h.page.dom.element_data(src_node).is_some_and(|e| e.is_html("img")) {
-            img_state(h, src_node).and_then(|(idx, _)| h.page.pictures.raster_rgba.get(&idx).cloned())
-        } else if h.page.dom.element_data(src_node).is_some_and(|e| e.is_html("video")) {
-            h.media_playback.video_frame_rgba(src_node)
-        } else {
-            return Err(vm.type_error("Unsupported drawImage source"));
         };
         let Some((sw_u, sh_u, rgba)) = src_data else { return Ok(JsValue::UNDEFINED); };
         if sw_u == 0 || sh_u == 0 { return Ok(JsValue::UNDEFINED); }
@@ -668,6 +662,7 @@ fn canvas_draw_image(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<
             _ => (nums[0], nums[1], nums[2], nums[3], nums[4], nums[5], nums[6], nums[7]),
         };
         if let Some(surface) = h.canvases.get_mut(&dst_node) {
+            surface.origin_clean &= src_clean;
             CanvasSurface::draw_image_rgba(surface, sw_u, sh_u, &rgba, sx, sy, sw, sh, dx, dy, dw, dh);
         }
         Ok(JsValue::UNDEFINED)
@@ -705,13 +700,15 @@ fn dialog_show(cx: &mut JsContext, t: JsValue, modal: bool) -> JsResult<JsValue>
             return Err(h.dom_exception(vm, "InvalidStateError", "Dialog is not connected"));
         }
         ce_attr(h, n, "open", Some(""));
-        if modal { h.media.modal_dialogs.insert(n); }
+        if modal { h.dirty.style |= h.media.modal_dialogs.insert(n); }
         if let Some(target) = dialog_focus_target(&h.page.dom, n) {
             if let Some(old) = h.input.focus {
-                h.page.dom.set_pseudo_state(old, PseudoState::FOCUS, false);
+                crate::hover_fast::clear_focus_pseudo(h, old);
             }
             h.input.focus = Some(target);
-            h.page.dom.set_pseudo_state(target, PseudoState::FOCUS, true);
+            h.input.focus_nav_start = None;
+            h.input.carousel.focused_pseudo = None;
+            crate::hover_fast::set_focus_pseudo(h, target);
             h.dirty.style = true;
         }
         Ok(JsValue::UNDEFINED)
@@ -730,10 +727,10 @@ fn dialog_close(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsVal
             h.media.dialog_return_values.insert(n, val);
         }
         ce_attr(h, n, "open", None);
-        h.media.modal_dialogs.remove(&n);
+        h.dirty.style |= h.media.modal_dialogs.remove(&n);
         if h.input.focus.is_some_and(|f| h.page.dom.contains(n, f)) {
             if let Some(old) = h.input.focus.take() {
-                h.page.dom.set_pseudo_state(old, PseudoState::FOCUS, false);
+                crate::hover_fast::clear_focus_pseudo(h, old);
                 h.dirty.style = true;
             }
         }
@@ -744,132 +741,9 @@ fn dialog_close(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsVal
     Ok(JsValue::UNDEFINED)
 }
 
-// ----- PageSession resource arrival & queued media events -----
-
-impl PageSession {
-    pub(crate) fn stylesheet_arrived(&mut self, requested_url: Url, result: Result<DecodedPayload, String>, events: &mut Events) {
-        self.outstanding = self.outstanding.saturating_sub(1);
-        self.pending_stylesheets = self.pending_stylesheets.saturating_sub(1);
-        let url_key = requested_url.to_string();
-        let ok = match result {
-            Ok(DecodedPayload::Bytes { bytes, content_type, final_url, .. }) => {
-                let css = charset::decode_css(&bytes, content_type.as_deref());
-                self.stats.stylesheets_loaded += 1;
-                self.host.page.sheet_cache.insert(url_key.clone(), (css, final_url));
-                self.host.page.sheets_changed = true;
-                true
-            }
-            Err(err) => {
-                console(events, format!("{requested_url}: {err}"));
-                false
-            }
-            Ok(_) => false,
-        };
-        let mut waiters = self.host.media.sheet_waiters.remove(&url_key).unwrap_or_default();
-        let mut ready_styles = Vec::new();
-        for (&snode, pending) in &mut self.host.media.style_waiters {
-            if pending.remove(&url_key) && pending.is_empty() {
-                ready_styles.push(snode);
-            }
-        }
-        for snode in ready_styles {
-            self.host.media.style_waiters.remove(&snode);
-            waiters.push(snode);
-        }
-        let event_name = if ok { "load" } else { "error" };
-        let doc = self.document;
-        for node in waiters {
-            if self.document != doc { break; }
-            if self.host.page.dom.node(node).is_some() {
-                self.fire(Some(node), event_name, "Event", false, false, Default::default(), events);
-            }
-        }
-    }
-
-    pub(crate) fn image_arrived(&mut self, key: u64, requested_url: Url, result: Result<DecodedPayload, String>, events: &mut Events) {
-        self.outstanding = self.outstanding.saturating_sub(1);
-        let idx = key as usize;
-        let state = match result {
-            Ok(payload) => {
-                let (state, op) = decoded_picture_state(&mut self.host, idx, payload);
-                if let Some(op) = op {
-                    events.push(RuntimeEvent::Resource(op));
-                    self.stats.images_loaded += 1;
-                }
-                state
-            }
-            Err(err) => {
-                console(events, format!("{requested_url}: {err}"));
-                ImageState::Failed
-            }
-        };
-        if let Some(slot) = self.host.page.pictures.states.get_mut(idx) {
-            *slot = state;
-            self.host.dirty.layout = true;
-        }
-        self.host.upload_unoriented_pictures();
-        crate::page::fe_image::refresh_fe_images(&mut self.host);
-        let ok = !matches!(state, ImageState::Failed);
-        let decode_waiters = self.host.media.decode_waiters.remove(&idx).unwrap_or_default();
-        if !decode_waiters.is_empty() {
-            self.settle_decode_waiters(decode_waiters, ok, events);
-        }
-        let mut waiters = self.host.media.img_waiters.remove(&idx).unwrap_or_default();
-        waiters.retain(|n| self.host.media.node_image.get(n) == Some(&idx));
-        if let Some(links) = self.host.media.link_waiters.remove(&idx) {
-            waiters.extend(links);
-        }
-        let event_name = if ok { "load" } else { "error" };
-        let doc = self.document;
-        for node in waiters {
-            if self.document != doc { break; }
-            if self.host.page.dom.node(node).is_some() {
-                self.fire_node(node, event_name, "Event", false, false, Default::default(), events);
-            }
-        }
-        if self.document == doc {
-            crate::frames_nav::frame_image_arrived(self, idx, events);
-        }
-    }
-
-    fn settle_decode_waiters(&mut self, caps: Vec<Capability>, ok: bool, events: &mut Events) {
-        self.set_fuel(self.config.turn_ops_budget);
-        let Some(js) = self.js.as_mut() else { return };
-        let res = js.with_context(Some(&mut self.host), |cx| {
-            let mark = cx.root_mark();
-            for cap in &caps { cap.root(cx); }
-            let r = (|| {
-                for cap in caps {
-                    let val = if ok {
-                        Ok(JsValue::UNDEFINED)
-                    } else {
-                        with_host(cx, |vm, h| Err(h.dom_exception(vm, "EncodingError", "Image failed to decode")))
-                    };
-                    cap.settle(cx, val)?;
-                }
-                Ok(())
-            })();
-            cx.root_reset(mark);
-            r
-        });
-        self.record_ops();
-        if let Err(e) = res { self.report_error(e); }
-        self.microtasks(events);
-        self.after_turn(events);
-    }
-
-    pub(crate) fn drain_media_events(&mut self, events: &mut Events) {
-        let count = self.host.media.pending_events.len();
-        let doc = self.document;
-        for _ in 0..count {
-            if self.document != doc || self.pending.is_some() { break; }
-            let Some((node, kind)) = self.host.media.pending_events.pop_front() else { break };
-            if self.host.page.dom.node(node).is_some() {
-                self.fire_node(node, kind, "Event", false, false, Default::default(), events);
-            }
-        }
-    }
-}
 
 #[allow(dead_code)]
 fn _keep_js_exception(_: JsException) {}
+
+#[path = "media_sheets.rs"] mod media_sheets;
+pub(crate) use media_sheets::{register_link_preload_image, register_link_stylesheet, register_style_element};

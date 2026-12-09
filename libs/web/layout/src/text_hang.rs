@@ -20,14 +20,17 @@ impl SegBuilder {
             carrier.split = split;
             self.out.segs.push(carrier);
         }
+        self.has_discretionary_breaks = true;
+        let start = self.markers.len();
         if let Some(s) = hyphenate_character(style) {
-            self.out.buf.push_str(&s);
+            self.markers.push_str(&s);
         } else {
             let wide = ctx.measurer.measure_width(&self.out.fonts[font].font, "‐") > 0.0;
-            self.out.buf.push(if wide { '‐' } else { '-' });
+            self.markers.push(if wide { '‐' } else { '-' });
         }
         if let Some(seg) = self.out.segs.last_mut() {
-            seg.hyphen_end = self.out.buf.len();
+            seg.hyphen_start = start + 1;
+            seg.hyphen_end = self.markers.len() + 1;
         }
     }
 
@@ -309,8 +312,8 @@ impl Lines<'_, '_> {
 
 /// Joining controls are removed by UAX #9 X9 for reordering, but the
 /// shaper needs the original character in the same run as its neighbor.
-pub(crate) fn resolve_bidi(segs: &Segs, ltr: bool) -> Option<crate::bidi::BidiData> {
-    let mut bidi = crate::bidi::resolve_segs_bidi(segs, ltr)?;
+pub(crate) fn resolve_bidi(segs: &Segs, block: &crate::box_tree::BoxNode<'_>) -> Option<crate::bidi::BidiData> {
+    let mut bidi = crate::bidi::resolve_segs_bidi(segs, block)?;
     if !segs.buf.contains(['\u{200c}', '\u{200d}']) { return Some(bidi); }
     for s in &segs.segs {
         if s.kind != SegKind::Word { continue; }

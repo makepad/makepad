@@ -1,17 +1,20 @@
+#![forbid(unsafe_code)]
 //! Inline segmentation: the inline items of a block cut into measured
 //! segments between break opportunities, cached on the box.
-#![forbid(unsafe_code)]
 
 #[path = "text_autospace.rs"]
 pub(crate) mod autospace;
+#[path = "inline_segs_join.rs"]
+mod join;
+pub(crate) use join::{join_at, joins_transparently, ligature_edges, measure_range, shapes_cursively, shaping_input, stands_upright, visit_joins, JoinEdges, JoiningPlan};
 
 use crate::bfc::Ctx;
 use crate::box_tree::{BoxNode, InlineItem};
 pub(crate) use crate::inline_intrinsic::{intrinsic_inline, intrinsic_inline_with_height};
 pub(crate) use crate::inline_segs_measure::{font_info, FontInfo};
 use crate::line_break::{
-    break_class_opts, is_cjk_seg_break_punct, is_default_ignorable, is_forced_break_char,
-    is_other_space_separator, is_segment_break_removable, is_word_separator, is_zero_width_format,
+    break_class_opts, is_default_ignorable, is_forced_break_char,
+    is_other_space_separator, is_word_separator, is_zero_width_format,
     next_grapheme_end, BreakClass,
 };
 use crate::text_transform::{
@@ -44,8 +47,11 @@ pub(crate) const SPLIT_OVERFLOW_MIN: u8 = 3;
 /// On a space: a tab. Its width is the distance to its stop, not its text's, so it ends its text run.
 pub(crate) const SPLIT_TAB: u8 = 4;
 
+#[derive(Clone)]
 pub(crate) struct Seg {
     pub(crate) kind: SegKind,
+    /// A continuation in normal style after the first formatted line.
+    pub(crate) after_first_line: bool,
     /// Index of the inline item the segment comes from.
     pub(crate) item: usize,
     /// The text, as a range of `Segs::buf`.
@@ -60,6 +66,7 @@ pub(crate) struct Seg {
     /// `white-space: nowrap` spans, `d` for a break inside `d` nested `wrap-inside: avoid`
     /// boxes. A line takes the lowest rank that fits.
     pub(crate) ov_break_depth: u8,
+    pub(crate) keep_all_fallback_after: bool,
     /// True when `ov_break_depth` also participates in min-content sizing (`anywhere`/`break-word`).
     pub(crate) overflow_min_break_after: bool,
     /// White space that does not collapse.
@@ -75,9 +82,12 @@ pub(crate) struct Seg {
     pub(crate) tab_stop: f32,
     /// End of the soft-hyphen replacement in the text buffer, or zero when absent.
     /// An empty replacement ends at `end` and still provides a discretionary break.
+    pub(crate) hyphen_start: usize,
     pub(crate) hyphen_end: usize,
     /// True when `kind == SegKind::Break` came from a text segment break (`\n`), not `<br>`.
     pub(crate) seg_break: bool,
+    /// A Unicode line separator ends a line inside the same bidi paragraph.
+    pub(crate) continues_bidi_paragraph: bool,
     /// A separator synthesized by word-space-transform at a discretionary break.
     pub(crate) expanded: bool,
     /// Glyph advance excluded from intrinsic sizing, restored when placing the run.
@@ -90,6 +100,7 @@ impl Seg {
     pub(crate) fn marker(kind: SegKind, item: usize, font: usize) -> Seg {
         Seg {
             kind,
+            after_first_line: false,
             item,
             start: 0,
             end: 0,
@@ -98,6 +109,7 @@ impl Seg {
             break_before: false,
             break_after: false,
             ov_break_depth: 0,
+            keep_all_fallback_after: false,
             overflow_min_break_after: false,
             preserved: false,
             hang_uncond: false,
@@ -105,8 +117,8 @@ impl Seg {
             after_zwsp: false,
             split: SPLIT_NONE,
             tab_stop: 0.0,
-            hyphen_end: 0,
-            seg_break: false,
+            hyphen_start: 0, hyphen_end: 0,
+            seg_break: false, continues_bidi_paragraph: false,
             expanded: false,
             intrinsic_hang: 0.0,
             autospace_before: 0.0,
@@ -122,6 +134,9 @@ pub(crate) fn wraps(style: &ComputedStyle) -> bool {
 
 /// The measured inline content of one block container.
 pub(crate) struct Segs {
+    pub(crate) source_marks: Option<Vec<(usize, usize, usize)>>,
+    pub(crate) first_line_hyphenated: bool,
+    pub(crate) first_line_fonts: Option<Vec<(usize, usize)>>,
     pub(crate) segs: Vec<Seg>,
     /// The text of all words and spaces, after collapsing and transforms.
     pub(crate) buf: String,
@@ -129,9 +144,14 @@ pub(crate) struct Segs {
     pub(crate) fonts: Vec<FontInfo>,
     /// True if any bidi control character or strong RTL character appeared in the block.
     pub(crate) has_bidi: bool,
+    /// Cursive joins across segments, for every contextual width query of `buf`.
+    pub(crate) joining: JoiningPlan,
 }
 
 pub(crate) struct SegBuilder {
+    pub(crate) after_first_line: bool,
+    pub(crate) markers: String,
+    pub(crate) has_discretionary_breaks: bool,
     pub(crate) out: Segs,
     /// The last thing on the line is a collapsible space, or the line is
     /// empty: a collapsible space that follows is removed.
@@ -152,6 +172,9 @@ pub(crate) struct SegBuilder {
     pub(crate) capitalize: bool,
     /// True when the immediately preceding character was a non-leading ASCII hyphen `-`.
     pub(crate) prev_hyphen: bool,
+    pub(crate) keep_all_breaks: Vec<usize>,
+    /// The first scalar of the following text across box edges (keeps a lone joiner).
+    pub(crate) next_char: Option<char>,
 }
 
 /// How far a tab at `x` reaches: to the first multiple of `stop` at least half a `ch` away (CSS
@@ -169,6 +192,10 @@ fn is_joining_script(c: char) -> bool {
 }
 
 impl SegBuilder {
+    fn marker(&self, kind: SegKind, item: usize, font: usize) -> Seg {
+        Seg { after_first_line: self.after_first_line, ..Seg::marker(kind, item, font) }
+    }
+
     pub(crate) fn push_text(
         &mut self,
         ctx: &mut Ctx,
@@ -177,7 +204,10 @@ impl SegBuilder {
         style: &ComputedStyle,
         font: usize,
         lca_style: &ComputedStyle,
+        opportunities: &[usize], source_offset: usize,
     ) -> bool {
+        let first_seg = self.out.segs.len();
+        let source_len = text.len();
         let mut encoded = [0; 4];
         let text = crate::text_transform::math_auto(style, text)
             .map_or(text, |ch| ch.encode_utf8(&mut encoded));
@@ -223,10 +253,22 @@ impl SegBuilder {
         let mode = crate::text_hang::property(style, PropId::LineBreak);
         let anywhere = wraps_own && mode == Some("anywhere");
 
+        use crate::text_transform::lang::{Locale, transform};
+        let locale = Locale::for_style(style);
+        let mut dutch_j = false;
+        let mut breaks = opportunities.iter().copied().filter(|&p| p > source_offset).map(|p| p - source_offset).peekable();
         let mut saw_content = false;
         let mut first_boundary = true;
+        let base_font = font;
+        let has_tracking = self.out.fonts[font].font.letter_spacing != 0.0;
+        let mut cursive_font = None;
+        let mut font = font;
         let mut pos = 0usize;
         while pos < text.len() {
+            if let Some(marks) = &mut self.out.source_marks { marks.push((item, self.out.buf.len(), pos)); }
+            if breaks.next_if_eq(&pos).is_some() && wraps_own {
+                self.soft_hyphen(ctx, &mut word, item, font, split, style);
+            }
             let mut cl_end = next_grapheme_end(text, pos);
             // Collapse CSS spaces before processing neighboring joining controls.
             if text.as_bytes()[pos] == b' ' && text[pos + 1..cl_end].starts_with(['\u{200c}', '\u{200d}']) {
@@ -236,12 +278,24 @@ impl SegBuilder {
             let first = cluster.chars().next().unwrap();
             let single = cl_end - pos == first.len_utf8();
             pos = cl_end;
+            if has_tracking {
+                let next_font = if crate::text_transform::is_cursive(first) {
+                    *cursive_font.get_or_insert_with(|| self.untracked_font(ctx, base_font))
+                } else {
+                    base_font
+                };
+                if font != next_font {
+                    self.end_word(ctx, &mut word, item, font, false, split);
+                    font = next_font;
+                }
+            }
 
             if single && first == '\n' && keep_newlines {
                 self.end_word(ctx, &mut word, item, font, false, split);
                 if collapse { self.discard_preceding_collapsible(); }
                 if self.trim_inner_leading == 0 {
                     self.push_break(item, font, true);
+                    if self.out.source_marks.is_some() { self.out.segs.last_mut().unwrap().end = pos; }
                 }
                 self.capitalize = true;
                 self.prev_was_zwsp = false;
@@ -252,6 +306,8 @@ impl SegBuilder {
                 self.end_word(ctx, &mut word, item, font, false, split);
                 if self.trim_inner_leading == 0 {
                     self.push_break(item, font, false);
+                    self.out.segs.last_mut().unwrap().continues_bidi_paragraph = first == '\u{2028}';
+                    if self.out.source_marks.is_some() { self.out.segs.last_mut().unwrap().end = pos; }
                 }
                 self.capitalize = true;
                 self.prev_was_zwsp = false;
@@ -263,6 +319,9 @@ impl SegBuilder {
                 self.capitalize = true;
                 if discard_ws || self.trim_inner_leading > 0 {
                     continue;
+                }
+                if first_boundary && self.prev_space && !collapse && !wraps_own && !wraps(lca_style) {
+                    self.continue_preserved_spaces();
                 }
                 if !collapse && (anywhere || self.prev == Some(BreakClass::ATOMIC))
                     && wraps(if first_boundary { lca_style } else { style }) {
@@ -408,7 +467,7 @@ impl SegBuilder {
                 continue;
             }
             let joining = self.prev_char.is_some_and(is_joining_script)
-                || text[pos..].chars().next().is_some_and(is_joining_script);
+                || text[pos..].chars().next().or(self.next_char).is_some_and(is_joining_script);
             if cluster.chars().all(|c| {
                 is_zero_width_format(c) || (matches!(c, '\u{200C}' | '\u{200D}') && !joining)
             }) {
@@ -424,9 +483,7 @@ impl SegBuilder {
             // F/W/H (non-Hangul) characters or adjacent to CJK punctuation.
             if !is_default_ignorable(first) {
                 if let Some((idx, before)) = self.pending_seg_break.take() {
-                    let remove = (is_segment_break_removable(before) && is_segment_break_removable(first))
-                        || is_cjk_seg_break_punct(before)
-                        || is_cjk_seg_break_punct(first);
+                    let remove = crate::line_break::remove_segment_break(before, first, inh.lang());
                     if remove {
                         let s = &mut self.out.segs[idx];
                         self.line_x -= s.width;
@@ -449,8 +506,7 @@ impl SegBuilder {
             // Soft wrap classes are taken from the transformed text. For
             // example, fullwidth Latin letters break like other ideographs.
             let rendered = if full_width { crate::text_transform::to_fullwidth(first) } else { first };
-            // The DOM language does not reach layout yet: `lang` is `None`.
-            let raw_class = crate::line_break::tailored_class(rendered, mode, None, sa_fallback);
+            let raw_class = crate::line_break::tailored_class(rendered, mode, inh.lang(), sa_fallback);
             let class = if keep_all && !anywhere {
                 raw_class.keep_all_for(rendered)
             } else if break_all {
@@ -468,6 +524,16 @@ impl SegBuilder {
                         self.end_word(ctx, &mut word, item, font, true, split);
                     } else if let Some(seg) = self.out.segs.iter_mut().rev().find(|s| !matches!(s.kind, SegKind::Open | SegKind::Bidi)) {
                         seg.break_after = true;
+                    }
+                } else if keep_all && can_wrap && inh.overflow_wrap == OverflowWrap::Normal
+                    && self.prev_char.is_some_and(|c| crate::line_break::is_cjk(c)
+                        && crate::line_break::tailored_class(c, mode, inh.lang(), sa_fallback).breaks_before(raw_class))
+                {
+                    // CSS Text §5.5 permits ordinary CJK breaks if the entire
+                    // unbroken sequence overflows an otherwise empty line.
+                    self.end_word(ctx, &mut word, item, font, false, split);
+                    if let Some(i) = self.out.segs.iter().rposition(|s| matches!(s.kind, SegKind::Word | SegKind::Space)) {
+                        self.keep_all_breaks.push(i);
                     }
                 } else if first_boundary
                     && can_wrap
@@ -496,6 +562,7 @@ impl SegBuilder {
                 self.line_x += w;
                 self.out.segs.push(Seg {
                     kind: SegKind::Space,
+                    after_first_line: self.after_first_line,
                     item,
                     start: at,
                     end,
@@ -504,6 +571,7 @@ impl SegBuilder {
                     break_before: false,
                     break_after: wraps_own && is_break_spaces && !class.is_no_atomic(),
                     ov_break_depth: 0,
+                    keep_all_fallback_after: false,
                     overflow_min_break_after: false,
                     preserved: true,
                     hang_uncond: collapse,
@@ -511,8 +579,8 @@ impl SegBuilder {
                     after_zwsp: self.prev_was_zwsp,
                     split: SPLIT_NONE,
                     tab_stop: 0.0,
-                    hyphen_end: 0,
-                    seg_break: false,
+                    hyphen_start: 0, hyphen_end: 0,
+                    seg_break: false, continues_bidi_paragraph: false,
                     expanded: false,
                     intrinsic_hang: 0.0,
                     autospace_before: 0.0,
@@ -548,7 +616,7 @@ impl SegBuilder {
 
             let trail_class = if !single {
                 let last = cluster.chars().last().unwrap();
-                let lc = crate::line_break::tailored_class(last, mode, None, sa_fallback);
+                let lc = crate::line_break::tailored_class(last, mode, inh.lang(), sa_fallback);
                 // LB9 attaches combining marks to the base class. LB8a still
                 // suppresses a break immediately after a joiner.
                 if last == '\u{200D}' { lc } else { class.with_atomic_rule(lc) }
@@ -558,8 +626,8 @@ impl SegBuilder {
             // A suppressed wrap opportunity can still separate two shaped runs.
             if let Some(prev) = self.prev_char.filter(|&c| !c.is_ascii() || !rendered.is_ascii()) {
                 let f = &self.out.fonts[font];
-                if word.is_some() && autospace::pair_autospace_px(autospace::classify_char(prev),
-                    autospace::classify_char(rendered), f.autospace, f.font.size_px) > 0.0 {
+                if word.is_some() && autospace::boundary_autospace_px(autospace::classify_char(prev), f.autospace,
+                    autospace::classify_char(rendered), f.autospace, f.font.size_px) != 0.0 {
                     self.end_word(ctx, &mut word, item, font, false, split);
                 }
             }
@@ -572,7 +640,9 @@ impl SegBuilder {
                 self.prev_char = Some(first);
             }
             let _start = *word.get_or_insert(self.out.buf.len());
-            for ch in cluster.chars() {
+            let tailored = locale != Locale::Default && transform(locale, style, text, pos - cluster.len(), pos,
+                &mut self.capitalize, &mut dutch_j, &mut self.out.buf);
+            for ch in cluster.chars().filter(|_| !tailored) {
                 if is_zero_width_format(ch) || (matches!(ch, '\u{200C}' | '\u{200D}')
                     && !is_joining_script(first) && !crate::line_break::is_extended_pictographic(first) && !joining) {
                     continue;
@@ -589,7 +659,16 @@ impl SegBuilder {
             saw_content = true;
             first_boundary = false;
         }
+        if breaks.next_if_eq(&text.len()).is_some() && wraps_own { self.soft_hyphen(ctx, &mut word, item, font, split, style); }
         self.end_word(ctx, &mut word, item, font, false, split);
+        if let Some(marks) = &mut self.out.source_marks { marks.push((item, self.out.buf.len(), source_len)); }
+        // Stamp the whole text contribution, including discretionary hyphens and
+        // generated separators. Trimming may remove earlier segments afterwards.
+        if self.after_first_line {
+            for seg in &mut self.out.segs[first_seg..] {
+                seg.after_first_line = true;
+            }
+        }
         saw_content
     }
 }
@@ -598,8 +677,19 @@ pub(crate) fn segments(ctx: &mut Ctx, b: &BoxNode<'_>) -> Rc<Segs> {
     if let Some(s) = b.segs.borrow().as_ref() {
         return s.clone();
     }
+    let segs = Rc::new(build_segments(ctx, b, None, None, 0.0));
+    *b.segs.borrow_mut() = Some(segs.clone());
+    segs
+}
+
+/// `basis` resolves percentage inline edges for joining barriers (zero for intrinsic sizing).
+pub(crate) fn build_segments(ctx: &mut Ctx, b: &BoxNode<'_>, mut styles: Option<&crate::ifc::first_line::Styles>, cut: Option<(usize, usize)>, basis: f32) -> Segs {
+    let root = styles.map_or(&*b.style, |fl| fl.get(&b.style));
     let mut sb = SegBuilder {
-        out: Segs { segs: Vec::new(), buf: String::new(), fonts: vec![font_info(ctx, &b.style)], has_bidi: false },
+        after_first_line: false,
+        markers: String::new(),
+        has_discretionary_breaks: false,
+        out: Segs { segs: Vec::new(), buf: String::new(), fonts: vec![font_info(ctx, root)], has_bidi: crate::bidi::unicode_bidi(&b.style) != "normal", source_marks: (styles.is_some() && cut.is_none()).then(Vec::new), first_line_fonts: None, first_line_hyphenated: false, joining: JoiningPlan::default() },
         prev_space: true,
         line_x: 0.0,
         prev: None,
@@ -609,30 +699,57 @@ pub(crate) fn segments(ctx: &mut Ctx, b: &BoxNode<'_>) -> Rc<Segs> {
         trim_inner_leading: 0,
         capitalize: true,
         prev_hyphen: false,
+        keep_all_breaks: Vec::new(),
+        next_char: None,
     };
     // The styles of the open inline boxes, with their fonts, white-space-trim flags,
     // `Open` segment index, and saved `prev_space` before entering `discard-inner`.
     let mut stack: Vec<(&Arc<ComputedStyle>, usize, u8, usize, bool)> = vec![(&b.style, 0, 0, 0, true)];
     // Shallowest stack index crossed since the previous real content item (exact LCA).
     let mut lca_depth: usize = 0;
+    let opportunities = crate::line_break::hyphenate_en::for_items(&b.inline);
     let sigmas = crate::text_transform::contextual_sigmas(&b.inline);
     for (i, item) in b.inline.iter().enumerate() {
+        if cut == Some((i, 0)) {
+            crate::ifc::first_line::end_prefix(ctx, &mut sb, &mut stack);
+            styles = None;
+        }
         let top = (stack[stack.len() - 1].0, stack[stack.len() - 1].1);
         match item {
-            InlineItem::Text { text, style, .. } => {
-                let font = if Arc::ptr_eq(style, top.0) {
-                    top.1
-                } else {
-                    sb.out.fonts.push(font_info(ctx, style));
+            InlineItem::Text { text, style, node, .. } => {
+                if node.is_none() && style.box_style.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::UnicodeBidi)).is_some()
+                    && !text.is_empty() && text.chars().all(crate::bidi::is_bidi_explicit_format) {
+                    continue;
+                }
+                let text = sigmas.get(i).and_then(Option::as_deref).unwrap_or(text);
+                let split = cut.filter(|&(item, pos)| item == i && pos > 0).map(|(_, pos)| pos);
+                let points = opportunities.get(i).map_or(&[][..], Vec::as_slice);
+                let prefix = split.map_or(text, |pos| &text[..pos]);
+                let effective = styles.map_or(&**style, |fl| fl.get(style));
+                let font = if Arc::ptr_eq(style, top.0) { top.1 } else {
+                    sb.out.fonts.push(font_info(ctx, effective));
                     sb.out.fonts.len() - 1
                 };
                 let lca_style = stack[lca_depth.min(stack.len() - 1)].0;
-                let text = sigmas.get(i).and_then(Option::as_deref).unwrap_or(text);
-                if sb.push_text(ctx, i, text, style, font, lca_style) {
-                    lca_depth = stack.len() - 1;
+                let after = join::next_text_char(&b.inline[i + 1..]);
+                sb.next_char = split.and_then(|pos| text[pos..].chars().next()).or(after);
+                if sb.push_text(ctx, i, prefix, effective, font, lca_style, points, 0) { lca_depth = stack.len() - 1; }
+                sb.next_char = after;
+                if let Some(pos) = split {
+                    crate::ifc::first_line::end_prefix(ctx, &mut sb, &mut stack);
+                    styles = None;
+                    if pos < text.len() {
+                        let top = stack.last().unwrap();
+                        let normal = if Arc::ptr_eq(style, top.0) { top.1 } else {
+                            sb.out.fonts.push(font_info(ctx, style));
+                            sb.out.fonts.len() - 1
+                        };
+                        if sb.push_text(ctx, i, &text[pos..], style, normal, lca_style, points, pos) { lca_depth = stack.len() - 1; }
+                    }
                 }
             }
             InlineItem::Open { style, .. } => {
+                sb.out.has_bidi |= crate::bidi::unicode_bidi(style) != "normal";
                 let trim = white_space_trim_flags(style);
                 if trim & TRIM_BEFORE != 0 {
                     sb.discard_preceding_collapsible();
@@ -641,11 +758,11 @@ pub(crate) fn segments(ctx: &mut Ctx, b: &BoxNode<'_>) -> Rc<Segs> {
                 if trim & TRIM_INNER != 0 {
                     sb.trim_inner_leading += 1;
                 }
-                sb.out.fonts.push(font_info(ctx, style));
+                sb.out.fonts.push(font_info(ctx, styles.map_or(&**style, |fl| fl.get(style))));
                 let font = sb.out.fonts.len() - 1;
                 let open_idx = sb.out.segs.len();
                 stack.push((style, font, trim, open_idx, saved_prev_space));
-                sb.out.segs.push(Seg::marker(SegKind::Open, i, font));
+                sb.out.segs.push(sb.marker(SegKind::Open, i, font));
             }
             InlineItem::Close => {
                 if stack.len() > 1 {
@@ -691,7 +808,7 @@ pub(crate) fn segments(ctx: &mut Ctx, b: &BoxNode<'_>) -> Rc<Segs> {
                         }
                         sb.trim_inner_leading = sb.trim_inner_leading.saturating_sub(1);
                     }
-                    sb.out.segs.push(Seg::marker(SegKind::Close, i, closed_font));
+                    sb.out.segs.push(sb.marker(SegKind::Close, i, closed_font));
                     lca_depth = lca_depth.min(stack.len() - 1);
                     if trim & TRIM_AFTER != 0 {
                         sb.prev_space = true;
@@ -708,7 +825,7 @@ pub(crate) fn segments(ctx: &mut Ctx, b: &BoxNode<'_>) -> Rc<Segs> {
                     sb.discard_preceding_collapsible();
                 }
                 let lca_style = stack[lca_depth.min(stack.len() - 1)].0;
-                let mut seg = Seg::marker(SegKind::Atomic, i, top.1);
+                let mut seg = sb.marker(SegKind::Atomic, i, top.1);
                 if wraps(lca_style) && sb.prev.is_some_and(|prev| prev.breaks_before(BreakClass::ATOMIC)
                     || crate::text_hang::property(lca_style, makepad_web_css::PropId::LineBreak) == Some("anywhere")) {
                     seg.break_before = true;
@@ -724,8 +841,8 @@ pub(crate) fn segments(ctx: &mut Ctx, b: &BoxNode<'_>) -> Rc<Segs> {
                 sb.capitalize = true;
                 lca_depth = stack.len() - 1;
             }
-            InlineItem::Float(_) => sb.out.segs.push(Seg::marker(SegKind::Float, i, top.1)),
-            InlineItem::OutOfFlow(_) => sb.out.segs.push(Seg::marker(SegKind::OutOfFlow, i, top.1)),
+            InlineItem::Float(_) => sb.out.segs.push(sb.marker(SegKind::Float, i, top.1)),
+            InlineItem::OutOfFlow(_) => sb.out.segs.push(sb.marker(SegKind::OutOfFlow, i, top.1)),
             InlineItem::Break(_) => {
                 sb.trim_inner_leading = 0;
                 sb.push_break(i, top.1, false);
@@ -773,11 +890,23 @@ pub(crate) fn segments(ctx: &mut Ctx, b: &BoxNode<'_>) -> Rc<Segs> {
         }
     }
     sb.drop_edge_separators();
+    sb.resolve_keep_all_breaks();
     sb.drop_terminal_hyphen();
     crate::text_hang::defer_avoided_breaks(&mut sb.out, b);
+    join::apply_joining(ctx, &mut sb.out, b, basis);
     autospace::measure(&mut sb.out);
     crate::text_hang::measure_intrinsic_hanging(ctx, &mut sb.out, b);
-    let segs = Rc::new(sb.out);
-    *b.segs.borrow_mut() = Some(segs.clone());
-    segs
+    // Discretionary glyphs occupy a separate tail. Ordinary text stays
+    // contiguous even when an unbroken word crosses inline elements.
+    if sb.has_discretionary_breaks {
+        let tail = sb.out.buf.len();
+        for seg in &mut sb.out.segs {
+            if seg.hyphen_end != 0 {
+                seg.hyphen_start = tail + seg.hyphen_start - 1;
+                seg.hyphen_end = tail + seg.hyphen_end - 1;
+            }
+        }
+        sb.out.buf.push_str(&sb.markers);
+    }
+    sb.out
 }

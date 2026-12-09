@@ -201,7 +201,7 @@ pub fn hooks() -> ModuleHooks {
 fn step(cx: &mut JsContext<'_>, f: NativeCallback, module: ModuleId, promise: ObjId) -> ObjId {
     let target = cx.vm.new_native_fn("", 1, f, false);
     let bound_args = vec![JsValue::from_i32(module.0 as i32), JsValue::from_obj(promise)];
-    cx.vm.helper(ObjectKind::BoundFn { target, bound_this: JsValue::UNDEFINED, bound_args }, 1)
+    cx.vm.helper(ObjectKind::new_bound_fn(target, JsValue::UNDEFINED, bound_args), 1)
 }
 
 fn step_args(args: &[JsValue]) -> (ModuleId, ObjId) {
@@ -232,7 +232,7 @@ fn load_virtual_module_source(cx: &mut JsContext<'_>, realm: u16, added: &mut Ve
     if let Some(&m) = loader(cx)?.modules.get(&key) {
         return Ok(m);
     }
-    let tag = cx.vm.heap.alloc_string(std::rc::Rc::from("ModuleSource"));
+    let tag = cx.vm.heap.alloc_str("ModuleSource");
     let ms_proto = cx.vm.alloc_object(Some(cx.vm.realm.abstract_module_source_proto), ObjectKind::Ordinary);
     let src_obj = cx.vm.alloc_object(Some(ms_proto), ObjectKind::ModuleSource(tag));
     let m = module::source_export_module(cx.vm, "<module source>", src_obj).map_err(LoadError::Thrown)?;

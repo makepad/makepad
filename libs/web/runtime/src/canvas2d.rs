@@ -155,12 +155,14 @@ impl Path {
 pub(crate) struct CanvasSurface {
     pub handle:CanvasHandle,pub width:u32,pub height:u32,pub rgba:Vec<u8>,pub dirty:bool,
     pub state:Canvas2dState,pub stack:Vec<Canvas2dState>,path:Path,
+    /// Cleared for good once a picture another origin may not read is drawn in.
+    pub origin_clean:bool,
 }
 impl CanvasSurface {
     pub fn new(handle:CanvasHandle,width:u32,height:u32)->Self {
         let (width,height)=(width.min(MAX_CANVAS_DIM),height.min(MAX_CANVAS_DIM));
         Self {handle,width,height,rgba:vec![0;width as usize * height as usize * 4],dirty:true,
-            state:Default::default(),stack:vec![],path:Path::default()}
+            state:Default::default(),stack:vec![],path:Path::default(),origin_clean:true}
     }
     pub fn resize(&mut self,w:u32,h:u32) {
         self.width=w.min(MAX_CANVAS_DIM);

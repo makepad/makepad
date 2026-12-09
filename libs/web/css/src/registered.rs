@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Registered custom properties (CSS Properties and Values API 1): the `@property` rule, its
 //! syntax strings, and the pass that gives a registered name its initial value and its
 //! inheritance.
@@ -265,20 +266,20 @@ impl Registry {
     /// value when the parent has none; one that does not inherit is back at its initial value.
     /// The declared values are resolved against this map, so a `var()` reads it too.
     ///
-    /// O(registered) lookups, and the map is cloned only when a value changes.
+    /// O(registered) lookups. It is the parent's own `Arc` when no registered value changes;
+    /// else a layer over it holding only the changed names, never a copy of the parent.
     pub(crate) fn base(&self, parent: &Arc<CustomProperties>) -> Arc<CustomProperties> {
-        let mut out = parent.clone();
+        if self.rules.is_empty() {
+            return Arc::clone(parent);
+        }
+        let mut delta = Vec::new();
         for (name, (rule, _)) in &self.rules {
             let value = if rule.inherits { parent.get(name).or(rule.initial.as_ref()) } else { rule.initial.as_ref() };
-            if out.get(name) != value {
-                let map = Arc::make_mut(&mut out);
-                match value {
-                    Some(v) => map.insert(name.clone(), v.clone()),
-                    None => map.remove(name),
-                };
+            if parent.get(name) != value {
+                delta.push((Arc::from(name.as_str()), value.cloned()));
             }
         }
-        out
+        CustomProperties::with_delta(Arc::clone(parent), delta)
     }
 }
 

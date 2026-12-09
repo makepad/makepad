@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Size-bounded decoding of downloadable OpenType fonts into a standalone SFNT.
 use std::fmt;
 
@@ -87,7 +88,7 @@ pub(crate) fn valid_sfnt_flavor(flavor: u32) -> bool {
 }
 pub fn sniff_font_format(bytes: &[u8]) -> Option<FontFormat> {
     match bytes.get(..4)? {
-        b"wOFf" => Some(FontFormat::Woff1),
+        b"wOFF" => Some(FontFormat::Woff1),
         b"wOF2" => Some(FontFormat::Woff2),
         s if valid_sfnt_flavor(u32::from_be_bytes(s.try_into().ok()?)) => Some(FontFormat::Sfnt),
         _ => None,
@@ -302,7 +303,7 @@ mod tests {
         let records = tables(&sfnt);
         let n = records.len();
         let mut w = vec![0; 44 + n * 20];
-        w[..4].copy_from_slice(b"wOFf");
+        w[..4].copy_from_slice(b"wOFF");
         w[4..8].copy_from_slice(&sfnt[..4]);
         w[12..14].copy_from_slice(&(n as u16).to_be_bytes());
         let mut size = 12 + n * 16;
@@ -346,5 +347,7 @@ mod tests {
         for end in 0..44 {
             assert!(decode_webfont(&w[..end], &l).is_err());
         }
+        assert_eq!(sniff_font_format(b"wOFf"), None);
+        assert_eq!(sniff_font_format(b"wOFF"), Some(FontFormat::Woff1));
     }
 }

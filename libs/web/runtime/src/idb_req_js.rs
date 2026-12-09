@@ -5,7 +5,7 @@ use crate::{
     js_host::{accessor, arg, field, internal, method, prop, with_host, HostClass, WebHost},
     session::{Events, PageSession},
 };
-use makepad_js::{error::JsResult, vm::Vm, Atom, ObjectKind, GcTracer, JsContext, JsException, JsValue, PropFlags};
+use makepad_js::{error::JsResult, vm::Vm, Atom, GcTracer, JsContext, JsException, JsValue, PropFlags};
 use makepad_web_idb::*;
 use makepad_web_net::{KvStore, Origin};
 use std::{collections::{BTreeMap, VecDeque}, sync::{Arc, atomic::{AtomicU64, Ordering}, mpsc}, time::Duration};
@@ -64,7 +64,7 @@ fn start(h: &mut WebHost) {
 }
 fn number(n: u64) -> JsValue { JsValue::from_f64(n as f64) }
 fn slots(vm: &mut Vm, v: JsValue) -> &mut Vec<JsValue> {
-    match &mut vm.heap.obj_mut(v.as_obj().unwrap()).kind { ObjectKind::Host { internal, .. } => internal, _ => unreachable!()}
+    vm.host_internal_mut(v.as_obj().unwrap()).expect("IDB host slots")
 }
 fn brand(vm: &mut Vm, h: &WebHost, obj: JsValue, kind: i32) {
     vm.define_value(obj.as_obj().unwrap(), host(h).brand.unwrap(), JsValue::from_i32(kind), PropFlags::NONE);
@@ -212,7 +212,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     let add = crate::js_host::own(vm, h.protos["EventTarget"], "addEventListener");
     let listener = vm.new_native_fn("", 1, descend, false);
     state(h).path_listener = Some((add, JsValue::from_obj(listener)));
-    let event = vm.alloc_object(Some(h.protos["Event"]), ObjectKind::Ordinary);
+    let event = vm.alloc_ordinary(Some(h.protos["Event"]));
     h.protos.insert("IDB event path", event);
     for name in ["target", "srcElement"] { accessor(vm, event, name, Some(|c, t, _| with_host(c, |vm, h| {
         h.receiver_id(vm, t, HostClass::Event)?; Ok(internal(vm, t, 1))
@@ -351,7 +351,7 @@ fn handle_reply(cx: &mut JsContext, reply: IdbIoReply) -> JsResult<()> {
             let result = with_host(cx, |vm, h| {
                 let mut values = vec![];
                 for (name, version) in list.map_err(|e| error(vm, h, e))? {
-                    let o = vm.alloc_object(Some(vm.realm.object_proto), ObjectKind::Ordinary);
+                    let o = vm.alloc_ordinary(Some(vm.realm.object_proto));
                     let v = JsValue::from_obj(o); vm.temp_roots.push(v);
                     let name = vm.new_string(&name); field(vm, o, "name", name); field(vm, o, "version", number(version)); values.push(v);
                 }

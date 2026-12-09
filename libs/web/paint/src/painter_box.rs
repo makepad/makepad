@@ -72,11 +72,7 @@ pub(crate) fn content(n: &PaintNode, out: &mut Vec<DisplayItem>) {
     let area = n.content_box;
     // `object-view-box` (CSS Images 5 §3): the view box stands in for the natural size, and
     // the whole picture is drawn scaled and placed with it; the content edge clips it.
-    // An SVG without natural dimensions comes with the 300×150 default object size, which is
-    // not a natural size to take a view box of.
-    let natural = n.intrinsic_size.filter(|s| !(matches!(n.content, PaintContent::Svg(_)) && *s == Size::new(300.0, 150.0)))
-        .map(|s| natural_of_view(bs, s));
-    let view = natural.filter(|s| s.width > 0. && s.height > 0.).and_then(|natural| view_box(bs, natural).map(|v| (natural, v)));
+    let view = resolved_view_box(bs, n);
     let intrinsic = view.map_or(n.intrinsic_size, |(_, v)| Some(Size::new(v.width, v.height)));
     // With cover scale-down use the smaller of the cover and none concrete sizes.
     let fit = if bs.ext.as_deref().and_then(|e| e.object_fit_css) == Some("cover scale-down")
@@ -147,6 +143,40 @@ pub(crate) fn pixelated(style: &makepad_web_css::ComputedStyle) -> bool {
     matches!(style.inherited.ext.as_deref().and_then(|e| e.extra(makepad_web_css::PropId::ImageRendering)), Some("pixelated" | "crisp-edges"))
 }
 
+/// Returns the natural picture size and the view rectangle in that picture's pixels.
+fn resolved_view_box(bs: &makepad_web_css::BoxStyle, n: &PaintNode) -> Option<(Size, Rect)> {
+    let raw = bs.ext.as_deref()?.extra(makepad_web_css::PropId::ObjectViewBox)?;
+    if let Some(applied) = parse_applied_view_box(raw) {
+        return Some(applied);
+    }
+    // A direct layout caller supplies the picture's natural dimensions. An SVG carrying
+    // the default object size has no natural dimensions to crop.
+    let natural = n.intrinsic_size
+        .filter(|s| !(matches!(n.content, PaintContent::Svg(_)) && *s == Size::new(300.0, 150.0)))
+        .filter(|s| s.width.is_finite() && s.height.is_finite() && s.width > 0.0 && s.height > 0.0)?;
+    Some((natural, view_box(bs, natural)?))
+}
+
+/// Reads the four pixel insets and two natural dimensions recorded on runtime's used style.
+fn parse_applied_view_box(raw: &str) -> Option<(Size, Rect)> {
+    let mut parts = raw.strip_prefix("inset(")?.strip_suffix(')')?.split(' ');
+    let mut nums = [0.0f32; 6];
+    for slot in &mut nums {
+        let v = parts.next()?.strip_suffix("px")?.parse::<f32>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        *slot = v;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    let [t, r, b, l, nw, nh] = nums;
+    let (w, h) = (nw - l - r, nh - t - b);
+    (nw > 0.0 && nh > 0.0 && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+        .then(|| (Size::new(nw, nh), Rect::new(l, t, w, h)))
+}
+
 /// The `object-view-box` of a replaced box in its natural `size`'s pixels, `None` for `none`
 /// or an empty box. Insets are from the natural edges, percentages of the natural size.
 fn view_box(bs: &makepad_web_css::BoxStyle, size: Size) -> Option<Rect> {
@@ -154,19 +184,7 @@ fn view_box(bs: &makepad_web_css::BoxStyle, size: Size) -> Option<Rect> {
     let (x, y) = (l.resolve(size.width), t.resolve(size.height));
     let w = size.width - x - r.resolve(size.width);
     let h = size.height - y - b.resolve(size.height);
-    (w > 0.0 && h > 0.0).then(|| Rect::new(x, y, w, h))
-}
-
-/// The picture's own size from the size of its `object-view-box` view, which layout takes as
-/// the box's natural size: each inset resolves linearly against the natural size
-/// (`a + b·N`), so on each axis `view = N - left(N) - right(N)` solves for `N`.
-fn natural_of_view(bs: &makepad_web_css::BoxStyle, view: Size) -> Size {
-    let makepad_web_css::ObjectViewBox::Inset { edges: [t, r, b, l] } = bs.object_view_box() else { return view };
-    let axis = |v: f32, lo: &makepad_web_css::LengthPercentage, hi: &makepad_web_css::LengthPercentage| {
-        let (a, k) = (lo.resolve(0.0) + hi.resolve(0.0), lo.resolve(1.0) + hi.resolve(1.0) - lo.resolve(0.0) - hi.resolve(0.0));
-        if 1.0 - k > 1e-6 { (v + a) / (1.0 - k) } else { v }
-    };
-    Size::new(axis(view.width, &l, &r), axis(view.height, &t, &b))
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then(|| Rect::new(x, y, w, h))
 }
 
 /// The radii of the content edge of a box.
@@ -281,7 +299,86 @@ mod tests {
     use super::*;
     use makepad_web_css::{BoxStyle, ComputedStyle, Display, Edges, LengthOrAuto, LengthPercentage, Overflow, PropId};
     use makepad_web_layout::{compute_layout, LayoutInputNode, LayoutNodeId};
-    use makepad_web_types::FixedTextMeasurer;
+    use makepad_web_types::{FixedTextMeasurer, ImageHandle, PictureRef, SvgHandle};
+
+    fn picture_items(picture: PictureRef, raw: &str, intrinsic: Size, area: Size, fit: ObjectFit) -> Vec<DisplayItem> {
+        let mut bs = BoxStyle {
+            display: Display::Block,
+            width: LengthOrAuto::px(area.width),
+            height: LengthOrAuto::px(area.height),
+            object_fit: fit,
+            ..Default::default()
+        };
+        bs.ext.get_or_insert_with(Default::default).set_extra(PropId::ObjectViewBox, Some(raw.to_owned()));
+        let mut img = LayoutInputNode::element(2, "img", ComputedStyle { box_style: bs, ..Default::default() }, vec![]);
+        if let LayoutInputNode::Element { image, svg, intrinsic_size, .. } = &mut img {
+            match picture {
+                PictureRef::Image(handle) => *image = Some(handle),
+                PictureRef::Svg(handle) => *svg = Some(handle),
+            }
+            *intrinsic_size = Some(intrinsic);
+        }
+        let root = LayoutInputNode::element(1, "div", ComputedStyle::default().anonymous_block(), vec![img]);
+        let tree = compute_layout(&root, area, &mut FixedTextMeasurer);
+        crate::build_display_list(&tree, area).items
+    }
+
+    #[test]
+    fn object_view_box_raw_percent_raw_px_and_runtime_encoded_produce_identical_draw_rects() {
+        let image = PictureRef::Image(ImageHandle(1));
+        let natural = Size::new(100.0, 50.0);
+        let assert_draw = |raw, intrinsic, area, fit, expected| {
+            let items = picture_items(image, raw, intrinsic, area, fit);
+            let rect = items.iter().find_map(|i| match i {
+                DisplayItem::DrawImage { rect, .. } => Some(*rect),
+                _ => None,
+            });
+            assert_eq!(rect, Some(expected), "{raw}");
+        };
+        for (raw, intrinsic) in [
+            ("inset(0px 0px 0px 50%)", natural),
+            ("inset(0px 0px 0px 50px)", natural),
+            ("inset(0px 0px 0px 50px 100px 50px)", Size::new(50.0, 50.0)),
+        ] {
+            assert_draw(raw, intrinsic, Size::new(100.0, 100.0), ObjectFit::Contain, Rect::new(-100.0, 0.0, 200.0, 100.0));
+        }
+        let expanded = Size::new(150.0, 100.0);
+        for (raw, intrinsic) in [
+            ("inset(-25px -25px -25px -25px)", natural),
+            ("inset(-25px -25px -25px -25px 100px 50px)", expanded),
+        ] {
+            assert_draw(raw, intrinsic, expanded, ObjectFit::Fill, Rect::new(25.0, 25.0, 100.0, 50.0));
+        }
+
+        let (left, top) = (33.333332f32, 16.666666f32);
+        let encoded = format!("inset({top}px 1px 2px {left}px 100px 50px)");
+        assert_eq!(parse_applied_view_box(&encoded),
+            Some((natural, Rect::new(left, top, 100.0 - left - 1.0, 50.0 - top - 2.0))), "fractional insets round-trip");
+        for invalid in [
+            "inset(0px 0px 0px 0px)",
+            "inset(0px 0px 0px 0px 100px 50px 0px)",
+            "inset(0px 40px 0px 60px 100px 50px)",
+            "inset(25px 0px 25px 0px 100px 50px)",
+            "inset(-1px -1px -1px -1px 0px 50px)",
+            "inset(NaNpx 0px 0px 0px 100px 50px)",
+        ] {
+            assert_eq!(parse_applied_view_box(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn object_view_box_svg_default_300x150_ignored_while_applied_300x150_view_preserved() {
+        let svg = PictureRef::Svg(SvgHandle(1));
+        let size = Size::new(300.0, 150.0);
+        let raw = picture_items(svg, "inset(0px 0px 0px 50%)", size, size, ObjectFit::Fill);
+        assert!(!raw.iter().any(|i| matches!(i, DisplayItem::PushTransform(_))), "default SVG size has no crop");
+        assert!(raw.iter().any(|i| matches!(i, DisplayItem::DrawSvg { rect, .. } if *rect == Rect::new(0.0, 0.0, 300.0, 150.0))));
+        let applied = picture_items(svg, "inset(-25px -100px -25px -100px 100px 100px)", size, size, ObjectFit::Fill);
+        assert!(applied.windows(3).any(|items| matches!(items,
+            [DisplayItem::PushTransform(matrix), DisplayItem::DrawSvg { rect, .. }, DisplayItem::PopTransform]
+                if *matrix == [1.0, 0.0, 0.0, 1.0, 100.0, 25.0] && *rect == Rect::new(0.0, 0.0, 100.0, 100.0))),
+            "the expanded view places the original SVG viewport at (100, 25)");
+    }
 
     #[test]
     fn overflow_clip_margin_corners_grow_like_a_spread_and_shrink_by_subtraction() {

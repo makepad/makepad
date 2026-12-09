@@ -60,6 +60,7 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
                 children,
                 table_span: TableSpan::ONE,
                 intrinsic_size: None,
+                natural: None,
                 image: None,
                 svg: None,
                 canvas: None,

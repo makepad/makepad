@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Shadow DOM's script side: `attachShadow`, `ShadowRoot`, `HTMLSlotElement`
 //! and `slotchange`, constructable `CSSStyleSheet` with `adoptedStyleSheets`,
 //! and the per-shadow-root style engines the cascade matches shadow trees in.
@@ -320,10 +321,11 @@ fn build_constructed_rule(vm: &mut Vm, r: &crate::cssom_js::TopRule) -> JsValue 
     vm.temp_roots.push(JsValue::from_obj(style_obj));
     let mut decl_strs = Vec::new();
     if let Some(body) = &r.body {
-        let tokens = makepad_web_css::tokenize(body);
-        for d in makepad_web_css::parse_declaration_list(&tokens) {
-            let raw_val = makepad_web_css::tokenizer::serialize(&d.value).trim().to_owned();
-            let mut norm = makepad_web_css::validate_declaration(&d.name, &raw_val).unwrap_or(raw_val);
+        for d in makepad_web_css::parse_inline_style(body) {
+            let raw_val = d.declaration_value_text().trim().to_owned();
+            let mut norm = if d.raw.is_some() { raw_val } else {
+                makepad_web_css::validate_declaration(&d.name, &raw_val).unwrap_or(raw_val)
+            };
             if !norm.eq_ignore_ascii_case("currentcolor") && matches!(d.name.as_str(), "color" | "background-color" | "border-color" | "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" | "outline-color" | "fill" | "stroke") {
                 if let Some(c) = makepad_web_css::parse_color(&d.value, makepad_web_types::Color::BLACK) {
                     norm = if c.a == 255 {
@@ -559,6 +561,7 @@ fn slot_assign(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValu
             if other != slot { list.retain(|n| !nodes.contains(n)); }
         }
         h.shadow.manual_slots.insert(slot, nodes);
+        crate::hover_fast::refresh_focus_within(h);
         h.dirty.style = true;
         h.dirty.layout = true;
         signal_slot(h, slot);

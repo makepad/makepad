@@ -229,21 +229,15 @@ fn import_value(cx: &mut JsContext<'_>, this: JsValue, a: &[JsValue]) -> JsResul
     cx.root(JsValue::from_obj(inner));
 
     let fulfill_fn = cx.vm.new_native_fn("", 1, import_value_fulfilled, false);
+    cx.vm.heap.note_alloc(2 * std::mem::size_of::<JsValue>());
     let fulfill = cx.vm.helper(
-        ObjectKind::BoundFn {
-            target: fulfill_fn,
-            bound_this: JsValue::UNDEFINED,
-            bound_args: vec![export_name, JsValue::from_obj(outer)],
-        },
+        ObjectKind::new_bound_fn(fulfill_fn, JsValue::UNDEFINED, vec![export_name, JsValue::from_obj(outer)]),
         1,
     );
     let reject_fn = cx.vm.new_native_fn("", 1, import_value_rejected, false);
+    cx.vm.heap.note_alloc(std::mem::size_of::<JsValue>());
     let reject = cx.vm.helper(
-        ObjectKind::BoundFn {
-            target: reject_fn,
-            bound_this: JsValue::UNDEFINED,
-            bound_args: vec![JsValue::from_obj(outer)],
-        },
+        ObjectKind::new_bound_fn(reject_fn, JsValue::UNDEFINED, vec![JsValue::from_obj(outer)]),
         1,
     );
     cx.await_handlers(inner, fulfill, Some(reject));

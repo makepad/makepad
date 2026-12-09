@@ -318,7 +318,7 @@ pub(crate) fn bound_getter(cx: &mut JsContext<'_>, this: JsValue, k: usize, leng
     };
     let target = cx.vm.realm.intl_bound[bound_idx];
     let bound = cx.vm.helper(
-        ObjectKind::BoundFn { target, bound_this: JsValue::from_obj(id), bound_args: Vec::new() },
+        ObjectKind::new_bound_fn(target, JsValue::from_obj(id), Vec::new()),
         i32::from(length),
     );
     *slot(cx.vm, id) = Some(bound);

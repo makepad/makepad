@@ -273,9 +273,11 @@ fn create_render_pipeline_impl(
             }
         };
 
-        let shader_backend = s.shader_modules.get(&vert_mod_id).and_then(|m| m.backend_id);
-        let frag_invalid = frag_mod_id
-            .is_some_and(|fid| s.shader_modules.get(&fid).and_then(|m| m.backend_id).is_none());
+        // A stage's module must be a valid module of this device.
+        let module_backend = |id: u64| s.shader_modules.get(&id).filter(|m| m.device_id == dev_id).and_then(|m| m.backend_id);
+        let shader_backend = module_backend(vert_mod_id);
+        let frag_backend = frag_mod_id.and_then(module_backend);
+        let frag_invalid = frag_mod_id.is_some() && frag_backend.is_none();
         let mut backend_id = None;
         let mut gpu_err = None;
         let mut err_msg = validate_flattened_limits(s, dev_id, &flattened);
@@ -286,6 +288,7 @@ fn create_render_pipeline_impl(
                 Some(shader) => {
                     let rdesc = GpuRenderPipelineDesc {
                         shader,
+                        fragment_shader: frag_backend,
                         vertex_entry: vert_entry,
                         fragment_entry: frag_entry,
                         vertex_constants,
@@ -403,7 +406,7 @@ fn create_compute_pipeline_impl(
             None => synthesize_auto_layouts(&[(&c_entries, GpuShaderStage::COMPUTE, Some(entry_point.as_str()))]),
         };
 
-        let shader_backend = s.shader_modules.get(&mod_id).and_then(|m| m.backend_id);
+        let shader_backend = s.shader_modules.get(&mod_id).filter(|m| m.device_id == dev_id).and_then(|m| m.backend_id);
         let mut backend_id = None;
         let mut gpu_err: Option<GpuError> = None;
         let mut err_msg = validate_flattened_limits(s, dev_id, &flattened);

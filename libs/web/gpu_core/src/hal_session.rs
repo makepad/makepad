@@ -11,27 +11,15 @@ use makepad_hal::buffers::{CmdWriter, EventStore};
 use makepad_hal::codec::ArenaSink;
 use makepad_hal::events::HalEvent;
 use makepad_hal::types::{
-    backend_id, buffer_kind, dialect as hal_dialect, format as hal_fmt, info_flags, open_flags,
-    readback, target, Attr, BufferReadRange, Dispatch, Draw, FrameMeta, HalSamplerDesc,
-    Id as HalId, Inst, OpenReq, Pass, Range, StrId, TextureCopyParams,
+    backend_id, dialect as hal_dialect, format as hal_fmt, info_flags, open_flags,
+    readback, target, Attr, BufferReadRange, Dispatch, FrameMeta, Id as HalId, OpenReq, Pass, Range, StrId, TextureCopyParams,
 };
 use makepad_hal::{hal_open, hal_submit, HalInfo};
-use makepad_web_types::{
-    GpuBufferId, GpuBufferUsage, GpuComputePassCmd, GpuComputePipelineId, GpuDeviceEvent,
-    GpuError, GpuIndexFormat, GpuLimits, GpuPrimitiveTopology, GpuRenderPassCmd,
-    GpuRenderPipelineId, GpuResourceBinding, GpuTextureId, GpuTextureUsage, GpuVertexBufferLayout,
-};
+use makepad_web_types::{GpuDeviceEvent, GpuError};
 
-use crate::buffer::{
-    validate_draw_bounds, validate_draw_indexed_bounds, BoundVertexBuffer, BufferEntry,
-    HeadlessBufferStore,
-};
-use crate::pipeline::{
-    build_draw_ext, map_sampler_desc, ComputePipelineEntry, PendingDispatch, PreparedDraw,
-    RenderPipelineEntry,
-};
-use crate::texture::{ensure_all_texture_mips_initialized, TextureEntry};
-use crate::vertex_repack::VaoRepackCache;
+use crate::bind_state::{CopyBack, MergeBack};
+use crate::buffer::HeadlessBufferStore;
+use crate::pipeline::{PendingDispatch, PreparedDraw};
 
 /// Backend selection mode for `HalGpuBackend`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,7 +190,13 @@ pub struct HalSession {
     shared_textures: HashMap<HalId, u64>,
     readbacks: HashMap<u32, (u32, Vec<u8>)>,
     buffer_reads: HashMap<u32, (u32, Vec<Vec<u8>>)>,
+    /// Writable storage views the prepared render pass writes: copied back into their
+    /// buffers once its frame completed, or merged where they overlap (see `draws`).
+    render_copy_backs: Vec<CopyBack>,
+    render_merges: Vec<MergeBack>,
 }
+
+mod draws;
 
 impl HalSession {
     fn with_transport(info: HalInfo, transport: SessionTransport) -> Self {
@@ -222,6 +216,8 @@ impl HalSession {
             shared_textures: HashMap::new(),
             readbacks: HashMap::new(),
             buffer_reads: HashMap::new(),
+            render_copy_backs: Vec::new(),
+            render_merges: Vec::new(),
         }
     }
 
@@ -399,6 +395,16 @@ impl HalSession {
         }
     }
 
+    /// A subresource upload: array layer `layer` of level `mip`, or for a volume slice `layer`
+    /// of level 0, which HAL takes as a 3D box (it has no upload of a volume's other levels).
+    pub fn update_subresource(&mut self, id: HalId, volume: bool, mip: u32, rect: [u32; 4], layer: u32, data: &[u8]) {
+        if !volume || mip > 0 {
+            self.update_texture(id, mip as u16, rect, layer, data);
+        } else if !data.is_empty() && matches!(self.transport, SessionTransport::GlobalHal(_)) {
+            self.writer.texture_update_3d_owned(id, rect, [layer as u16, 1], data.to_vec());
+        }
+    }
+
     pub fn copy_texture(&mut self, src: HalId, dst: HalId, params: TextureCopyParams) {
         if matches!(self.transport, SessionTransport::GlobalHal(_)) {
             self.writer.texture_copy_params(src, dst, params);
@@ -495,6 +501,8 @@ impl HalSession {
         primary_target: HalId,
         prepared: Vec<PreparedDraw>,
     ) -> Result<(), GpuError> {
+        let copy_backs = std::mem::take(&mut self.render_copy_backs);
+        let merges = std::mem::take(&mut self.render_merges);
         if matches!(self.transport, SessionTransport::Headless(_)) {
             self.writer.clear();
             return Ok(());
@@ -508,6 +516,9 @@ impl HalSession {
             }
             if !pd.storage.is_empty() {
                 pd.draw.storage_buffers = self.writer.put_ids(&pd.storage);
+            }
+            if let Some(range) = pd.inst_range {
+                pd.draw.inst_ranges = self.writer.put_pairs(&[range]);
             }
             for (slot, bytes) in &pd.inline_uniforms {
                 if (*slot as usize) < 4 && !bytes.is_empty() {
@@ -527,7 +538,14 @@ impl HalSession {
             }
         }
         self.writer.frame_end(primary_target, target::TEXTURE);
-        self.wait_frame(frame_id)
+        self.wait_frame(frame_id)?;
+        for c in copy_backs {
+            self.copy_buffer(c.view, c.dst, 0, c.offset, c.len);
+        }
+        for m in merges {
+            self.merge_back(m)?;
+        }
+        Ok(())
     }
 
     /// Encodes and submits a validated compute pass frame and waits for completion.
@@ -566,369 +584,6 @@ impl HalSession {
             .compute_pass(StrId::default(), StrId::default(), &hal_dispatches);
         self.writer.frame_end(HalId::NONE, target::COMPUTE);
         self.wait_frame(frame_id)
-    }
-
-    /// Validates, repacks, and collects all draws for a render pass.
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_render_pass_draws(
-        &mut self,
-        limits: GpuLimits,
-        draws_this_submit: &mut u32,
-        render_pipelines: &HashMap<GpuRenderPipelineId, RenderPipelineEntry>,
-        buffers: &mut HashMap<GpuBufferId, BufferEntry>,
-        textures: &mut HashMap<GpuTextureId, TextureEntry>,
-        vao_cache: &mut VaoRepackCache,
-        commands: &[GpuRenderPassCmd],
-    ) -> Result<Vec<PreparedDraw>, GpuError> {
-        let mut prepared: Vec<PreparedDraw> = Vec::new();
-        let mut active_pipe: Option<GpuRenderPipelineId> = None;
-        let mut bound_vbs: HashMap<u32, BoundVertexBuffer> = HashMap::new();
-        let mut constant_attribs: HashMap<u32, [f32; 4]> = HashMap::new();
-        let mut bound_ib: Option<(GpuBufferId, GpuIndexFormat, u64, u64)> = None;
-        let mut bound_ubufs = [HalId::NONE; 8];
-        let mut bound_storage: Vec<HalId> = Vec::new();
-        let mut bound_textures: Vec<HalId> = Vec::new();
-        let mut bound_samplers: Vec<HalSamplerDesc> = Vec::new();
-        let mut inline_uniforms: Vec<(u32, Vec<u8>)> = Vec::new();
-        let mut scissor = [f32::NAN; 4];
-        let (mut vp_override, mut depth_range) = (None, None);
-        let (mut blend_color, mut stencil_ref) = (None, None);
-
-        for cmd in commands {
-            match cmd {
-                GpuRenderPassCmd::SetPipeline(pid) => {
-                    if !render_pipelines.contains_key(pid) {
-                        return Err(GpuError::Validation("unknown render pipeline".into()));
-                    }
-                    active_pipe = Some(*pid);
-                }
-                GpuRenderPassCmd::SetBindings(bindings) => {
-                    bound_ubufs = [HalId::NONE; 8];
-                    bound_storage.clear();
-                    bound_textures.clear();
-                    bound_samplers.clear();
-                    inline_uniforms.clear();
-                    let (mut ubuf_idx, mut tex_init) = (0usize, Vec::new());
-                    for b in bindings {
-                        match b {
-                            GpuResourceBinding::UniformBuffer { buffer, .. } => {
-                                let e = buffers.get(buffer)
-                                    .ok_or_else(|| GpuError::Validation("unknown uniform buffer".into()))?;
-                                if ubuf_idx < 8 { bound_ubufs[ubuf_idx] = e.hal_id; ubuf_idx += 1; }
-                            }
-                            GpuResourceBinding::StorageBuffer { buffer, .. } => {
-                                let e = buffers.get(buffer)
-                                    .ok_or_else(|| GpuError::Validation("unknown storage buffer".into()))?;
-                                bound_storage.push(e.hal_id);
-                            }
-                            GpuResourceBinding::Texture { texture, .. } => {
-                                let e = textures.get(texture)
-                                    .ok_or_else(|| GpuError::Validation("unknown sampled texture".into()))?;
-                                tex_init.push(*texture);
-                                bound_textures.push(e.hal_id);
-                            }
-                            GpuResourceBinding::Sampler { sampler, .. } => {
-                                bound_samplers.push(map_sampler_desc(sampler));
-                            }
-                            GpuResourceBinding::InlineUniforms { slot, bytes } => {
-                                inline_uniforms.push((*slot, bytes.clone()));
-                            }
-                        }
-                    }
-                    for tid in tex_init {
-                        ensure_all_texture_mips_initialized(textures, self, tid)?;
-                    }
-                }
-                GpuRenderPassCmd::SetVertexBuffer { slot, buffer, offset, size } => {
-                    let e = buffers.get(buffer)
-                        .ok_or_else(|| GpuError::Validation("unknown vertex buffer".into()))?;
-                    if *offset > e.size {
-                        return Err(GpuError::Validation("vertex buffer offset exceeds size".into()));
-                    }
-                    let bound_size = size.unwrap_or(e.size - *offset);
-                    if offset.checked_add(bound_size).is_none_or(|end| end > e.size) {
-                        return Err(GpuError::Validation("vertex buffer range exceeds size".into()));
-                    }
-                    bound_vbs.insert(*slot, BoundVertexBuffer { buffer: *buffer, offset: *offset, size: bound_size });
-                }
-                GpuRenderPassCmd::SetConstantVertexAttrib { location, values } => {
-                    constant_attribs.insert(*location, *values);
-                }
-                GpuRenderPassCmd::SetIndexBuffer { buffer, format, offset, size } => {
-                    let e = buffers.get(buffer)
-                        .ok_or_else(|| GpuError::Validation("unknown index buffer".into()))?;
-                    if *offset > e.size {
-                        return Err(GpuError::Validation("index buffer offset exceeds size".into()));
-                    }
-                    let bound_size = size.unwrap_or(e.size - *offset);
-                    if offset.checked_add(bound_size).is_none_or(|end| end > e.size) {
-                        return Err(GpuError::Validation("index buffer range exceeds size".into()));
-                    }
-                    bound_ib = Some((*buffer, *format, *offset, bound_size));
-                }
-                GpuRenderPassCmd::SetViewport { x, y, width, height, min_depth, max_depth } => {
-                    vp_override = Some([*x, *y, *width, *height]);
-                    depth_range = Some([*min_depth, *max_depth]);
-                }
-                GpuRenderPassCmd::SetScissorRect { x, y, width, height } => {
-                    scissor = [*x as f32, *y as f32, *width as f32, *height as f32];
-                }
-                GpuRenderPassCmd::SetBlendConstant(c) => blend_color = Some(*c),
-                GpuRenderPassCmd::SetStencilReference(r) => stencil_ref = Some(*r & 0xff),
-                GpuRenderPassCmd::Draw { vertex_count, instance_count, first_vertex, first_instance } => {
-                    *draws_this_submit += 1;
-                    if *draws_this_submit > limits.max_draws_per_frame {
-                        return Err(GpuError::QuotaExceeded("max_draws_per_frame exceeded".into()));
-                    }
-                    let pid = active_pipe.ok_or_else(|| GpuError::Validation("draw without pipeline".into()))?;
-                    let p = &render_pipelines[&pid];
-                    validate_draw_bounds(
-                        &p.desc.vertex_buffers, &bound_vbs, buffers,
-                        *vertex_count, *first_vertex, *instance_count, *first_instance, &constant_attribs,
-                    )?;
-                    if *vertex_count == 0 || *instance_count == 0 { continue; }
-                    let (vb_hal, inst_hal, draw_first_v) = if !p.desc.vertex_buffers.is_empty() {
-                        let (v, i) = self.repack_and_upload_vbs(
-                            vao_cache, p.vertex_sig, &p.desc.vertex_buffers, &bound_vbs, buffers,
-                            &constant_attribs, *first_vertex, *vertex_count, *first_instance, *instance_count,
-                        )?;
-                        (v, i, 0u32)
-                    } else {
-                        (HalId::NONE, HalId::NONE, *first_vertex)
-                    };
-                    let inst = if p.instance_stride_words > 0 && !inst_hal.is_none() {
-                        Inst::buffer(inst_hal, 0, *instance_count)
-                    } else {
-                        Inst::none(*instance_count)
-                    };
-                    let draw = Draw {
-                        pipeline: p.hal_id, vb: vb_hal, ib: HalId::NONE,
-                        index: [draw_first_v, *vertex_count], inst, flags: Draw::NON_INDEXED,
-                        scissor, bounds: [f32::NAN; 4],
-                        ubufs: [bound_ubufs[0], bound_ubufs[1], bound_ubufs[2], bound_ubufs[3]],
-                        ..Default::default()
-                    };
-                    let ext = build_draw_ext(
-                        &bound_ubufs, &bound_samplers, blend_color, stencil_ref, vp_override, depth_range, 0,
-                    );
-                    prepared.push(PreparedDraw {
-                        draw, ext,
-                        ubufs_extra: [bound_ubufs[4], bound_ubufs[5], bound_ubufs[6], bound_ubufs[7]],
-                        textures: bound_textures.clone(), storage: bound_storage.clone(),
-                        samplers: bound_samplers.clone(), inline_uniforms: inline_uniforms.clone(),
-                    });
-                }
-                GpuRenderPassCmd::DrawIndexed { index_count, instance_count, first_index, base_vertex, first_instance } => {
-                    *draws_this_submit += 1;
-                    if *draws_this_submit > limits.max_draws_per_frame {
-                        return Err(GpuError::QuotaExceeded("max_draws_per_frame exceeded".into()));
-                    }
-                    let pid = active_pipe.ok_or_else(|| GpuError::Validation("drawIndexed without pipeline".into()))?;
-                    let (ib_id, ib_fmt, ib_off, ib_size) = bound_ib
-                        .ok_or_else(|| GpuError::Validation("drawIndexed without index buffer".into()))?;
-                    let p = &render_pipelines[&pid];
-                    let strip = matches!(p.desc.topology, GpuPrimitiveTopology::LineStrip | GpuPrimitiveTopology::TriangleStrip);
-                    let Some(max_v) = validate_draw_indexed_bounds(
-                        &p.desc.vertex_buffers, &bound_vbs, buffers,
-                        ib_id, ib_fmt, ib_off, ib_size,
-                        *first_index, *index_count, *base_vertex, *instance_count, *first_instance,
-                        strip, &constant_attribs,
-                    )? else { continue; };
-                    let (vb_hal, inst_hal) = if !p.desc.vertex_buffers.is_empty() {
-                        self.repack_and_upload_vbs(
-                            vao_cache, p.vertex_sig, &p.desc.vertex_buffers, &bound_vbs, buffers,
-                            &constant_attribs, 0, max_v + 1, *first_instance, *instance_count,
-                        )?
-                    } else {
-                        (HalId::NONE, HalId::NONE)
-                    };
-                    let ib_hal = buffers[&ib_id].hal_id;
-                    let elem_size = if ib_fmt == GpuIndexFormat::Uint32 { 4u64 } else { 2u64 };
-                    let effective_first = *first_index + (ib_off / elem_size) as u32;
-                    let inst = if p.instance_stride_words > 0 && !inst_hal.is_none() {
-                        Inst::buffer(inst_hal, 0, *instance_count)
-                    } else {
-                        Inst::none(*instance_count)
-                    };
-                    let flags = if ib_fmt == GpuIndexFormat::Uint32 { Draw::INDEX_U32 } else { 0 };
-                    let draw = Draw {
-                        pipeline: p.hal_id, vb: vb_hal, ib: ib_hal,
-                        index: [effective_first, *index_count], inst, flags,
-                        scissor, bounds: [f32::NAN; 4],
-                        ubufs: [bound_ubufs[0], bound_ubufs[1], bound_ubufs[2], bound_ubufs[3]],
-                        ..Default::default()
-                    };
-                    let ext = build_draw_ext(
-                        &bound_ubufs, &bound_samplers, blend_color, stencil_ref, vp_override, depth_range, *base_vertex,
-                    );
-                    prepared.push(PreparedDraw {
-                        draw, ext,
-                        ubufs_extra: [bound_ubufs[4], bound_ubufs[5], bound_ubufs[6], bound_ubufs[7]],
-                        textures: bound_textures.clone(), storage: bound_storage.clone(),
-                        samplers: bound_samplers.clone(), inline_uniforms: inline_uniforms.clone(),
-                    });
-                }
-                GpuRenderPassCmd::DrawIndirect { indirect_buffer, indirect_offset }
-                | GpuRenderPassCmd::DrawIndexedIndirect { indirect_buffer, indirect_offset } => {
-                    let e = buffers.get(indirect_buffer)
-                        .ok_or_else(|| GpuError::Validation("unknown indirect draw buffer".into()))?;
-                    let req = if matches!(cmd, GpuRenderPassCmd::DrawIndirect { .. }) { 16 } else { 20 };
-                    if !e.usage.contains(GpuBufferUsage::INDIRECT)
-                        || indirect_offset % 4 != 0
-                        || indirect_offset.checked_add(req).is_none_or(|end| end > e.size)
-                    {
-                        return Err(GpuError::Validation("invalid indirect draw buffer/offset".into()));
-                    }
-                }
-            }
-        }
-        Ok(prepared)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn repack_and_upload_vbs(
-        &mut self,
-        vao_cache: &mut VaoRepackCache,
-        vertex_sig: u64,
-        layouts: &[GpuVertexBufferLayout],
-        bound_vbs: &HashMap<u32, BoundVertexBuffer>,
-        buffers: &HashMap<GpuBufferId, BufferEntry>,
-        constant_attribs: &HashMap<u32, [f32; 4]>,
-        vertex_start: u32,
-        vertex_count: u32,
-        instance_start: u32,
-        instance_count: u32,
-    ) -> Result<(HalId, HalId), GpuError> {
-        let (entry, evicted) = vao_cache.get_or_repack(
-            vertex_sig, layouts, bound_vbs, buffers, constant_attribs,
-            vertex_start, vertex_count, instance_start, instance_count,
-        )?;
-        for dead in evicted {
-            self.destroy_buffer(dead);
-        }
-        if entry.vb_hal_id.is_none() && !entry.output.vertex_words.is_empty() {
-            let bytes = entry.output.vertex_bytes();
-            let id = self.create_buffer(buffer_kind::VERTEX, bytes.len() as u64);
-            self.update_buffer(id, 0, &bytes);
-            entry.vb_hal_id = Some(id);
-        }
-        if entry.inst_hal_id.is_none() && !entry.output.instance_words.is_empty() {
-            let bytes = entry.output.instance_bytes();
-            let id = self.create_buffer(buffer_kind::INSTANCE, bytes.len() as u64);
-            self.update_buffer(id, 0, &bytes);
-            entry.inst_hal_id = Some(id);
-        }
-        Ok((entry.vb_hal_id.unwrap_or(HalId::NONE), entry.inst_hal_id.unwrap_or(HalId::NONE)))
-    }
-
-    /// Validates and collects all dispatches for a compute pass.
-    pub fn prepare_compute_pass_dispatches(
-        &mut self,
-        limits: GpuLimits,
-        dispatches_this_submit: &mut u32,
-        compute_pipelines: &HashMap<GpuComputePipelineId, ComputePipelineEntry>,
-        buffers: &HashMap<GpuBufferId, BufferEntry>,
-        textures: &mut HashMap<GpuTextureId, TextureEntry>,
-        commands: &[GpuComputePassCmd],
-    ) -> Result<Vec<PendingDispatch>, GpuError> {
-        let mut active_pipe: Option<GpuComputePipelineId> = None;
-        let (mut bound_bufs, mut bound_tex, mut bound_samp, mut bound_params) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut dispatches: Vec<PendingDispatch> = Vec::new();
-
-        for cmd in commands {
-            match cmd {
-                GpuComputePassCmd::SetPipeline(pid) => {
-                    if !compute_pipelines.contains_key(pid) {
-                        return Err(GpuError::Validation("unknown compute pipeline".into()));
-                    }
-                    active_pipe = Some(*pid);
-                }
-                GpuComputePassCmd::SetBindings(bindings) => {
-                    bound_bufs.clear();
-                    bound_tex.clear();
-                    bound_samp.clear();
-                    bound_params.clear();
-                    let mut tex_init = Vec::new();
-                    for b in bindings {
-                        match b {
-                            GpuResourceBinding::StorageBuffer { buffer, .. } => {
-                                let e = buffers.get(buffer)
-                                    .ok_or_else(|| GpuError::Validation("unknown compute storage buffer".into()))?;
-                                bound_bufs.push(e.hal_id);
-                            }
-                            GpuResourceBinding::Texture { texture, .. } => {
-                                let e = textures.get(texture)
-                                    .ok_or_else(|| GpuError::Validation("unknown compute texture".into()))?;
-                                tex_init.push(*texture);
-                                if e.desc.usage.contains(GpuTextureUsage::STORAGE_BINDING) {
-                                    bound_tex.push(e.hal_id);
-                                } else {
-                                    bound_samp.push(e.hal_id);
-                                }
-                            }
-                            GpuResourceBinding::InlineUniforms { bytes, .. } => bound_params = bytes.clone(),
-                            _ => {}
-                        }
-                    }
-                    for tid in tex_init {
-                        ensure_all_texture_mips_initialized(textures, self, tid)?;
-                    }
-                }
-                GpuComputePassCmd::DispatchWorkgroups { x, y, z } => {
-                    *dispatches_this_submit += 1;
-                    if *dispatches_this_submit > limits.max_dispatches_per_frame {
-                        return Err(GpuError::QuotaExceeded("max_dispatches_per_frame exceeded".into()));
-                    }
-                    let max_d = limits.max_compute_workgroups_per_dim;
-                    if *x > max_d || *y > max_d || *z > max_d {
-                        return Err(GpuError::Validation("workgroup count exceeds limit".into()));
-                    }
-                    if *x == 0 || *y == 0 || *z == 0 { continue; }
-                    let pid = active_pipe.ok_or_else(|| GpuError::Validation("dispatch without compute pipeline".into()))?;
-                    let pipe = &compute_pipelines[&pid];
-                    if bound_bufs.len() != pipe.buffer_count
-                        || bound_tex.len() != pipe.texture_count
-                        || bound_samp.len() != pipe.sampled_count
-                    {
-                        return Err(GpuError::Validation("compute binding count mismatch".into()));
-                    }
-                    let mut params = vec![0u8; pipe.compute_desc.push_size as usize];
-                    let n = bound_params.len().min(params.len());
-                    params[..n].copy_from_slice(&bound_params[..n]);
-                    dispatches.push(PendingDispatch {
-                        pipeline: pipe.hal_id, groups: [*x, *y, *z],
-                        indirect: HalId::NONE, indirect_offset: 0, params,
-                        buffers: bound_bufs.clone(), textures: bound_tex.clone(), sampled: bound_samp.clone(),
-                    });
-                }
-                GpuComputePassCmd::DispatchWorkgroupsIndirect { indirect_buffer, indirect_offset } => {
-                    *dispatches_this_submit += 1;
-                    if *dispatches_this_submit > limits.max_dispatches_per_frame {
-                        return Err(GpuError::QuotaExceeded("max_dispatches_per_frame exceeded".into()));
-                    }
-                    let pid = active_pipe.ok_or_else(|| GpuError::Validation("indirect dispatch without pipeline".into()))?;
-                    let ind = buffers.get(indirect_buffer)
-                        .ok_or_else(|| GpuError::Validation("unknown indirect compute buffer".into()))?;
-                    if !ind.usage.contains(GpuBufferUsage::INDIRECT)
-                        || indirect_offset % 4 != 0
-                        || indirect_offset.checked_add(12).is_none_or(|e| e > ind.size)
-                    {
-                        return Err(GpuError::Validation("invalid indirect compute buffer/offset".into()));
-                    }
-                    let pipe = &compute_pipelines[&pid];
-                    let mut params = vec![0u8; pipe.compute_desc.push_size as usize];
-                    let n = bound_params.len().min(params.len());
-                    params[..n].copy_from_slice(&bound_params[..n]);
-                    dispatches.push(PendingDispatch {
-                        pipeline: pipe.hal_id, groups: [0, 0, 0],
-                        indirect: ind.hal_id, indirect_offset: *indirect_offset, params,
-                        buffers: bound_bufs.clone(), textures: bound_tex.clone(), sampled: bound_samp.clone(),
-                    });
-                }
-            }
-        }
-        Ok(dispatches)
     }
 }
 

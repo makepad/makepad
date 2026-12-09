@@ -15,11 +15,32 @@ use crate::ic::{
 
 impl JsContext<'_> {
     pub(super) fn run_inner(&mut self, entry: usize) -> JsResult<JsValue> {
+        self.run_dispatch::<false>(entry, 0)
+    }
+
+    /// The native slow path shares the interpreter's exact operand, call-site,
+    /// exception and root semantics. Return and suspending opcodes stay in the
+    /// outer dispatcher. The single-step specialization never enters native code.
+    pub fn jit_step(&mut self, pc: u32) -> JsResult<()> {
+        self.run_dispatch::<true>(self.vm.frames.len() - 1, pc).map(|_| ())
+    }
+
+    pub fn jit_catch(&mut self, fi: usize, e: JsException) -> JsResult<()> {
+        if matches!(e, JsException::Thrown(_)) && self.vm.frames.len() == fi + 1
+            && self.vm.try_stack.len() > self.vm.frames[fi].try_base as usize {
+            self.unwind(e, fi)?;
+            Ok(())
+        } else {
+            Err(e)
+        }
+    }
+
+    fn run_dispatch<const SINGLE: bool>(&mut self, entry: usize, single_pc: u32) -> JsResult<JsValue> {
         let mut fi = self.vm.frames.len() - 1;
         let mut func_id = self.vm.frames[fi].func;
         let mut code: Rc<FunctionBytecode> = Rc::clone(self.vm.heap.func(func_id));
         let mut base = self.vm.frames[fi].base as usize;
-        let mut pc = self.vm.frames[fi].pc as usize;
+        let mut pc = if SINGLE { single_pc } else { self.vm.frames[fi].pc } as usize;
         let mut fuel = self.vm.fuel;
         self.vm.arm_pending_safepoint();
 
@@ -60,6 +81,62 @@ impl JsContext<'_> {
             }};
         }
 
+        macro_rules! finish_return {
+            ($value:expr) => {{
+                let result = $value;
+                let frame = self.vm.frames.pop().expect("frame");
+                self.vm.try_stack.truncate(frame.try_base as usize);
+                if frame.args_start != u32::MAX { self.vm.saved_args.truncate(frame.args_start as usize); }
+                if !self.vm.open_upvalues.is_empty() { self.vm.close_upvalues(frame.base as usize); }
+                let fast_ret = frame.kind == FrameKind::Normal
+                    && self.vm.realms.is_empty()
+                    && (!frame.is_construct || (code.kind != FuncKind::DerivedConstructor && frame.this_val.is_object()));
+                if fast_ret {
+                    let out = if frame.is_construct && !result.is_object() { frame.this_val } else { result };
+                    self.vm.stack.truncate(frame.base as usize - 2);
+                    if self.vm.frames.len() == entry { self.vm.fuel = fuel; return Ok(out); }
+                    self.vm.stack.push(out);
+                    reload_frame!(registers);
+                } else {
+                    self.vm.fuel = fuel;
+                    if let Some(done) = self.finish_return_slow(frame, result, &code, entry)? { return Ok(done); }
+                    reload_frame!();
+                }
+            }};
+        }
+
+        // A taken backedge and an entered frame are the only dispatch sites.
+        // On a side exit the interpreter starts at the published PC exactly once.
+        macro_rules! enter_native {
+            ($backedge:expr) => {
+                if !SINGLE && ($backedge || pc == 0) {
+                    while self.vm.jit_backend().is_some() {
+                        let Some(native) = self.vm.hot_function(func_id, &code) else { break };
+                        sync_out!();
+                        let active_ptr = self.vm.heap.push_active_jit(&native);
+                        let call_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            native.call(self, fi, pc as u32)
+                        }));
+                        self.vm.heap.pop_active_jit(active_ptr);
+                        drop(native);
+                        let call_res = match call_res {
+                            Ok(r) => r,
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        };
+                        if let Some(result) = call_res? {
+                            fuel = self.vm.fuel;
+                            finish_return!(result);
+                            break;
+                        }
+                        let (old_fi, old_func) = (fi, func_id);
+                        reload_frame!();
+                        if pc != 0 || (fi == old_fi && func_id == old_func) { break; }
+                    }
+                }
+            };
+        }
+
+        enter_native!(false);
         loop {
             let op = code.ops[pc];
             pc += 1;
@@ -503,6 +580,7 @@ impl JsContext<'_> {
                 Op::JumpBack(target) => {
                     check_fuel!();
                     pc = target as usize;
+                    enter_native!(true);
                 }
                 Op::JumpIfNullish(target) | Op::JumpIfNotNullish(target) => {
                     if self.vm.stack.pop().unwrap().is_nullish() == matches!(op, Op::JumpIfNullish(_)) {
@@ -529,7 +607,11 @@ impl JsContext<'_> {
                         is_finally: matches!(op, Op::PushFinally(_)),
                     });
                 }
-                Op::PopTry => { self.vm.try_stack.pop(); }
+                Op::PopTry => {
+                    if self.vm.try_stack.len() > self.vm.frames[fi].try_base as usize {
+                        self.vm.try_stack.pop();
+                    }
+                }
                 Op::MakeClosure(func) => {
                     let v = self.make_closure(func);
                     self.vm.stack.push(v);
@@ -544,39 +626,28 @@ impl JsContext<'_> {
                         sync_out!();
                         if self.call_op(argc as usize, false)? { reload_frame!(); } else { fuel = self.vm.fuel; }
                     }
+                    enter_native!(false);
                 }
-                Op::TailCall(argc) => { sync_out!(); self.tail_call_op(argc as usize)?; reload_frame!(); }
+                Op::TailCall(argc) => { sync_out!(); self.tail_call_op(argc as usize)?; reload_frame!(); enter_native!(false); }
                 Op::Construct(argc) => {
                     sync_out!();
-                    if self.call_op(argc as usize, true)? { reload_frame!(); } else { fuel = self.vm.fuel; }
+                    if self.call_op(argc as usize, true)? { reload_frame!(); enter_native!(false); } else { fuel = self.vm.fuel; }
                 }
                 Op::Return => {
                     let result = self.vm.stack.pop().expect("return value");
-                    let frame = self.vm.frames.pop().expect("frame");
-                    self.vm.try_stack.truncate(frame.try_base as usize);
-                    if frame.args_start != u32::MAX { self.vm.saved_args.truncate(frame.args_start as usize); }
-                    if !self.vm.open_upvalues.is_empty() { self.vm.close_upvalues(frame.base as usize); }
-                    let fast_ret = frame.kind == FrameKind::Normal
-                        && self.vm.realms.is_empty()
-                        && (!frame.is_construct || (code.kind != FuncKind::DerivedConstructor && frame.this_val.is_object()));
-                    if fast_ret {
-                        let out = if frame.is_construct && !result.is_object() { frame.this_val } else { result };
-                        self.vm.stack.truncate(frame.base as usize - 2);
-                        if self.vm.frames.len() == entry { self.vm.fuel = fuel; return Ok(out); }
-                        self.vm.stack.push(out);
-                        reload_frame!(registers);
-                    } else {
-                        self.vm.fuel = fuel;
-                        if let Some(done) = self.finish_return_slow(frame, result, &code, entry)? { return Ok(done); }
-                        reload_frame!();
-                    }
+                    finish_return!(result);
                 }
                 Op::CheckFuel => check_fuel!(),
                 other => {
                     sync_out!();
                     if let Some(done) = self.exec_cold_op(other, &code, fi, base, entry)? { return Ok(done); }
                     reload_frame!();
+                    enter_native!(false);
                 }
+            }
+            if SINGLE {
+                sync_out!();
+                return Ok(JsValue::UNDEFINED);
             }
         }
     }
@@ -592,7 +663,7 @@ impl JsContext<'_> {
     ) -> JsResult<Option<JsValue>> {
         let vm = &mut *self.vm;
         let base = frame.base as usize;
-        let this_val = code.this_slot.map_or(frame.this_val, |i| vm.stack[base + i as usize]);
+        let this_val = code.this_slot().map_or(frame.this_val, |i| vm.stack[base + i as usize]);
         vm.stack.truncate(base - 2);
         // ECMA-262 §10.2.2 step 12: caller's execution context is restored
         // before derived-constructor return / uninitialized-this errors.
@@ -624,15 +695,15 @@ fn fast_get_elem(heap: &GcHeap, obj: JsValue, key: JsValue) -> Option<JsValue> {
         return None;
     }
     let idx = i as usize;
-    match &heap.obj(o).kind {
-        ObjectKind::Array { elements, .. } => elements.get(idx).copied().filter(|v| !v.is_hole()),
-        &ObjectKind::TypedArray { kind, buffer, byte_offset, len }
-            if idx < len && !kind.is_bigint() && heap.buffer_flags == 0 =>
+    match heap.obj(o).kind {
+        ObjectKind::Array(a) => heap.arrays.get_live(a.0).elements.get(idx).copied().filter(|v| !v.is_hole()),
+        ObjectKind::TypedArray { kind, buffer, byte_offset, len }
+            if idx < len as usize && !kind.is_bigint() && heap.buffer_flags == 0 =>
         {
-            let ObjectKind::ArrayBuffer { data, detached: false } = &heap.obj(buffer).kind else { return None };
+            let data = heap.obj(buffer).kind.attached_bytes()?;
             // Index fixed-width elements in the projected byte slice. The single
             // element bounds check covers every byte, including views with an offset.
-            let bytes = data.get(byte_offset..)?;
+            let bytes = data.get(byte_offset as usize..)?;
             match kind {
                 TypedArrayKind::Int8 => Some(JsValue::from_i32(*bytes.get(idx)? as i8 as i32)),
                 TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => Some(JsValue::from_i32(*bytes.get(idx)? as i32)),
@@ -659,31 +730,26 @@ fn fast_set_elem(vm: &mut Vm, obj: JsValue, key: JsValue, val: JsValue) -> bool 
         return false;
     }
     let idx = i as usize;
-    let typed = match &mut vm.heap.obj_mut(o).kind {
-        ObjectKind::Array { elements, len, length_writable } => {
-            if let Some(slot) = elements.get_mut(idx).filter(|s| !s.is_hole()) {
+    let typed = match vm.heap.obj(o).kind {
+        ObjectKind::Array(a) => {
+            let arr = vm.heap.arrays.get_live_mut(a.0);
+            if let Some(slot) = arr.elements.get_mut(idx).filter(|s| !s.is_hole()) {
                 *slot = val;
                 return true;
             }
-            if idx == elements.len() && idx == *len as usize && *length_writable && *len < u32::MAX
-                && !vm.has_proxies && !vm.index_guards
-            {
-                let obj_ref = vm.heap.obj(o);
-                if obj_ref.extensible() && !obj_ref.is_proto() && !vm.heap.shapes.is_dictionary(obj_ref.shape()) {
-                    if let ObjectKind::Array { elements, len, .. } = &mut vm.heap.obj_mut(o).kind {
-                        elements.push(val);
-                        *len += 1;
-                    }
-                    vm.heap.note_alloc(8);
-                    return true;
-                }
+            if idx == arr.elements.len() && idx == arr.len as usize && arr.length_writable && arr.len < u32::MAX && vm.dense_append_ok(o) {
+                let arr = vm.heap.arrays.get_live_mut(a.0);
+                arr.elements.push(val);
+                arr.len += 1;
+                vm.heap.note_alloc(8);
+                return true;
             }
             return false;
         }
-        &mut ObjectKind::TypedArray { kind, buffer, byte_offset, len }
-            if idx < len && val.is_number() && !kind.is_bigint() && kind != TypedArrayKind::Float16 =>
+        ObjectKind::TypedArray { kind, buffer, byte_offset, len }
+            if idx < len as usize && val.is_number() && !kind.is_bigint() && kind != TypedArrayKind::Float16 =>
         {
-            (kind, buffer, byte_offset)
+            (kind, buffer, byte_offset as usize)
         }
         _ => return false,
     };
@@ -691,7 +757,7 @@ fn fast_set_elem(vm: &mut Vm, obj: JsValue, key: JsValue, val: JsValue) -> bool 
         return false;
     }
     let (kind, buffer, byte_offset) = typed;
-    let ObjectKind::ArrayBuffer { data, detached: false } = &mut vm.heap.obj_mut(buffer).kind else { return false };
+    let Some(data) = vm.heap.obj_mut(buffer).kind.attached_bytes_mut() else { return false };
     let Some(bytes) = data.get_mut(byte_offset..) else { return false };
     match kind {
         TypedArrayKind::Int8 | TypedArrayKind::Uint8 => {
@@ -792,11 +858,12 @@ fn try_inline_js_call(
     let oid = vm.stack[func_slot].as_obj()?;
     let ObjectKind::Closure { func: callee_func, .. } = vm.heap.obj(oid).kind else { return None };
     let c = if callee_func == cur_func { cur_code } else { vm.heap.func(callee_func) };
-    if c.is_async || c.is_generator || matches!(c.kind, FuncKind::ClassConstructor | FuncKind::DerivedConstructor) {
+    // A stub (no code yet) is compiled on the general call path.
+    if c.ops.is_empty() || c.is_async() || c.is_generator() || matches!(c.kind, FuncKind::ClassConstructor | FuncKind::DerivedConstructor) {
         return None;
     }
     let (strict, is_arrow, fn_kind, uses_args, param_count, local_count) =
-        (c.strict, c.is_arrow, c.kind, c.uses_arguments, c.param_count, c.local_count);
+        (c.strict(), c.is_arrow(), c.kind, c.uses_arguments(), c.param_count, c.local_count);
     let raw_this = vm.stack[func_slot + 1];
     let this_val = if strict || is_arrow || raw_this.is_object() {
         raw_this
@@ -818,6 +885,7 @@ fn try_inline_js_call(
     vm.stack.resize(new_base + param_count as usize, JsValue::UNDEFINED);
     vm.stack.resize(new_base + (local_count as usize).max(param_count as usize), JsValue::UNDEFINED);
     let try_base = vm.try_stack.len() as u32;
+    vm.heap.ensure_ic_table(callee_func);
     vm.frames.push(CallFrame {
         kind: FrameKind::Normal,
         func: callee_func,

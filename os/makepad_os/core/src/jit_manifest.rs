@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! O(1) persistent Relax JIT boot cache envelope (`MKPJIT01`) and invalidation classifier.
 //!
 //! Architecture-neutral, `no_std + alloc` core shared between the resident `makepad-jit` host
@@ -19,11 +20,13 @@ pub const JIT_FLAG_HAS_STARTUP_IMAGE: u32 = 1 << 0;
 pub const JIT_FLAG_HAS_O3_AHEAD: u32 = 1 << 1;
 
 pub const JIT_CACHE_BUDGET_MIN: u64 = 32 << 20;
-pub const JIT_CACHE_BUDGET_MAX: u64 = 512 << 20;
+pub const JIT_CACHE_BUDGET_MAX: u64 = 1024 << 20;
 /// Conservative fallback budget (56 MiB, matching the 160 MiB Rigol SD store cap) when the kernel
 /// PAL does not yet report total store capacity.
 pub const JIT_CACHE_BUDGET_DEFAULT: u64 = 56 << 20;
 pub const JIT_CACHE_COW_HEADROOM: u64 = 20 << 20;
+pub const JIT_CACHE_COW_HEADROOM_LARGE: u64 = 128 << 20;
+pub const JIT_CACHE_LARGE_STORE_BYTES: u64 = 512 << 20;
 
 const CRC_OFFSET: usize = 188;
 
@@ -345,6 +348,7 @@ pub const DHO900_HOST_C_ABI_EXPORTS: &[(&str, &str)] = &[
     ("__mkp_dho900_configure", "extern \"C\" fn(u8, u64, u32, f64, u8, u8, f64, u8) -> i32"),
     ("__mkp_dho900_panel_read", "extern \"C\" fn(*mut u8, usize) -> isize"),
     ("__mkp_dho900_panel_write", "extern \"C\" fn(*const u8, usize) -> isize"),
+    ("__mkp_dho900_reboot_to_stock", "extern \"C\" fn(u64) -> i32"),
 ];
 
 /// The x86_64 workstation host's C-ABI exports JIT code links by name (`net_bridge`), with their
@@ -380,11 +384,18 @@ pub fn combine_git_oids(base: [u8; 20], commercial: Option<[u8; 20]>, domain: &[
 }
 
 /// Auto-sizes the `/cache/relax` byte budget from `store_free_bytes()` (`Some((free, total))`):
-/// `(total * 40 / 100).clamp(32 MiB, 512 MiB)`, or 56 MiB fallback when total capacity is unknown.
+/// Keep half the store for other users and reserve free space for copy-on-write commits.
 pub fn auto_cache_budget_bytes(store_stats: Option<(u64, u64)>) -> u64 {
     match store_stats {
-        Some((_free_bytes, total_bytes)) if total_bytes > 0 => {
-            (total_bytes.saturating_mul(40) / 100).clamp(JIT_CACHE_BUDGET_MIN, JIT_CACHE_BUDGET_MAX)
+        Some((free_bytes, total_bytes)) if total_bytes > 0 => {
+            let headroom = if total_bytes >= JIT_CACHE_LARGE_STORE_BYTES {
+                JIT_CACHE_COW_HEADROOM_LARGE
+            } else {
+                JIT_CACHE_COW_HEADROOM
+            };
+            let pct_cap = total_bytes / 2;
+            let free_cap = free_bytes.saturating_sub(headroom);
+            pct_cap.min(free_cap).clamp(JIT_CACHE_BUDGET_MIN, JIT_CACHE_BUDGET_MAX)
         }
         _ => JIT_CACHE_BUDGET_DEFAULT,
     }
@@ -450,6 +461,13 @@ pub fn probe_manifest_bytes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_cache_budget_sizes_1gib_and_2gib_stores() {
+        assert_eq!(auto_cache_budget_bytes(Some((650 << 20, 1024 << 20))), 512 << 20);
+        assert_eq!(auto_cache_budget_bytes(Some((1650 << 20, 2048 << 20))), 1024 << 20);
+        assert_eq!(auto_cache_budget_bytes(None), 56 << 20);
+    }
+
     use super::*;
     use alloc::vec;
 
@@ -689,9 +707,9 @@ mod tests {
 
         // Verify cache budget auto-sizing formula across Rigol SD & workstation NVMe sizes.
         assert_eq!(auto_cache_budget_bytes(Some((20 << 20, 40 << 20))), 32 << 20);
-        assert_eq!(auto_cache_budget_bytes(Some((80 << 20, 160 << 20))), 64 << 20);
-        assert_eq!(auto_cache_budget_bytes(Some((300 << 20, 512 << 20))), (512u64 << 20) * 40 / 100);
-        assert_eq!(auto_cache_budget_bytes(Some((2 << 30, 4 << 30))), 512 << 20);
+        assert_eq!(auto_cache_budget_bytes(Some((80 << 20, 160 << 20))), 60 << 20);
+        assert_eq!(auto_cache_budget_bytes(Some((300 << 20, 512 << 20))), 172 << 20);
+        assert_eq!(auto_cache_budget_bytes(Some((2 << 30, 4 << 30))), 1024 << 20);
         assert_eq!(auto_cache_budget_bytes(None), JIT_CACHE_BUDGET_DEFAULT);
     }
 }

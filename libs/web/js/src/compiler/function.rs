@@ -112,8 +112,13 @@ impl Compiler<'_> {
     /// Compiles one function node. `self_binding` gives a named function
     /// expression its own name, in a scope around its parameters and body.
     pub(super) fn function(&mut self, id: FuncNodeId, name_hint: Option<Atom>, self_binding: bool) -> CResult<FuncId> {
+        if self.lazy_root.is_some() && self.fns.len() == 1 {
+            // A child of a deferred compile keeps the id it already has.
+            return self.replay_kid(id);
+        }
         let ast = self.ast;
         let node = ast.func(id);
+        let dynamic_outer = self.chain.has_dynamic_envs();
         let is_script = node.kind == FuncKind::Script;
         let is_module = node.kind == FuncKind::Module;
         let in_function = match node.kind {
@@ -132,6 +137,10 @@ impl Compiler<'_> {
             FuncKind::Arrow => self.fns.last().is_some_and(|f| f.class_initializer),
             FuncKind::Script => matches!(self.mode, CompileMode::DirectEval(site) if site.class_initializer),
             _ => node.class_initializer,
+        };
+        let (in_function, allow_super_call, class_initializer) = match &self.lazy_root {
+            Some(root) if self.fns.is_empty() => root.context(),
+            _ => (in_function, allow_super_call, class_initializer),
         };
         let simple = node.params.iter().all(|p| p.name().is_some());
         let has_nfe_scope = self_binding && node.name.is_some();
@@ -156,7 +165,10 @@ impl Compiler<'_> {
             str_consts: HashMap::new(),
             children: Vec::new(),
             line_table: Vec::new(),
-            callee_names: Vec::new(),
+            callees: Vec::new(),
+            callee_pool: String::new(),
+            callee_source: None,
+            has_source_span: matches!(ast.func_source(id), Some(FnSource::Span { .. })),
             line: 0,
             control: Vec::new(),
             completion: None,
@@ -164,9 +176,14 @@ impl Compiler<'_> {
             annex_b_fns: HashSet::new(),
             strict_ranges: Vec::new(),
             using: Vec::new(),
+            dynamic: false,
+            kids: Vec::new(),
         });
         let saved_labels = std::mem::take(&mut self.labels);
         self.chain.push_func();
+        if let Some(root) = self.lazy_root.as_ref().filter(|_| self.fns.len() == 1) {
+            self.chain.seed_upvalues(&root.body.seed, &root.stub.upvalue_descs);
+        }
         if is_script {
             if let CompileMode::DirectEval(site) = self.mode {
                 self.chain.seed_eval(site);
@@ -227,6 +244,7 @@ impl Compiler<'_> {
         }
         if !node.strict && !is_script && (if simple { node.has_direct_eval() } else { node.param_has_direct_eval }) {
             let env_slot = self.temp()?;
+            self.f().dynamic = true;
             self.chain.set_dynamic_env(env_slot, false);
             self.emit(Op::InitEvalEnv(env_slot));
         }
@@ -344,6 +362,7 @@ impl Compiler<'_> {
             }
             if !simple && !node.strict && node.body_has_direct_eval {
                 let slot = self.temp()?;
+                self.f().dynamic = true;
                 self.chain.set_dynamic_env(slot, false);
                 self.emit(Op::InitEvalEnv(slot));
             }
@@ -369,12 +388,22 @@ impl Compiler<'_> {
         if has_nfe_scope {
             self.chain.pop_scope();
         }
+        let seed = self.chain.upvalue_names();
         let (local_count, upvalue_descs) = self.chain.pop_func();
         self.labels = saved_labels;
         let mut state = self.fns.pop().expect("function state");
         peephole::optimize(&mut state);
         let name = node.name.or(name_hint).unwrap_or(Atom::EMPTY);
-        let name_str = self.heap.alloc_string(self.atoms.to_rc(name));
+        let name_str = match &self.lazy_root {
+            Some(root) if self.fns.is_empty() => root.stub.name_str,
+            _ => self.heap.alloc_string(self.atoms.to_rc(name)),
+        };
+        let dynamic = state.dynamic || !state.eval_sites.is_empty() || !state.dynamic_vars.is_empty();
+        let kids = std::mem::take(&mut state.kids);
+        let lazy_ctx = crate::lazy::LC_SELF_BINDING * u8::from(self_binding)
+            | crate::lazy::LC_IN_FUNCTION * u8::from(in_function)
+            | crate::lazy::LC_ALLOW_SUPER_CALL * u8::from(allow_super_call)
+            | crate::lazy::LC_CLASS_INITIALIZER * u8::from(class_initializer);
         let source = self.fn_source(id);
         let eval_var_env_upvalue = match self.mode {
             CompileMode::DirectEval(site) if is_script => site.own_eval_env_index.unwrap_or(0),
@@ -387,13 +416,53 @@ impl Compiler<'_> {
             &state.eval_sites,
             &state.dynamic_vars,
         );
-        let code = FunctionBytecode {
-            module_id: self.module_id,
-            is_async: node.is_async,
-            is_generator: node.is_generator,
+        let uses_arguments = (!is_module && node.uses_arguments && node.kind != FuncKind::Arrow)
+            || node.params.iter().any(|p| matches!(p, Pattern::Rest(_)));
+        let is_eval = is_script && matches!(self.mode, CompileMode::DirectEval(_) | CompileMode::IndirectEval(_));
+        let mut flags = 0;
+        for (on, bit) in [
+            (node.is_generator, crate::bytecode::FN_GENERATOR),
+            (node.is_async, crate::bytecode::FN_ASYNC),
+            (node.strict, crate::bytecode::FN_STRICT),
+            (node.kind == FuncKind::Arrow, crate::bytecode::FN_ARROW),
+            (uses_arguments, crate::bytecode::FN_USES_ARGUMENTS),
+            (is_eval, crate::bytecode::FN_EVAL),
+        ] {
+            if on {
+                flags |= bit;
+            }
+        }
+        let rare = RareFuncMeta {
             this_slot: if state.is_derived_ctor { state.this_slot } else { None },
+            template_sites: state.template_sites.into_boxed_slice(),
+            eval_sites: state.eval_sites.into_boxed_slice(),
+            dynamic_vars: state.dynamic_vars.into_boxed_slice(),
+            mapped_params: mapped_params.into_boxed_slice(),
+            strict_ranges: state.strict_ranges.into_boxed_slice(),
+            eval_var_env_upvalue,
+        };
+        let callee_src = state.callee_source.and_then(|i| self.source_ids[i as usize]);
+        let cold = ColdFuncMeta {
+            source,
+            line_table: state.line_table.into_boxed_slice(),
+            callee_spans: state.callees.into_boxed_slice(),
+            callee_src,
+            callee_pool: state.callee_pool.into_boxed_str(),
+            module_id: self.module_id,
+            rare: None,
+            lazy: None,
+        };
+        let code = FunctionBytecode {
+            ops: state.ops.into_boxed_slice(),
+            ic_atoms: state.ic_atoms.into_boxed_slice(),
+            gc_atoms,
+            consts: state.consts.into_boxed_slice(),
+            upvalue_descs: upvalue_descs.into_boxed_slice(),
+            children: state.children.into_boxed_slice(),
+            cold: cold.boxed(rare),
             name,
             name_str,
+            source_name: self.source_name,
             formal_length: node
                 .params
                 .iter()
@@ -401,30 +470,11 @@ impl Compiler<'_> {
                 .count() as u16,
             param_count: node.params.len() as u16,
             local_count,
-            strict: node.strict,
-            is_arrow: node.kind == FuncKind::Arrow,
             kind: node.kind,
-            uses_arguments: (!is_module && node.uses_arguments && node.kind != FuncKind::Arrow)
-                || node.params.iter().any(|p| matches!(p, Pattern::Rest(_))),
-            ops: state.ops,
-            ic_atoms: state.ic_atoms.into_boxed_slice(),
-            gc_atoms,
-            template_sites: state.template_sites,
-            eval_sites: state.eval_sites,
-            dynamic_vars: state.dynamic_vars,
-            consts: state.consts,
-            upvalue_descs,
-            children: state.children,
-            line_table: state.line_table,
-            callee_names: state.callee_names,
-            source_name: self.source_name,
-            source,
-            mapped_params,
-            strict_ranges: state.strict_ranges,
-            is_eval: is_script && matches!(self.mode, CompileMode::DirectEval(_) | CompileMode::IndirectEval(_)),
-            eval_var_env_upvalue,
+            flags,
         };
-        Ok(self.heap.alloc_func(code))
+        let shape = lazy::Finished { seed, kids, dynamic: dynamic || dynamic_outer, ctx: lazy_ctx };
+        self.finish_function(id, code, shape)
     }
 
     /// Annex B.3.3: evaluating a hoisted block function declaration copies

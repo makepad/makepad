@@ -1,12 +1,34 @@
 //! Validate an Apple Stage-2 Image and its memory handoff before acknowledging the upload.
+use alloc::vec::Vec;
 use makepad_os_core::apple_adt::MAX_FDT_SIZE;
-use makepad_os_core::apple_silicon::{ApplePlatformInfo, PAGE_SIZE_16K};
+use makepad_os_core::apple_silicon::{ApplePlatformInfo, WakeMethod, PAGE_SIZE_16K};
 use makepad_os_core::arm64::ImageHeader;
 use makepad_os_core::dtb::{DtbMemRegion, DtbView, DTB_MAX_REGIONS};
 use makepad_os_core::kernel_verify::KEXEC_MAX_BYTES;
 
 type Result<T> = core::result::Result<T, &'static str>;
 const PAGE: u64 = PAGE_SIZE_16K as u64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmpKexecHandoff {
+    pub park_page: DtbMemRegion,
+    pub single_die: bool,
+    pub releases: Vec<(u64, u64)>,
+}
+
+pub fn boot_mpidr_match_key(mpidr: u64, die_count: u32) -> u64 {
+    if die_count <= 1 { mpidr & 0xffff } else { mpidr }
+}
+
+pub fn collect_secondary_cpus(info: &ApplePlatformInfo, boot_mpidr: u64) -> Vec<(u64, WakeMethod)> {
+    let dies = info.aic.map_or(1, |a| a.die_count);
+    let mut cpus = Vec::new();
+    let boot = boot_mpidr_match_key(boot_mpidr, dies);
+    info.visit_secondary_cpus(boot, |id, wake| {
+        if boot_mpidr_match_key(id, dies) != boot { cpus.push((id, wake)); }
+    });
+    cpus
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct AppleKexecPlan {
@@ -48,7 +70,7 @@ fn covered(mut cursor: u64, stop: u64, banks: &[DtbMemRegion]) -> bool {
 }
 
 pub fn validate_override_fdt(tail: &[u8], live_chip: u16, live_ram: &[DtbMemRegion], live_reserved: &[DtbMemRegion],
-    live_fb: Option<DtbMemRegion>) -> Result<([DtbMemRegion; DTB_MAX_REGIONS + 1], usize)> {
+    live_fb: Option<DtbMemRegion>, park_page: Option<DtbMemRegion>) -> Result<([DtbMemRegion; DTB_MAX_REGIONS + 1], usize)> {
     if live_chip == 0 || tail.len() > MAX_FDT_SIZE || tail.get(20..24) != Some(&17u32.to_be_bytes()) {
         return Err("invalid override FDT size, chip or version");
     }
@@ -71,12 +93,155 @@ pub fn validate_override_fdt(tail: &[u8], live_chip: u16, live_ram: &[DtbMemRegi
         let hi = end(bank)?;
         if !covered(bank.base, hi, live_ram) { return Err("override RAM exceeds live RAM"); }
         for r in live_reserved.iter().copied().chain(live_fb) {
-            if !covered(r.base.max(bank.base), end(r)?.min(hi), info.reserved_memory.as_slice()) {
+            let (lo, stop) = (r.base.max(bank.base), end(r)?.min(hi));
+            let reservations = info.reserved_memory.as_slice();
+            let kept = match park_page {
+                Some(park) => covered(lo, stop.min(park.base), reservations) && covered(lo.max(end(park)?), stop, reservations),
+                None => covered(lo, stop, reservations),
+            };
+            if !kept {
                 return Err("override FDT omits a live reservation");
             }
         }
     }
     Ok((avoid, count))
+}
+
+// Resolve all CPU properties with the core parser before copying any structure tokens. A
+// replacement is indexed by node order, independent of property order and of child nodes.
+fn handoff_nodes(dt: &DtbView, h: &SmpKexecHandoff) -> Result<Vec<(usize, u64)>> {
+    let mask = if h.single_die { 0xffff } else { u64::MAX };
+    let mut matched = alloc::vec![0usize; h.releases.len()];
+    let mut nodes = Vec::new();
+    let mut error = None;
+    let mut ordinal = 0;
+    dt.find_node(|n| {
+        let mut release = None;
+        if n.depth == 2 && n.parent_name() == "cpus" && n.name == "cpu"
+            && n.prop("status").is_none_or(|p| matches!(p.as_str(), Some("ok" | "okay"))) {
+            if !(1..=2).contains(&n.addr_cells) || n.size_cells > 2 {
+                error = Some("invalid CPU register cells");
+                return true;
+            }
+            if let Some((id, _)) = n.reg(0) {
+                for (idx, &(mpidr, pa)) in h.releases.iter().enumerate() {
+                    if id & mask == mpidr & mask {
+                        matched[idx] += 1;
+                        if release.replace(pa).is_some() || matched[idx] > 1 {
+                            error = Some("duplicate CPU node in handoff FDT");
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pa) = release { nodes.push((ordinal, pa)); }
+        ordinal += 1;
+        false
+    });
+    if let Some(e) = error { return Err(e); }
+    if matched.iter().any(|&count| count != 1) { return Err("handoff FDT omits a parked CPU"); }
+    Ok(nodes)
+}
+
+fn fdt_word(bytes: &[u8], off: usize) -> Result<u32> {
+    let b = bytes.get(off..off + 4).ok_or("short FDT word")?;
+    Ok(u32::from_be_bytes(b.try_into().unwrap()))
+}
+
+fn intern_name(strings: &mut Vec<u8>, nul_name: &[u8]) -> u32 {
+    if let Some(i) = strings.windows(nul_name.len()).position(|s| s == nul_name) { return i as u32; }
+    let off = strings.len();
+    strings.extend_from_slice(nul_name);
+    off as u32
+}
+
+fn write_prop(out: &mut Vec<u8>, name: u32, data: &[u8]) {
+    for word in [3, data.len() as u32, name] { out.extend(word.to_be_bytes()); }
+    out.extend(data);
+    out.resize(out.len().next_multiple_of(4), 0);
+}
+
+pub fn patch_handoff_fdt(src: &[u8], h: &SmpKexecHandoff) -> Result<Vec<u8>> {
+    let dt = DtbView::parse(src).map_err(|_| "invalid handoff FDT")?;
+    if dt.total_size() > MAX_FDT_SIZE || fdt_word(src, 20)? != 17 { return Err("expected v17 handoff FDT"); }
+    let src = &src[..dt.total_size()];
+    let park = h.park_page;
+    if park.base == 0 || park.base % PAGE != 0 || park.size != PAGE { return Err("invalid park page"); }
+    let mut nodes = handoff_nodes(&dt, h)?.into_iter().peekable();
+    let mut ordinal = 0;
+    let structure = fdt_word(src, 8)? as usize;
+    let strings_off = fdt_word(src, 12)? as usize;
+    let strings_len = fdt_word(src, 32)? as usize;
+    let names = src.get(strings_off..strings_off + strings_len).ok_or("invalid FDT strings")?;
+    let mut strings = names.to_vec();
+    let method = intern_name(&mut strings, b"enable-method\0");
+    let addr = intern_name(&mut strings, b"cpu-release-addr\0");
+    let mut out = alloc::vec![0; 40];
+    let reserve = fdt_word(src, 16)? as usize;
+    if reserve < 40 || reserve % 8 != 0 { return Err("invalid memory reservation block"); }
+    let mut reservations = Vec::new();
+    let mut entries = src.get(reserve..structure).ok_or("invalid memory reservation block")?.chunks_exact(16);
+    loop {
+        let entry = entries.next().ok_or("unterminated memory reservations")?;
+        let r = DtbMemRegion { base: u64::from_be_bytes(entry[..8].try_into().unwrap()),
+            size: u64::from_be_bytes(entry[8..].try_into().unwrap()) };
+        if r.base == 0 && r.size == 0 { break; }
+        end(r)?;
+        reservations.push(r);
+        out.extend(entry);
+    }
+    if !covered(park.base, end(park)?, &reservations) {
+        out.extend(park.base.to_be_bytes());
+        out.extend(park.size.to_be_bytes());
+    }
+    out.extend([0; 16]);
+    let struct_off = out.len();
+    let tokens = &src[structure..structure + fdt_word(src, 36)? as usize]; // Validated by DtbView.
+    let mut pos = 0;
+    let mut release: Option<u64> = None;
+    loop {
+        let from = pos;
+        let tag = fdt_word(tokens, pos)?;
+        pos += 4;
+        if matches!(tag, 1 | 2) {
+            if let Some(pa) = release.take() {
+                write_prop(&mut out, method, b"spin-table\0");
+                write_prop(&mut out, addr, &pa.to_be_bytes());
+            }
+        }
+        match tag {
+            1 => {
+                let nul = tokens[pos..].iter().position(|&b| b == 0).ok_or("unterminated node")?;
+                pos = (pos + nul + 1).next_multiple_of(4);
+                release = nodes.next_if(|&(index, _)| index == ordinal).map(|(_, pa)| pa);
+                ordinal += 1;
+            }
+            3 => {
+                let len = fdt_word(tokens, pos)? as usize;
+                let name = fdt_word(tokens, pos + 4)? as usize;
+                pos += 8 + len.next_multiple_of(4);
+                if release.is_some() && names.get(name..).is_some_and(|s| {
+                    s.starts_with(b"enable-method\0") || s.starts_with(b"cpu-release-addr\0")
+                }) {
+                    continue;
+                }
+            }
+            2 | 4 | 9 => {}
+            _ => return Err("invalid FDT token"),
+        }
+        out.extend(tokens.get(from..pos).ok_or("truncated FDT token")?);
+        if tag == 9 { break; }
+    }
+    let new_strings = out.len();
+    out.extend(&strings);
+    if out.len() > MAX_FDT_SIZE { return Err("patched FDT too large"); }
+    let header = [0xd00dfeed, out.len() as u32, struct_off as u32, new_strings as u32, 40, 17, 16,
+        fdt_word(src, 28)?, strings.len() as u32, (new_strings - struct_off) as u32];
+    for (dst, v) in out[..40].chunks_exact_mut(4).zip(header) { dst.copy_from_slice(&v.to_be_bytes()); }
+    let patched = DtbView::parse(&out).map_err(|_| "invalid patched FDT")?;
+    if patched.reserved_regions().dropped != 0 { return Err("too many handoff reservations"); }
+    Ok(out)
 }
 
 pub fn select_disjoint_slot(size: u64, align: u64, usable: &[DtbMemRegion], occupied: &[DtbMemRegion]) -> Option<u64> {
@@ -170,14 +335,24 @@ mod hardware {
     impl Prepared {
         /// Staging stays RAII-owned across every validation and allocation failure.
         pub fn new(mut staging: KexecRx, chip: u16, ram: &[DtbMemRegion], reserved: &[DtbMemRegion],
-            fb: Option<DtbMemRegion>) -> Result<Self> {
+            fb: Option<DtbMemRegion>, smp_handoff: Option<&SmpKexecHandoff>) -> Result<Self> {
             let src_pa = staging.pa();
             let (image, dst_size, override_fdt) = parse_stage2_kexec_payload(staging.bytes())?;
+            let park = smp_handoff.map(|h| h.park_page);
             let (avoid, n) = match override_fdt {
-                Some(tail) => validate_override_fdt(tail, chip, ram, reserved, fb)?,
+                Some(tail) => validate_override_fdt(tail, chip, ram, reserved, fb, park)?,
                 None => ([DtbMemRegion::default(); DTB_MAX_REGIONS + 1], 0),
             };
-            let avoid = &avoid[..n];
+            let mut avoided = avoid[..n].to_vec();
+            avoided.extend(park);
+            let avoid = avoided.as_slice();
+            let patched = smp_handoff.map(|h| {
+                let live_or_override = override_fdt.unwrap_or_else(|| unsafe {
+                    core::slice::from_raw_parts(apple_mmu::fdt_va() as *const u8, apple_mmu::fdt_region().size as usize)
+                });
+                patch_handoff_fdt(live_or_override, h)
+            }).transpose()?;
+            let override_fdt = patched.as_deref().or(override_fdt);
             let dst = alloc_disjoint_buddy(mm_heap::order_for(dst_size, PAGE_SIZE_16K), avoid, false)?;
             let fdt = override_fdt.map(|tail| {
                 let b = alloc_disjoint_buddy(mm_heap::order_for(tail.len(), PAGE_SIZE_16K), avoid, false)?;
@@ -311,6 +486,10 @@ mod tests {
     // A v17 tree with one bank and two header reservations (the latter represent an
     // extra reservation in the override). Keep the fixture independent of board firmware.
     fn tree(bank: DtbMemRegion, protected: &[DtbMemRegion]) -> Vec<u8> {
+        tree_with_cpus(bank, protected, &[], 2)
+    }
+
+    fn tree_with_cpus(bank: DtbMemRegion, protected: &[DtbMemRegion], cpus: &[(u64, &str)], cells: u32) -> Vec<u8> {
         fn word(bytes: &mut Vec<u8>, value: u32) { bytes.extend(value.to_be_bytes()); }
         fn node(bytes: &mut Vec<u8>, name: &str) {
             word(bytes, 1);
@@ -339,13 +518,101 @@ mod tests {
         node(&mut b, "memory");
         prop(&mut b, "device_type", b"memory\0");
         prop(&mut b, "reg", &[bank.base.to_be_bytes(), bank.size.to_be_bytes()].concat());
-        for v in [2, 2, 9] { word(&mut b, v); }
+        word(&mut b, 2);
+        if !cpus.is_empty() {
+            node(&mut b, "cpus");
+            prop(&mut b, "#address-cells", &cells.to_be_bytes());
+            prop(&mut b, "#size-cells", &0u32.to_be_bytes());
+            for &(id, status) in cpus {
+                node(&mut b, &format!("cpu@{id:x}"));
+                prop(&mut b, "device_type", b"cpu\0");
+                // The native override has no spin-table strings or release addresses.
+                prop(&mut b, "reg", &id.to_be_bytes()[8 - 4 * cells as usize..]);
+                if !status.is_empty() { prop(&mut b, "status", &[status.as_bytes(), &[0]].concat()); }
+                if id == 0 { node(&mut b, "cache"); word(&mut b, 2); }
+                word(&mut b, 2);
+            }
+            word(&mut b, 2);
+        }
+        for v in [2, 9] { word(&mut b, v); }
         let strings = b.len();
         b.extend(&names);
         let header = [0xd00dfeed, b.len() as u32, structure as u32, strings as u32, 40, 17, 16, 0, names.len() as u32,
             (strings - structure) as u32];
         for (dst, v) in b.chunks_exact_mut(4).zip(header) { dst.copy_from_slice(&v.to_be_bytes()); }
         b
+    }
+
+    #[test]
+    fn m2_smp_aff2_single_die_filter_skips_cpu6_and_yields_nine_secondaries() {
+        let ids = [0, 1, 2, 3, 4, 5, 0x100, 0x101, 0x102, 0x103];
+        let tree = tree_with_cpus(DtbMemRegion { base: PAGE, size: 16 * PAGE }, &[], &ids.map(|id| (id, "")), 2);
+        let dt = DtbView::parse(&tree).unwrap();
+        let info = ApplePlatformInfo::from_dtb(&dt).unwrap();
+        let boot = 0x8001_0100 & 0xff_00ff_ffff;
+        assert_eq!(boot_mpidr_match_key(boot, 1), 0x100);
+        assert_eq!(boot_mpidr_match_key(boot, 2), 0x1_0100);
+        let cpus = collect_secondary_cpus(&info, boot);
+        assert_eq!(cpus.iter().map(|&(id, _)| id).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 0x101, 0x102, 0x103]);
+    }
+
+    #[test]
+    fn m2_kexec_override_allows_omitted_park_page_but_rejects_missing_firmware_carveout() {
+        let r = |i, n| DtbMemRegion { base: PAGE * i, size: PAGE * n };
+        let bank = r(1, 16);
+        let protected = r(2, 3);
+        let park = r(3, 1);
+        let check = |regions: &[DtbMemRegion], park| validate_override_fdt(&tree(bank, regions), 0x8132, &[bank], &[protected], None, park);
+        assert!(check(&[r(2, 1), r(4, 1)], Some(park)).is_ok());
+        assert!(check(&[r(2, 1), r(4, 1)], None).is_err());
+        assert!(check(&[r(4, 1)], Some(park)).is_err());
+        assert!(check(&[r(2, 1)], Some(park)).is_err());
+    }
+
+    #[test]
+    fn m2_kexec_patch_handoff_fdt_idempotent_across_multi_kexec() {
+        let bank = DtbMemRegion { base: PAGE, size: 32 * PAGE };
+        let park = DtbMemRegion { base: 4 * PAGE, size: PAGE };
+        let release = park.base + 0x1008;
+        let h = SmpKexecHandoff { park_page: park, single_die: true, releases: vec![(0, release), (0x101, release + 8)] };
+        for cells in [1, 2] {
+            let peers = [(0x100, ""), (0, "okay"), (0x1_0101, "ok")];
+            let fresh = tree_with_cpus(bank, &[], &peers, cells);
+            let one = patch_handoff_fdt(&fresh, &h).unwrap();
+            let two = patch_handoff_fdt(&one, &h).unwrap();
+            let reordered = tree_with_cpus(bank, &[], &[peers[2], peers[0], peers[1]], cells);
+            let three = patch_handoff_fdt(&reordered, &h).unwrap();
+            // A reordered boot can assign different slot numbers. Replace both old addresses.
+            let mut swapped = h.clone();
+            swapped.releases[0].1 = release + 8;
+            swapped.releases[1].1 = release;
+            let changed = patch_handoff_fdt(&one, &swapped).unwrap();
+            assert_eq!(patch_handoff_fdt(&changed, &h).unwrap(), one);
+            assert_ne!(changed, one);
+            assert_eq!(one, two, "repeated keep-FDT is byte-identical");
+            assert_eq!(two.len(), three.len(), "fresh override needs the same space");
+            for image in [&one, &two, &three] {
+                let dt = DtbView::parse(image).unwrap();
+                assert_eq!(dt.reserved_regions().as_slice(), [park]);
+                let cpu = |id| dt.find_node(|n| n.name == "cpu" && n.reg(0) == Some((id, 0))).unwrap();
+                assert!(cpu(0x100).prop("cpu-release-addr").is_none());
+                assert_eq!(WakeMethod::from_cpu_node(&cpu(0)), WakeMethod::SpinTable { release_pa: release });
+                assert_eq!(WakeMethod::from_cpu_node(&cpu(0x1_0101)), WakeMethod::SpinTable { release_pa: release + 8 });
+            }
+        }
+        for missing in [&[][..], &[(0, ""), (0x101, "disabled")]] {
+            assert_eq!(patch_handoff_fdt(&tree_with_cpus(bank, &[], missing, 2), &h), Err("handoff FDT omits a parked CPU"));
+        }
+        let duplicate = tree_with_cpus(bank, &[], &[(0, ""), (0x101, ""), (0x1_0101, "")], 2);
+        assert_eq!(patch_handoff_fdt(&duplicate, &h), Err("duplicate CPU node in handoff FDT"));
+        let mut repeated_release = h.clone();
+        repeated_release.releases.push((0x1_0000, release + 16));
+        assert!(patch_handoff_fdt(&duplicate, &repeated_release).is_err());
+        let plan = AppleKexecPlan { trampoline_pa: 2 * PAGE, dst_pa: park.base, src_pa: 6 * PAGE, copy_len: 64,
+            dst_size: PAGE as usize, fdt_pa: 7 * PAGE, fdt_len: 200, fdt_is_override: true };
+        let kernel = DtbMemRegion { base: 8 * PAGE, size: PAGE };
+        assert!(verify_plan_disjoint(&plan, kernel, &[]).is_ok());
+        assert!(verify_plan_disjoint(&plan, kernel, &[park]).is_err());
     }
 
     #[test]
@@ -356,14 +623,14 @@ mod tests {
         let kernel = r(0, 2);
         let protected = [r(7, 1), r(8, 1)];
         let blob = tree(r(0, 16), &protected);
-        let check = |data: &[u8], chip, banks: &[DtbMemRegion]| validate_override_fdt(data, chip, banks, &protected[..1], None);
+        let check = |data: &[u8], chip, banks: &[DtbMemRegion]| validate_override_fdt(data, chip, banks, &protected[..1], None, None);
         let (avoid, n) = check(&blob, 0x8132, &ram).unwrap();
         assert_eq!(&avoid[..n], protected.as_slice());
         assert!(check(&blob, 0, &ram).is_err());
         assert!(check(&blob, 0x8112, &ram).is_err());
         assert!(check(&blob, 0x8132, &ram[..1]).is_err());
         assert!(check(&tree(r(0, 16), &protected[1..]), 0x8132, &ram).is_err());
-        assert!(validate_override_fdt(&blob, 0x8132, &ram, &protected, Some(r(10, 1))).is_err());
+        assert!(validate_override_fdt(&blob, 0x8132, &ram, &protected, Some(r(10, 1)), None).is_err());
         assert!(check(&vec![0; MAX_FDT_SIZE + 1], 0x8132, &ram).is_err());
 
         let h = ImageHeader { code0: branch_to(4), text_offset: 0, image_size: 80, flags: 4 };

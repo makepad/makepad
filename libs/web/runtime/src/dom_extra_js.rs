@@ -8,7 +8,7 @@ use crate::js_host::{accessor, arg, method, own, prop, with_host, HostClass, Web
 use crate::shadow_js::node_id;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsValue, NativeCallback, ObjId, ObjectKind};
+use makepad_js::{JsContext, JsValue, NativeCallback, ObjId};
 use makepad_web_dom::{Dom, HtmlParser, Namespace, NodeId, ParseStep, MAX_TREE_DEPTH};
 
 use crate::cssom_runtime::ScrollAlign;
@@ -166,7 +166,6 @@ fn insert_adjacent(cx: &mut JsContext, t: JsValue, a: &[JsValue], kind: &str) ->
             }
         };
         insert(vm, h, parent, node, before)?;
-        h.dirty.hints |= kind == "html";
         Ok(if kind == "element" { arg(a, 1) } else { JsValue::UNDEFINED })
     })?;
     mutated(cx, value)
@@ -225,7 +224,7 @@ fn new_plain(cx: &mut JsContext, name: &'static str) -> JsResult<JsValue> {
     if cx.vm.native_new_target.is_undefined() { return Err(cx.vm.type_error(&format!("{name} requires new"))); }
     let fallback = with_host(cx, |_, h| Ok(h.protos[name]))?;
     let proto = cx.prototype_for_new(cx.vm.native_new_target, fallback)?;
-    Ok(JsValue::from_obj(cx.vm.alloc_object(Some(proto), ObjectKind::Ordinary)))
+    Ok(JsValue::from_obj(cx.vm.alloc_ordinary(Some(proto))))
 }
 
 fn unescape_xml(s: &str) -> String {
@@ -429,7 +428,7 @@ fn css_name(key: &str) -> Option<String> {
 }
 
 pub(crate) fn build_style_handler(vm: &mut Vm) -> ObjId {
-    let handler = vm.alloc_object(None, ObjectKind::Ordinary);
+    let handler = vm.alloc_ordinary(None);
     method(vm, handler, "get", 3, |cx, _, a| {
         let target = a[0].as_obj().unwrap();
         let key = cx.to_property_key(a[1])?;

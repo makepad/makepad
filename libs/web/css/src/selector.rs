@@ -19,6 +19,10 @@ pub struct PseudoState {
     pub undefined: bool,
 }
 
+/// An anchor's position relative to the current link of its scroll target group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetRel { Before, Current, After }
+
 /// The matcher's view of an element. Implemented by the document's node
 /// handle; this crate never depends on the DOM.
 ///
@@ -31,6 +35,10 @@ pub trait SelectorElement: Copy {
     fn has_class(self, class: &str) -> bool;
     fn attr(&self, name: &str) -> Option<&str>;
     fn parent_element(self) -> Option<Self>;
+    /// The featureless host immediately above a shadow tree's top-level element.
+    fn shadow_host_above(self) -> Option<Self> { None }
+    /// The ordinary element used to match the argument of :host() on a featureless host.
+    fn shadow_host_argument(self) -> Option<Self> { None }
     fn prev_element_sibling(self) -> Option<Self>;
     fn next_element_sibling(self) -> Option<Self>;
     fn first_element_child(self) -> Option<Self>;
@@ -52,6 +60,18 @@ pub trait SelectorElement: Copy {
     fn attr_any_ns(&self, name: &str) -> Option<&str> {
         self.attr(name)
     }
+    /// Visits each attribute local name present on the element and returns `true` when supported.
+    /// Used by bucketed attribute-selector lookup to avoid scanning every distinct attribute rule
+    /// on every element. Defaults to `false` (falls back to linear scan of attribute buckets).
+    fn each_attr_name(&self, mut _f: impl FnMut(&str)) -> bool {
+        false
+    }
+    /// Optional O(1) `:focus-within` hint maintained by the document. `None` falls back to
+    /// walking element descendants for `:focus`.
+    fn focus_within_hint(self) -> Option<bool> {
+        None
+    }
+    fn scroll_target_rel(&self) -> Option<TargetRel> { None }
     /// True when the element matches `:target` (the document URL fragment).
     fn is_target(&self) -> bool {
         false
@@ -82,6 +102,20 @@ pub trait SelectorElement: Copy {
     /// it; `None` lets `:dir()` follow the `dir` attributes of the element
     /// and its ancestors, `dir=auto` resolving left to right.
     fn directionality(self) -> Option<crate::style::Direction> {
+        None
+    }
+    /// Optional opaque `(element_key, parent_key, generation)` identity for caching sibling indices
+    /// across siblings of the same parent inside [`crate::StyleScratch`].
+    /// Implementations MUST ensure that, for as long as one `StyleScratch` is in use (across
+    /// documents too):
+    /// - `element_key` identifies this element and `parent_key` its sibling list, both globally:
+    ///   no other element or list of any document, shadow tree or slot tree reports the same key;
+    /// - `generation` changes whenever the DOM structure or element tag names under that parent
+    ///   mutate, and only ever grows: a value is never reported again after a mutation.
+    ///
+    /// A scratch whose elements cannot promise this must be `StyleScratch::reset` between DOM
+    /// states. Returning `None` (default) disables cross-call caching.
+    fn nth_cache_keys(self) -> Option<(u64, u64, u64)> {
         None
     }
 }
@@ -117,6 +151,12 @@ pub struct SelectorList {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct PartSelector {
+    pub names: Vec<String>,
+    pub state: Vec<SimpleSelector>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ComplexSelector {
     /// Compounds from the subject (rightmost) leftwards.
     pub compounds: Vec<Compound>,
@@ -124,6 +164,7 @@ pub struct ComplexSelector {
     /// `::slotted(<compound>)`: the compound the slotted element matches,
     /// while `compounds` match its slot.
     pub slotted: Option<Compound>,
+    pub part: Option<Box<PartSelector>>,
     pub specificity: Specificity,
 }
 
@@ -417,9 +458,9 @@ impl<'a> SelParser<'a> {
 
     pub(crate) fn parse_complex(&mut self) -> Result<ComplexSelector, CssError> {
         let mut pseudo_element = None;
-        let mut slotted = None;
+        let (mut slotted, mut part) = (None, None);
         let mut parts: Vec<Compound> = Vec::new();
-        let first = self.parse_compound(&mut pseudo_element, &mut slotted)?;
+        let first = self.parse_compound(&mut pseudo_element, &mut slotted, &mut part)?;
         parts.push(Compound { simples: first, combinator: Combinator::Descendant });
         loop {
             let had_ws = self.skip_ws();
@@ -435,10 +476,10 @@ impl<'a> SelParser<'a> {
                 self.pos += 1;
                 self.skip_ws();
             }
-            if pseudo_element.is_some() || slotted.is_some() {
+            if pseudo_element.is_some() || slotted.is_some() || part.is_some() {
                 return Err(self.error());
             }
-            let simples = self.parse_compound(&mut pseudo_element, &mut slotted)?;
+            let simples = self.parse_compound(&mut pseudo_element, &mut slotted, &mut part)?;
             parts.push(Compound {
                 simples,
                 combinator: combinator.unwrap_or(Combinator::Descendant),
@@ -459,7 +500,10 @@ impl<'a> SelParser<'a> {
         if let Some(c) = &slotted {
             specificity = specificity.add(Specificity(0, 0, 1)).add(compound_specificity(c));
         }
-        Ok(ComplexSelector { compounds: parts, pseudo_element, slotted, specificity })
+        if let Some(part) = &part {
+            specificity = part.state.iter().fold(specificity.add(Specificity(0, 0, 1)), |s, p| s.add(simple_specificity(p)));
+        }
+        Ok(ComplexSelector { compounds: parts, pseudo_element, slotted, part, specificity })
     }
 
     /// A compound standing alone in `:host()` or `::slotted()`: no
@@ -469,9 +513,9 @@ impl<'a> SelParser<'a> {
         let end = args.iter().rposition(|t| *t != Token::Whitespace).map_or(start, |i| i + 1);
         let args = &args[start..end];
         let mut p = SelParser { t: args, pos: 0, in_has: self.in_has };
-        let (mut pseudo_element, mut slotted) = (None, None);
-        let simples = p.parse_compound(&mut pseudo_element, &mut slotted).map_err(|_| self.error())?;
-        if pseudo_element.is_some() || slotted.is_some() || p.pos != args.len() {
+        let (mut pseudo_element, mut slotted, mut part) = (None, None, None);
+        let simples = p.parse_compound(&mut pseudo_element, &mut slotted, &mut part).map_err(|_| self.error())?;
+        if pseudo_element.is_some() || slotted.is_some() || part.is_some() || p.pos != args.len() {
             return Err(self.error());
         }
         Ok(Compound { simples, combinator: Combinator::Descendant })
@@ -481,6 +525,7 @@ impl<'a> SelParser<'a> {
         &mut self,
         pseudo_element: &mut Option<PseudoElement>,
         slotted: &mut Option<Compound>,
+        part: &mut Option<Box<PartSelector>>,
     ) -> Result<Vec<SimpleSelector>, CssError> {
         let mut simples = Vec::new();
         match self.peek() {
@@ -527,11 +572,11 @@ impl<'a> SelParser<'a> {
         loop {
             match self.peek() {
                 // `#123` is a hash token but no identifier, so no id selector.
-                Some(Token::Hash { value, is_id: true }) if pseudo_element.is_none() && slotted.is_none() => {
+                Some(Token::Hash { value, is_id: true }) if pseudo_element.is_none() && slotted.is_none() && part.is_none() => {
                     simples.push(SimpleSelector::Id(value.clone()));
                     self.pos += 1;
                 }
-                Some(Token::Delim('.')) if pseudo_element.is_none() && slotted.is_none() => {
+                Some(Token::Delim('.')) if pseudo_element.is_none() && slotted.is_none() && part.is_none() => {
                     match self.t.get(self.pos + 1) {
                         Some(Token::Ident(name)) => {
                             simples.push(SimpleSelector::Class(name.clone()));
@@ -540,7 +585,7 @@ impl<'a> SelParser<'a> {
                         _ => return Err(self.error()),
                     }
                 }
-                Some(Token::LeftBracket) if pseudo_element.is_none() && slotted.is_none() => {
+                Some(Token::LeftBracket) if pseudo_element.is_none() && slotted.is_none() && part.is_none() => {
                     let end = block_end(self.t, self.pos);
                     let inner = &self.t[self.pos + 1..end];
                     simples.push(parse_attr(inner).ok_or_else(|| self.error())?);
@@ -552,18 +597,42 @@ impl<'a> SelParser<'a> {
                     if let Some(Token::Colon) = self.peek() {
                         self.pos += 1;
                         match self.peek() {
+                            Some(Token::Function(name)) if name.eq_ignore_ascii_case("part") => {
+                                if part.is_some() || slotted.is_some() { return Err(self.error()); }
+                                let end = block_end(self.t, self.pos);
+                                let mut names = Vec::new();
+                                for word in self.t[self.pos + 1..end].split(|t| *t == Token::Whitespace).filter(|w| !w.is_empty()) {
+                                    let [Token::Ident(name)] = word else { return Err(self.error()) };
+                                    names.push(name.clone());
+                                }
+                                if names.is_empty() { return Err(self.error()); }
+                                *part = Some(Box::new(PartSelector { names, state: Vec::new() }));
+                                self.pos = (end + 1).min(self.t.len());
+                            }
                             Some(Token::Function(name)) if name.eq_ignore_ascii_case("slotted") => {
-                                if slotted.is_some() {
+                                if slotted.is_some() || part.is_some() {
                                     return Err(self.error());
                                 }
                                 let end = block_end(self.t, self.pos);
                                 *slotted = Some(self.parse_lone_compound(&self.t[self.pos + 1..end])?);
                                 self.pos = (end + 1).min(self.t.len());
                             }
-                            _ => *pseudo_element = Some(self.parse_pseudo_element()?),
+                            _ => {
+                                let pe = self.parse_pseudo_element()?;
+                                if part.is_some() && !matches!(pe, PseudoElement::Before | PseudoElement::After | PseudoElement::Marker
+                                    | PseudoElement::Placeholder | PseudoElement::FirstLetter | PseudoElement::FirstLine) {
+                                    return Err(self.error());
+                                }
+                                *pseudo_element = Some(pe);
+                            }
                         }
                     } else if slotted.is_some() {
                         return Err(self.error());
+                    } else if let Some(part) = part {
+                        self.parse_pseudo_class(&mut part.state, pseudo_element)?;
+                        if pseudo_element.is_none() && !part.state.last().is_some_and(part_state_allowed) {
+                            return Err(self.error());
+                        }
                     } else {
                         self.parse_pseudo_class(&mut simples, pseudo_element)?;
                     }
@@ -571,7 +640,7 @@ impl<'a> SelParser<'a> {
                 _ => break,
             }
         }
-        if simples.is_empty() && pseudo_element.is_none() && slotted.is_none() {
+        if simples.is_empty() && pseudo_element.is_none() && slotted.is_none() && part.is_none() {
             return Err(self.error());
         }
         Ok(simples)
@@ -592,7 +661,7 @@ pub(crate) fn parse_relative_list(args: &[Token]) -> Option<Vec<RelativeSelector
         let rest = crate::shorthand::trim(&part[usize::from(leading.is_some())..]);
         let mut p = SelParser { t: rest, pos: 0, in_has: true };
         let selector = p.parse_complex().ok()?;
-        if p.pos != rest.len() || selector.pseudo_element.is_some() || selector.slotted.is_some() {
+        if p.pos != rest.len() || selector.pseudo_element.is_some() || selector.slotted.is_some() || selector.part.is_some() {
             return None;
         }
         out.push(RelativeSelector { leading: leading.unwrap_or(Combinator::Descendant), selector });
@@ -701,6 +770,19 @@ pub(crate) fn parse_an_plus_b(tokens: &[Token]) -> Option<(i32, i32)> {
     }
 }
 
+fn part_state_allowed(s: &SimpleSelector) -> bool {
+    use PseudoClass as P;
+    let SimpleSelector::Pseudo(p) = s else { return false };
+    match p {
+        P::FirstChild | P::LastChild | P::OnlyChild | P::FirstOfType | P::LastOfType | P::OnlyOfType
+        | P::NthChild { .. } | P::NthLastChild { .. } | P::NthOfType { .. } | P::NthLastOfType { .. }
+        | P::Root | P::Empty | P::Host(_) | P::Scope | P::Has(_) => false,
+        P::Is(list) | P::Where(list) | P::Not(list) => list.selectors.iter().all(|s| s.compounds.len() == 1
+            && s.compounds[0].simples.iter().all(part_state_allowed)),
+        _ => true,
+    }
+}
+
 fn compound_specificity(c: &Compound) -> Specificity {
     c.simples.iter().fold(Specificity::default(), |acc, s| acc.add(simple_specificity(s)))
 }
@@ -739,7 +821,8 @@ impl SelectorList {
 impl ComplexSelector {
     /// True if this selector contains `:scope` anywhere (including inside `:is`/`:not`/`:has`).
     pub(crate) fn has_scope(&self) -> bool {
-        self.compounds.iter().any(|c| c.simples.iter().any(simple_has_scope))
+        self.part.as_ref().is_some_and(|p| p.state.iter().any(simple_has_scope))
+            || self.compounds.iter().any(|c| c.simples.iter().any(simple_has_scope))
             || self.slotted.as_ref().is_some_and(|c| c.simples.iter().any(simple_has_scope))
     }
 }
@@ -757,8 +840,26 @@ fn simple_has_scope(s: &SimpleSelector) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct TestElement(pub Option<TargetRel>);
+
+    impl SelectorElement for TestElement {
+        fn local_name(&self) -> &str { "div" }
+        fn id(&self) -> Option<&str> { Some("s") }
+        fn has_class(self, _: &str) -> bool { false }
+        fn attr(&self, name: &str) -> Option<&str> { (name == "id").then_some("s") }
+        fn parent_element(self) -> Option<Self> { None }
+        fn prev_element_sibling(self) -> Option<Self> { None }
+        fn next_element_sibling(self) -> Option<Self> { None }
+        fn first_element_child(self) -> Option<Self> { None }
+        fn is_empty(self) -> bool { true }
+        fn is_root(self) -> bool { true }
+        fn pseudo_state(self) -> PseudoState { PseudoState::default() }
+        fn scroll_target_rel(&self) -> Option<TargetRel> { self.0 }
+    }
 
     #[test]
     fn parses_specificity_and_an_plus_b() {

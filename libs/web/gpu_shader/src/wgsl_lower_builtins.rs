@@ -19,14 +19,17 @@ impl<'a, 'b> WgslCtx<'a, 'b> {
                     WgslType::Array(elem, _) => wgsl_array_stride(elem, &self.env.checked.structs),
                     _ => 4,
                 };
-                let elem_words = (elem_bytes / 4).max(1);
                 let words = self.buf_words_expr(sp.binding);
                 let two = self.f.expr(ExprKind::Lit(IrLit::U32(2)), TY_U32);
                 let base_words = self.f.expr(ExprKind::Binary(BinOp::Shr, sp.byte_off, two), TY_U32);
                 let hi = self.f.expr(ExprKind::Builtin(Builtin::Max, vec![words, base_words]), TY_U32);
                 let rem = self.f.expr(ExprKind::Binary(BinOp::Sub, hi, base_words), TY_U32);
-                let div = self.f.expr(ExprKind::Lit(IrLit::U32(elem_words)), TY_U32);
-                return Ok(self.f.expr(ExprKind::Binary(BinOp::Div, rem, div), TY_U32));
+                // Counted in bytes: an element's stride need not be a whole number of words
+                // (an f16 has a 2-byte stride, a struct of three f16s a 6-byte one).
+                let four = self.f.expr(ExprKind::Lit(IrLit::U32(4)), TY_U32);
+                let rem_bytes = self.f.expr(ExprKind::Binary(BinOp::Mul, rem, four), TY_U32);
+                let div = self.f.expr(ExprKind::Lit(IrLit::U32(elem_bytes.max(1))), TY_U32);
+                return Ok(self.f.expr(ExprKind::Binary(BinOp::Div, rem_bytes, div), TY_U32));
             }
             return Ok(self.f.expr(ExprKind::Lit(IrLit::U32(0)), TY_U32));
         }

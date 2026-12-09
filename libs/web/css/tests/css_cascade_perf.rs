@@ -133,3 +133,56 @@ fn scoped_element_and_pseudo_cascade() {
         eprintln!("CSS_CASCADE_BENCH n={count} style_ms={style_ms:.3}");
     }
 }
+
+#[test]
+fn root_is_where_attr_buckets_and_presentational_hints_precedence() {
+    use makepad_web_css::{RuleOriginKind, StyleScratch};
+
+    let mut engine = StyleEngine::new();
+    engine.add_author_stylesheet(parse_stylesheet(r#"
+        :root { color: #112233; }
+        :where(.card, .title) { margin-top: 7px; }
+        :is(.card, #lead) { padding-left: 9px; }
+        [data-status="new"] { padding-right: 11px; }
+        #lead { width: 200px; }
+    "#));
+    engine.set_presentational_hints(parse_stylesheet(r#"
+        :where(article[width="100"]) { width: 100px; }
+        :where(span[data-status="new"]) { padding-right: 3px; margin-bottom: 5px; }
+    "#));
+    let vp = ViewportCtx { width: 1280.0, height: 800.0, ..Default::default() };
+    let mut scratch = StyleScratch::default();
+    let root_el = Element { index: 0, count: 6 };
+    let root_style = engine.compute_style_scoped_cq_bloom_with_scratch(
+        root_el, None, &[], vp, None, Default::default(), ContainerScope::EMPTY, None, &mut scratch,
+    );
+    assert_eq!(root_style.inherited.color, makepad_web_types::Color::rgb(0x11, 0x22, 0x33), ":root matches root");
+
+    let card_el = Element { index: 1, count: 6 };
+    let card_style = engine.compute_style_scoped_cq_bloom_with_scratch(
+        card_el, Some(&root_style), &[], vp, None, Default::default(), ContainerScope::EMPTY, None, &mut scratch,
+    );
+    assert_eq!(card_style.box_style.margin.top, makepad_web_css::LengthOrAuto::px(7.0), ":where multi-branch matches");
+    assert_eq!(card_style.box_style.padding.left, makepad_web_css::LengthPercentage::Px(9.0), ":is multi-branch matches");
+    assert_eq!(card_style.box_style.width, makepad_web_css::LengthOrAuto::px(200.0), "author beats presentational hint");
+
+    let span_el = Element { index: 4, count: 6 };
+    let span_style = engine.compute_style_scoped_cq_bloom_with_scratch(
+        span_el, Some(&card_style), &[], vp, None, Default::default(), ContainerScope::EMPTY, None, &mut scratch,
+    );
+    assert_eq!(span_style.box_style.padding.right, makepad_web_css::LengthPercentage::Px(11.0), "author [data-status=new] beats hint");
+    assert_eq!(span_style.box_style.margin.bottom, makepad_web_css::LengthOrAuto::px(5.0), "hint applies when author does not override");
+
+    let (_, matched) = engine.inspect_matched_rules(span_el, &[], vp, None, Default::default(), ContainerScope::EMPTY);
+    assert!(
+        matched.iter().any(|r| r.origin == RuleOriginKind::PresentationalHint),
+        "DevTools inspect_matched_rules reports PresentationalHint from StyleEngine::pres_hints",
+    );
+
+    // Updating presentational hints dynamically replaces previous hints without rebuilding author sheets.
+    engine.set_presentational_hints(parse_stylesheet(r#":where(span[data-status="new"]) { margin-bottom: 13px; }"#));
+    let span_style2 = engine.compute_style_scoped_cq_bloom_with_scratch(
+        span_el, Some(&card_style), &[], vp, None, Default::default(), ContainerScope::EMPTY, None, &mut scratch,
+    );
+    assert_eq!(span_style2.box_style.margin.bottom, makepad_web_css::LengthOrAuto::px(13.0));
+}

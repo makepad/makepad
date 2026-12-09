@@ -1,68 +1,19 @@
 //! 128-sample render-quantum `AudioGraph` with iterative Tarjan SCC cycle detection,
 //! zero-delay feedback muting, cycle-breaking `DelayNode` scheduling, and Kahn topological eval.
 
-use crate::buffer::{compute_channel_count, sanitize_quantum, sanitize_sample, AudioBus};
+use crate::buffer::{compute_channel_count, flush_denormals, AudioBus};
 use crate::engine::{GraphEvent, RetiredResource};
 use crate::nodes_spatial::AudioListenerState;
+use crate::graph_topology::{self, TopologyScratch};
 use crate::spsc::SpscProducer;
 use crate::{AudioError, AudioLimits, MAX_CHANNELS, RENDER_QUANTUM_FRAMES};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub use crate::graph_node::{
-    EdgeTarget, GraphEdge, GraphNode, NodeId, NodeKind, NodeSpec, ParamIndex,
+    EdgeTarget, GraphEdge, GraphNode, NodeId, NodeKind, NodeSpec, ParamIndex, Tail,
 };
 
-/// Pre-allocated scratch buffers for zero-allocation schedule rebuilds.
-struct TopologyScratch {
-    reachable: Vec<bool>,
-    muted_by_cycle: Vec<bool>,
-    is_cycle_delay: Vec<bool>,
-    cycle_delays: Vec<u32>,
-    topo_order: Vec<u32>,
-    // CSR forward & reverse adjacency:
-    adj_head: Vec<usize>,
-    adj_to: Vec<u32>,
-    adj_is_audio: Vec<bool>,
-    rev_head: Vec<usize>,
-    rev_from: Vec<u32>,
-    // Iterative Tarjan SCC state:
-    index: Vec<u32>,
-    lowlink: Vec<u32>,
-    on_stack: Vec<bool>,
-    scc_id: Vec<u32>,
-    tarjan_stack: Vec<u32>,
-    dfs_stack: Vec<(u32, usize)>,
-    scc_members: Vec<u32>,
-    // Reverse BFS & Kahn queue:
-    queue: Vec<u32>,
-    in_degree: Vec<u32>,
-}
-
-impl TopologyScratch {
-    fn new(max_nodes: usize, max_edges: usize) -> Self {
-        Self {
-            reachable: vec![false; max_nodes],
-            muted_by_cycle: vec![false; max_nodes],
-            is_cycle_delay: vec![false; max_nodes],
-            cycle_delays: Vec::with_capacity(max_nodes),
-            topo_order: Vec::with_capacity(max_nodes),
-            adj_head: vec![0; max_nodes + 1],
-            adj_to: Vec::with_capacity(max_edges),
-            adj_is_audio: Vec::with_capacity(max_edges),
-            rev_head: vec![0; max_nodes + 1],
-            rev_from: Vec::with_capacity(max_edges),
-            index: vec![u32::MAX; max_nodes],
-            lowlink: vec![0; max_nodes],
-            on_stack: vec![false; max_nodes],
-            scc_id: vec![u32::MAX; max_nodes],
-            tarjan_stack: Vec::with_capacity(max_nodes),
-            dfs_stack: Vec::with_capacity(max_nodes),
-            scc_members: Vec::with_capacity(max_nodes),
-            queue: Vec::with_capacity(max_nodes),
-            in_degree: vec![0; max_nodes],
-        }
-    }
-}
 
 /// Complete 128-sample pull-evaluated W3C audio graph.
 pub struct AudioGraph {
@@ -77,6 +28,7 @@ pub struct AudioGraph {
     scratch: TopologyScratch,
     event_tx: Option<SpscProducer<GraphEvent>>,
     retired_tx: Option<SpscProducer<RetiredResource>>,
+    pending_events: VecDeque<GraphEvent>,
     offline_events: Vec<GraphEvent>,
     // Reused for the input ports of the node currently being mixed.
     input_channel_counts: [usize; u8::MAX as usize],
@@ -112,6 +64,7 @@ impl AudioGraph {
             scratch: TopologyScratch::new(cap, max_edges),
             event_tx,
             retired_tx,
+            pending_events: VecDeque::with_capacity(cap),
             offline_events: Vec::new(),
             input_channel_counts: [0; u8::MAX as usize],
             dest_mix_bus: AudioBus::new(dest_channels.clamp(1, MAX_CHANNELS), dest_channels.clamp(1, MAX_CHANNELS)),
@@ -309,257 +262,7 @@ impl AudioGraph {
 
     /// Rebuild pull-reachability, Tarjan SCC cycle rules, and Kahn topological schedule (`O(V + E)`).
     pub fn rebuild_schedule(&mut self) {
-        let n = self.nodes.len();
-        let sc = &mut self.scratch;
-
-        sc.reachable.fill(false);
-        sc.muted_by_cycle.fill(false);
-        sc.is_cycle_delay.fill(false);
-        sc.cycle_delays.clear();
-        sc.topo_order.clear();
-
-        // 1. Build forward & reverse CSR adjacency arrays without allocating.
-        sc.adj_head.fill(0);
-        sc.rev_head.fill(0);
-        for e in &self.edges {
-            let u = e.src_node.0 as usize;
-            let v = edge_dst_node(e.target).0 as usize;
-            if u < n && v < n && self.nodes[u].is_some() && self.nodes[v].is_some() {
-                sc.adj_head[u + 1] += 1;
-                sc.rev_head[v + 1] += 1;
-            }
-        }
-        for i in 0..n {
-            sc.adj_head[i + 1] += sc.adj_head[i];
-            sc.rev_head[i + 1] += sc.rev_head[i];
-        }
-        let total_e = sc.adj_head[n];
-        sc.adj_to.resize(total_e, 0);
-        sc.adj_is_audio.resize(total_e, false);
-        sc.rev_from.resize(total_e, 0);
-
-        // Reuse `in_degree` temporarily as per-node write cursor.
-        sc.in_degree.fill(0);
-        for e in &self.edges {
-            let u = e.src_node.0 as usize;
-            let v = edge_dst_node(e.target).0 as usize;
-            if u < n && v < n && self.nodes[u].is_some() && self.nodes[v].is_some() {
-                let pos = sc.adj_head[u] + sc.in_degree[u] as usize;
-                sc.adj_to[pos] = v as u32;
-                sc.adj_is_audio[pos] = matches!(e.target, EdgeTarget::NodeInput { .. });
-                sc.in_degree[u] += 1;
-            }
-        }
-        sc.in_degree.fill(0);
-        for e in &self.edges {
-            let u = e.src_node.0 as usize;
-            let v = edge_dst_node(e.target).0 as usize;
-            if u < n && v < n && self.nodes[u].is_some() && self.nodes[v].is_some() {
-                let pos = sc.rev_head[v] + sc.in_degree[v] as usize;
-                sc.rev_from[pos] = u as u32;
-                sc.in_degree[v] += 1;
-            }
-        }
-
-        // 2. Pull-reachability: reverse BFS from Destination(0), Analyser, MediaStreamDest,
-        // and any active scheduled sources (so onended always fires accurately).
-        sc.queue.clear();
-        for (i, slot) in self.nodes.iter().enumerate() {
-            if let Some(node) = slot {
-                if node.kind.is_sink() || node.kind.is_active_scheduled_source() {
-                    sc.reachable[i] = true;
-                    sc.queue.push(i as u32);
-                }
-            }
-        }
-        let mut q_head = 0usize;
-        while q_head < sc.queue.len() {
-            let v = sc.queue[q_head] as usize;
-            q_head += 1;
-            for ei in sc.rev_head[v]..sc.rev_head[v + 1] {
-                let u = sc.rev_from[ei] as usize;
-                if !sc.reachable[u] {
-                    sc.reachable[u] = true;
-                    sc.queue.push(u as u32);
-                }
-            }
-        }
-
-        // 3. Iterative Tarjan SCC on full directed graph (audio + param edges).
-        const UNVISITED: u32 = u32::MAX;
-        sc.index.fill(UNVISITED);
-        sc.lowlink.fill(0);
-        sc.on_stack.fill(false);
-        sc.scc_id.fill(UNVISITED);
-        sc.tarjan_stack.clear();
-        sc.dfs_stack.clear();
-        let mut next_idx = 0u32;
-        let mut cur_scc = 0u32;
-
-        for start in 0..n {
-            if self.nodes[start].is_none() || !sc.reachable[start] || sc.index[start] != UNVISITED {
-                continue;
-            }
-            sc.index[start] = next_idx;
-            sc.lowlink[start] = next_idx;
-            next_idx += 1;
-            sc.on_stack[start] = true;
-            sc.tarjan_stack.push(start as u32);
-            sc.dfs_stack.push((start as u32, sc.adj_head[start]));
-
-            while let Some(&mut (u, ref mut ei)) = sc.dfs_stack.last_mut() {
-                let uu = u as usize;
-                if *ei < sc.adj_head[uu + 1] {
-                    let e_pos = *ei;
-                    *ei += 1;
-                    let v = sc.adj_to[e_pos] as usize;
-                    if !sc.reachable[v] {
-                        continue;
-                    }
-                    if sc.index[v] == UNVISITED {
-                        sc.index[v] = next_idx;
-                        sc.lowlink[v] = next_idx;
-                        next_idx += 1;
-                        sc.on_stack[v] = true;
-                        sc.tarjan_stack.push(v as u32);
-                        sc.dfs_stack.push((v as u32, sc.adj_head[v]));
-                    } else if sc.on_stack[v] {
-                        sc.lowlink[uu] = sc.lowlink[uu].min(sc.index[v]);
-                    }
-                } else {
-                    sc.dfs_stack.pop();
-                    if let Some(&(parent, _)) = sc.dfs_stack.last() {
-                        sc.lowlink[parent as usize] =
-                            sc.lowlink[parent as usize].min(sc.lowlink[uu]);
-                    }
-                    if sc.lowlink[uu] == sc.index[uu] {
-                        sc.scc_members.clear();
-                        while let Some(w) = sc.tarjan_stack.pop() {
-                            sc.on_stack[w as usize] = false;
-                            sc.scc_id[w as usize] = cur_scc;
-                            sc.scc_members.push(w);
-                            if w == u {
-                                break;
-                            }
-                        }
-                        let is_cyclic = if sc.scc_members.len() > 1 {
-                            true
-                        } else {
-                            let w = sc.scc_members[0] as usize;
-                            (sc.adj_head[w]..sc.adj_head[w + 1]).any(|k| sc.adj_to[k] as usize == w)
-                        };
-                        if is_cyclic {
-                            let mut found_delay = false;
-                            // A DelayNode breaks a cycle only when the cycle enters via its
-                            // audio input (not purely via delayTime param) and leaves to the SCC.
-                            for &m in &sc.scc_members {
-                                let mi = m as usize;
-                                let is_d = self.nodes[mi]
-                                    .as_ref()
-                                    .is_some_and(|nd| nd.kind.is_delay());
-                                if !is_d {
-                                    continue;
-                                }
-                                let has_out_in_scc = (sc.adj_head[mi]..sc.adj_head[mi + 1])
-                                    .any(|k| sc.scc_id[sc.adj_to[k] as usize] == cur_scc);
-                                if !has_out_in_scc {
-                                    continue;
-                                }
-                                let has_audio_in_from_scc = sc.scc_members.iter().any(|&src_m| {
-                                    let si = src_m as usize;
-                                    (sc.adj_head[si]..sc.adj_head[si + 1])
-                                        .any(|k| sc.adj_to[k] == m && sc.adj_is_audio[k])
-                                });
-                                if has_audio_in_from_scc {
-                                    found_delay = true;
-                                    sc.is_cycle_delay[mi] = true;
-                                    sc.cycle_delays.push(m);
-                                }
-                            }
-                            if !found_delay {
-                                for &m in &sc.scc_members {
-                                    sc.muted_by_cycle[m as usize] = true;
-                                }
-                            }
-                        }
-                        cur_scc += 1;
-                    }
-                }
-            }
-        }
-
-        // 4. Kahn topological sort over reachable non-muted nodes (cutting outgoing edges from cycle delays).
-        for _pass in 0..2 {
-            sc.topo_order.clear();
-            sc.in_degree.fill(0);
-            for u in 0..n {
-                if !sc.reachable[u] || sc.muted_by_cycle[u] || sc.is_cycle_delay[u] {
-                    continue;
-                }
-                for ei in sc.adj_head[u]..sc.adj_head[u + 1] {
-                    let v = sc.adj_to[ei] as usize;
-                    if sc.reachable[v] && !sc.muted_by_cycle[v] {
-                        sc.in_degree[v] += 1;
-                    }
-                }
-            }
-            sc.queue.clear();
-            for v in 0..n {
-                if self.nodes[v].is_some()
-                    && sc.reachable[v]
-                    && !sc.muted_by_cycle[v]
-                    && sc.in_degree[v] == 0
-                {
-                    sc.queue.push(v as u32);
-                }
-            }
-            let mut kh = 0usize;
-            while kh < sc.queue.len() {
-                let u = sc.queue[kh];
-                kh += 1;
-                sc.topo_order.push(u);
-                let uu = u as usize;
-                if sc.is_cycle_delay[uu] {
-                    continue;
-                }
-                for ei in sc.adj_head[uu]..sc.adj_head[uu + 1] {
-                    let v = sc.adj_to[ei] as usize;
-                    if sc.reachable[v] && !sc.muted_by_cycle[v] && sc.in_degree[v] > 0 {
-                        sc.in_degree[v] -= 1;
-                        if sc.in_degree[v] == 0 {
-                            sc.queue.push(v as u32);
-                        }
-                    }
-                }
-            }
-            // If a zero-delay sub-cycle remained inside a mixed SCC, mute those remaining nodes and re-sort.
-            let mut found_residual_cycle = false;
-            for v in 0..n {
-                if self.nodes[v].is_some()
-                    && sc.reachable[v]
-                    && !sc.muted_by_cycle[v]
-                    && sc.in_degree[v] > 0
-                {
-                    sc.muted_by_cycle[v] = true;
-                    found_residual_cycle = true;
-                }
-            }
-            if !found_residual_cycle {
-                break;
-            }
-        }
-
-        // Zero outputs of any muted-by-cycle nodes right away.
-        for (i, slot) in self.nodes.iter_mut().enumerate() {
-            if sc.muted_by_cycle[i] {
-                if let Some(nd) = slot {
-                    for out in &mut nd.outputs {
-                        out.silence(1);
-                    }
-                }
-            }
-        }
-
+        graph_topology::rebuild_schedule(&mut self.nodes, &self.edges, &mut self.scratch);
         self.topology_dirty = false;
     }
 
@@ -578,6 +281,7 @@ impl AudioGraph {
         if self.topology_dirty {
             self.rebuild_schedule();
         }
+        flush_pending_events(&self.event_tx, &mut self.pending_events);
         let frame = self.current_frame;
         let sr = self.sample_rate;
         let retired_tx = &self.retired_tx;
@@ -611,12 +315,16 @@ impl AudioGraph {
                 }
             }
             if let Some(nd) = self.nodes[idx].as_deref_mut() {
-                let ch_hint = nd.channel_count;
+                // A cycle delay is active while its tail from earlier input lasts.
+                nd.active = nd.tail_left > 0;
                 let (kind, outputs) = (&mut nd.kind, &mut nd.outputs);
                 if let NodeKind::Delay(delay) = kind {
                     let mod_opt = if has_mod { Some(&mod_buf) } else { None };
-                    delay.read_cycle_output(frame, sr, mod_opt, ch_hint, &mut outputs[0], &mut retire_curve);
-                    sanitize_quantum(&mut outputs[0]);
+                    delay.read_cycle_output(frame, sr, mod_opt, &mut outputs[0], &mut retire_curve);
+                    flush_denormals(&mut outputs[0]);
+                }
+                if !nd.active {
+                    outputs[0].silence(1);
                 }
             }
         }
@@ -628,6 +336,10 @@ impl AudioGraph {
             let idx = id as usize;
             if self.scratch.muted_by_cycle[idx] {
                 if let Some(nd) = self.nodes[idx].as_deref_mut() {
+                    nd.active = false;
+                    for inp in &mut nd.inputs {
+                        inp.silence(1);
+                    }
                     for out in &mut nd.outputs {
                         out.silence(1);
                     }
@@ -642,20 +354,28 @@ impl AudioGraph {
                 continue;
             };
 
-            // 2a. Mix incoming audio edges per input port according to W3C §1.6.
+            // 2a. Mix incoming audio edges per input port according to W3C §1.6. An input is
+            // active when an actively processing node feeds it; an inactive node feeds one
+            // channel of silence. Self-edges (e.g. a cycle-breaking DelayNode connected to itself)
+            // read from `node.outputs` directly while `node` is taken out of `self.nodes`.
             let n_in = node.inputs.len();
             let max_ch_per_in = &mut self.input_channel_counts[..n_in];
             if n_in > 0 {
                 max_ch_per_in.fill(0);
+                node.input_active.fill(false);
                 for e in &self.edges {
                     if let EdgeTarget::NodeInput { node: dst_id, input } = e.target {
-                        if dst_id.0 == id {
-                            let inp = input as usize;
-                            if inp < n_in {
-                                if let Some(src) = self.nodes[e.src_node.0 as usize].as_deref() {
-                                    if let Some(bus) = src.outputs.get(e.src_output as usize) {
-                                        max_ch_per_in[inp] = max_ch_per_in[inp].max(bus.channels());
-                                    }
+                        let inp = input as usize;
+                        if dst_id.0 == id && inp < n_in {
+                            let src_ref = if e.src_node.0 == id {
+                                Some(&node)
+                            } else {
+                                self.nodes[e.src_node.0 as usize].as_ref()
+                            };
+                            if let Some(src) = src_ref {
+                                if let Some(bus) = src.outputs.get(e.src_output as usize) {
+                                    max_ch_per_in[inp] = max_ch_per_in[inp].max(bus.channels());
+                                    node.input_active[inp] |= src.active;
                                 }
                             }
                         }
@@ -671,20 +391,23 @@ impl AudioGraph {
                 }
                 for e in &self.edges {
                     if let EdgeTarget::NodeInput { node: dst_id, input } = e.target {
-                        if dst_id.0 == id {
-                            let inp = input as usize;
-                            if inp < n_in {
-                                if let Some(src) = self.nodes[e.src_node.0 as usize].as_deref() {
-                                    if let Some(bus) = src.outputs.get(e.src_output as usize) {
-                                        node.inputs[inp]
-                                            .mix_from(bus, node.channel_interpretation);
-                                    }
+                        let inp = input as usize;
+                        if dst_id.0 == id && inp < n_in {
+                            if e.src_node.0 == id {
+                                let (inputs, outputs) = (&mut node.inputs, &node.outputs);
+                                if let Some(bus) = outputs.get(e.src_output as usize) {
+                                    inputs[inp].mix_from(bus, node.channel_interpretation);
+                                }
+                            } else if let Some(src) = self.nodes[e.src_node.0 as usize].as_deref() {
+                                if let Some(bus) = src.outputs.get(e.src_output as usize) {
+                                    node.inputs[inp].mix_from(bus, node.channel_interpretation);
                                 }
                             }
                         }
                     }
                 }
             }
+            let any_input = node.input_active.iter().any(|&a| a);
 
             // 2b. Mix incoming AudioParam modulation (downmixed to mono via Speakers).
             for p in 0..node.param_mod.len() {
@@ -694,14 +417,22 @@ impl AudioGraph {
             if !node.param_mod.is_empty() {
                 for e in &self.edges {
                     if let EdgeTarget::Param { node: dst_id, param } = e.target {
-                        if dst_id.0 == id {
-                            let p = param.0 as usize;
-                            if p < node.param_mod.len() {
-                                if let Some(src) = self.nodes[e.src_node.0 as usize].as_deref() {
-                                    if let Some(bus) = src.outputs.get(e.src_output as usize) {
-                                        bus.mix_to_mono(&mut node.param_mod[p]);
-                                        node.param_has_mod[p] = true;
-                                    }
+                        let p = param.0 as usize;
+                        if dst_id.0 == id && p < node.param_mod.len() {
+                            if e.src_node.0 == id {
+                                let (param_mod, param_has_mod, outputs) = (
+                                    &mut node.param_mod,
+                                    &mut node.param_has_mod,
+                                    &node.outputs,
+                                );
+                                if let Some(bus) = outputs.get(e.src_output as usize) {
+                                    bus.mix_to_mono(&mut param_mod[p]);
+                                    param_has_mod[p] = true;
+                                }
+                            } else if let Some(src) = self.nodes[e.src_node.0 as usize].as_deref() {
+                                if let Some(bus) = src.outputs.get(e.src_output as usize) {
+                                    bus.mix_to_mono(&mut node.param_mod[p]);
+                                    node.param_has_mod[p] = true;
                                 }
                             }
                         }
@@ -709,156 +440,142 @@ impl AudioGraph {
                 }
             }
 
-            // 2c. Process node DSP.
+            // 2c. Process node DSP. Sources and worklets say whether they were actively
+            // processing; every other node follows its inputs, plus its tail.
+            let tail = node.kind.tail(sr);
+            if is_cycle_delay {
+                if let NodeKind::Delay(n) = &mut node.kind {
+                    n.write_cycle_input(&node.inputs[0]);
+                }
+                node.tail_left = match tail {
+                    Tail::Frames(n) if any_input => n,
+                    _ => node.tail_left.saturating_sub(RENDER_QUANTUM_FRAMES as u64),
+                };
+                self.nodes[idx] = Some(node);
+                continue;
+            }
             let mut ended = false;
+            let mut active = any_input;
+            let interpretation = node.channel_interpretation;
             {
-                let (kind, inputs, outputs, param_mod, param_has_mod) = (
+                let (kind, inputs, input_active, outputs, param_mod, param_has_mod) = (
                     &mut node.kind,
                     &node.inputs,
+                    &node.input_active,
                     &mut node.outputs,
                     &node.param_mod,
                     &node.param_has_mod,
                 );
+                let m = |p: usize| pmod(p, param_has_mod, param_mod);
                 match kind {
                     NodeKind::Worklet(n) => {
-                        let was_active = n.active;
-                        n.process(
-                            frame, sr, inputs, max_ch_per_in, outputs,
+                        active = n.process(
+                            frame, sr, inputs, input_active, outputs,
                             param_has_mod, param_mod, &mut retire_curve,
                         );
-                        self.topology_dirty |= was_active && !n.active;
                     }
                     NodeKind::Destination { .. } => {}
                     NodeKind::Gain(n) => {
-                        n.process(
-                            frame,
-                            sr,
-                            &inputs[0],
-                            pmod(0, param_has_mod, param_mod),
-                            &mut outputs[0],
-                            &mut retire_curve,
-                        );
+                        n.process(frame, sr, &inputs[0], m(0), &mut outputs[0], &mut retire_curve);
                     }
                     NodeKind::Oscillator(n) => {
-                        ended = n.process(
-                            frame,
-                            sr,
-                            pmod(0, param_has_mod, param_mod),
-                            pmod(1, param_has_mod, param_mod),
-                            &mut outputs[0],
-                            &mut retire_curve,
-                        );
+                        ended = n.process(frame, sr, m(0), m(1), &mut outputs[0], &mut retire_curve);
+                        active = n.playing();
                     }
                     NodeKind::AudioBufferSource(n) => {
-                        ended = n.process(
-                            frame,
-                            sr,
-                            pmod(0, param_has_mod, param_mod),
-                            pmod(1, param_has_mod, param_mod),
-                            &mut outputs[0],
-                            &mut retire_curve,
-                        );
+                        ended = n.process(frame, sr, m(0), m(1), &mut outputs[0], &mut retire_curve);
+                        active = n.playing();
                     }
                     NodeKind::ConstantSource(n) => {
-                        ended = n.process(
-                            frame,
-                            sr,
-                            pmod(0, param_has_mod, param_mod),
-                            &mut outputs[0],
-                            &mut retire_curve,
-                        );
+                        ended = n.process(frame, sr, m(0), &mut outputs[0], &mut retire_curve);
+                        active = n.playing();
                     }
                     NodeKind::BiquadFilter(n) => {
                         n.process(
-                            frame,
-                            sr,
-                            &inputs[0],
-                            pmod(0, param_has_mod, param_mod),
-                            pmod(1, param_has_mod, param_mod),
-                            pmod(2, param_has_mod, param_mod),
-                            pmod(3, param_has_mod, param_mod),
-                            &mut outputs[0],
-                            &mut retire_curve,
+                            frame, sr, &inputs[0], m(0), m(1), m(2), m(3),
+                            &mut outputs[0], &mut retire_curve,
                         );
                     }
                     NodeKind::IirFilter(n) => n.process(&inputs[0], &mut outputs[0]),
                     NodeKind::Delay(n) => {
-                        if is_cycle_delay {
-                            n.write_cycle_input(&inputs[0]);
-                        } else {
-                            n.process(
-                                frame,
-                                sr,
-                                &inputs[0],
-                                pmod(0, param_has_mod, param_mod),
-                                &mut outputs[0],
-                                &mut retire_curve,
-                            );
-                        }
+                        n.process(frame, sr, &inputs[0], m(0), &mut outputs[0], &mut retire_curve);
                     }
                     NodeKind::StereoPanner(n) => {
-                        n.process(
-                            frame,
-                            sr,
-                            &inputs[0],
-                            pmod(0, param_has_mod, param_mod),
-                            &mut outputs[0],
-                            &mut retire_curve,
-                        );
+                        n.process(frame, sr, &inputs[0], m(0), &mut outputs[0], &mut retire_curve);
                     }
                     NodeKind::Panner(n) => {
-                        let mods = [
-                            pmod(0, param_has_mod, param_mod),
-                            pmod(1, param_has_mod, param_mod),
-                            pmod(2, param_has_mod, param_mod),
-                            pmod(3, param_has_mod, param_mod),
-                            pmod(4, param_has_mod, param_mod),
-                            pmod(5, param_has_mod, param_mod),
-                        ];
+                        let mods = [m(0), m(1), m(2), m(3), m(4), m(5)];
                         n.process(
-                            frame,
-                            sr,
-                            &self.listener,
-                            &inputs[0],
-                            mods,
-                            &mut outputs[0],
-                            &mut retire_curve,
+                            frame, sr, &self.listener, &inputs[0], mods,
+                            &mut outputs[0], &mut retire_curve,
                         );
                     }
                     NodeKind::DynamicsCompressor(n) => {
-                        let mods = [
-                            pmod(0, param_has_mod, param_mod),
-                            pmod(1, param_has_mod, param_mod),
-                            pmod(2, param_has_mod, param_mod),
-                            pmod(3, param_has_mod, param_mod),
-                            pmod(4, param_has_mod, param_mod),
-                        ];
+                        let mods = [m(0), m(1), m(2), m(3), m(4)];
                         n.process(frame, sr, &inputs[0], mods, &mut outputs[0], &mut retire_curve);
                     }
-                    NodeKind::WaveShaper(n) => n.process(&inputs[0], &mut outputs[0]),
-                    NodeKind::Convolver(n) => n.process(&inputs[0], &mut outputs[0]),
+                    NodeKind::WaveShaper(n) => {
+                        n.process(&inputs[0], &mut outputs[0]);
+                        if n.has_dc_output() {
+                            active = true;
+                        }
+                    }
+                    NodeKind::Convolver(n) => n.process(&inputs[0], interpretation, &mut outputs[0]),
                     NodeKind::ChannelSplitter(n) => n.process(&inputs[0], outputs),
                     NodeKind::ChannelMerger(n) => n.process(inputs, &mut outputs[0]),
                     NodeKind::Analyser(n) => n.process(&inputs[0], &mut outputs[0]),
-                    NodeKind::MediaElementSource(n) => n.process(sr, &mut outputs[0]),
-                    NodeKind::MediaStreamSource(n) => n.process(&mut outputs[0]),
+                    NodeKind::MediaElementSource(n) => {
+                        n.process(sr, &mut outputs[0]);
+                        active = true;
+                    }
+                    NodeKind::MediaStreamSource(n) => {
+                        n.process(&mut outputs[0]);
+                        active = true;
+                    }
                     NodeKind::MediaStreamDestination(n) => n.process(&inputs[0]),
                 }
             }
-
+            active = match tail {
+                Tail::None => active,
+                Tail::Frames(n) => {
+                    node.tail_left = if active {
+                        n
+                    } else {
+                        node.tail_left.saturating_sub(RENDER_QUANTUM_FRAMES as u64)
+                    };
+                    active || node.tail_left > 0
+                }
+                Tail::Ringing => {
+                    let dsp_ringing = match &node.kind {
+                        NodeKind::BiquadFilter(n) => n.has_tail_state(),
+                        NodeKind::IirFilter(n) => n.has_tail_state(),
+                        NodeKind::DynamicsCompressor(n) => n.has_pending_tail(),
+                        NodeKind::Panner(n) => n.has_pending_tail(),
+                        _ => false,
+                    };
+                    active || dsp_ringing || node.outputs.iter().any(|o| !o.is_silent())
+                }
+            };
+            node.active = active;
             for out in &mut node.outputs {
-                sanitize_quantum(out);
+                if active {
+                    flush_denormals(out);
+                } else {
+                    out.silence(1);
+                }
             }
             self.nodes[idx] = Some(node);
 
             if ended {
                 emit_graph_event(
                     &self.event_tx,
+                    &mut self.pending_events,
                     &mut self.offline_events,
                     GraphEvent::SourceEnded { node: NodeId(id) },
                 );
             }
         }
+        flush_pending_events(&self.event_tx, &mut self.pending_events);
 
         // Phase 3: write Destination(0)'s mixed output into `out_channels` and advance clock.
         let target_ch = out_channels.len();
@@ -870,10 +587,7 @@ impl AudioGraph {
             }
             let copy_ch = target_ch.min(self.dest_mix_bus.channels());
             for (c, out_ch) in out_channels.iter_mut().take(copy_ch).enumerate() {
-                let src = self.dest_mix_bus.channel(c);
-                for i in 0..RENDER_QUANTUM_FRAMES {
-                    out_ch[i] = sanitize_sample(src[i]);
-                }
+                out_ch[..RENDER_QUANTUM_FRAMES].copy_from_slice(&self.dest_mix_bus.channel(c)[..RENDER_QUANTUM_FRAMES]);
             }
             for out_ch in out_channels.iter_mut().skip(copy_ch) {
                 out_ch.fill(0.0);
@@ -881,13 +595,6 @@ impl AudioGraph {
         }
 
         self.current_frame += RENDER_QUANTUM_FRAMES as u64;
-    }
-}
-
-#[inline]
-fn edge_dst_node(target: EdgeTarget) -> NodeId {
-    match target {
-        EdgeTarget::NodeInput { node, .. } | EdgeTarget::Param { node, .. } => node,
     }
 }
 
@@ -905,13 +612,33 @@ fn pmod<'a>(
 }
 
 #[inline]
+fn flush_pending_events(
+    event_tx: &Option<SpscProducer<GraphEvent>>,
+    pending_events: &mut VecDeque<GraphEvent>,
+) {
+    let Some(ref tx) = event_tx else { return };
+    while let Some(ev) = pending_events.pop_front() {
+        if let Err(ev) = tx.push(ev) {
+            pending_events.push_front(ev);
+            break;
+        }
+    }
+}
+
+#[inline]
 fn emit_graph_event(
     event_tx: &Option<SpscProducer<GraphEvent>>,
+    pending_events: &mut VecDeque<GraphEvent>,
     offline_events: &mut Vec<GraphEvent>,
     ev: GraphEvent,
 ) {
     if let Some(ref tx) = event_tx {
-        let _ = tx.push(ev);
+        flush_pending_events(event_tx, pending_events);
+        if let Err(ev) = tx.push(ev) {
+            if pending_events.len() < pending_events.capacity() {
+                pending_events.push_back(ev);
+            }
+        }
     } else {
         offline_events.push(ev);
     }

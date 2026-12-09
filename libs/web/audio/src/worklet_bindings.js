@@ -3,6 +3,8 @@
 (() => {
     const proto = AudioWorklet.prototype;
     const base = proto.contextBase, requests = proto.moduleRequests, submit = proto.submitModule, armClose = proto.armClose;
+    const sharedPort = proto.sharedPort;
+    delete proto.sharedPort;
     delete proto.contextBase;
     delete proto.moduleRequests;
     delete proto.submitModule;
@@ -13,7 +15,11 @@
                 port.close();
                 if (!event.data) { resolve(); return; }
                 const i = event.data.indexOf('\n');
-                reject(new DOMException(event.data.slice(i + 1), event.data.slice(0, i)));
+                const name = event.data.slice(0, i), msg = event.data.slice(i + 1);
+                if (name === 'TypeError') reject(new TypeError(msg));
+                else if (name === 'SyntaxError') reject(new SyntaxError(msg));
+                else if (name === 'RangeError') reject(new RangeError(msg));
+                else reject(new DOMException(msg, name));
             };
         });
     }
@@ -38,6 +44,14 @@
                 contexts.set(worklet, this);
             }
             return scopes.get(this);
+        }
+    });
+    const ports = new WeakMap();
+    Object.defineProperty(proto, 'port', {
+        configurable: true, enumerable: true,
+        get() {
+            if (!ports.has(this)) ports.set(this, sharedPort(contexts.get(this)));
+            return ports.get(this);
         }
     });
     const modules = new WeakMap();

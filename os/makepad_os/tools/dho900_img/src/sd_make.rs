@@ -235,7 +235,7 @@ pub fn build(dir: &Path, recovery: &Path, store: &Path, makepad_mib: u64, out: &
     }
     let len = (USERDATA_LBA + makepad_sectors + 2048) * SECTOR_BYTES;
     let record = BootStrikeRecord::initial(DEFAULT_MAX_STRIKES).encode_sector();
-    crate::write_image(out, len, |file| {
+    crate::write_image(out, len, false, |file| {
         let mut write = || -> io::Result<()> {
             for b in &mut blobs {
                 b.copy(file)?;

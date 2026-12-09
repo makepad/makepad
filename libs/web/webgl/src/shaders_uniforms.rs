@@ -1,7 +1,7 @@
 //! WebGL 1 & WebGL 2 shaders, programs, linking, reflection, and uniform/attribute locations.
 
 use makepad_js::error::JsResult;
-use makepad_js::{JsContext, JsValue, ObjectKind, PropFlags};
+use makepad_js::{JsContext, JsValue, PropFlags};
 use makepad_web_types::{GpuError, GpuShaderVarType, WebGlProgramCompileReq};
 
 use crate::constants as gl;
@@ -420,7 +420,7 @@ pub(crate) fn gl_get_program_info_log(cx: &mut JsContext<'_>, this: JsValue, arg
 }
 
 fn make_active_info_obj(vm: &mut makepad_js::vm::Vm, state: &crate::WebGlHostState, name: &str, size: u32, ty: u32) -> JsValue {
-    let obj = vm.alloc_object(Some(state.protos.active_info), ObjectKind::Ordinary);
+    let obj = vm.alloc_ordinary(Some(state.protos.active_info));
     let (k1, k2, k3) = (vm.atoms.intern("name"), vm.atoms.intern("size"), vm.atoms.intern("type"));
     let s = vm.new_string(name);
     let flags = PropFlags(PropFlags::ENUMERABLE);

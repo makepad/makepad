@@ -4,7 +4,9 @@
 //! with WebGL clip-space Z/Y remapping, `dFdy`/`gl_FrontFacing`/`gl_FragCoord` normalization,
 //! and complete Three.js builtin coverage.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::Instant;
 
 use makepad_shader::shader_ids::ShaderTypeId;
 use makepad_shader::shader_ir::*;
@@ -12,9 +14,17 @@ use makepad_web_types::GpuError;
 
 use crate::glsl_ast::*;
 use crate::glsl_check::*;
-use crate::shader_ident_id;
+use crate::glsl_lower_sampler::{LowerBudget, SamplerFn, SamplerRef, SpecCache};
+use crate::{shader_ident_id, ShaderCompileLimits};
 
-pub fn lower_glsl_program(checked: &CheckedGlslProgram) -> Result<IrModule, GpuError> {
+/// Lowers a checked program, failing as soon as loop unrolling or sampler-helper
+/// specialization takes the IR past `limits` or the compile past its deadline from `started`.
+pub fn lower_glsl_program(
+    checked: &CheckedGlslProgram,
+    limits: &ShaderCompileLimits,
+    started: Instant,
+) -> Result<IrModule, GpuError> {
+    let budget = LowerBudget::new(limits, started);
     let mut m = IrModule::new();
     m.dynamic_samplers = true;
 
@@ -87,7 +97,8 @@ pub fn lower_glsl_program(checked: &CheckedGlslProgram) -> Result<IrModule, GpuE
     }
 
     // 4. Samplers & textures
-    let mut sampler_map: HashMap<String, (GlobalId, u32, GlslSamplerKind, TyId)> = HashMap::new();
+    let mut sampler_map: HashMap<String, SamplerRef> = HashMap::new();
+    let mut sampler_elems: HashMap<String, Vec<SamplerRef>> = HashMap::new();
     for s in &checked.samplers {
         let tt = s.kind.texture_type();
         let tex_ty = m.ty(IrTy::Texture(tt));
@@ -107,6 +118,7 @@ pub fn lower_glsl_program(checked: &CheckedGlslProgram) -> Result<IrModule, GpuE
             if k == 0 {
                 sampler_map.insert(s.name.clone(), (tg, s.slot, s.kind, tex_ty));
             }
+            sampler_elems.entry(s.name.clone()).or_default().push((tg, s.slot + k, s.kind, tex_ty));
         }
     }
 
@@ -166,6 +178,7 @@ pub fn lower_glsl_program(checked: &CheckedGlslProgram) -> Result<IrModule, GpuE
         ubo_by_inst,
         ubo_anon_fields,
         sampler_map,
+        sampler_elems,
         attrib_globals,
         varying_globals,
         frag_out_globals,
@@ -183,11 +196,11 @@ pub fn lower_glsl_program(checked: &CheckedGlslProgram) -> Result<IrModule, GpuE
     };
 
     // 6. Lower vertex stage + vertex_main
-    let (vs_main_fn, vs_priv_inits) = lower_stage(&mut m, &env, GlslStage::Vertex)?;
+    let (vs_main_fn, vs_priv_inits) = lower_stage(&mut m, &env, GlslStage::Vertex, &budget)?;
     build_vertex_entry(&mut m, &env, vs_main_fn, vs_priv_inits);
 
     // 7. Lower fragment stage + fragment_main
-    let (fs_main_fn, fs_priv_inits) = lower_stage(&mut m, &env, GlslStage::Fragment)?;
+    let (fs_main_fn, fs_priv_inits) = lower_stage(&mut m, &env, GlslStage::Fragment, &budget)?;
     build_fragment_entry(&mut m, &env, fs_main_fn, fs_priv_inits);
 
     Ok(m)
@@ -202,7 +215,9 @@ pub(super) struct SharedEnv<'a> {
     pub(super) ubo_globals: Vec<(GlobalId, TyId)>,
     pub(super) ubo_by_inst: HashMap<String, usize>,
     pub(super) ubo_anon_fields: HashMap<String, (usize, u32, TyId)>,
-    pub(super) sampler_map: HashMap<String, (GlobalId, u32, GlslSamplerKind, TyId)>,
+    /// Each sampler's first element, and every element of each sampler (arrays included).
+    pub(super) sampler_map: HashMap<String, SamplerRef>,
+    pub(super) sampler_elems: HashMap<String, Vec<SamplerRef>>,
     pub(super) attrib_globals: Vec<(String, GlobalId, TyId, u32)>,
     pub(super) varying_globals: Vec<(String, GlobalId, TyId, u32, IrInterp)>,
     pub(super) frag_out_globals: Vec<(String, GlobalId, TyId, u32)>,
@@ -237,6 +252,7 @@ fn lower_stage(
     m: &mut IrModule,
     env: &SharedEnv<'_>,
     stage: GlslStage,
+    budget: &LowerBudget,
 ) -> Result<(FuncId, Vec<StagePrivateInit>), GpuError> {
     let unit = match stage {
         GlslStage::Vertex => &env.checked.vertex,
@@ -271,10 +287,17 @@ fn lower_stage(
     let mut fn_defs: Vec<(FuncId, &GlslFunction)> = Vec::new();
     let mut name_counts: HashMap<String, usize> = HashMap::new();
     let mut main_fn: Option<FuncId> = None;
+    // Helpers taking samplers are lowered per call site's samplers (glsl_lower_sampler).
+    let mut sampler_fns: Vec<SamplerFn<'_>> = Vec::new();
+    let spec_cache = SpecCache::default();
 
     for d in &unit.decls {
         if let GlslDecl::Function(func) = d {
             if func.body.is_none() {
+                continue;
+            }
+            if let Some(sf) = SamplerFn::of(func) {
+                sampler_fns.push(sf);
                 continue;
             }
             let ret_g = resolve_type_spec(&func.ret, &env.checked.struct_map, consts)?;
@@ -332,6 +355,11 @@ fn lower_stage(
             fn_sigs: &fn_sigs,
             scopes,
             stmts: Vec::new(),
+            sampler_params: HashMap::new(),
+            loop_consts: Vec::new(),
+            sampler_fns: &sampler_fns,
+            spec_cache: &spec_cache,
+            budget,
         };
         if let Some(body) = &func.body {
             for s in body {
@@ -339,6 +367,7 @@ fn lower_stage(
             }
         }
         ir_f.body = lc.stmts;
+        budget.commit(ir_f.exprs.len());
         m.functions[fid as usize] = ir_f;
     }
 
@@ -600,6 +629,8 @@ fn emit_priv_inits(
     let consts = if stage == GlslStage::Vertex { &env.checked.vs_consts } else { &env.checked.fs_consts };
     let empty_priv = HashMap::new();
     let empty_sigs = Vec::new();
+    let no_spec = RefCell::default();
+    let budget = LowerBudget::unbounded();
     let mut lc = LowerCtx {
         m,
         f,
@@ -610,6 +641,11 @@ fn emit_priv_inits(
         fn_sigs: &empty_sigs,
         scopes: vec![HashMap::new()],
         stmts: Vec::new(),
+        sampler_params: HashMap::new(),
+        loop_consts: Vec::new(),
+        sampler_fns: &[],
+        spec_cache: &no_spec,
+        budget: &budget,
     };
     for pi in inits {
         if let Ok(val) = lc.lower_expr(&pi.init) {
@@ -632,13 +668,21 @@ pub(super) struct LowerCtx<'a, 'b> {
     pub(super) m: &'a mut IrModule,
     pub(super) f: &'a mut IrFunction,
     pub(super) env: &'a SharedEnv<'b>,
-    #[allow(dead_code)]
     pub(super) stage: GlslStage,
     pub(super) consts: &'a HashMap<String, i64>,
     pub(super) priv_vars: &'a HashMap<String, (GlobalId, TyId)>,
     pub(super) fn_sigs: &'a [FnSig],
     pub(super) scopes: Vec<HashMap<String, VarRef>>,
     pub(super) stmts: Vec<Stmt>,
+    /// The samplers bound to the sampler (array) parameters of the specialization being
+    /// lowered: one element for a sampler, every element for a sampler array.
+    pub(super) sampler_params: HashMap<String, Vec<SamplerRef>>,
+    /// Indices of the loops being unrolled, with their values in this copy.
+    pub(super) loop_consts: Vec<(String, i64)>,
+    pub(super) sampler_fns: &'a [SamplerFn<'a>],
+    pub(super) spec_cache: &'a SpecCache,
+    /// The program's IR and compile-time budget, charged while lowering expands.
+    pub(super) budget: &'a LowerBudget,
 }
 
 impl<'a, 'b> LowerCtx<'a, 'b> {
@@ -661,7 +705,8 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
         Ok(body)
     }
 
-    fn lower_stmt(&mut self, stmt: &GlslStmt) -> Result<(), GpuError> {
+    pub(super) fn lower_stmt(&mut self, stmt: &GlslStmt) -> Result<(), GpuError> {
+        self.charge()?;
         match stmt {
             GlslStmt::Empty => {}
             GlslStmt::Block(list) => {
@@ -703,6 +748,9 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                 self.stmts.push(Stmt::If(c, t, e));
             }
             GlslStmt::For { init, cond, step, body } => {
+                if self.try_unroll_sampler_loop(init.as_deref(), cond.as_ref(), step.as_ref(), body)? {
+                    return Ok(());
+                }
                 self.scopes.push(HashMap::new());
                 if let Some(i) = init {
                     self.lower_stmt(i)?;

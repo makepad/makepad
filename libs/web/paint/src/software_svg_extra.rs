@@ -170,11 +170,11 @@ impl Raster<'_> {
         if w == 0 || h == 0 { return cov; }
         let key = format!("clip:{}", cp.id);
         if !budget.push_ref(&key) { return cov; }
-        let base_xf = match cp.units {
-            SvgUnits::ObjectBoundingBox => mul_affine(self.transform, [bbox.width, 0.0, 0.0, bbox.height, bbox.x, bbox.y]),
-            SvgUnits::UserSpaceOnUse => self.transform,
+        let user_xf = mul_affine(self.transform, cp.transform.to_array());
+        let cp_xf = match cp.units {
+            SvgUnits::ObjectBoundingBox => mul_affine(user_xf, [bbox.width, 0.0, 0.0, bbox.height, bbox.x, bbox.y]),
+            SvgUnits::UserSpaceOnUse => user_xf,
         };
-        let cp_xf = mul_affine(base_xf, cp.transform.to_array());
         let cp_basis = if cp.units == SvgUnits::ObjectBoundingBox { (1.0, 1.0) } else { basis };
         let mut sub = Raster {
             layers: vec![Layer::new(bounds, [0.0; 4], 1.0)],

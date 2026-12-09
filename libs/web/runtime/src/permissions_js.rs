@@ -20,7 +20,7 @@ use crate::locks_js::secure_context;
 use crate::messaging_js::{define_interface, illegal};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsValue, ObjectKind};
+use makepad_js::{JsContext, JsValue};
 use makepad_web_types::{ClipboardReadPolicy, MediaDeviceKind, MediaDevicePolicy, PermissionScope, WebAudioPolicy};
 
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
@@ -30,7 +30,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     accessor(vm, status, "onchange", Some(|cx, t, _| idl(cx, t, "change", None)), Some(|cx, t, a| idl(cx, t, "change", Some(arg(a, 0)))));
     let perms = define_interface(vm, h, "Permissions", "", illegal);
     method(vm, perms, "query", 1, query);
-    let obj = vm.alloc_object(Some(perms), ObjectKind::Ordinary);
+    let obj = vm.alloc_ordinary(Some(perms));
     crate::navigator_js::navigator_getter(vm, h, "permissions", JsValue::from_obj(obj));
 }
 

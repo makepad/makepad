@@ -198,6 +198,7 @@ pub(crate) const MAX_NATIVE_DEPTH: usize = 48;
 pub(crate) const MAX_NATIVE_STACK_BYTES: usize = 1 << 20;
 
 pub struct Vm {
+    jit_backend: Option<std::sync::Arc<dyn crate::jit::JsJitBackend>>,
     pub modules: Vec<crate::module::ModuleRecord>,
     pub module_hooks: Option<crate::module::ModuleHooks>,
     pub typed_import_hook: Option<crate::module::TypedImportHook>,
@@ -328,6 +329,38 @@ impl DerefMut for JsContext<'_> {
 }
 
 impl Vm {
+    pub fn jit_backend(&self) -> Option<&std::sync::Arc<dyn crate::jit::JsJitBackend>> {
+        self.jit_backend.as_ref()
+    }
+
+    /// Remaining native recursion allowance from the current host entry, shared
+    /// by the interpreter's call guard and the native helper dispatch.
+    #[inline]
+    pub fn native_stack_remaining(&self) -> usize {
+        let marker = 0u8;
+        let used = self.native_stack_base.saturating_sub(std::hint::black_box(&marker) as *const u8 as usize);
+        MAX_NATIVE_STACK_BYTES.saturating_sub(used)
+    }
+
+    pub(crate) fn hot_function(
+        &mut self, id: FuncId, code: &Rc<FunctionBytecode>,
+    ) -> Option<std::sync::Arc<dyn crate::jit::JsJitFunc>> {
+        let backend = self.jit_backend.as_deref()?;
+        self.heap.hot_function(id, code, backend, self.budget.max_heap_bytes)
+    }
+
+    pub fn jit_table_bytes(&self) -> usize {
+        self.heap.jit_table_bytes()
+    }
+
+    pub fn set_jit_backend(&mut self, backend: Option<std::sync::Arc<dyn crate::jit::JsJitBackend>>) {
+        if matches!((&self.jit_backend, &backend), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b)) {
+            return;
+        }
+        self.heap.clear_jit_slots();
+        self.jit_backend = backend;
+    }
+
     pub fn freeze_object(&mut self, obj: ObjId) { crate::builtins::object::lock(self, obj, true); }
 
     pub(crate) fn local_offset_east_minutes_at(&self, epoch_ms: f64) -> i32 {
@@ -355,16 +388,24 @@ impl Vm {
         regexp_match_shape: ShapeId,
         typeof_names: [JsValue; 8],
     ) -> (ObjId, Realm) {
+        let array_proto_data =
+            heap.alloc_array_data(crate::object::ArrayData { elements: Vec::new(), len: 0, length_writable: true });
         let mut alloc = |proto: Option<ObjId>, kind: ObjectKind| {
             if let Some(p) = proto {
                 heap.obj_mut(p).shape_flags |= crate::object_slots::OBJ_FLAG_IS_PROTO;
             }
-            heap.alloc_object(crate::object::JsObject::new(proto, kind))
+            // The empty `Array.prototype` is packed, as `alloc_array` marks it.
+            let packed = matches!(kind, ObjectKind::Array(_));
+            let id = heap.alloc_object(crate::object::JsObject::new(proto, kind));
+            if packed {
+                heap.obj_mut(id).shape_flags |= crate::object_slots::OBJ_FLAG_DENSE_PACKED;
+            }
+            id
         };
         let object_proto = alloc(None, ObjectKind::Ordinary);
         let function_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
         let array_proto =
-            alloc(Some(object_proto), ObjectKind::Array { elements: Vec::new(), len: 0, length_writable: true });
+            alloc(Some(object_proto), ObjectKind::Array(array_proto_data));
         let string_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
         let number_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
         let boolean_proto = alloc(Some(object_proto), ObjectKind::Ordinary);
@@ -482,6 +523,7 @@ impl Vm {
         let mut atoms = AtomTable::new();
         atoms.safepoint_threshold = heap.safepoint_threshold.clone();
         let mut vm = Vm {
+            jit_backend: None,
             heap, atoms,
             charged_atom_bytes: 0,
             stack: Vec::with_capacity(1024),
@@ -541,6 +583,8 @@ impl Vm {
         };
         crate::builtins::install(&mut vm);
         vm.charge_atoms();
+        // What the built-ins install is live: no garbage for a boundary to find.
+        vm.heap.live_after_gc = vm.heap.allocated_bytes;
         vm.heap.update_gc_threshold(budget.max_heap_bytes);
         vm
     }
@@ -659,10 +703,7 @@ impl Vm {
 
     fn upvalue_id(&self, index: u16) -> UpvalueId {
         let frame = self.frames.last().expect("frame");
-        match &self.heap.obj(frame.closure).kind {
-            ObjectKind::Closure { upvalues, .. } => upvalues[index as usize],
-            _ => unreachable!("frame closure is a closure"),
-        }
+        self.heap.closure_data(frame.closure).expect("frame closure captured upvalues").upvalues[index as usize]
     }
 
     /// Emits one line of `console` output.
@@ -834,6 +875,9 @@ impl<'a> JsContext<'a> {
         }
         self.vm.charged_atom_bytes = self.vm.atoms.estimated_bytes();
         self.vm.atoms.unbilled_bytes = 0;
+        // The live baseline includes the queued jobs that survived: they are
+        // not new allocation for the next boundary check (`gc_pacing.rs`).
+        self.vm.heap.live_after_gc = self.vm.heap.allocated_bytes;
         self.vm.heap.update_gc_threshold(self.vm.budget.max_heap_bytes);
     }
 
@@ -852,7 +896,7 @@ impl<'a> JsContext<'a> {
         self.vm.fuel -= 1;
         if self.vm.stress_gc || self.vm.heap.gc_needed {
             self.collect_garbage();
-            if self.vm.heap.allocated_bytes > self.vm.budget.max_heap_bytes {
+            if self.vm.heap.total_allocated_bytes() > self.vm.budget.max_heap_bytes {
                 return Err(JsException::BudgetExceeded);
             }
         }
@@ -872,7 +916,7 @@ impl Vm {
     pub fn adopt_shared_block(&mut self, buffer: ObjId, block: std::sync::Arc<crate::SharedBlock>) {
         self.heap.note_alloc(block.byte_len());
         if let Some(max) = block.max_byte_length() { self.heap.make_resizable(buffer, max); }
-        self.heap.obj_mut(buffer).kind = ObjectKind::ArrayBuffer { data: Vec::new(), detached: false };
+        self.set_object_kind(buffer, ObjectKind::new_array_buffer(Vec::new()));
         self.heap.set_shared_block(buffer, block);
         let proto = self.realm.shared_buffer_proto;
         self.set_object_proto(buffer, Some(proto));

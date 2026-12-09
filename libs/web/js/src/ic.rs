@@ -104,26 +104,30 @@ impl Default for IcSite {
 }
 
 impl IcSite {
-    pub fn insert(&mut self, entry: IcEntry, proto_epoch: u64, lex_epoch: u32) {
+    /// Inserts `entry`; returns heap bytes newly allocated (on `Mono -> Poly`).
+    pub fn insert(&mut self, entry: IcEntry, proto_epoch: u64, lex_epoch: u32) -> usize {
         match self {
             Self::Mono(cur) => {
                 if cur.is_empty() || cur.is_stale(proto_epoch, lex_epoch) || cur.same_guard(&entry) {
                     *cur = entry;
+                    0
                 } else {
                     *self = Self::Poly { len: 2, entries: Box::new([*cur, entry, IcEntry::Empty, IcEntry::Empty]) };
+                    std::mem::size_of::<[IcEntry; POLY_IC_LIMIT]>()
                 }
             }
             Self::Poly { len, entries } => {
                 let n = *len as usize;
-                if let Some(s) = entries[..n].iter_mut().find(|s| s.same_guard(&entry)) { *s = entry; return; }
+                if let Some(s) = entries[..n].iter_mut().find(|s| s.same_guard(&entry)) { *s = entry; return 0; }
                 if let Some(s) = entries[..n].iter_mut().find(|s| s.is_empty() || s.is_stale(proto_epoch, lex_epoch)) {
                     *s = entry;
-                    return;
+                    return 0;
                 }
                 if n < POLY_IC_LIMIT { entries[n] = entry; *len = (n + 1) as u8; }
                 else { *self = Self::Megamorphic; }
+                0
             }
-            Self::Megamorphic => {}
+            Self::Megamorphic => 0,
         }
     }
 
@@ -146,6 +150,15 @@ impl IcSite {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Out-of-line heap storage owned by this IC site (`Poly` box).
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Poly { .. } => std::mem::size_of::<[IcEntry; POLY_IC_LIMIT]>(),
+            _ => 0,
         }
     }
 }
@@ -189,9 +202,14 @@ impl MegaCache {
     }
 
     #[inline]
-    pub fn insert(&mut self, shape: ShapeId, atom: Atom, slot: u16, writable: bool) {
-        let entries = self.entries.get_or_insert_with(|| Box::new([MegaEntry::EMPTY; MEGA_CACHE_LEN]));
+    pub fn insert(&mut self, shape: ShapeId, atom: Atom, slot: u16, writable: bool) -> usize {
+        let mut grown = 0;
+        let entries = self.entries.get_or_insert_with(|| {
+            grown = std::mem::size_of::<[MegaEntry; MEGA_CACHE_LEN]>();
+            Box::new([MegaEntry::EMPTY; MEGA_CACHE_LEN])
+        });
         entries[Self::idx(shape, atom)] = MegaEntry { shape, atom, slot, flags: u8::from(writable) };
+        grown
     }
 
     pub fn sweep(&mut self, shape_live: &dyn Fn(ShapeId) -> bool) {
@@ -199,6 +217,12 @@ impl MegaCache {
         for e in entries.iter_mut() {
             if e.shape != MEGA_EMPTY_SHAPE && !shape_live(e.shape) { e.shape = MEGA_EMPTY_SHAPE; }
         }
+    }
+
+    /// Heap bytes owned by the megamorphic cache table when allocated.
+    #[inline]
+    pub(crate) fn bytes(&self) -> usize {
+        self.entries.as_deref().map_or(0, std::mem::size_of_val)
     }
 }
 
@@ -228,7 +252,7 @@ fn match_get_obj(heap: &GcHeap, entry: &IcEntry, obj: &JsObject, proto_epoch: u6
             (!v.is_hole()).then_some(v)
         }
         IcEntry::ArrayLength => match obj.kind {
-            ObjectKind::Array { len, .. } => Some(JsValue::number(len as f64)),
+            ObjectKind::Array(a) => Some(JsValue::number(heap.arrays.get_live(a.0).len as f64)),
             _ => None,
         },
         _ => None,

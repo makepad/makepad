@@ -74,6 +74,22 @@ impl GcHeap {
         self.resizable.insert(buffer.0, ResizableBuffer { max_len, views: Vec::new() });
     }
 
+    /// Sets the length a fixed `view` on `buffer` was made with to `len`,
+    /// when that buffer is resizable; the caller stores `len` in the view
+    /// and checked that it fits. False, and no change, for a length-tracking
+    /// view: it follows its buffer. O(log views).
+    pub(crate) fn refix_view(&mut self, buffer: ObjId, view: ObjId, len: usize) -> bool {
+        let Some(state) = self.resizable.get_mut(&buffer.0) else { return true };
+        let Ok(at) = state.views.binary_search_by_key(&view.0, |r| r.view) else { return true };
+        let record = &mut state.views[at];
+        if record.tracking {
+            return false;
+        }
+        record.fixed_len = len;
+        record.out_of_bounds = false;
+        true
+    }
+
     /// Records a new view of `len` elements on `buffer`, when that buffer
     /// is resizable. O(log views), plus the shift of an insertion.
     fn track_view(&mut self, buffer: ObjId, view: ObjId, tracking: bool, len: usize) {
@@ -92,15 +108,13 @@ impl GcHeap {
         let size = if let Some(block) = self.shared_block(buffer) {
             block.byte_len()
         } else {
-            match &self.obj(buffer).kind {
-                ObjectKind::ArrayBuffer { data, detached: false } => data.len(),
-                _ => 0,
-            }
+            self.obj(buffer).kind.attached_bytes().map_or(0, Vec::len)
         };
         for record in &mut state.views {
-            let (offset, width, len) = match &mut self.obj_mut(ObjId(record.view)).kind {
-                ObjectKind::TypedArray { kind, byte_offset, len, .. } => (*byte_offset, kind.elem_size(), len),
-                ObjectKind::DataView { byte_offset, byte_len, .. } => (*byte_offset, 1, byte_len),
+            let view = &mut self.obj_mut(ObjId(record.view)).kind;
+            let (offset, width) = match view {
+                ObjectKind::TypedArray { kind, byte_offset, .. } => (*byte_offset as usize, kind.elem_size()),
+                ObjectKind::DataView { byte_offset, .. } => (*byte_offset as usize, 1),
                 _ => continue,
             };
             let fit = match size.checked_sub(offset).map(|left| left / width) {
@@ -109,7 +123,7 @@ impl GcHeap {
                 _ => None,
             };
             record.out_of_bounds = fit.is_none();
-            *len = fit.unwrap_or(0);
+            view.set_view_len(fit.unwrap_or(0));
         }
         self.resizable.insert(buffer.0, state);
     }
@@ -146,18 +160,35 @@ pub(super) fn view_on(
         None if !tracking && left % width != 0 => return Err(cx.vm.range_error("Misaligned typed array length")),
         None => left / width,
     };
-    let view = match kind {
-        Some(kind) => ObjectKind::TypedArray { kind, buffer, byte_offset, len },
-        None => ObjectKind::DataView { buffer, byte_offset, byte_len: len },
-    };
-    let view = cx.vm.alloc_object(Some(proto), view);
-    cx.vm.heap.track_view(buffer, view, tracking, len);
-    Ok(view)
+    Ok(cx.vm.alloc_view(proto, kind, buffer, byte_offset, len, tracking))
+}
+
+impl Vm {
+    /// A TypedArray of `kind` (a DataView without one) of `len` elements
+    /// over `buffer` from `byte_offset`, recorded when the buffer is
+    /// resizable so `resize` keeps it inside (R0). The range fits the buffer.
+    pub(crate) fn alloc_view(
+        &mut self,
+        proto: ObjId,
+        kind: Option<TypedArrayKind>,
+        buffer: ObjId,
+        byte_offset: usize,
+        len: usize,
+        tracking: bool,
+    ) -> ObjId {
+        let view = match kind {
+            Some(kind) => ObjectKind::new_typed_array(kind, buffer, byte_offset, len),
+            None => ObjectKind::new_data_view(buffer, byte_offset, len),
+        };
+        let view = self.alloc_object(Some(proto), view);
+        self.heap.track_view(buffer, view, tracking, len);
+        view
+    }
 }
 
 fn array_buffer(cx: &mut JsContext, this: JsValue) -> JsResult<ObjId> {
     match this.as_obj() {
-        Some(b) if !cx.vm.heap.is_shared(b) && matches!(cx.vm.heap.obj(b).kind, ObjectKind::ArrayBuffer { .. }) => Ok(b),
+        Some(b) if !cx.vm.heap.is_shared(b) && matches!(cx.vm.heap.obj(b).kind, ObjectKind::ArrayBuffer(_)) => Ok(b),
         _ => Err(cx.vm.type_error("Expected an ArrayBuffer")),
     }
 }
@@ -178,7 +209,7 @@ fn resize(cx: &mut JsContext, this: JsValue, a: &[JsValue]) -> JsResult<JsValue>
     let growth = n.saturating_sub(old);
     cx.vm.check_alloc(growth)?;
     cx.vm.charge_fuel(growth as u64 / 64 + 1)?;
-    let ObjectKind::ArrayBuffer { data, .. } = &mut cx.vm.heap.obj_mut(b).kind else { unreachable!() };
+    let data = &mut cx.vm.heap.obj_mut(b).kind.buffer_mut().unwrap().data;
     data.resize(n, 0);
     // A buffer gives back what it no longer uses once that is the larger
     // half, so the bytes moved here stay within the growth already charged.

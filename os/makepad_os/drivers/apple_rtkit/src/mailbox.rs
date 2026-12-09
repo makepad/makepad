@@ -1,5 +1,4 @@
-//! The 128-bit Apple coprocessor mailboxes: ASCv4 (`apple,asc-mailbox-v4`) and the M3 layout
-//! (its versioned compatible included).
+//! The 128-bit Apple coprocessor mailboxes for ASCv4, ASCv6 and M3.
 //!
 //! A message is two 64-bit words: word 0 is the payload, word 1 carries the endpoint in bits
 //! 7:0. Writing `A2I_SEND1` posts the message, so word 0 is written first; reading
@@ -8,16 +7,19 @@
 use crate::mmio::MmioBus;
 
 /// Control register bits (A2I_CONTROL / I2A_CONTROL), both layouts.
+pub const CONTROL_ENABLE: u32 = 1 << 0;
 pub const CONTROL_FULL: u32 = 1 << 16;
 pub const CONTROL_EMPTY: u32 = 1 << 17;
 
 /// `CPU_CONTROL` in the coprocessor's ASC block, and its run bit.
 pub const ASC_CPU_CONTROL: u32 = 0x44;
 pub const ASC_CPU_CONTROL_RUN: u32 = 1 << 4;
+pub const ASC_CPU_STATUS: u32 = 0x48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MailboxKind {
     AscV4,
+    AscV6,
     M3,
 }
 
@@ -36,6 +38,7 @@ impl MailboxKind {
     pub fn from_compatible(compatible: &str) -> Option<Self> {
         match compatible {
             "apple,asc-mailbox-v4" => Some(MailboxKind::AscV4),
+            "iop,ascwrap-v6" | "apple,asc-mailbox-v6" => Some(MailboxKind::AscV6),
             "apple,m3-mailbox" | "apple,m3-mailbox-v2" => Some(MailboxKind::M3),
             _ => None,
         }
@@ -43,7 +46,7 @@ impl MailboxKind {
 
     pub const fn regs(self) -> MailboxRegs {
         match self {
-            MailboxKind::AscV4 => MailboxRegs { a2i_control: 0x110, a2i_send0: 0x800, a2i_send1: 0x808, i2a_control: 0x114, i2a_recv0: 0x830, i2a_recv1: 0x838 },
+            MailboxKind::AscV4 | MailboxKind::AscV6 => MailboxRegs { a2i_control: 0x110, a2i_send0: 0x800, a2i_send1: 0x808, i2a_control: 0x114, i2a_recv0: 0x830, i2a_recv1: 0x838 },
             MailboxKind::M3 => MailboxRegs { a2i_control: 0x50, a2i_send0: 0x60, a2i_send1: 0x68, i2a_control: 0x80, i2a_recv0: 0xa0, i2a_recv1: 0xa8 },
         }
     }
@@ -71,16 +74,27 @@ impl MboxMsg {
 
 pub struct Mailbox<M: MmioBus> {
     mmio: M,
+    kind: MailboxKind,
     regs: MailboxRegs,
 }
 
 impl<M: MmioBus> Mailbox<M> {
     pub fn new(mmio: M, kind: MailboxKind) -> Self {
-        Self { mmio, regs: kind.regs() }
+        Self { mmio, kind, regs: kind.regs() }
     }
+
+    pub fn kind(&self) -> MailboxKind { self.kind }
+    pub fn regs(&self) -> MailboxRegs { self.regs }
 
     pub fn mmio(&self) -> &M {
         &self.mmio
+    }
+
+    pub fn enable_outbox(&self) {
+        let v = self.mmio.r32(self.regs.i2a_control);
+        if v & CONTROL_ENABLE == 0 {
+            self.mmio.w32(self.regs.i2a_control, v | CONTROL_ENABLE);
+        }
     }
 
     /// The coprocessor's inbox has room.

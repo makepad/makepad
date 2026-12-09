@@ -101,9 +101,14 @@ impl FlatStack {
         v
     }
 
+    pub(super) fn peek_values(&self, types: &[ValType]) -> Vec<Val> {
+        let base = self.words.len() - types.len();
+        types.iter().enumerate().map(|(i, &ty)| self.value(base + i, ty)).collect()
+    }
+
     pub(super) fn take_values(&mut self, types: &[ValType]) -> Vec<Val> {
         let base = self.words.len() - types.len();
-        let values = types.iter().enumerate().map(|(i, &ty)| self.value(base + i, ty)).collect();
+        let values = self.peek_values(types);
         self.wide.truncate(self.wide_base(base));
         self.words.truncate(base);
         self.tags.truncate(base);

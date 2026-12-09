@@ -1,9 +1,7 @@
 //! MakepadOS micro-HAL core.
 //!
-//! Everything here is `no_std`, allocation-free and architecture-neutral, so the same code runs in
-//! the UEFI loader, the kernel, the KVM VMM and the host unit tests. The one exception is
-//! `driver` (source-driver manifests and their trust gate), which allocates: it is there with
-//! the `alloc` feature, which only the resident JIT image turns on.
+//! The core is `no_std`, allocation-free and architecture-neutral, so the same code runs in
+//! the UEFI loader, the kernel, the KVM VMM and the host unit tests. Optional modules such as the block cache and driver manifests use the `alloc` feature.
 #![no_std]
 
 #[cfg(test)]
@@ -24,11 +22,14 @@ pub mod apple_magic;
 pub mod apple_pcie_adt;
 pub mod apple_silicon;
 pub mod arm64;
+#[cfg(any(test, feature = "alloc"))]
+pub mod block_cache;
 pub mod boot_splash;
 pub mod buddy;
 pub mod console_ring;
 pub mod cpu_power_math;
 pub mod crash_report;
+pub mod crc32;
 pub mod ddc_ci;
 pub mod display_layout;
 #[cfg(any(test, feature = "alloc"))]

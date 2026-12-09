@@ -1,14 +1,29 @@
-//! W3C §1.5 `AudioParam` a-rate / k-rate automation timeline.
+//! W3C §1.6 `AudioParam` a-rate / k-rate automation timeline.
 //!
 //! Supports all six W3C scheduling primitives:
 //! - `setValueAtTime`
 //! - `linearRampToValueAtTime`
 //! - `exponentialRampToValueAtTime`
 //! - `setTargetAtTime`
-//! - `setValueCurveAtTime` (with `[start, start + duration]` overlap rejection)
+//! - `setValueCurveAtTime`
 //! - `cancelScheduledValues` and `cancelAndHoldAtTime`
 //!
-//! Zero audio-thread heap deallocations: evicted `SetValueCurve` `Arc<[f32]>` payloads are
+//! Timeline rules, as the spec and the reference engines apply them:
+//! - A time before the context's current time is clamped to it.
+//! - An event goes after the events already at its time: the last one there sets the
+//!   value from that time on, and the first one shapes a ramp's approach to it.
+//! - Nothing may be scheduled inside a curve's interval `[start, start + duration)`, and a curve
+//!   may not cover an event strictly inside it. An event exactly at a curve's start or end
+//!   is fine.
+//! - A ramp starts from the end of the event before it. With no event before it, it starts
+//!   at the time it was scheduled, from the value then. After a `setTargetAtTime`, it starts
+//!   at the current time or the target's start, whichever is later.
+//! - A computed value that is NaN becomes `defaultValue`; others are clamped to the nominal range.
+//!
+//! Rendering drops events once a later one is due. The last due event stays, so a ramp
+//! scheduled later still starts from it.
+//!
+//! Zero audio-thread heap deallocations: removed `SetValueCurve` `Arc<[f32]>` payloads are
 //! handed back to a caller-supplied retirement sink instead of being dropped in place.
 
 use crate::{AudioError, RENDER_QUANTUM_FRAMES};
@@ -62,7 +77,7 @@ pub enum ParamEvent {
 }
 
 impl ParamEvent {
-    /// Primary event timestamp used for ascending timeline ordering.
+    /// The time the timeline orders this event by: a ramp's end, any other event's start.
     #[inline]
     pub fn event_time(&self) -> f64 {
         match self {
@@ -92,6 +107,58 @@ impl ParamEvent {
     fn is_ramp(&self) -> bool {
         matches!(self, Self::LinearRamp { .. } | Self::ExponentialRamp { .. })
     }
+
+    /// The same event with its time moved up to `now` when it lies in the past.
+    fn clamped_to(self, now: f64) -> Self {
+        match self {
+            Self::SetValue { value, time } => Self::SetValue { value, time: time.max(now) },
+            Self::LinearRamp { value, end_time } => Self::LinearRamp { value, end_time: end_time.max(now) },
+            Self::ExponentialRamp { value, end_time } => {
+                Self::ExponentialRamp { value, end_time: end_time.max(now) }
+            }
+            Self::SetTarget { target, start_time, time_constant } => {
+                Self::SetTarget { target, start_time: start_time.max(now), time_constant }
+            }
+            Self::SetValueCurve { values, start_time, duration } => {
+                Self::SetValueCurve { values, start_time: start_time.max(now), duration }
+            }
+            Self::CancelAndHold { cancel_time } => Self::CancelAndHold { cancel_time: cancel_time.max(now) },
+        }
+    }
+}
+
+/// One event in the timeline, with what rendering has fixed about it.
+#[derive(Clone, Debug)]
+struct Entry {
+    ev: ParamEvent,
+    /// Ramps: the `(time, value)` the ramp starts from while no earlier event is in the list
+    /// (when it was scheduled, and the value then). `SetTarget`: its start value V0, fixed once
+    /// the event is due, as no later insertion can come before it.
+    from: Option<(f64, f32)>,
+    /// `SetValueCurve`: where `cancelAndHoldAtTime` cut it short (`INFINITY` when uncut).
+    cut: f64,
+}
+
+impl Entry {
+    fn new(ev: ParamEvent) -> Self {
+        Self { ev, from: None, cut: f64::INFINITY }
+    }
+
+    #[inline]
+    fn time(&self) -> f64 {
+        self.ev.event_time()
+    }
+
+    #[inline]
+    fn is_curve(&self) -> bool {
+        matches!(self.ev, ParamEvent::SetValueCurve { .. })
+    }
+
+    /// Where a curve stops changing the value: its end, or where it was cut.
+    #[inline]
+    fn curve_end(&self) -> f64 {
+        self.ev.end_time().min(self.cut)
+    }
 }
 
 /// Complete state of a single `AudioParam`.
@@ -100,15 +167,16 @@ pub struct AudioParamState {
     pub default_value: f32,
     pub min_value: f32,
     pub max_value: f32,
+    /// The value while no event applies: before the first one, or after all were cancelled.
     pub current_value: f32,
     pub automation_rate: AutomationRate,
     pub rate_fixed: bool,
-    events: Vec<ParamEvent>,
+    events: Vec<Entry>,
     max_events: usize,
+    /// The intrinsic value at `now`: what the `value` attribute reads.
     last_computed: f32,
-    last_computed_time: f64,
-    anchor_time: f64,
-    anchor_value: f32,
+    /// The end of the last rendered quantum: this param's current time.
+    now: f64,
 }
 
 impl AudioParamState {
@@ -131,9 +199,7 @@ impl AudioParamState {
             events: Vec::with_capacity(cap.min(64)),
             max_events: cap,
             last_computed: default_value,
-            last_computed_time: 0.0,
-            anchor_time: 0.0,
-            anchor_value: default_value,
+            now: 0.0,
         }
     }
 
@@ -148,15 +214,27 @@ impl AudioParamState {
         Ok(())
     }
 
-    /// Direct `.value = v` setter. Updates intrinsic baseline immediately.
+    /// The `.value = v` setter: W3C sets the current value and schedules
+    /// `setValueAtTime(v, currentTime)`. A value inside a running curve is refused, as
+    /// that call would be.
     pub fn set_value(&mut self, value: f32) {
-        if value.is_finite() {
-            self.current_value = value;
-            if self.events.is_empty() {
-                self.last_computed = value;
-                self.anchor_value = value;
-            }
+        let _ = self.try_set_value(value);
+    }
+
+    /// [`Self::set_value`], answering `NotSupported` when `currentTime` lies inside a
+    /// `setValueCurveAtTime` interval (W3C: the setter's `setValueAtTime` would throw).
+    pub fn try_set_value(&mut self, value: f32) -> Result<(), AudioError> {
+        if !value.is_finite() {
+            return Ok(());
         }
+        if self.events.is_empty() {
+            self.current_value = value;
+            self.last_computed = value;
+        } else {
+            self.insert(ParamEvent::SetValue { value, time: self.now }, self.now)?;
+            self.last_computed = value;
+        }
+        Ok(())
     }
 
     pub fn value(&self) -> f32 {
@@ -174,69 +252,15 @@ impl AudioParamState {
         current_context_time: f64,
     ) -> Result<(), AudioError> {
         validate_event(&event)?;
-        if self.events.len() >= self.max_events {
-            return Err(AudioError::QuotaExceeded(format!(
-                "AudioParam automation queue reached limit {}",
-                self.max_events
-            )));
+        let now = current_context_time.max(self.now);
+        if let ParamEvent::CancelAndHold { cancel_time } = event {
+            return self.cancel_and_hold_at_time(cancel_time.max(now), &mut |_| {});
         }
-
-        // Check curve overlap rules (W3C §1.5.3.5).
-        self.check_curve_overlap(&event)?;
-
-        match &event {
-            ParamEvent::LinearRamp { end_time, .. }
-            | ParamEvent::ExponentialRamp { end_time, .. } => {
-                let end_t = *end_time;
-                // Find insertion index (stable order after events with time <= end_t).
-                let idx = self.events.partition_point(|e| e.event_time() <= end_t);
-                if idx == 0 {
-                    // No prior event: anchor ramp at current_context_time with current value.
-                    self.anchor_time = current_context_time.min(end_t);
-                    self.anchor_value = self.current_value;
-                } else if let ParamEvent::SetTarget { start_time, .. } = self.events[idx - 1] {
-                    // Per W3C §1.5.3, a ramp following an open SetTarget begins at
-                    // max(current_context_time, setTarget.start_time) with the evaluated value.
-                    let t_anchor = current_context_time.max(start_time).min(end_t);
-                    let v_anchor = self.intrinsic_value_at(t_anchor);
-                    if self.events.len() + 1 > self.max_events {
-                        return Err(AudioError::QuotaExceeded(
-                            "AudioParam automation queue full".into(),
-                        ));
-                    }
-                    self.events.insert(
-                        idx,
-                        ParamEvent::SetValue {
-                            value: v_anchor,
-                            time: t_anchor,
-                        },
-                    );
-                    self.events.insert(idx + 1, event);
-                    return Ok(());
-                }
-                self.events.insert(idx, event);
-                Ok(())
-            }
-            ParamEvent::CancelAndHold { cancel_time } => {
-                self.cancel_and_hold_at_time(*cancel_time, &mut |_| {})
-            }
-            _ => {
-                let t = event.event_time();
-                let idx = self.events.partition_point(|e| e.event_time() <= t);
-                self.events.insert(idx, event);
-                Ok(())
-            }
-        }
+        self.insert(event.clamped_to(now), now)
     }
 
     pub fn set_value_at_time(&mut self, value: f32, start_time: f64) -> Result<(), AudioError> {
-        self.schedule_event(
-            ParamEvent::SetValue {
-                value,
-                time: start_time,
-            },
-            0.0,
-        )
+        self.schedule_event(ParamEvent::SetValue { value, time: start_time }, self.now)
     }
 
     pub fn linear_ramp_to_value_at_time(
@@ -245,10 +269,7 @@ impl AudioParamState {
         end_time: f64,
         current_context_time: f64,
     ) -> Result<(), AudioError> {
-        self.schedule_event(
-            ParamEvent::LinearRamp { value, end_time },
-            current_context_time,
-        )
+        self.schedule_event(ParamEvent::LinearRamp { value, end_time }, current_context_time)
     }
 
     pub fn exponential_ramp_to_value_at_time(
@@ -257,10 +278,7 @@ impl AudioParamState {
         end_time: f64,
         current_context_time: f64,
     ) -> Result<(), AudioError> {
-        self.schedule_event(
-            ParamEvent::ExponentialRamp { value, end_time },
-            current_context_time,
-        )
+        self.schedule_event(ParamEvent::ExponentialRamp { value, end_time }, current_context_time)
     }
 
     pub fn set_target_at_time(
@@ -269,14 +287,7 @@ impl AudioParamState {
         start_time: f64,
         time_constant: f64,
     ) -> Result<(), AudioError> {
-        self.schedule_event(
-            ParamEvent::SetTarget {
-                target,
-                start_time,
-                time_constant,
-            },
-            0.0,
-        )
+        self.schedule_event(ParamEvent::SetTarget { target, start_time, time_constant }, self.now)
     }
 
     pub fn set_value_curve_at_time(
@@ -285,293 +296,240 @@ impl AudioParamState {
         start_time: f64,
         duration: f64,
     ) -> Result<(), AudioError> {
-        self.schedule_event(
-            ParamEvent::SetValueCurve {
-                values,
-                start_time,
-                duration,
-            },
-            0.0,
-        )
+        self.schedule_event(ParamEvent::SetValueCurve { values, start_time, duration }, self.now)
     }
 
-    /// W3C `cancelScheduledValues(cancelTime)`: removes every event with `time >= cancel_time`
-    /// and any `SetValueCurve` whose interval extends past `cancel_time`.
+    /// Inserts an already validated and clamped event.
+    fn insert(&mut self, event: ParamEvent, now: f64) -> Result<(), AudioError> {
+        self.check_overlap(&event)?;
+        let t = event.event_time();
+        let from = Some((now, self.last_computed));
+        let idx = self.events.partition_point(|e| e.time() <= t);
+        let anchor = match (&event, idx.checked_sub(1).map(|p| &self.events[p].ev)) {
+            (e, Some(ParamEvent::SetTarget { start_time, .. })) if e.is_ramp() => {
+                // A ramp after a setTarget starts where the target curve is now, or at its start.
+                let ta = now.max(*start_time).min(t);
+                Some(Entry::new(ParamEvent::SetValue { value: self.value_at(ta), time: ta }))
+            }
+            _ => None,
+        };
+        let needed = 1 + anchor.is_some() as usize;
+        if self.events.len() + needed > self.max_events {
+            return Err(AudioError::QuotaExceeded(format!(
+                "AudioParam automation queue reached limit {}",
+                self.max_events
+            )));
+        }
+        let mut entry = Entry::new(event);
+        if idx == 0 && entry.ev.is_ramp() {
+            entry.from = from;
+        }
+        match anchor {
+            Some(a) => {
+                self.events.insert(idx, a);
+                self.events.insert(idx + 1, entry);
+            }
+            None => self.events.insert(idx, entry),
+        }
+        Ok(())
+    }
+
+    /// W3C `cancelScheduledValues(cancelTime)`: removes every event at or after `cancel_time`,
+    /// and a curve still running at it.
     pub fn cancel_scheduled_values(
         &mut self,
         cancel_time: f64,
         retire_curve: &mut impl FnMut(Arc<[f32]>),
     ) -> Result<(), AudioError> {
         if !cancel_time.is_finite() || cancel_time < 0.0 {
-            return Err(AudioError::Range(format!(
-                "invalid cancelTime {cancel_time}"
-            )));
+            return Err(AudioError::Range(format!("invalid cancelTime {cancel_time}")));
         }
-        let mut i = 0;
-        while i < self.events.len() {
-            let remove = match &self.events[i] {
-                ParamEvent::SetValueCurve {
-                    start_time,
-                    duration,
-                    ..
-                } => *start_time >= cancel_time || (*start_time + *duration) > cancel_time,
-                ev => ev.event_time() >= cancel_time,
-            };
-            if remove {
-                if let ParamEvent::SetValueCurve { values, .. } = self.events.remove(i) {
-                    retire_curve(values);
-                }
-            } else {
-                i += 1;
-            }
-        }
+        let c = cancel_time.max(self.now);
+        let i = self
+            .events
+            .iter()
+            .position(|e| e.time() >= c || (e.is_curve() && c < e.curve_end()))
+            .unwrap_or(self.events.len());
+        self.truncate(i, retire_curve);
+        self.last_computed = self.value_at(self.now);
         Ok(())
     }
 
-    /// W3C `cancelAndHoldAtTime(cancelTime)`: freezes any in-progress automation at
-    /// `cancel_time` and removes all events scheduled after `cancel_time`.
+    /// W3C `cancelAndHoldAtTime(cancelTime)`: removes the events after `cancel_time` and holds
+    /// the value automation had there.
     pub fn cancel_and_hold_at_time(
         &mut self,
         cancel_time: f64,
         retire_curve: &mut impl FnMut(Arc<[f32]>),
     ) -> Result<(), AudioError> {
         if !cancel_time.is_finite() || cancel_time < 0.0 {
-            return Err(AudioError::Range(format!(
-                "invalid cancelTime {cancel_time}"
-            )));
+            return Err(AudioError::Range(format!("invalid cancelTime {cancel_time}")));
         }
-        let hold_val = self.intrinsic_value_at(cancel_time);
-        let idx = self.events.partition_point(|e| e.event_time() <= cancel_time);
-
-        // Check whether an in-progress event crosses `cancel_time`.
-        let mut keep_end = idx;
-        let mut replacement: Option<ParamEvent> = None;
-
-        if idx < self.events.len() {
-            match &self.events[idx] {
-                ParamEvent::LinearRamp { .. } => {
-                    replacement = Some(ParamEvent::LinearRamp {
-                        value: hold_val,
-                        end_time: cancel_time,
-                    });
-                }
-                ParamEvent::ExponentialRamp { .. } => {
-                    replacement = Some(if hold_val != 0.0 {
-                        ParamEvent::ExponentialRamp {
-                            value: hold_val,
-                            end_time: cancel_time,
+        let c = cancel_time.max(self.now);
+        let i = self.events.partition_point(|e| e.time() <= c);
+        let hold = self.value_at(c);
+        let mut keep = i;
+        let mut tail = None;
+        let prev = i.checked_sub(1).map(|p| &self.events[p]);
+        match prev.map(|p| (&p.ev, p.curve_end())) {
+            // An event starting exactly at the cancel time has not changed anything yet.
+            Some((ParamEvent::SetTarget { start_time, .. }, _))
+            | Some((ParamEvent::SetValueCurve { start_time, .. }, _))
+                if *start_time >= c =>
+            {
+                keep = i - 1;
+            }
+            Some((ParamEvent::SetTarget { .. }, _)) => {
+                tail = Some(Entry::new(ParamEvent::SetValue { value: hold, time: c }));
+            }
+            Some((ParamEvent::SetValueCurve { .. }, end)) if c < end => self.events[i - 1].cut = c,
+            _ => {
+                // A ramp running at the cancel time becomes the same ramp ending there.
+                tail = self.events.get(i).and_then(|next| {
+                    let ev = match next.ev {
+                        ParamEvent::LinearRamp { .. } => ParamEvent::LinearRamp { value: hold, end_time: c },
+                        ParamEvent::ExponentialRamp { .. } => {
+                            ParamEvent::ExponentialRamp { value: hold, end_time: c }
                         }
-                    } else {
-                        ParamEvent::SetValue {
-                            value: hold_val,
-                            time: cancel_time,
-                        }
-                    });
-                }
-                _ => {}
+                        _ => return None,
+                    };
+                    Some(Entry { ev, from: next.from, cut: f64::INFINITY })
+                });
             }
         }
+        self.truncate(keep, retire_curve);
+        self.events.extend(tail);
+        self.last_computed = self.value_at(self.now);
+        Ok(())
+    }
 
-        // Check if the event immediately before `idx` is an ongoing SetValueCurve or SetTarget.
-        let mut need_cancel_marker = false;
-        if replacement.is_none() && idx > 0 {
-            match &self.events[idx - 1] {
-                ParamEvent::SetValueCurve {
-                    start_time,
-                    duration,
-                    ..
-                } if cancel_time < *start_time + *duration => {
-                    need_cancel_marker = true;
-                }
-                ParamEvent::SetTarget { .. } => {
-                    replacement = Some(ParamEvent::SetValue {
-                        value: hold_val,
-                        time: cancel_time,
-                    });
-                }
-                _ => {}
-            }
-        }
-
-        // Drop all events at indices >= keep_end, retiring curve payloads off-thread.
-        while self.events.len() > keep_end {
-            if let Some(ParamEvent::SetValueCurve { values, .. }) = self.events.pop() {
+    fn truncate(&mut self, keep: usize, retire_curve: &mut impl FnMut(Arc<[f32]>)) {
+        for e in self.events.drain(keep.min(self.events.len())..) {
+            if let ParamEvent::SetValueCurve { values, .. } = e.ev {
                 retire_curve(values);
             }
         }
-
-        if let Some(ev) = replacement {
-            self.events.push(ev);
-        } else if need_cancel_marker {
-            self.events.push(ParamEvent::CancelAndHold { cancel_time });
-        } else if keep_end == 0 {
-            // Cancelled before any event: hold current value at cancel_time.
-            let _ = &mut keep_end;
-        }
-        Ok(())
     }
 
-    fn check_curve_overlap(&self, new_ev: &ParamEvent) -> Result<(), AudioError> {
-        match new_ev {
-            ParamEvent::SetValueCurve {
-                start_time,
-                duration,
-                ..
-            } => {
-                let new_start = *start_time;
-                let new_end = new_start + *duration;
-                for (i, ev) in self.events.iter().enumerate() {
-                    let (ev_s, ev_e) = self.effective_interval(i, ev);
-                    if ev_s <= new_end && new_start <= ev_e {
-                        return Err(AudioError::NotSupported(
-                            "SetValueCurve overlaps an existing AudioParam event".into(),
-                        ));
+    fn check_overlap(&self, ev: &ParamEvent) -> Result<(), AudioError> {
+        let clash = match ev {
+            ParamEvent::SetValueCurve { start_time, duration, .. } => {
+                let (s, e) = (*start_time, *start_time + *duration);
+                self.events.iter().any(|x| {
+                    if x.is_curve() {
+                        s < x.curve_end() && x.time() < e
+                    } else {
+                        s < x.time() && x.time() < e
                     }
-                }
+                })
             }
-            ParamEvent::CancelAndHold { .. } => {}
-            _ => {
-                let t = new_ev.event_time();
-                for (i, ev) in self.events.iter().enumerate() {
-                    if let ParamEvent::SetValueCurve { .. } = ev {
-                        let (c_s, c_e) = self.effective_interval(i, ev);
-                        if t >= c_s && t <= c_e {
-                            return Err(AudioError::NotSupported(
-                                "cannot schedule AudioParam event during SetValueCurve".into(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn effective_interval(&self, i: usize, ev: &ParamEvent) -> (f64, f64) {
-        match ev {
-            ParamEvent::SetValueCurve {
-                start_time,
-                duration,
-                ..
-            } => {
-                let mut end = *start_time + *duration;
-                if let Some(ParamEvent::CancelAndHold { cancel_time }) = self.events.get(i + 1) {
-                    end = end.min(*cancel_time);
-                }
-                (*start_time, end)
-            }
+            ParamEvent::CancelAndHold { .. } => false,
             _ => {
                 let t = ev.event_time();
-                (t, t)
+                self.events
+                    .iter()
+                    .any(|x| x.is_curve() && x.time() <= t && t < x.curve_end())
             }
+        };
+        if clash {
+            return Err(AudioError::NotSupported(
+                "AudioParam event overlaps a setValueCurveAtTime interval".into(),
+            ));
         }
+        Ok(())
     }
 
-    /// Evaluate the exact W3C §1.5.3 intrinsic value at timestamp `t` (seconds).
+    /// Evaluate the W3C intrinsic value at timestamp `t` (seconds).
     pub fn intrinsic_value_at(&self, t: f64) -> f32 {
-        self.eval_prefix_at(self.events.len(), t)
+        self.value_at(t)
     }
 
-    fn eval_prefix_at(&self, len: usize, t: f64) -> f32 {
-        if len == 0 {
-            return self.current_value;
-        }
-        let slice = &self.events[..len];
-        let idx = slice.partition_point(|e| e.event_time() <= t);
+    #[inline]
+    fn value_at(&self, t: f64) -> f32 {
+        self.value_in(self.events.len(), t)
+    }
 
-        // If the immediately preceding event is an active SetValueCurve containing `t`,
-        // evaluate the curve directly (before looking ahead at any later ramp).
+    /// The intrinsic value at `t` of the timeline made of the first `len` events.
+    fn value_in(&self, len: usize, t: f64) -> f32 {
+        let ev = &self.events[..len];
+        let idx = ev.partition_point(|e| e.time() <= t);
         if idx > 0 {
-            if let ParamEvent::SetValueCurve {
-                values,
-                start_time,
-                duration,
-            } = &slice[idx - 1]
-            {
-                if t < *start_time + *duration {
+            let prev = &ev[idx - 1];
+            if let ParamEvent::SetValueCurve { values, start_time, duration } = &prev.ev {
+                // A running curve wins over the ramp that follows it.
+                if t < prev.curve_end() {
                     return eval_curve(values, *start_time, *duration, t);
                 }
             }
         }
-
-        // If the next event is a ramp (`end_time > t`), interpolate toward it.
-        if idx < len && slice[idx].is_ramp() {
-            let (t0, v0) = if idx == 0 {
-                (self.anchor_time, self.anchor_value)
-            } else {
-                self.event_end_state(idx - 1)
+        if let Some(next) = ev.get(idx) {
+            let ramp = match next.ev {
+                ParamEvent::LinearRamp { value, end_time } => Some((false, value, end_time)),
+                ParamEvent::ExponentialRamp { value, end_time } => Some((true, value, end_time)),
+                _ => None,
             };
-            if t <= t0 {
-                return v0;
+            if let Some((exponential, v1, t1)) = ramp {
+                let (t0, v0) = match idx {
+                    0 => next.from.unwrap_or((t, self.current_value)),
+                    _ => self.end_state(idx - 1),
+                };
+                return if exponential {
+                    eval_exponential_ramp(v0, t0, v1, t1, t)
+                } else {
+                    eval_linear_ramp(v0, t0, v1, t1, t)
+                };
             }
-            return match &slice[idx] {
-                ParamEvent::LinearRamp { value, end_time } => {
-                    eval_linear_ramp(v0, t0, *value, *end_time, t)
-                }
-                ParamEvent::ExponentialRamp { value, end_time } => {
-                    eval_exponential_ramp(v0, t0, *value, *end_time, t)
-                }
-                _ => v0,
-            };
         }
-
         if idx == 0 {
             return self.current_value;
         }
-
-        match &slice[idx - 1] {
+        let prev = &ev[idx - 1];
+        match &prev.ev {
             ParamEvent::SetValue { value, .. }
             | ParamEvent::LinearRamp { value, .. }
             | ParamEvent::ExponentialRamp { value, .. } => *value,
-            ParamEvent::SetValueCurve {
-                values,
-                start_time,
-                duration,
-            } => eval_curve(values, *start_time, *duration, t),
-            ParamEvent::SetTarget {
-                target,
-                start_time,
-                time_constant,
-            } => {
-                if *time_constant == 0.0 {
-                    *target
-                } else {
-                    let v0 = self.eval_prefix_at(idx - 1, *start_time);
-                    let decay = (-(t - *start_time) / *time_constant).exp();
-                    (*target as f64 + (v0 as f64 - *target as f64) * decay) as f32
-                }
+            ParamEvent::SetValueCurve { values, start_time, duration } => {
+                eval_curve(values, *start_time, *duration, prev.curve_end())
             }
-            ParamEvent::CancelAndHold { cancel_time } => {
-                self.eval_prefix_at(idx - 1, *cancel_time)
+            ParamEvent::SetTarget { target, start_time, time_constant } => {
+                eval_target(self.target_start(idx - 1), *target, *start_time, *time_constant, t)
             }
+            ParamEvent::CancelAndHold { cancel_time } => self.value_in(idx - 1, *cancel_time),
         }
     }
 
-    /// Return `(end_time, end_value)` of `self.events[i]` to serve as a ramp's start anchor.
-    fn event_end_state(&self, i: usize) -> (f64, f32) {
-        match &self.events[i] {
+    /// V0 of the `SetTarget` at `i`: the value the events before it give at its start.
+    fn target_start(&self, i: usize) -> f32 {
+        if let Some((_, v0)) = self.events[i].from {
+            return v0;
+        }
+        match i {
+            0 => self.current_value,
+            _ => self.value_in(i, self.events[i].time()),
+        }
+    }
+
+    /// `(time, value)` where the event at `i` leaves the value for a ramp that follows it.
+    fn end_state(&self, i: usize) -> (f64, f32) {
+        let e = &self.events[i];
+        match &e.ev {
             ParamEvent::SetValue { value, time } => (*time, *value),
             ParamEvent::LinearRamp { value, end_time }
             | ParamEvent::ExponentialRamp { value, end_time } => (*end_time, *value),
-            ParamEvent::SetValueCurve {
-                values,
-                start_time,
-                duration,
-            } => (*start_time + *duration, *values.last().unwrap_or(&self.current_value)),
-            ParamEvent::SetTarget { start_time, .. } => {
-                (*start_time, self.eval_prefix_at(i, *start_time))
+            ParamEvent::SetValueCurve { values, start_time, duration } => {
+                let end = e.curve_end();
+                (end, eval_curve(values, *start_time, *duration, end))
             }
-            ParamEvent::CancelAndHold { cancel_time } => {
-                (*cancel_time, self.eval_prefix_at(i, *cancel_time))
-            }
+            ParamEvent::SetTarget { start_time, .. } => (*start_time, self.target_start(i)),
+            ParamEvent::CancelAndHold { cancel_time } => (*cancel_time, self.value_in(i, *cancel_time)),
         }
     }
 
     /// Compute 128 samples for the quantum starting at `start_frame` at `sample_rate`.
     ///
-    /// Adds `modulation` (if `has_modulation` is true) and clamps to `[min_value, max_value]`.
-    /// Returns `true` when all 128 output samples are identical (`out[0]`), enabling fast
-    /// block-constant DSP paths.
+    /// Adds `modulation` (the param's connected inputs), flushes NaN to `defaultValue` and
+    /// clamps to `[min_value, max_value]`. Returns `true` when the quantum holds one value
+    /// (k-rate, or a-rate with no input and no automation changing inside it).
     pub fn compute_quantum(
         &mut self,
         start_frame: u64,
@@ -580,109 +538,77 @@ impl AudioParamState {
         out: &mut [f32; RENDER_QUANTUM_FRAMES],
         retire_curve: &mut impl FnMut(Arc<[f32]>),
     ) -> bool {
-        let inv_sr = 1.0 / (sample_rate as f64);
-        let t_start = start_frame as f64 * inv_sr;
-        let t_end = (start_frame + RENDER_QUANTUM_FRAMES as u64) as f64 * inv_sr;
-
-        let is_const = if self.automation_rate == AutomationRate::KRate {
-            let intrinsic = self.intrinsic_value_at(t_start);
-            let mod0 = modulation.map_or(0.0, |m| m[0]);
-            let v = clamp_param(intrinsic + mod0, self.min_value, self.max_value);
+        let sr = sample_rate as f64;
+        let t_start = start_frame as f64 / sr;
+        let t_end = (start_frame + RENDER_QUANTUM_FRAMES as u64) as f64 / sr;
+        let constant = if self.automation_rate == AutomationRate::KRate {
+            let v = self.computed(self.value_at(t_start), modulation.map_or(0.0, |m| m[0]));
             out.fill(v);
-            self.last_computed = self.intrinsic_value_at(t_end);
-            self.last_computed_time = t_end;
             true
         } else if modulation.is_none() && self.is_constant_over(t_start, t_end) {
-            let intrinsic = self.intrinsic_value_at(t_start);
-            let v = clamp_param(intrinsic, self.min_value, self.max_value);
-            out.fill(v);
-            self.last_computed = intrinsic;
-            self.last_computed_time = t_end;
+            out.fill(self.computed(self.value_at(t_start), 0.0));
             true
         } else {
-            let mut last_i = self.current_value;
-            for i in 0..RENDER_QUANTUM_FRAMES {
-                let t = (start_frame + i as u64) as f64 * inv_sr;
-                let intrinsic = self.intrinsic_value_at(t);
-                last_i = intrinsic;
-                let m = modulation.map_or(0.0, |buf| buf[i]);
-                out[i] = clamp_param(intrinsic + m, self.min_value, self.max_value);
+            for (i, o) in out.iter_mut().enumerate() {
+                let t = (start_frame + i as u64) as f64 / sr;
+                *o = self.computed(self.value_at(t), modulation.map_or(0.0, |m| m[i]));
             }
-            self.last_computed = last_i;
-            self.last_computed_time = t_end;
             false
         };
-
-        self.prune_completed(t_end, retire_curve);
-        is_const
+        self.advance(t_end, retire_curve);
+        constant
     }
 
-    /// True if no scheduled automation changes value inside `[t_start, t_end]`.
+    /// W3C computedValue: intrinsic value plus input; NaN becomes `defaultValue`.
+    #[inline]
+    fn computed(&self, intrinsic: f32, input: f32) -> f32 {
+        let v = intrinsic + input;
+        if v.is_nan() {
+            self.default_value
+        } else {
+            v.max(self.min_value).min(self.max_value)
+        }
+    }
+
+    /// True if no automation changes the value inside `[t_start, t_end)`.
     fn is_constant_over(&self, t_start: f64, t_end: f64) -> bool {
-        if self.events.is_empty() {
-            return true;
-        }
-        let idx = self.events.partition_point(|e| e.event_time() <= t_start);
-        // Any event strictly inside (t_start, t_end] changes value.
-        if idx < self.events.len() && self.events[idx].event_time() <= t_end {
-            return false;
-        }
-        // A future ramp straddling [t_start, t_end] is varying.
-        if idx < self.events.len() && self.events[idx].is_ramp() {
-            return false;
-        }
-        // A preceding SetTarget or still-running SetValueCurve is varying.
-        if idx > 0 {
-            match &self.events[idx - 1] {
-                ParamEvent::SetTarget { time_constant, .. } if *time_constant > 0.0 => {
-                    return false;
-                }
-                ParamEvent::SetValueCurve {
-                    start_time,
-                    duration,
-                    ..
-                } if t_start < *start_time + *duration => {
-                    return false;
-                }
-                _ => {}
+        let idx = self.events.partition_point(|e| e.time() <= t_start);
+        if let Some(next) = self.events.get(idx) {
+            if next.time() < t_end || next.ev.is_ramp() {
+                return false;
             }
         }
-        true
+        let Some(prev) = idx.checked_sub(1).map(|p| &self.events[p]) else { return true };
+        match prev.ev {
+            ParamEvent::SetTarget { time_constant, .. } => time_constant == 0.0,
+            ParamEvent::SetValueCurve { .. } => t_start >= prev.curve_end(),
+            _ => true,
+        }
     }
 
-    /// Collapse strictly completed leading events into `current_value` so the event list
-    /// stays small and direct `.value = x` mutations after completed events take effect.
-    fn prune_completed(&mut self, t_done: f64, retire_curve: &mut impl FnMut(Arc<[f32]>)) {
-        while !self.events.is_empty() {
-            let can_pop = match &self.events[0] {
-                ParamEvent::SetTarget { .. } => {
-                    // Only pop SetTarget if superseded by a later non-ramp completed event.
-                    self.events
-                        .get(1)
-                        .is_some_and(|next| !next.is_ramp() && next.end_time() <= t_done)
-                }
-                ev => {
-                    if ev.end_time() > t_done {
-                        false
-                    } else {
-                        // Keep as anchor if the immediate next event is a future ramp.
-                        !self
-                            .events
-                            .get(1)
-                            .is_some_and(|next| next.is_ramp() && next.event_time() > t_done)
-                    }
-                }
-            };
-            if !can_pop {
+    /// Moves the param's time to `t_done`: fixes the start value of every due `SetTarget`,
+    /// drops each event a later due event supersedes, and updates `value`.
+    fn advance(&mut self, t_done: f64, retire_curve: &mut impl FnMut(Arc<[f32]>)) {
+        for i in 0..self.events.len() {
+            if self.events[i].time() > t_done {
                 break;
             }
-            let end_val = self.event_end_state(0).1;
-            self.current_value = end_val;
-            let removed = self.events.remove(0);
-            if let ParamEvent::SetValueCurve { values, .. } = removed {
+            if matches!(self.events[i].ev, ParamEvent::SetTarget { .. }) && self.events[i].from.is_none() {
+                let v0 = self.target_start(i);
+                self.events[i].from = Some((self.events[i].time(), v0));
+            }
+        }
+        let mut done = 0;
+        while done + 1 < self.events.len() && self.events[done + 1].time() < t_done {
+            done += 1;
+        }
+        for e in self.events.drain(..done) {
+            if let ParamEvent::SetValueCurve { values, .. } = e.ev {
                 retire_curve(values);
             }
         }
+        self.now = t_done;
+        self.last_computed = self.value_at(t_done);
     }
 }
 
@@ -748,22 +674,15 @@ fn validate_event(event: &ParamEvent) -> Result<(), AudioError> {
     Ok(())
 }
 
-#[inline]
-fn clamp_param(v: f32, min_v: f32, max_v: f32) -> f32 {
-    if !v.is_finite() {
-        0.0f32.clamp(min_v, max_v)
-    } else {
-        v.clamp(min_v, max_v)
-    }
-}
-
+/// Linear ramp in the reference engines' float arithmetic, `v0 + (v1 - v0) * f32((t - t0) * k)`,
+/// so a ramp and the same ramp built as default value plus a connected input agree exactly.
 #[inline]
 fn eval_linear_ramp(v0: f32, t0: f64, v1: f32, t1: f64, t: f64) -> f32 {
-    if t1 <= t0 {
+    if t1 <= t0 || t >= t1 {
         return v1;
     }
-    let frac = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
-    (v0 as f64 + (v1 as f64 - v0 as f64) * frac) as f32
+    let frac = ((t - t0) * (1.0 / (t1 - t0))).max(0.0) as f32;
+    v0 + (v1 - v0) * frac
 }
 
 #[inline]
@@ -779,6 +698,16 @@ fn eval_exponential_ramp(v0: f32, t0: f64, v1: f32, t1: f64, t: f64) -> f32 {
 }
 
 #[inline]
+fn eval_target(v0: f32, target: f32, start: f64, time_constant: f64, t: f64) -> f32 {
+    if time_constant == 0.0 {
+        return target;
+    }
+    let decay = (-(t - start) / time_constant).exp();
+    (target as f64 + (v0 as f64 - target as f64) * decay) as f32
+}
+
+/// W3C curve value: `k = floor((N-1)/D * (t-T0))`, interpolating `values[k]..values[k+1]`.
+#[inline]
 fn eval_curve(values: &[f32], start_time: f64, duration: f64, t: f64) -> f32 {
     let n = values.len();
     if n == 0 {
@@ -790,8 +719,139 @@ fn eval_curve(values: &[f32], start_time: f64, duration: f64, t: f64) -> f32 {
     if t >= start_time + duration || n == 1 {
         return values[n - 1];
     }
-    let pos = ((t - start_time) / duration) * (n - 1) as f64;
-    let idx = (pos.floor() as usize).min(n - 2);
-    let frac = pos - idx as f64;
-    (values[idx] as f64 + (values[idx + 1] as f64 - values[idx] as f64) * frac) as f32
+    let pos = (n - 1) as f64 / duration * (t - start_time);
+    let k = pos.floor() as usize;
+    if k >= n - 1 {
+        return values[n - 1];
+    }
+    (values[k] as f64 + (values[k + 1] as f64 - values[k] as f64) * (pos - k as f64)) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SR: f32 = 128.0;
+    const Q: u64 = RENDER_QUANTUM_FRAMES as u64;
+
+    fn param(default: f32) -> AudioParamState {
+        AudioParamState::new(default, -1e9, 1e9, AutomationRate::ARate, false, 1024)
+    }
+
+    fn at(frame: u64) -> f64 {
+        frame as f64 / SR as f64
+    }
+
+    /// Renders quanta up to `frames` and answers every sample and each quantum's constancy.
+    fn render(p: &mut AudioParamState, from: u64, frames: u64) -> (Vec<f32>, Vec<bool>) {
+        let (mut out, mut constant, mut buf) = (Vec::new(), Vec::new(), [0.0; RENDER_QUANTUM_FRAMES]);
+        let mut frame = from;
+        while frame < from + frames {
+            constant.push(p.compute_quantum(frame, SR, None, &mut buf, &mut drop));
+            out.extend_from_slice(&buf);
+            frame += Q;
+        }
+        (out, constant)
+    }
+
+    #[test]
+    fn timeline_follows_w3c_insertion_and_evaluation_rules() {
+        // Retrospective: a setValueAtTime in the past lands at the current time.
+        let mut p = param(1.0);
+        render(&mut p, 0, Q);
+        p.schedule_event(ParamEvent::SetValue { value: 0.0, time: at(64) }, at(Q)).unwrap();
+        p.schedule_event(ParamEvent::LinearRamp { value: 128.0, end_time: at(3 * Q) }, at(Q)).unwrap();
+        let (out, _) = render(&mut p, Q, Q);
+        assert_eq!((out[0], out[64]), (0.0, 32.0), "retrospective setValue starts the ramp now");
+
+        // A ramp added after its predecessor passed still starts from that event.
+        let mut p = param(1.0);
+        p.set_value_at_time(1.0, at(64)).unwrap();
+        render(&mut p, 0, 4 * Q);
+        p.schedule_event(ParamEvent::LinearRamp { value: 2.0, end_time: at(1088) }, at(512)).unwrap();
+        let (out, _) = render(&mut p, 4 * Q, Q);
+        assert_eq!(out[0], 1.4375, "inserted ramp starts at the earlier setValue");
+
+        // Events at one time keep their order (the last one wins there); a curve may start on
+        // another event.
+        let mut p = param(0.0);
+        for v in [99.0, 1.0] {
+            p.set_value_at_time(v, at(Q)).unwrap();
+        }
+        for v in [99.0, 3.0] {
+            p.exponential_ramp_to_value_at_time(v, at(3 * Q), 0.0).unwrap();
+        }
+        p.set_value_curve_at_time([3.0, 4.0].into(), at(3 * Q), at(Q)).unwrap();
+        assert_eq!(p.event_count(), 5, "events at one time are all kept");
+        assert_eq!(p.intrinsic_value_at(at(Q) - 1e-9), 0.0, "before the setValues");
+        let inside = p.set_value_at_time(7.0, at(3 * Q + 5));
+        assert!(matches!(inside, Err(AudioError::NotSupported(_))), "events inside a curve are refused");
+        p.set_value_at_time(5.0, at(4 * Q)).unwrap();
+        p.set_value_curve_at_time([5.0, 6.0].into(), at(4 * Q), at(Q)).unwrap();
+        let (out, _) = render(&mut p, 0, 6 * Q);
+        assert_eq!((out[Q as usize], out[3 * Q as usize]), (1.0, 3.0), "the last event at a time wins");
+        assert!(out[3 * Q as usize - 1] > 50.0, "the first ramp at a time shapes the approach");
+        assert_eq!(out[(4 * Q) as usize], 5.0, "a touching curve starts at its start value");
+        assert_eq!(out[(5 * Q + 10) as usize], 6.0, "a curve holds its last value");
+
+        // setTarget after setTarget inside one quantum keeps V0 across the quantum boundary.
+        let mut p = param(0.0);
+        let target1 = 1.0 / (1.0 - (-1.0f64).exp()) as f32;
+        let tc = 1.0 / SR as f64;
+        p.set_target_at_time(target1, at(125), tc).unwrap();
+        p.set_target_at_time(0.0, at(126), tc).unwrap();
+        let (out, _) = render(&mut p, 0, 2 * Q);
+        assert!((out[126] - 1.0).abs() < 1e-6, "V0 of the second target is the first one's value");
+        assert!((out[128] - out[126] * (-2.0f32).exp()).abs() < 1e-6, "V0 survives the prune");
+    }
+
+    #[test]
+    fn cancel_and_hold_rendering_and_param_sizes() {
+        // cancelAndHold inside a curve cuts it there; a curve starting at the cancel time goes.
+        let mut p = param(0.0);
+        p.set_value_curve_at_time([1.0, 0.0].into(), 0.01, 0.49).unwrap();
+        p.cancel_and_hold_at_time(0.25, &mut drop).unwrap();
+        let hold = 1.0 - 0.24 / 0.49;
+        assert!((p.intrinsic_value_at(0.4) as f64 - hold).abs() < 1e-7, "cut curve holds");
+        p.linear_ramp_to_value_at_time(2.0, 0.5, 0.0).unwrap();
+        assert!((p.intrinsic_value_at(0.375) as f64 - (hold + 2.0) / 2.0).abs() < 1e-6, "ramp from hold");
+        let mut p = param(0.5);
+        p.set_value_at_time(0.5, 0.0).unwrap();
+        p.set_value_curve_at_time([-1.0, 1.0].into(), 0.25, 0.1).unwrap();
+        p.cancel_and_hold_at_time(0.25, &mut drop).unwrap();
+        assert_eq!(p.intrinsic_value_at(0.3), 0.5, "curve starting at the cancel time is removed");
+
+        // A running ramp is truncated at the cancel time; setTarget holds its value there.
+        let mut p = param(0.0);
+        p.set_value_at_time(0.0, 0.0).unwrap();
+        p.linear_ramp_to_value_at_time(1.0, 1.0, 0.0).unwrap();
+        p.cancel_and_hold_at_time(0.5, &mut drop).unwrap();
+        assert_eq!((p.intrinsic_value_at(0.25), p.intrinsic_value_at(0.75)), (0.25, 0.5));
+        let mut p = param(1.0);
+        p.set_target_at_time(0.0, 0.0, 1.0).unwrap();
+        p.cancel_and_hold_at_time(1.0, &mut drop).unwrap();
+        let held = (-1.0f64).exp() as f32;
+        assert_eq!((p.intrinsic_value_at(1.0), p.intrinsic_value_at(5.0)), (held, held));
+
+        // NaN input flushes to the default; infinities clamp.
+        let mut p = AudioParamState::new(1.0, -10.0, 10.0, AutomationRate::ARate, false, 8);
+        let (mut out, mut input) = ([0.0; RENDER_QUANTUM_FRAMES], [f32::NAN; RENDER_QUANTUM_FRAMES]);
+        input[1] = f32::INFINITY;
+        p.compute_quantum(0, SR, Some(&input), &mut out, &mut drop);
+        assert_eq!((out[0], out[1]), (1.0, 10.0), "NaN -> default, inf -> max");
+
+        // Worklet param sizes: an event at a quantum's end does not vary that quantum.
+        let mut p = param(0.0);
+        render(&mut p, 0, Q);
+        p.schedule_event(ParamEvent::SetValue { value: 1.0, time: at(Q) }, at(Q)).unwrap();
+        p.schedule_event(ParamEvent::SetValue { value: 0.0, time: at(2 * Q) }, at(Q)).unwrap();
+        p.schedule_event(ParamEvent::LinearRamp { value: 1.0, end_time: at(448) }, at(Q)).unwrap();
+        let (_, constant) = render(&mut p, Q, 5 * Q);
+        assert_eq!(constant, [true, false, false, true, true], "array sizes 1,128,128,1,1");
+
+        // `.value = v` during automation schedules setValueAtTime(v, now).
+        p.set_value(3.0);
+        let (out, _) = render(&mut p, 6 * Q, Q);
+        assert_eq!((p.value(), out[0]), (3.0, 3.0));
+    }
 }

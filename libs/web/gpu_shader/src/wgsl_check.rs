@@ -15,6 +15,8 @@ use makepad_web_types::{
 };
 
 use crate::wgsl_ast::*;
+use crate::wgsl_const::CVal;
+use crate::wgsl_lower_const::ModuleScope;
 use crate::ShaderCompileLimits;
 
 #[derive(Clone, Copy, Debug)]
@@ -102,6 +104,14 @@ pub struct CheckedWgslModule {
     pub globals: Vec<CheckedWgslGlobal>,
     pub ast: WgslAst,
     pub reflection: WgslModuleReflection,
+    /// `override`s with no initializer and no supplied value: an entry point using one cannot
+    /// be specialized.
+    pub unset_overrides: HashSet<String>,
+    /// The overrides' values and the module `const`s `wgsl_const` folds, by name.
+    pub const_values: HashMap<String, CVal>,
+    /// Per entry point, its `@workgroup_size` override-expression error (a pipeline-creation
+    /// error; a const-expression error fails the module).
+    pub workgroup_errors: HashMap<String, String>,
 }
 
 pub fn check_wgsl_module(
@@ -125,16 +135,20 @@ pub fn check_wgsl_module(
         consts.insert(c.name.clone(), (val, ty));
     }
     let mut refl_overrides = Vec::new();
+    let mut unset_overrides = HashSet::new();
     for ov in &ast.overrides {
         let id = ov.attrs.iter().find_map(|a| if let WgslAttr::Id(n) = a { Some(*n) } else { None });
-        let default_val = ov
-            .init
-            .as_ref()
-            .and_then(|e| eval_wgsl_const(e, &consts))
-            .unwrap_or(ConstVal::Float(0.0));
+        let init_val = ov.init.as_ref().and_then(|e| eval_wgsl_const(e, &consts));
+        let default_val = init_val.unwrap_or(ConstVal::Float(0.0));
         let ty = match &ov.ty {
             Some(te) => resolve_wgsl_type(te, &aliases, &struct_map, &consts)?,
             None => ov.init.as_ref().map_or(WgslType::Scalar(IrScalar::F32), |e| infer_const_ty(default_val, e)),
+        };
+        // An override with no initializer has no value before pipeline creation: an integer one
+        // stands in as 1, so an array it sizes (`array<u32, n>`) or a workgroup size checks.
+        let placeholder = match (init_val, &ty) {
+            (None, WgslType::Scalar(IrScalar::I32 | IrScalar::U32)) => ConstVal::Int(1),
+            _ => default_val,
         };
         let supplied = override_map
             .get(ov.name.as_str())
@@ -146,7 +160,12 @@ pub fn check_wgsl_module(
                 WgslType::Scalar(IrScalar::I32 | IrScalar::U32) => ConstVal::Int(v as i64),
                 _ => ConstVal::Float(v),
             },
-            None => default_val,
+            None => {
+                if ov.init.is_none() {
+                    unset_overrides.insert(ov.name.clone());
+                }
+                placeholder
+            }
         };
         consts.insert(ov.name.clone(), (effective, ty));
         refl_overrides.push(WgslOverrideInfo {
@@ -229,6 +248,17 @@ pub fn check_wgsl_module(
         structs[idx].align = max_align;
     }
 
+    let const_values = ModuleScope {
+        ast: &ast,
+        aliases: &aliases,
+        struct_map: &struct_map,
+        consts: &consts,
+        vals: &HashMap::new(),
+    }
+    .module_const_values()?;
+    let module_scope = ModuleScope { ast: &ast, aliases: &aliases, struct_map: &struct_map, consts: &consts, vals: &const_values };
+    let mut workgroup_errors = HashMap::new();
+
     // 3. Resolve globals and enforce workgroup/private memory caps
     let mut globals = Vec::with_capacity(ast.globals.len());
     let mut workgroup_bytes = 0usize;
@@ -283,12 +313,6 @@ pub fn check_wgsl_module(
     }
 
     // 5. Build auto-layout reflection per entry point
-    let fn_index: HashMap<&str, usize> = ast
-        .functions
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.name.as_str(), i))
-        .collect();
     let global_names: HashSet<&str> = globals.iter().map(|g| g.name.as_str()).collect();
     let mut entry_points = Vec::new();
     for (fi, func) in ast.functions.iter().enumerate() {
@@ -305,16 +329,19 @@ pub fn check_wgsl_module(
         let mut wg_size = [1u32, 1, 1];
         for a in &func.attrs {
             if let WgslAttr::WorkgroupSize(x, y, z) = a {
-                wg_size[0] = eval_wgsl_const(x, &consts).map(|v| v.as_i64().max(1) as u32).unwrap_or(1);
-                if let Some(ye) = y {
-                    wg_size[1] = eval_wgsl_const(ye, &consts).map(|v| v.as_i64().max(1) as u32).unwrap_or(1);
-                }
-                if let Some(ze) = z {
-                    wg_size[2] = eval_wgsl_const(ze, &consts).map(|v| v.as_i64().max(1) as u32).unwrap_or(1);
+                for (dim, e) in wg_size.iter_mut().zip([Some(x), y.as_ref(), z.as_ref()]) {
+                    let Some(e) = e else { continue };
+                    match module_scope.workgroup_dim(e) {
+                        Ok(v) => *dim = v,
+                        Err((msg, false)) => return Err(GpuError::ShaderCompile(msg)),
+                        Err((msg, true)) => {
+                            workgroup_errors.entry(func.name.clone()).or_insert(msg);
+                        }
+                    }
                 }
             }
         }
-        let reachable_globals = collect_reachable_globals(fi, &ast.functions, &fn_index, &global_names);
+        let reachable_globals = collect_reachable_globals(fi, &ast.functions, &global_names);
         let mut groups: BTreeMap<u32, Vec<GpuBindGroupLayoutEntry>> = BTreeMap::new();
         for g in &globals {
             if !reachable_globals.contains(g.name.as_str()) {
@@ -389,6 +416,9 @@ pub fn check_wgsl_module(
         globals,
         ast,
         reflection,
+        unset_overrides,
+        const_values,
+        workgroup_errors,
     })
 }
 
@@ -708,31 +738,46 @@ fn check_wgsl_fn_mem(
 fn collect_reachable_globals<'a>(
     entry: usize,
     fns: &'a [WgslFnDecl],
-    fn_index: &HashMap<&str, usize>,
     global_names: &HashSet<&str>,
 ) -> HashSet<&'a str> {
+    let (_, idents) = reachable_from(fns, &[entry]);
+    idents.into_iter().filter(|id| global_names.contains(id)).collect()
+}
+
+/// What the entry points `entries` (indices into `fns`) reach: per function whether it is
+/// called (transitively, the entries included), and every identifier those functions and the
+/// entries' `@workgroup_size` read (module globals and overrides among them).
+pub(crate) fn reachable_from<'a>(fns: &'a [WgslFnDecl], entries: &[usize]) -> (Vec<bool>, HashSet<&'a str>) {
+    let fn_index: HashMap<&str, usize> = fns.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
     let mut visited = vec![false; fns.len()];
-    let mut stack = vec![entry];
+    let mut stack = entries.to_vec();
     let mut used = HashSet::new();
+    let mut idents = Vec::new();
+    for &e in entries {
+        for a in &fns[e].attrs {
+            if let WgslAttr::WorkgroupSize(x, y, z) = a {
+                for d in [Some(x), y.as_ref(), z.as_ref()].into_iter().flatten() {
+                    collect_wgsl_expr_idents(d, &mut idents);
+                }
+            }
+        }
+    }
+    used.extend(idents.drain(..));
     while let Some(fi) = stack.pop() {
-        if visited[fi] {
+        if std::mem::replace(&mut visited[fi], true) {
             continue;
         }
-        visited[fi] = true;
-        let mut idents = Vec::new();
         collect_wgsl_stmt_idents(&fns[fi].body, &mut idents);
-        for id in idents {
-            if global_names.contains(id) {
-                used.insert(id);
-            }
+        for id in idents.drain(..) {
             if let Some(&callee) = fn_index.get(id) {
                 if !visited[callee] {
                     stack.push(callee);
                 }
             }
+            used.insert(id);
         }
     }
-    used
+    (visited, used)
 }
 
 fn collect_wgsl_stmt_idents<'a>(stmts: &'a [WgslStmt], out: &mut Vec<&'a str>) {
@@ -778,6 +823,22 @@ fn collect_wgsl_stmt_idents<'a>(stmts: &'a [WgslStmt], out: &mut Vec<&'a str>) {
             }
             _ => {}
         }
+    }
+}
+
+/// The identifiers a type expression reads (its array lengths).
+pub(crate) fn collect_wgsl_type_idents<'a>(ty: &'a WgslTypeExpr, out: &mut Vec<&'a str>) {
+    match ty {
+        WgslTypeExpr::Array(elem, len) => {
+            collect_wgsl_type_idents(elem, out);
+            if let Some(len) = len {
+                collect_wgsl_expr_idents(len, out);
+            }
+        }
+        WgslTypeExpr::Vec(_, t) | WgslTypeExpr::Mat(_, _, t) | WgslTypeExpr::Atomic(t) | WgslTypeExpr::Ptr(_, t) => {
+            collect_wgsl_type_idents(t, out);
+        }
+        WgslTypeExpr::Named(_) | WgslTypeExpr::Texture { .. } => {}
     }
 }
 

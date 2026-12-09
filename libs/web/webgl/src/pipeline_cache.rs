@@ -164,6 +164,7 @@ impl WebGlContext {
 
         let desc = GpuRenderPipelineDesc {
             shader,
+            fragment_shader: None,
             vertex_entry: "vertex_main".to_string(),
             fragment_entry: Some("fragment_main".to_string()),
             vertex_constants: Vec::new(),

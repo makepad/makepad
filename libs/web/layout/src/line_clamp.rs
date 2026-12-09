@@ -1,13 +1,13 @@
+#![forbid(unsafe_code)]
 //! Line clamps: `line-clamp` and the legacy `-webkit-line-clamp` (CSS Overflow 4 §5).
 //!
 //! A clamp cuts a block after its Nth line, or at the last clamp point that fits its height.
 //! The block is laid out in full first; then one walk locates the clamp point and a second
 //! ellipsizes the final line (when immediately followed by the clamp point) and hides content
 //! after it, preserving out-of-flow descendants whose containing blocks precede the clamp point.
-#![forbid(unsafe_code)]
 
 use crate::bfc::{Ctx, Inner};
-use crate::line_ellipsis::block_ellipsize;
+use crate::line_ellipsis::block_ellipsize_tabbed;
 use crate::line_clamp_prune::*;
 use crate::paintable::{AbsPending, Collapse, Frag, FragItem, FragLine};
 use makepad_web_css::{ComputedStyle, Float, LineClamp, Overflow, Position};
@@ -114,6 +114,8 @@ impl AutoFinder {
 /// hides everything after, and shrinks partially clamped auto-height blocks.
 struct AutoCut<'e> {
     ellipsis: Option<&'e str>,
+    /// The last tab-ending run of each of the walk's top lines (see [`apply_line_clamp_tabbed`]).
+    last_tabs: Option<&'e [Option<usize>]>,
     last_fit: Option<usize>,
     ellipsis_tok: Option<usize>,
     next_tok: usize,
@@ -135,6 +137,7 @@ impl AutoCut<'_> {
         tail_mb: Collapse,
     ) -> bool {
         let keep_tok = |last_fit: Option<usize>, t: usize| last_fit.is_some_and(|lf| t <= lf);
+        let last_tabs = self.last_tabs.take();
         if !lines.is_empty() {
             let mut keep_count = 0usize;
             let mut ellipsize_last = false;
@@ -161,8 +164,9 @@ impl AutoCut<'_> {
             let dropped = lines.split_off(keep_count);
             if ellipsize_last {
                 if let Some(ellipsis) = self.ellipsis.filter(|e| !e.is_empty()) {
-                    let line = &mut lines[keep_count - 1];
-                    block_ellipsize(ctx, style, line, children, &dropped, ellipsis);
+                    let (line, preceding) = lines.split_last_mut().unwrap();
+                    let last_tab = last_tabs.and_then(|t| t.get(preceding.len()).copied().flatten());
+                    block_ellipsize_tabbed(ctx, style, line, children, &dropped, preceding, ellipsis, last_tab);
                 }
             }
             let line_bottom = lines[keep_count - 1].rect.bottom();
@@ -236,6 +240,8 @@ impl AutoCut<'_> {
 /// Line-count clamping (`line-clamp: <integer>` / `-webkit-line-clamp`).
 struct LineCut<'e> {
     ellipsis: Option<&'e str>,
+    /// The last tab-ending run of each of the walk's top lines (see [`apply_line_clamp_tabbed`]).
+    last_tabs: Option<&'e [Option<usize>]>,
     keep: usize,
     content_w: f32,
     bottom: Option<f32>,
@@ -254,6 +260,7 @@ impl LineCut<'_> {
         tail_bp: f32,
         tail_mb: Collapse,
     ) {
+        let last_tabs = self.last_tabs.take();
         if !lines.is_empty() {
             if self.bottom.is_some() || self.keep == 0 {
                 lines.clear();
@@ -266,9 +273,10 @@ impl LineCut<'_> {
             } else {
                 let prev_end = (self.keep >= 2).then(|| lines[self.keep - 2].rect.bottom());
                 let dropped = lines.split_off(self.keep);
-                let line = &mut lines[self.keep - 1];
+                let (line, preceding) = lines.split_last_mut().unwrap();
                 if let Some(ellipsis) = self.ellipsis.filter(|e| !e.is_empty()) {
-                    block_ellipsize(ctx, style, line, children, &dropped, ellipsis);
+                    let last_tab = last_tabs.and_then(|t| t.get(preceding.len()).copied().flatten());
+                    block_ellipsize_tabbed(ctx, style, line, children, &dropped, preceding, ellipsis, last_tab);
                     if let Some(py) = prev_end {
                         crate::line_ellipsis::pull_ellipsis_beside_floats(line, children, py, self.content_w);
                     }
@@ -467,44 +475,42 @@ pub(crate) fn clip_floats_at_block_end<'a>(
 /// Clamps the laid-out content of a block `content_w` wide to the lines `clamp` allows; `limit`
 /// is the content height an `auto` clamp fills. Returns the new content height, or `None` when
 /// every line stays.
-pub(crate) fn apply_line_clamp(
+pub(crate) fn apply_line_clamp(ctx: &mut Ctx, inner: &mut Inner<'_>, style: &ComputedStyle, content_w: f32,
+    clamp: &LineClamp, limit: f32) -> Option<f32> {
+    apply_line_clamp_tabbed(ctx, inner, style, content_w, clamp, limit, None)
+}
+
+/// [`apply_line_clamp`] where `last_tabs` gives, for each of `inner`'s own lines, the index of its
+/// last run ending in a tab stop: a justified block ellipsis expands only the separators after it.
+pub(crate) fn apply_line_clamp_tabbed(
     ctx: &mut Ctx,
     inner: &mut Inner<'_>,
     style: &ComputedStyle,
     content_w: f32,
     clamp: &LineClamp,
     limit: f32,
+    last_tabs: Option<&[Option<usize>]>,
 ) -> Option<f32> {
+    let mut count_height = None;
     if let Some(n) = clamp.lines {
         let n = n as usize;
         let mut rem = n;
-        if !has_content_after(&inner.lines, &inner.children, &mut rem) {
-            return None;
+        count_height = if has_content_after(&inner.lines, &inner.children, &mut rem) {
+            let mut cut = LineCut { ellipsis: clamp.ellipsis.as_deref(), last_tabs, keep: n, content_w, bottom: None };
+            cut.walk(ctx, style, &mut inner.lines, &mut inner.children, &mut inner.abs, 0.0, 0.0, Collapse::default());
+            if cut.bottom.is_some() {
+                (inner.first_baseline, inner.last_baseline) = find_baselines(&inner.lines, &inner.children);
+            }
+            cut.bottom
+        } else { None };
+        // With an explicit auto and a count, the earlier of the two wins. The legacy box uses only its line count.
+        let fills_block = style.box_style.ext.as_deref().and_then(|ext| ext.extra(makepad_web_css::PropId::MaxLines))
+            .is_some_and(|s| s.split_ascii_whitespace().any(|kw| kw == "auto"));
+        if !fills_block || style.box_style.legacy_box || !limit.is_finite() || count_height.unwrap_or(inner.height) <= limit + crate::bfc::EPS {
+            return count_height;
         }
-        let mut cut = LineCut {
-            ellipsis: clamp.ellipsis.as_deref(),
-            keep: n,
-            content_w,
-            bottom: None,
-        };
-        cut.walk(
-            ctx,
-            style,
-            &mut inner.lines,
-            &mut inner.children,
-            &mut inner.abs,
-            0.0,
-            0.0,
-            Collapse::default(),
-        );
-        if cut.bottom.is_some() {
-            (inner.first_baseline, inner.last_baseline) = find_baselines(&inner.lines, &inner.children);
-        }
-        return cut.bottom;
     }
-    if !limit.is_finite() {
-        return None;
-    }
+    if !limit.is_finite() { return None; }
     let mut finder = AutoFinder {
         limit,
         next_tok: 0,
@@ -514,10 +520,11 @@ pub(crate) fn apply_line_clamp(
     };
     finder.walk(&inner.lines, &inner.children, 0.0, 0.0, Collapse::default());
     if !finder.overflowed {
-        return None;
+        return count_height;
     }
     let mut cut = AutoCut {
         ellipsis: clamp.ellipsis.as_deref(),
+        last_tabs,
         last_fit: finder.last_fit,
         ellipsis_tok: finder.ellipsis_tok,
         next_tok: 0,
@@ -624,6 +631,8 @@ mod tests {
             let bs = &mut style.box_style;
             (bs.display, bs.width) = (Display::FlowRoot, LengthOrAuto::px(30.0));
             bs.std_line_clamp = Some(LineClamp { lines: Some(2), ellipsis: Some(Arc::from(ellipsis)) });
+            // A vertical box breaks its lines along its height, so it gets the same 30px line length.
+            if vertical { bs.height = LengthOrAuto::px(30.0); }
             let inh = Arc::make_mut(&mut style.inherited);
             inh.font_size = 10.0;
             if vertical {
@@ -639,7 +648,7 @@ mod tests {
         assert_eq!(lines(&run("+", false), 1), ["aaaa", "bbbb+"]);
         assert_eq!(lines(&run("[more]", false), 1), ["aaaa", "[more]"], "a wide string displaces the whole last line");
         // The clamp is a count of line boxes along the block axis whatever the writing mode:
-        // the vertical container keeps two lines and ends the second with the string.
+        // the vertical container keeps two of its four columns and ends the second with the string.
         let vertical = lines(&run("+", true), 1);
         assert_eq!(vertical.len(), 2, "vertical-rl: two line boxes kept");
         assert!(vertical[1].ends_with('+'), "vertical-rl: the block ellipsis ends the last kept line");
@@ -688,7 +697,7 @@ mod tests {
             assert_eq!(rect.right(), text.rect.right());
             assert_eq!(tree.border_box(LayoutNodeId(2)).map(|r| r.width), Some(48.0));
             assert_eq!((mark.text.as_str(), mark.rect.x, mark.rect.width), ("…", 36.0, 6.0));
-            assert_eq!((tree.fragment_font(mark).size_px, mark.color, mark.owner), (10.0, Color::WHITE, 0));
+            assert_eq!((tree.fragment_font(mark).size_px, mark.color, tree.nodes[mark.owner].id), (10.0, Color::WHITE, Some(LayoutNodeId(2))));
             assert_eq!(tree.nodes[0].scroll_size().width, 48.0, "ellipsizing preserves layout overflow");
         }
         let narrow = layout(3.0, Overflow::Hidden, TextOverflow::Ellipsis);

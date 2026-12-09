@@ -135,7 +135,7 @@ impl<'a> SelParser<'a> {
                 let sub = |t: &[Token], forgiving: bool| -> Result<SelectorList, CssError> {
                     let mut list = SelParser { t, pos: 0, in_has }.parse_list(forgiving)?;
                     let n = list.selectors.len();
-                    list.selectors.retain(|s| s.pseudo_element.is_none() && s.slotted.is_none());
+                    list.selectors.retain(|s| s.pseudo_element.is_none() && s.slotted.is_none() && s.part.is_none());
                     if !forgiving && (list.selectors.len() != n || n == 0) {
                         return Err(CssError::InvalidSelector(serialize(t)));
                     }

@@ -83,3 +83,7 @@ node-name (node|nodes|host|hosts|hostname|server|servers|box|boxes|machine|machi
 node-name ["'`]@mac-name@\.[0-9]+["'`]
 # ... and devhub's line prefix `L<lease> <name>: ...` (as node-number's)
 node-name (^|[^a-z0-9_])l[0-9]+ +@mac-name@:
+
+# Copyleft SPDX headers or full license notices: Makepad is MIT OR Apache-2.0.
+copyleft-license spdx-license-identifier:.*gpl
+copyleft-license gnu (lesser |affero )?general public license

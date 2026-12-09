@@ -19,7 +19,7 @@
 use crate::anim_extra::{each_transition_prop, is_continuously_interpolable, prop_differs_any};
 use crate::anim_runtime::{allows_discrete, AnimationEngine};
 use crate::js_host::WebHost;
-use crate::style_patch::{is_paint_only_anim_prop, is_paint_only_diff, patch_paint_nodes, valid_paint_target, NodeStyleUpdate, MAX_PATCH_SUBTREE_NODES};
+use crate::style_patch::{is_paint_only_anim_prop, patch_paint_nodes, valid_paint_target, NodeStyleUpdate, MAX_PATCH_SUBTREE_NODES};
 use crate::tree_build::{layout_id, Styles};
 use crate::web_anim_engine::AnimTarget;
 use makepad_web_css::{ComputedStyle, PropId, TransitionSpec};
@@ -223,8 +223,8 @@ fn touches_inline_svg(host: &WebHost, affected: &HashSet<NodeId>) -> bool {
 pub(crate) fn sample_animations_incremental(host: &mut WebHost, now: f64) -> AnimSampleOutcome {
     let vp = host.media_ctx();
     let anim = &host.animations;
-    let pseudo = anim.transitions.iter().any(|t| t.target != AnimTarget::Element)
-        || anim.animations.iter().any(|a| a.target != AnimTarget::Element);
+    let pseudo = anim.transitions.iter().any(|t| !t.canceled && t.target != AnimTarget::Element)
+        || anim.animations.iter().any(|a| !a.canceled && !a.finished && a.target != AnimTarget::Element);
     let usable = host.has_rendered_once && !host.dirty.layout_pending() && !host.paint_tree.nodes.is_empty() && !pseudo
         && anim.animated_nodes.len() <= MAX_SAMPLE_SNAPSHOT;
     // What the previously animated elements showed; any other element showed its base style.
@@ -233,52 +233,116 @@ pub(crate) fn sample_animations_incremental(host: &mut WebHost, now: f64) -> Ani
     } else {
         HashMap::new()
     };
+    // Track forwarded animated property membership on inline SVG nodes so a finishing
+    // transition that lands on its underlying value still drops its inline SVG override.
+    let before_svg_props: Vec<(NodeId, Vec<&'static str>)> = if usable && !host.page.inline_svg_nodes.is_empty() {
+        let dom = &host.page.dom;
+        anim.animated_nodes.iter().copied()
+            .filter(|&n| dom.element_data(n).is_some_and(|e| e.ns == makepad_web_dom::Namespace::Svg))
+            .map(|n| (n, anim.animated_props_for(n)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let changed = host.animations.sample(&host.page.dom, &host.base_styles, &mut host.styles, &host.engine, vp, now);
     let outcome = if !changed {
         AnimSampleOutcome::Unchanged
     } else if !usable {
         AnimSampleOutcome::NeedsLayout
     } else {
+        let svg_props_changed = before_svg_props.iter().any(|(n, prev)| host.animations.animated_props_for(*n) != *prev);
         let affected: HashSet<NodeId> = before.keys().copied().chain(host.animations.animated_nodes.iter().copied()).collect();
-        paint_patches(host, &before, &affected)
-            .map_or(AnimSampleOutcome::NeedsLayout, |patches| {
-                if patches.is_empty() {
-                    AnimSampleOutcome::Unchanged
-                } else {
-                    patch_paint_nodes(host, &patches);
-                    AnimSampleOutcome::PatchedPaintOnly
-                }
-            })
+        if svg_props_changed {
+            AnimSampleOutcome::NeedsLayout
+        } else {
+            paint_patches(host, &before, &affected)
+                .map_or(AnimSampleOutcome::NeedsLayout, |(patches, bounds_roots)| {
+                    if patches.is_empty() {
+                        AnimSampleOutcome::Unchanged
+                    } else {
+                        patch_paint_nodes(host, &patches);
+                        if !bounds_roots.is_empty() {
+                            host.paint_cache.refresh_index_subtrees(&host.paint_tree, &bounds_roots);
+                        }
+                        AnimSampleOutcome::PatchedPaintOnly
+                    }
+                })
+        }
     };
     release_finished(host);
     outcome
 }
 
-/// The paint patches for the elements a sample changed, or `None` when one of
-/// them needs layout.
+/// The paint patches (and any indices whose visual bounds changed) for the elements a sample
+/// changed, or `None` when one of them needs layout.
 fn paint_patches(host: &WebHost, before: &HashMap<NodeId, ComputedStyle>, affected: &HashSet<NodeId>)
-    -> Option<Vec<(NodeId, usize, ComputedStyle, bool)>> {
-    if !host.page.inline_svg_nodes.is_empty() && touches_inline_svg(host, affected) {
-        return None;
-    }
+    -> Option<(Vec<(NodeId, usize, ComputedStyle, bool)>, Vec<usize>)> {
     let mut patches = Vec::new();
+    let mut bounds_roots = Vec::new();
+    let mut changed_nodes = HashSet::new();
     for &n in affected {
         let old = before.get(&n).or_else(|| host.base_styles.elements.get(&n))?;
         let new = host.styles.elements.get(&n)?;
         if old == new {
             continue;
         }
+        // Elements that remain display:none have no paint box and never affect layout.
+        if old.box_style.display == makepad_web_css::Display::None && new.box_style.display == makepad_web_css::Display::None {
+            continue;
+        }
+        changed_nodes.insert(n);
         let idx = host.paint_tree.index_of(layout_id(n)).filter(|&i| valid_paint_target(&host.paint_tree, i))?;
-        if !is_paint_only_diff(old, new) {
+        if host.paint_tree.nodes[idx].style.box_style.opacity != old.box_style.opacity
+            || (old.box_style.opacity == 0.0
+                && new.box_style.opacity > 0.0
+                && crate::style_patch::has_ancestor_line_clamp_dom(&host.page.dom, &host.shadow, &host.styles, n))
+        {
             return None;
+        }
+        if host.input.focus == Some(n)
+            && host.page.dom.element_data(n).is_some_and(|e| e.is_html("textarea"))
+            && old.inherited.caret_color.unwrap_or(old.inherited.color)
+                != new.inherited.caret_color.unwrap_or(new.inherited.color)
+        {
+            return None;
+        }
+        if !crate::style_patch::is_paint_only_diff_for_anim(old, new)
+            || (old.box_style.transform != new.box_style.transform
+                && crate::style_patch::can_patch_transform_paint_only(&host.paint_tree, idx, new).is_none())
+        {
+            return None;
+        }
+        // Layout lets a lam and an alef of two owners ligate only while they paint alike
+        // (Wave E2), so a sample that could change that needs layout. A transform alone cannot:
+        // a transform animation skips the scan.
+        if !transform_only(old, new) && crate::style_patch::near_cross_owner_arabic(&host.paint_tree, idx) {
+            return None;
+        }
+        if crate::style_patch::paint_bounds_changed(old, new) && !bounds_roots.contains(&idx) {
+            bounds_roots.push(idx);
         }
         let text = old.inherited.color != new.inherited.color
             || old.box_style.text_decoration_line != new.box_style.text_decoration_line
             || old.box_style.text_decoration_color != new.box_style.text_decoration_color
             || old.box_style.text_decoration_style != new.box_style.text_decoration_style;
+        if text && crate::style_patch::has_contents_decoration_around(&host.page.dom, &host.shadow, &host.styles, !host.page.pictures.carousel.scrollers.is_empty(), n) {
+            return None;
+        }
         patches.push((n, idx, new.clone(), text));
     }
-    Some(patches)
+    if !changed_nodes.is_empty() && !host.page.inline_svg_nodes.is_empty() && touches_inline_svg(host, &changed_nodes) {
+        return None;
+    }
+    Some((patches, bounds_roots))
+}
+
+/// Whether `old` and `new` differ in their transforms and in nothing else that paints.
+fn transform_only(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    old.box_style.transform != new.box_style.transform && old.inherited == new.inherited && {
+        let mut b = new.box_style.clone();
+        b.transform = old.box_style.transform.clone();
+        b == old.box_style
+    }
 }
 
 #[cfg(test)]

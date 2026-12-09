@@ -1,7 +1,7 @@
 //! Early Apple reset path, independent of the heap, UART and USB controller.
 use super::super::timer;
 use super::apple_hw::{self, Regs, Result};
-use super::apple_m0_contract::wdt_reset_writes;
+use super::apple_m0_contract::{wdt_recovery_writes, wdt_reset_writes, WDT_RECOVERY_CHANNEL, WDT_RECOVERY_SECS};
 use core::arch::asm;
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
@@ -45,7 +45,41 @@ pub fn init_from_dtb(dtb: &DtbView) -> Result<()> {
         verified &= disarm(config, 0, 0xff, 0xffff_ff00) == Ok(true);
         AP_WDT_OK.store(verified, Ordering::Release);
     }
+    // Keep a bounded WD1 recovery watchdog armed through early Stage-2 bring-up until the USB
+    // console (or Ethernet) is confirmed up; disarm_recovery() turns it off on entry to the loop.
+    let _ = arm_recovery(WDT_RECOVERY_SECS);
     Ok(())
+}
+
+/// Arms (or kicks) WD1 with a `secs`-second hardware reset timeout (`1..=170 s` at 24 MHz).
+pub fn arm_recovery(secs: u32) -> bool {
+    let va = WDT_VA.load(Ordering::Acquire);
+    if va == 0 {
+        return false;
+    }
+    let regs = Regs::from_va(va, WDT_LEN);
+    for (off, value) in wdt_recovery_writes(secs) {
+        if regs.write(off, value).is_err() {
+            return false;
+        }
+    }
+    unsafe { asm!("dsb sy", options(nostack)) };
+    regs.read(WDT_RECOVERY_CHANNEL + 12).is_ok_and(|v| v & 4 != 0)
+}
+
+/// Disarms all legacy WDT channels once Stage-2 bring-up has a live console/network path.
+pub fn disarm_recovery() -> bool {
+    let va = WDT_VA.load(Ordering::Acquire);
+    if va == 0 {
+        return false;
+    }
+    let regs = Regs::from_va(va, WDT_LEN);
+    let mut ok = true;
+    for off in [0x0c, 0x1c, 0x2c] {
+        ok &= disarm(regs, off, 5, 0) == Ok(true);
+    }
+    unsafe { asm!("dsb sy", options(nostack)) };
+    ok
 }
 
 #[inline(always)]

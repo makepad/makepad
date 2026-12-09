@@ -1,8 +1,9 @@
 # agent_vm_init: the guest side of the agent micro-VM. In the VM it is PID 1
 # (`/init`): it mounts the guest's file systems and the one shared workspace,
-# brings up loopback, and then serves the host over virtio-vsock: agents in a
-# PTY, a local HTTP proxy shim that tunnels every connection to the host's
-# egress proxy, and guest surfaces.
+# brings up loopback, and then serves the host over virtio-vsock (or the arm64
+# soft VM's virtio-console port): agents in a PTY, a local HTTP proxy shim that
+# tunnels every connection to the host's egress proxy, guest surfaces, and the
+# accel broker behind `softvm-accel-shim` (rg / grep -r / find on the host).
 #
 # The same code runs over a loopback stream on the host, so the whole
 # init <-> supervisor loop is tested without booting a kernel.
@@ -16,6 +17,7 @@ name = "makepad-agent-vm-init"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+autobins = false
 
 [lib]
 name = "makepad_agent_vm_init"
@@ -24,6 +26,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "agent-init"
 path = "src/main.rs"
+
+[[bin]]
+name = "softvm-accel-shim"
+path = "src/bin/softvm_accel_shim.rs"
 
 [dependencies]
 makepad-agent-vm-proto = { path = "../agent_vm_proto", version = "0.1.0" }

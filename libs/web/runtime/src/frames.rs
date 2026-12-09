@@ -12,7 +12,7 @@ use crate::shadow_js::node_id;
 use makepad_js::error::JsResult;
 use makepad_js::object::SlotValue;
 use makepad_js::vm::{GlobalLexTable, Vm};
-use makepad_js::{Atom, ErrorKind, GcTracer, JsContext, JsValue, ObjId, ObjectKind};
+use makepad_js::{Atom, ErrorKind, GcTracer, JsContext, JsValue, ObjId};
 use makepad_web_dom::{HtmlParser, NodeId};
 use makepad_web_net::Url;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -24,6 +24,19 @@ mod frames_meta;
 pub(crate) use frames_meta::{after_frame_script, clear_cross_origin_size, latch_responsive_meta, parser_meta_checkpoint};
 
 pub(crate) const MAX_IFRAME_DEPTH: usize = 8;
+
+/// A deferred script of a frame. Classic script ids and module graph ids come from separate
+/// counters, so the kind is part of the key.
+pub(crate) enum FrameDeferItem {
+    Classic { id: u64, node: NodeId, url: Url },
+    Module { graph_id: u64, node: NodeId },
+}
+
+impl FrameDeferItem {
+    pub(crate) fn node(&self) -> NodeId {
+        match self { Self::Classic { node, .. } | Self::Module { node, .. } => *node }
+    }
+}
 
 /// A single child browsing context attached to an `<iframe>` element.
 pub(crate) struct FrameState {
@@ -49,8 +62,9 @@ pub(crate) struct FrameState {
     pub pending_doc_url: Option<Url>,
     /// The parser-blocking classic script being fetched: `(script id, element, URL)`.
     pub blocking_script: Option<(u64, NodeId, Url)>,
-    /// `<script defer>` in document order; they run after parsing, before `DOMContentLoaded`.
-    pub defer_scripts: VecDeque<(u64, NodeId, Url)>,
+    /// `<script defer>` and parser-inserted module scripts in document order: they run after
+    /// parsing, before `DOMContentLoaded`.
+    pub defer_scripts: VecDeque<FrameDeferItem>,
     /// `<script async>` being fetched; each runs as soon as it arrives.
     pub async_scripts: HashMap<u64, (NodeId, Url)>,
     /// Arrived deferred script sources `(text, final URL)` or the load error, by script id.
@@ -65,6 +79,8 @@ pub(crate) struct FrameState {
     pub loaded_key: Option<(Option<String>, Option<String>)>,
     /// Styles, sheets and the laid-out tree of the frame's document.
     pub render: crate::frame_render::FrameRenderState,
+    /// The frame document's module map and import map, separate from the page's.
+    pub modules: crate::modules_js::DocumentModules,
 }
 
 impl FrameState {
@@ -81,6 +97,7 @@ impl FrameState {
         for &t in &self.trampolines {
             tr.mark_obj(t);
         }
+        self.modules.trace(tr);
     }
 
     /// Forgets every script load of the frame's current document.
@@ -92,12 +109,14 @@ impl FrameState {
         self.pending_defer_drain = false;
         self.dcl_fired = false;
         self.pending_doc_url = None;
+        // The document's module loads go with it; their late responses find no owner.
+        self.modules = Default::default();
     }
 
     /// The script elements the frame's loads still hold on to.
     fn script_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.blocking_script.iter().map(|b| b.1)
-            .chain(self.defer_scripts.iter().map(|d| d.1))
+            .chain(self.defer_scripts.iter().map(FrameDeferItem::node))
             .chain(self.async_scripts.values().map(|a| a.0))
     }
 }
@@ -153,6 +172,7 @@ impl FrameRegistry {
             for script in frame.script_nodes() {
                 pin(script);
             }
+            frame.modules.pin_nodes(pin);
         }
     }
 
@@ -209,6 +229,19 @@ impl FrameRegistry {
 }
 
 impl WebHost {
+    /// Whether scripts may run in `doc`: no `<iframe sandbox>` between it and the page (the
+    /// flags pass down to nested frames) lacks the `allow-scripts` token.
+    pub(crate) fn scripts_allowed(&self, mut doc: NodeId) -> bool {
+        for _ in 0..=MAX_IFRAME_DEPTH + 1 {
+            if doc == self.page.doc { return true; }
+            let Some(&iframe) = self.frames.by_doc.get(&doc) else { return true };
+            let sandbox = self.page.dom.get_attr(iframe, "sandbox");
+            if sandbox.is_some_and(|s| !s.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-scripts"))) { return false; }
+            doc = self.page.dom.composed_root(iframe);
+        }
+        false
+    }
+
     /// True when `doc` is the top-level document or a fully active (nested) child iframe document.
     pub(crate) fn is_active_doc(&self, mut doc: NodeId) -> bool {
         let mut depth = 0;
@@ -225,6 +258,14 @@ impl WebHost {
     pub(crate) fn is_in_active_doc(&self, node: NodeId) -> bool {
         let root = self.page.dom.composed_root(node);
         self.is_active_doc(root)
+    }
+
+    /// Layout is due for `doc`: the page's, and the frame's own when `doc` is a frame's.
+    pub(crate) fn mark_layout_dirty_for(&mut self, doc: NodeId) {
+        self.dirty.layout = true;
+        if let Some(f) = self.frames.frame_of_doc(doc).and_then(|f| self.frames.by_iframe.get_mut(&f)) {
+            f.render.dirty_layout = true;
+        }
     }
 
     /// The browsing-context nesting depth of `doc` (`0` for the top-level document).
@@ -247,8 +288,8 @@ const SKIP_INTRINSICS: &[&str] = &[
     "name", "localStorage", "sessionStorage", "opener",
 ];
 
-/// Installs `HTMLIFrameElement` APIs, `window.frameElement`, the realm trampoline,
-/// and snapshots the pristine intrinsic keys on the top-level global.
+/// Installs `HTMLIFrameElement` APIs, `window.frameElement` and the realm trampoline;
+/// [`snapshot_intrinsics`] takes the pristine global keys once every API is in.
 pub(crate) fn install(cx: &mut JsContext<'_>) -> JsResult<()> {
     let mark = cx.root_mark();
     let invoke = cx.vm.new_native_fn("__frameInvoke", 5, frame_trampoline, false);
@@ -295,8 +336,20 @@ pub(crate) fn install(cx: &mut JsContext<'_>) -> JsResult<()> {
             accessor(vm, proto, key, Some(get_cb), Some(set_cb));
         }
         h.frames.root_global = Some(vm.global);
+        Ok(())
+    })
+}
+
+/// Snapshots the pristine keys of the top-level global that every child window copies. Runs
+/// after the last API of the realm is installed (3D graphics, WebAudio, workers, WebCodecs),
+/// so a frame's window has `WebGL2RenderingContext`, `AudioContext`, `createImageBitmap` and
+/// the rest as the page's does. Keys pushed before (by their installers) stay, once each.
+pub(crate) fn snapshot_intrinsics(cx: &mut JsContext<'_>) -> JsResult<()> {
+    with_host(cx, |vm, h| {
         let skip: HashSet<Atom> = SKIP_INTRINSICS.iter().map(|s| vm.atoms.intern(s)).collect();
-        h.frames.intrinsic_keys = vm.own_keys(vm.global).into_iter().filter(|k| !skip.contains(k)).collect();
+        let mut seen = HashSet::new();
+        let keys = std::mem::take(&mut h.frames.intrinsic_keys).into_iter().chain(vm.own_keys(vm.global));
+        h.frames.intrinsic_keys = keys.filter(|k| !skip.contains(k) && seen.insert(*k)).collect();
         Ok(())
     })
 }
@@ -307,9 +360,7 @@ fn eval_raw(cx: &mut JsContext<'_>, source: &str, filename: &str) -> JsResult<Js
     let func = makepad_js::parser::parse_script(source, &mut vm.atoms)
         .and_then(|(ast, root)| makepad_js::compiler::compile_script(&ast, root, &vm.atoms, &mut vm.heap, name))
         .map_err(|e| vm.throw_error(ErrorKind::SyntaxError, &e.message))?;
-    let script = vm.alloc_object(Some(vm.realm.function_proto), ObjectKind::Closure {
-        func, upvalues: vec![], home_object: None, field_init: None, is_arrow: false,
-    });
+    let script = vm.alloc_script_closure(func);
     let global = JsValue::from_obj(vm.global);
     cx.call(JsValue::from_obj(script), global, &[])
 }
@@ -505,7 +556,7 @@ fn frame_trampoline(cx: &mut JsContext<'_>, _: JsValue, a: &[JsValue]) -> JsResu
 fn install_frame_window(vm: &mut Vm, h: &mut WebHost, iframe: NodeId, doc: NodeId, parent_window: ObjId) {
     let root = h.frames.root_global_or(vm);
     let win_proto = crate::html_interfaces::make_frame_window_proto(vm, h, doc);
-    let window = vm.alloc_object(Some(win_proto), ObjectKind::Ordinary);
+    let window = vm.alloc_ordinary(Some(win_proto));
     let mark = vm.temp_roots.len();
     vm.temp_roots.push(JsValue::from_obj(window));
     let keys = h.frames.intrinsic_keys.clone();
@@ -584,7 +635,7 @@ pub(crate) fn wrap_frame_globals(cx: &mut JsContext<'_>, target: Option<NodeId>)
         for key in vm.own_keys(win) {
             if let Some((SlotValue::Data(v), flags)) = vm.get_own(win, key) {
                 if let Some(obj) = v.as_obj() {
-                    if matches!(vm.heap.obj(obj).kind, ObjectKind::Closure { .. }) && !trampolines.contains(&obj) {
+                    if vm.closure_func(obj).is_some() && !trampolines.contains(&obj) {
                         list.push((key, v, flags));
                     }
                 }
@@ -713,12 +764,14 @@ impl PageSession {
         }
     }
 
-    pub(crate) fn submit_frame_doc(&mut self, iframe: NodeId, load_id: u64, mut job: NavFetchJob, events: &mut Events) {
-        if self.requested >= self.config.max_subresources {
-            crate::session::console(events, format!("too many subresources on one page, left out: {}", job.url));
-            return;
+    /// Asks for a frame's document; `false` when it was not sent (the frame may try again).
+    /// Frame documents have a budget of their own, so a page's pictures never starve its frames.
+    pub(crate) fn submit_frame_doc(&mut self, iframe: NodeId, load_id: u64, mut job: NavFetchJob, events: &mut Events) -> bool {
+        if self.config.max_subresources == 0 || self.frame_requested >= self.config.max_subresources {
+            crate::session::console(events, format!("too many frame documents on one page, left out: {}", job.url));
+            return false;
         }
-        self.requested += 1;
+        self.frame_requested += 1;
         job.nav_id = self.nav_id;
         job.fetch_id = FetchId(self.handle());
         clear_cross_origin_size(&mut self.host, iframe, &job.url);
@@ -732,10 +785,12 @@ impl PageSession {
                 self.a11y.on_net_start(fetch_id, &method);
                 self.host.frames.by_iframe.get_mut(&iframe).unwrap().counting_load = true;
                 self.outstanding += 1;
+                true
             }
             Err(error) => {
                 self.devtools.net.failed(fetch_id.0, &error);
                 crate::session::console(events, error);
+                false
             }
         }
     }
@@ -804,7 +859,10 @@ impl PageSession {
         let mut job = self.host.doc_nav(parent_doc, url);
         job.referrer_policy = self.host.frames.by_iframe[&iframe].referrer_source.1;
         job.user_activated = false;
-        self.submit_frame_doc(iframe, load_id, job, events);
+        // A load that was never sent is not this frame's: a later reconciliation tries again.
+        if !self.submit_frame_doc(iframe, load_id, job, events) {
+            if let Some(f) = self.host.frames.by_iframe.get_mut(&iframe) { f.loaded_key = None; }
+        }
     }
 
     pub(crate) fn navigate_iframe_url(&mut self, iframe: NodeId, url: Url, events: &mut Events) {

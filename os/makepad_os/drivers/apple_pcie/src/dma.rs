@@ -9,6 +9,7 @@
 //!
 //! Costs: `alloc`/`free` touch one DART leaf per 16 KiB page plus one TLB invalidation;
 //! [`IovaPool`] is an `O(1)` bump with an `O(F)` first-fit, coalescing free list.
+#![forbid(unsafe_code)]
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -99,6 +100,8 @@ impl<D: DartDomain> DartDomain for SharedDart<D> {
 /// 16 KiB-granule IOVA allocator with free-list reuse, page-0 null guard (`0x0..0x1_0000`),
 /// and MSI doorbell guard (`0xFFFF_C000..0x1_0000_0000`).
 pub struct IovaPool {
+    window_start: u64,
+    window_end: u64,
     low_cursor: u64,
     low_end: u64,
     high_cursor: u64,
@@ -111,8 +114,23 @@ impl IovaPool {
     /// The IOVA space of a DART with `va_bits` address bits: the low part below the MSI guard
     /// and, past 32 bits, everything from 4 GiB up.
     pub fn new(va_bits: u8) -> Self {
-        let top = if va_bits >= 64 { u64::MAX } else { 1u64 << va_bits };
-        Self { low_cursor: IOVA_NULL_GUARD_END, low_end: top.min(MSI_GUARD_START), high_cursor: MSI_GUARD_END, high_end: top.max(MSI_GUARD_END), free: Vec::new() }
+        let top = 1u64.checked_shl(u32::from(va_bits)).unwrap_or(u64::MAX);
+        Self::from_bounds(IOVA_NULL_GUARD_END, top)
+    }
+
+    /// Restricts allocations to whole DART pages in the firmware's byte-addressed aperture.
+    pub fn with_window(base: u64, size: u64) -> Self {
+        let start = base.max(IOVA_NULL_GUARD_END).checked_next_multiple_of(DART_PAGE_SIZE);
+        let end = base.saturating_add(size) & !(DART_PAGE_SIZE - 1);
+        Self::from_bounds(start.unwrap_or(u64::MAX), end)
+    }
+
+    fn from_bounds(start: u64, end: u64) -> Self {
+        let low_end = end.min(MSI_GUARD_START);
+        let high_start = start.max(MSI_GUARD_END);
+        let (low_cursor, low_end) = if start < low_end { (start, low_end) } else { (0, 0) };
+        let (high_cursor, high_end) = if high_start < end { (high_start, end) } else { (0, 0) };
+        Self { window_start: start, window_end: end, low_cursor, low_end, high_cursor, high_end, free: Vec::new() }
     }
 
     /// Reserves `bytes` rounded up to 16 KiB; with `below_4g` the range ends below the MSI
@@ -145,11 +163,11 @@ impl IovaPool {
         Err(HalError::OutOfMemory)
     }
 
-    /// Returns a range `alloc` gave out. A range touching either guard is ignored.
+    /// Returns a range `alloc` gave out. Ignore ranges outside the aperture or touching a guard.
     pub fn free(&mut self, iova: u64, len: usize) {
         let Some(len) = (len as u64).checked_next_multiple_of(DART_PAGE_SIZE).filter(|&l| l != 0) else { return };
         let Some(end) = iova.checked_add(len) else { return };
-        if iova < IOVA_NULL_GUARD_END || (iova < MSI_GUARD_END && end > MSI_GUARD_START) || iova % DART_PAGE_SIZE != 0 {
+        if iova < self.window_start || end > self.window_end || (iova < MSI_GUARD_END && end > MSI_GUARD_START) || iova % DART_PAGE_SIZE != 0 {
             return;
         }
         let i = self.free.partition_point(|&(s, _)| s < iova);

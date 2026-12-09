@@ -8,3 +8,6 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 makepad-web-types = { path = "../types" }
 makepad-js = { path = "../js" }
+
+[dev-dependencies]
+makepad-web-gpu-core = { path = "../gpu_core" }

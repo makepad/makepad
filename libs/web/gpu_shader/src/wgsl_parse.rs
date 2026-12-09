@@ -16,6 +16,7 @@ pub fn parse_wgsl(tokens: &[WgslToken], limits: &ShaderCompileLimits) -> Result<
         pos: 0,
         pending_gt: false,
         budget: AstBudget::new(limits.max_ast_nodes, limits.max_nesting_depth),
+        expr_depth: 0,
     };
     p.parse_module()
 }
@@ -25,6 +26,8 @@ struct Parser<'a> {
     pos: usize,
     pending_gt: bool,
     budget: AstBudget,
+    /// The tree depth of the expression parsed last (see `set_depth`).
+    expr_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -368,7 +371,8 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // Template arguments `<...>`
+        // Template arguments `<...>`: nested templates are nesting.
+        self.budget.enter()?;
         let res = match name.as_str() {
             "vec2" | "vec3" | "vec4" => {
                 let n = name.as_bytes()[3] - b'0';
@@ -438,6 +442,7 @@ impl<'a> Parser<'a> {
             }
         };
         self.expect_gt()?;
+        self.budget.leave();
         Ok(res)
     }
 
@@ -767,8 +772,21 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Records `depth` as the tree depth of the expression being built. Operator and postfix
+    /// chains grow a tree without nesting, so the tree is bounded here (eight times the nesting
+    /// limit): evaluation, lowering and dropping the tree recurse over its depth.
+    fn set_depth(&mut self, depth: usize) -> Result<(), GpuError> {
+        let max = self.budget.max_depth.saturating_mul(8);
+        if depth > max {
+            return Err(self.err(&format!("WGSL expression tree deeper than {max} levels")));
+        }
+        self.expr_depth = depth;
+        Ok(())
+    }
+
     fn parse_binary(&mut self, min_prec: u8) -> Result<WgslExpr, GpuError> {
         let mut lhs = self.parse_unary()?;
+        let mut depth = self.expr_depth;
         while let Some((prec, op)) = Self::binop_info(&self.peek().kind) {
             if prec < min_prec {
                 break;
@@ -777,8 +795,11 @@ impl<'a> Parser<'a> {
             self.budget.node()?;
             let sp = lhs.span;
             let rhs = self.parse_binary(prec + 1)?;
+            depth = 1 + depth.max(self.expr_depth);
+            self.set_depth(depth)?;
             lhs = WgslExpr { kind: WgslExprKind::Binary(op, Box::new(lhs), Box::new(rhs)), span: sp };
         }
+        self.expr_depth = depth;
         Ok(lhs)
     }
 
@@ -798,6 +819,7 @@ impl<'a> Parser<'a> {
             self.budget.node()?;
             let inner = self.parse_unary()?;
             self.budget.leave();
+            self.set_depth(self.expr_depth + 1)?;
             Ok(WgslExpr { kind: WgslExprKind::Unary(op, Box::new(inner)), span: sp })
         } else {
             self.parse_postfix()
@@ -806,26 +828,35 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> Result<WgslExpr, GpuError> {
         let mut expr = self.parse_primary()?;
+        let mut depth = self.expr_depth;
         loop {
             let sp = expr.span;
             if self.eat(&WgslTokKind::LBracket) {
                 self.budget.node()?;
+                self.budget.enter()?;
                 let idx = self.parse_expr()?;
                 self.expect(&WgslTokKind::RBracket, "']'")?;
+                self.budget.leave();
+                depth = 1 + depth.max(self.expr_depth);
+                self.set_depth(depth)?;
                 expr = WgslExpr { kind: WgslExprKind::Index(Box::new(expr), Box::new(idx)), span: sp };
             } else if self.eat(&WgslTokKind::Dot) {
                 self.budget.node()?;
                 let field = self.expect_ident("field or swizzle")?;
+                depth += 1;
+                self.set_depth(depth)?;
                 expr = WgslExpr { kind: WgslExprKind::Field(Box::new(expr), field), span: sp };
             } else {
                 break;
             }
         }
+        self.expr_depth = depth;
         Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<WgslExpr, GpuError> {
         self.budget.node()?;
+        self.expr_depth = 1;
         let sp = self.span();
         match self.peek().kind.clone() {
             WgslTokKind::BoolLit(b) => { self.bump(); Ok(WgslExpr { kind: WgslExprKind::BoolLit(b), span: sp }) }
@@ -850,20 +881,25 @@ impl<'a> Parser<'a> {
                     let ty = self.parse_type()?;
                     self.expect_gt()?;
                     self.expect(&WgslTokKind::LParen, "'('")?;
+                    self.budget.enter()?;
                     let arg = self.parse_expr()?;
                     let _ = self.eat(&WgslTokKind::Comma);
                     self.expect(&WgslTokKind::RParen, "')'")?;
+                    self.budget.leave();
+                    self.set_depth(self.expr_depth + 1)?;
                     return Ok(WgslExpr { kind: WgslExprKind::Bitcast { ty, arg: Box::new(arg) }, span: sp });
                 }
                 if is_wgsl_template_type_head(&name) && matches!(self.peek_at(1), WgslTokKind::Lt) {
                     let ty = self.parse_type()?;
                     self.expect(&WgslTokKind::LParen, "'('")?;
                     let args = self.parse_arg_list()?;
+                    self.set_depth(self.expr_depth + 1)?;
                     return Ok(WgslExpr { kind: WgslExprKind::TypeCall { ty, args }, span: sp });
                 }
                 self.bump();
                 if self.eat(&WgslTokKind::LParen) {
                     let args = self.parse_arg_list()?;
+                    self.set_depth(self.expr_depth + 1)?;
                     Ok(WgslExpr { kind: WgslExprKind::Call { callee: name, args }, span: sp })
                 } else {
                     Ok(WgslExpr { kind: WgslExprKind::Ident(name), span: sp })
@@ -874,14 +910,20 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_arg_list(&mut self) -> Result<Vec<WgslExpr>, GpuError> {
+        // Nested calls are nesting: `f(g(h(..)))` is bounded like parentheses.
+        self.budget.enter()?;
         let mut args = Vec::new();
+        let mut depth = 0;
         while !matches!(self.peek().kind, WgslTokKind::RParen | WgslTokKind::Eof) {
             args.push(self.parse_expr()?);
+            depth = depth.max(self.expr_depth);
             if !self.eat(&WgslTokKind::Comma) {
                 break;
             }
         }
         self.expect(&WgslTokKind::RParen, "')'")?;
+        self.budget.leave();
+        self.expr_depth = depth;
         Ok(args)
     }
 }

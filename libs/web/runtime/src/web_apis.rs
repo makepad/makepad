@@ -7,7 +7,7 @@ use crate::js_host::{accessor, arg, field, internal, method, own, prop, with_hos
 use crate::session::{page_event, Events, PageSession, Restore};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectKind, GcTracer};
+use makepad_js::{JsContext, JsException, JsValue, NativeCallback, ObjId, GcTracer};
 use makepad_web_net::{Origin, Url, UrlSearchParams};
 use makepad_web_types::PageEvent;
 use std::collections::BTreeMap;
@@ -179,7 +179,7 @@ fn new_url(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
         let id = h.fresh_id();
         let obj = h.alloc(vm,HostClass::Url,id,vec![]);
         let params = h.alloc(vm,HostClass::UrlSearchParams,id,vec![obj]);
-        if let ObjectKind::Host {internal,..} = &mut vm.heap.obj_mut(obj.as_obj().unwrap()).kind {internal.push(params);}
+        if let Some(internal) = vm.host_internal_mut(obj.as_obj().unwrap()) {internal.push(params);}
         h.host_params.insert(id,UrlSearchParams(url.search_params()));
         h.host_urls.insert(id,url);
         Ok(obj)
@@ -615,6 +615,7 @@ fn storage_op(cx: &mut JsContext,t: JsValue,a: &[JsValue],op: &str) -> JsResult<
         let (which,doc)=((raw&1) as usize,(raw>>1!=0).then(|| crate::shadow_js::node_id(raw>>1)));
         let origin=doc.map_or_else(|| h.page.origin.clone(),|d| h.document_origin(d));
         let limit=h.config.storage_quota_bytes;
+        let mut changed = false;
         let apply=|map: &mut BTreeMap<String,String>| -> Option<JsValue> {
             Some(match op {
                 "getItem"=>map.get(&key).map_or(JsValue::NULL,|s|vm.new_string(s)),
@@ -624,16 +625,22 @@ fn storage_op(cx: &mut JsContext,t: JsValue,a: &[JsValue],op: &str) -> JsResult<
                     let used:usize=map.iter().map(|(k,v)|k.len()+v.len()).sum();
                     let previous=map.get(&key).map_or(0,|v|key.len()+v.len());
                     if (used-previous).saturating_add(key.len()).saturating_add(value.len())>limit {return None;}
-                    map.insert(key,value);JsValue::UNDEFINED
+                    if map.get(&key) != Some(&value) {
+                        map.insert(key, value);
+                        changed = true;
+                    }
+                    JsValue::UNDEFINED
                 }
-                "removeItem"=>{map.remove(&key);JsValue::UNDEFINED}
-                _=>{map.clear();JsValue::UNDEFINED}
+                "removeItem"=>{changed = map.remove(&key).is_some();JsValue::UNDEFINED}
+                _=>{changed = !map.is_empty();map.clear();JsValue::UNDEFINED}
             })
         };
         let result=if matches!(origin,Origin::Tuple {..}) {
             let store=if which==0 {&h.local_storage} else {&h.session_storage};
-            let mut origins=store.0.lock().unwrap_or_else(|e|e.into_inner());
-            apply(origins.entry(origin.to_string()).or_default())
+            let mut origins=store.lock().unwrap_or_else(|e|e.into_inner());
+            let result = apply(origins.entry(origin.to_string()).or_default());
+            if which == 0 && changed { store.mark_dirty(); }
+            result
         } else if let Some(d)=doc {apply(h.frames.opaque_storage.entry((d,which)).or_default())} else {apply(&mut h.opaque_storage[which])};
         result.ok_or_else(||h.dom_exception(vm,"QuotaExceededError","Storage quota exceeded"))
     })

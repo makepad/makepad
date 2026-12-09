@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, JsContext, JsException, JsValue, ObjId, ObjectKind};
+use makepad_js::{GcTracer, JsContext, JsException, JsValue, ObjId};
 use makepad_web_types::{GpuDevice, GpuDeviceEvent, GpuError, GpuLimits, SanitizedAdapterInfo, Web3dApi};
 
 use crate::buffer::{self, BufferMapState};
@@ -330,7 +330,7 @@ fn adapter_request_device(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue
                 JsValue::from_obj(lost_cap.promise),
             ],
         );
-        if let ObjectKind::Host { internal, .. } = &mut vm.heap.obj_mut(queue_obj).kind {
+        if let Some(internal) = vm.host_internal_mut(queue_obj) {
             internal.push(JsValue::from_obj(dev_obj));
         }
 
@@ -462,7 +462,7 @@ fn device_dispatch_event(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]
 }
 
 fn make_lost_info_obj(vm: &mut Vm, state: &WebGpuHostState, reason: &str, message: &str) -> JsValue {
-    let obj = vm.alloc_object(Some(state.proto(HostClass::GpuDeviceLostInfo)), ObjectKind::Ordinary);
+    let obj = vm.alloc_ordinary(Some(state.proto(HostClass::GpuDeviceLostInfo)));
     let r = vm.new_string(reason);
     let m = vm.new_string(message);
     define_readonly_field(vm, obj, "reason", r);
@@ -637,7 +637,7 @@ pub(crate) fn flush_uncaptured_errors(cx: &mut JsContext<'_>, _: JsValue, _: &[J
                 .into_iter()
                 .map(|(kind, msg)| {
                     let err_obj = gpu_error_object(vm, s, kind, &msg);
-                    let ev = vm.alloc_object(Some(s.proto(HostClass::GpuUncapturedErrorEvent)), ObjectKind::Ordinary);
+                    let ev = vm.alloc_ordinary(Some(s.proto(HostClass::GpuUncapturedErrorEvent)));
                     let ty = vm.new_string("uncapturederror");
                     define_readonly_field(vm, ev, "type", ty);
                     define_readonly_field(vm, ev, "error", err_obj);

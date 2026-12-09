@@ -8,6 +8,8 @@
 #                  streams and surfaces over one transport
 #   terminal       a VT100 / ANSI screen for the widget to draw
 #   backend        VM state, image discovery and the no-kernel preview driver
+#   softvm_backend the ARM64 interpreter worker, workspace and protocol ports
+#   softvm-cli     boot, resume, checkpoint and review a software VM session
 #   vz_macos       Apple Virtualization.framework through the Objective-C
 #                  runtime (macOS only)
 #   hv_virtio      VirtIO-MMIO device models and the vCPU exit dispatch the
@@ -15,8 +17,7 @@
 #   makepados_vm   the guest on MakepadOS's own hypervisor: the userspace VMM
 #                  (os/makepad_os/vmm) and its closed vsock bridge
 #
-# No external crates: std, the protocol crate and the guest init (which the
-# preview driver and the tests run in-process over loopback).
+# The host uses std and in-repository protocol, init, VMM and software VM crates.
 
 [package]
 name = "makepad-agent-vm"
@@ -33,3 +34,16 @@ makepad-agent-vm-proto = { path = "../agent_vm_proto", version = "0.1.0" }
 makepad-agent-vm-init = { path = "../agent_vm_init", version = "0.1.0" }
 # The MakepadOS userspace VMM and its vsock bridge (MakepadOsVmBackend). In-repo, no external crates.
 makepad-os-vmm = { path = "../../os/makepad_os/vmm" }
+makepad-os-arm64-softvm = { path = "../../os/makepad_os/arm64_softvm" }
+makepad-os-arm64-softvm-accel = { path = "../../os/makepad_os/arm64_softvm_accel" }
+makepad-os-arm64-softvm-host = { path = "../../os/makepad_os/arm64_softvm_host" }
+
+[dev-dependencies]
+makepad-os-arm64-softvm = { path = "../../os/makepad_os/arm64_softvm", features = ["test-asm"] }
+
+[[bin]]
+name = "softvm-cli"
+path = "src/bin/softvm_cli.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(relax)'] }

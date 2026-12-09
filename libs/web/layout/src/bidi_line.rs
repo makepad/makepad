@@ -10,10 +10,13 @@ use crate::box_tree::InlineItem;
 use crate::ifc::{Edge, Lines, Piece, PieceKind};
 use crate::ifc_wrap::box_lca;
 use crate::text_transform::ends_with_spacing_cluster;
-use crate::inline_segs::SPLIT_TAB;
-use crate::paintable::{AbsPending, FragItem, FragText};
+use crate::inline_segs::{measure_range, shapes_cursively, SPLIT_TAB};
+use crate::paintable::{AbsPending, FragItem, FragText, LineShaping, ShapingSource};
 use crate::text_transform::trailing_letter_spacing;
 use makepad_web_types::{Point, Rect};
+
+/// Paragraph direction carried with the logical run order through late line clamping.
+pub(crate) const PARA_RTL_BIT: u32 = 1 << 30;
 
 /// CSS Writing Modes §2.2. A wrap can make two separate visual fragments
 /// adjacent. Determine the fragment containing each character before wrapping.
@@ -58,6 +61,38 @@ pub(super) fn paragraph_fragments(segs: &crate::inline_segs::Segs, levels: &[u8]
     ids
 }
 
+/// A bidi line's visual items, discretionary hyphens, non-hanging end, remaining end
+/// spacing, aligned origin, and the logical text of its shaping units.
+pub(crate) type BidiLine = (Vec<FragItem>, Vec<(usize, usize, char)>, f32, f32, f32, Option<Box<LineShaping>>);
+
+/// A level run's split into shaping units, relative to `sub`: maximal spans of cursive
+/// and of other text, and at an even level one unit per cursive grapheme so each base is
+/// placed in IFC visual order. A lam-alef side the run shares with another run (`lam`, `alef`:
+/// where that side ends and starts in `sub`) is a unit of its own, so only the pair's own bases
+/// and marks draw together. Marks of any script `inside` a shared pair, between its lam and the
+/// end of its alef, are one unit that draws with it. Empty (no allocation) when `sub` has no
+/// Arabic-script scalar.
+fn shaping_units(sub: &str, even: bool, alef: Option<usize>, lam: Option<usize>, inside: bool,
+    in_ligature: &dyn Fn(usize) -> bool) -> Vec<(std::ops::Range<usize>, bool)> {
+    if inside {
+        return vec![(0..sub.len(), true)];
+    }
+    if sub.is_ascii() || !sub.chars().any(|c| shapes_cursively(c) && !matches!(c, '\u{200C}' | '\u{200D}')) {
+        return Vec::new();
+    }
+    let mut units: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    for (at, g) in crate::line_break::grapheme_indices(sub) {
+        // A cluster inside a lam-alef (a mark of another script leading the alef's node,
+        // `ل<span>&#x301;ا</span>`) is shaped with the pair, so it carries the pair's id.
+        let shaped = g.chars().next().is_some_and(shapes_cursively) || in_ligature(at);
+        match units.last_mut() {
+            Some((r, s)) if *s == shaped && !(even && shaped) && Some(at) != alef && Some(at) != lam => r.end = at + g.len(),
+            _ => units.push((at..at + g.len(), shaped)),
+        }
+    }
+    units
+}
+
 enum AtomKind {
     Text {
         item: usize,
@@ -70,6 +105,8 @@ enum AtomKind {
         is_tab: bool,
         hung: bool,
         soft_hyphen: Option<char>,
+        /// A cursive unit: emitted alone, its logical text kept beside the line.
+        shaping: Option<ShapingSource>,
     },
     Atomic {
         child: usize,
@@ -107,7 +144,8 @@ pub(crate) fn emit_bidi_line<'a>(
     width: f32,
     hung_left_w: f32,
     justifiable: &[usize],
-) -> (Vec<FragItem>, Vec<(usize, usize, char)>, f32, f32, f32) {
+    clamp_justify: bool,
+) -> BidiLine {
     let segs = st.segs;
     let fonts = &segs.fonts;
     let n_boxes = st.boxes.len();
@@ -139,7 +177,9 @@ pub(crate) fn emit_bidi_line<'a>(
             _ => {}
         }
     }
-    apply_l1(&l1_orig, &mut l1_levels, bidi.para_level);
+    let level = bidi.para_levels[st.bidi_para_idx];
+    let para_bit = if level % 2 == 1 { PARA_RTL_BIT } else { 0 };
+    apply_l1(&l1_orig, &mut l1_levels, level);
 
     // Step 2: Expand pieces into uniform-level visual atoms with ancestor inline-box stacks.
     let mut cur_stack: Vec<usize> = st.open.clone();
@@ -167,8 +207,8 @@ pub(crate) fn emit_bidi_line<'a>(
                 let gaps = justifiable.get(idx).copied().unwrap_or(0);
                 let char_offsets: Vec<usize> = slice.char_indices().map(|(r, _)| r).collect();
                 let mut c0 = 0usize;
-                let soft_ch = if p.hyphen_end > end {
-                    segs.buf[end..p.hyphen_end].chars().next()
+                let soft_ch = if p.hyphen_end > p.hyphen_start {
+                    segs.buf[p.hyphen_start..p.hyphen_end].chars().next()
                 } else {
                     None
                 };
@@ -182,37 +222,88 @@ pub(crate) fn emit_bidi_line<'a>(
                     let b1 = if c1 < char_offsets.len() { char_offsets[c1] } else { slice.len() };
                     let sub = &slice[b0..b1];
                     let is_whole = c0 == 0 && c1 == char_offsets.len();
-                    let vis_text = if lv % 2 == 1 {
-                        reverse_and_mirror_rtl(sub)
-                    } else {
-                        sub.to_owned()
-                    };
-                    let width = if is_whole {
-                        p.width
-                    } else {
-                        ctx.measurer.measure_width(&fonts[font].font, &vis_text)
-                    };
                     let is_last_sub = c1 == char_offsets.len();
-                    let lidx = next_logical;
-                    next_logical += 1;
-                    atoms.push(LineAtom {
-                        kind: AtomKind::Text {
-                            item,
-                            text: vis_text,
-                            font,
-                            width,
-                            fragment: bidi.box_fragments.get(start + b0).copied().unwrap_or(0),
-                            gaps: if is_last_sub { gaps } else { 0 },
-                            space,
-                            is_tab: p.split == SPLIT_TAB,
-                            hung: p.hung,
-                            soft_hyphen: if is_last_sub { soft_ch } else { None },
-                        },
-                        level: lv,
-                        owner: p.owner,
-                        ancestors: cur_stack.clone(),
-                        logical_idx: lidx,
-                    });
+                    // The logical range and its joins are taken before any reversal. A pair shared
+                    // with a neighbouring run ends this one in its alef side or starts it in its lam side.
+                    let at = start + b0;
+                    let plan = &segs.joining;
+                    // Shared or not, the pair's side is a unit of its own, so a group drawing the pair
+                    // across runs holds its bases and marks only, never a letter beside them.
+                    let alef = plan.ligature_at(at).filter(|l| l.alef.end < at + sub.len()).map(|l| l.alef.end - at);
+                    let lam = plan.ligature_at(at + sub.len()).filter(|l| l.lam.start > at).map(|l| l.lam.start - at);
+                    let inside = plan.ligature_at(at).is_some_and(|l| l.shared && at + sub.len() <= l.alef.end)
+                        && sub.chars().all(crate::inline_segs::joins_transparently);
+                    let in_ligature = |r: usize| plan.ligature_at(at + r).is_some();
+                    let units = shaping_units(sub, lv % 2 == 0, alef, lam, inside, &in_ligature);
+                    // Text without a cursive unit is one plain unit, with no allocation.
+                    let plain = units.is_empty().then(|| (0..sub.len(), false));
+                    let count = units.len().max(1);
+                    let mut used = 0.0;
+                    // The alef half of a pair the previous unit measured.
+                    let mut half = None;
+                    for (k, (r, shaped)) in units.iter().cloned().chain(plain).enumerate() {
+                        let range = at + r.start..at + r.end;
+                        let unit = &sub[r];
+                        let last = k + 1 == count;
+                        // A lam-alef split between two units of one run (an even level gives each
+                        // grapheme its own) measures once, and each base takes half.
+                        let pair = plan.ligature_at(range.end).filter(|l| {
+                            l.lam.start == range.start && units.get(k + 1).is_some_and(|(n, _)| at + n.end == l.alef.end)
+                        });
+                        // The alef side leading a whole piece of a pair line breaking may split: half
+                        // the pair's query when its lam is on this line too (line breaking joined
+                        // them), else its own width in context. The piece's last unit takes the rest,
+                        // so a piece that also ends with a lam side (`ل&shy;ال&shy;ا`) halves both.
+                        let split_alef = plan.ligature_at(range.start)
+                            .filter(|l| !l.shared && k == 0 && is_whole && !last && range.end == l.alef.end);
+                        let width = if is_whole && last {
+                            half = None;
+                            (p.width - used).max(0.0)
+                        } else if let Some(h) = half.take() {
+                            h
+                        } else if let Some(l) = split_alef {
+                            let joined = pieces.iter().any(|q| !q.dropped
+                                && matches!(q.kind, PieceKind::Text { start: s0, end: s1, .. } if s0 <= l.lam.start && l.lam.start < s1));
+                            if joined {
+                                measure_range(ctx.measurer, &fonts[font].font, segs, l.lam.start..l.alef.end, plan) / 2.0
+                            } else {
+                                measure_range(ctx.measurer, &fonts[font].font, segs, range.clone(), plan)
+                            }
+                        } else if let Some(l) = pair {
+                            let h = measure_range(ctx.measurer, &fonts[font].font, segs, l.lam.start..l.alef.end, plan) / 2.0;
+                            half = Some(h);
+                            h
+                        } else {
+                            measure_range(ctx.measurer, &fonts[font].font, segs, range.clone(), plan)
+                        };
+                        used += width;
+                        let shaping = shaped.then(|| {
+                            let edges = plan.edges(range.clone());
+                            let (ligature_before, ligature_after) = crate::inline_segs::ligature_edges(segs, range.clone());
+                            ShapingSource { logical: unit.into(), before: edges.before, after: edges.after, ligature_before, ligature_after }
+                        });
+                        let lidx = next_logical;
+                        next_logical += 1;
+                        atoms.push(LineAtom {
+                            kind: AtomKind::Text {
+                                item,
+                                text: if lv % 2 == 1 { reverse_and_mirror_rtl(unit) } else { unit.to_owned() },
+                                font,
+                                width,
+                                fragment: bidi.box_fragments.get(range.start).copied().unwrap_or(0),
+                                gaps: if is_last_sub && last { gaps } else { 0 },
+                                space,
+                                is_tab: p.split == SPLIT_TAB,
+                                hung: p.hung,
+                                soft_hyphen: if is_last_sub && last { soft_ch } else { None },
+                                shaping,
+                            },
+                            level: lv,
+                            owner: p.owner,
+                            ancestors: cur_stack.clone(),
+                            logical_idx: lidx,
+                        });
+                    }
                     c0 = c1;
                 }
             }
@@ -314,7 +405,7 @@ pub(crate) fn emit_bidi_line<'a>(
                 next_logical += 1;
                 atoms.push(LineAtom {
                     kind: AtomKind::EmptyBox,
-                    level: bidi.para_level,
+                    level: bidi.para_levels[st.bidi_para_idx],
                     owner: i,
                     ancestors: cur_stack[..=pos].to_vec(),
                     logical_idx: lidx,
@@ -380,6 +471,10 @@ pub(crate) fn emit_bidi_line<'a>(
                 }
             } else if let AtomKind::Text { text, font, is_tab: false, .. } = &atoms[pi].kind {
                 if ends_with_spacing_cluster(text) {
+                    let lca_ls = match &a.kind {
+                        AtomKind::Text { text: next, .. } => crate::text_transform::boundary_tracking(lca_ls, text, next),
+                        _ => lca_ls,
+                    };
                     let own_ls = fonts[*font].font.letter_spacing;
                     if closes_box {
                         if own_ls.abs() > EPS {
@@ -403,7 +498,7 @@ pub(crate) fn emit_bidi_line<'a>(
     let logical_spacing: f32 = pieces.iter().map(|p| p.autospace_before).sum();
     if pieces.iter().any(|p| matches!(p.kind, PieceKind::Text { font, .. }
         if fonts[font].autospace.insert && (fonts[font].autospace.ideograph_alpha || fonts[font].autospace.ideograph_numeric))) {
-        use crate::inline_segs::autospace::{classify_char, pair_autospace_px, AutoSpaceClass, AutoSpaceFlags};
+        use crate::inline_segs::autospace::{boundary_autospace_px, classify_char, AutoSpaceClass, AutoSpaceFlags};
         let mut previous: Option<(AutoSpaceClass, AutoSpaceFlags, f32)> = None;
         for (i, atom) in atoms.iter().enumerate() {
             match &atom.kind {
@@ -414,9 +509,8 @@ pub(crate) fn emit_bidi_line<'a>(
                     if let Some((prev, flags, prev_size)) = previous {
                         let size = prev_size.min(f.font.size_px);
                         let next = classify_char(first);
-                        let gap = pair_autospace_px(prev, next, flags, size)
-                            .min(pair_autospace_px(prev, next, f.autospace, size));
-                        if gap > 0.0 {
+                        let gap = boundary_autospace_px(prev, flags, next, f.autospace, size);
+                        if gap != 0.0 {
                             between_ls[i].0 = atom.ancestors.len();
                             between_ls[i].1 += gap;
                         }
@@ -450,6 +544,7 @@ pub(crate) fn emit_bidi_line<'a>(
     // Active visual stack: (ib_idx, slot, x0, has_left, has_right).
     let mut vis_stack: Vec<(usize, usize, f32, bool, bool)> = Vec::new();
     let mut run: Option<(usize, bool, FragText)> = None;
+    let mut shaping_runs: Vec<(u32, ShapingSource)> = Vec::new();
 
     let close_top = |st: &mut Lines<'a, '_>,
                      items: &mut Vec<FragItem>,
@@ -513,26 +608,32 @@ pub(crate) fn emit_bidi_line<'a>(
 
         let ls_adj = atom_ls_adj[atom_i];
         match atom.kind {
-            AtomKind::Text { item, text, font, width, gaps, space, is_tab, hung, soft_hyphen, .. } => {
+            AtomKind::Text { item, text, font, width, gaps, space, is_tab, hung, soft_hyphen, shaping, .. } => {
                 let stretch = extra * gaps as f32;
                 let w = width + stretch + ls_adj;
                 let cur_rtl = atom.level % 2 == 1;
+                let unit = shaping.is_some();
                 match &mut run {
-                    Some((of, prev_rtl, t)) if *of == item && *prev_rtl == cur_rtl && !is_tab => {
+                    Some((of, prev_rtl, t)) if !unit && *of == item && *prev_rtl == cur_rtl && t.font_id == fonts[font].font_id && !is_tab => {
                         t.text.push_str(&text);
                         t.rect.width += w;
-                        t.logical_idx = t.logical_idx.min(atom.logical_idx);
+                        t.logical_idx = t.logical_idx.min(atom.logical_idx | para_bit);
                     }
                     other => {
                         if let Some((_, _, t)) = other.take() {
                             items.push(FragItem::Text(t));
                         }
                         if let InlineItem::Text { style, node, decoration, .. } = &st.b.inline[item] {
+                            let (color, decoration) = st.line_text_paint(style, *decoration);
                             let f = &fonts[font];
                             let owner_child = (atom.owner != 0).then(|| st.boxes[atom.owner].child);
                             let eff = box_shifts[atom.owner];
+                            if let Some(source) = shaping {
+                                shaping_runs.push((atom.logical_idx, source));
+                            }
+                            // A shaping unit takes no neighbour: flattening coalesces units.
                             *other = Some((
-                                item,
+                                if unit { usize::MAX } else { item },
                                 cur_rtl,
                                 FragText {
                                     node: *node,
@@ -540,9 +641,9 @@ pub(crate) fn emit_bidi_line<'a>(
                                     rect: Rect::new(pen, baseline + eff - f.ascent, w, f.ascent + f.descent),
                                     text,
                                     font_id: f.font_id,
-                                    color: style.inherited.color,
-                                    decoration: *decoration,
-                                    logical_idx: atom.logical_idx,
+                                    color,
+                                    decoration,
+                                    logical_idx: atom.logical_idx | para_bit,
                                     rtl_visual: cur_rtl,
                                 },
                             ));
@@ -558,7 +659,7 @@ pub(crate) fn emit_bidi_line<'a>(
                 if !hung {
                     non_hung_pen = pen;
                 }
-                if stretch > 0.0 || ls_adj != 0.0 || (space && is_tab) {
+                if stretch > 0.0 || ls_adj != 0.0 || (space && (is_tab || clamp_justify)) {
                     if let Some((_, _, t)) = run.take() {
                         items.push(FragItem::Text(t));
                     }
@@ -596,7 +697,7 @@ pub(crate) fn emit_bidi_line<'a>(
         close_top(st, &mut items, &mut pen, &mut non_hung_pen, top);
     }
 
-    (items, line_soft_hyphens, non_hung_pen, 0.0, offset)
+    (items, line_soft_hyphens, non_hung_pen, 0.0, offset, LineShaping::new(shaping_runs))
 }
 
 #[cfg(test)]

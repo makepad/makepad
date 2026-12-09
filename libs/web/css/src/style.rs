@@ -1,9 +1,9 @@
+#![forbid(unsafe_code)]
 //! Computed style: the values layout and paint read.
 //!
 //! [`ComputedStyle`] is an [`InheritedStyle`] shared between an element and
 //! every descendant that changes none of it, a per-element [`BoxStyle`] and
 //! the element's custom properties.
-#![forbid(unsafe_code)]
 
 use crate::layout_props::{AspectRatio, BackgroundClip, BorderCollapse, GridArea, GridAutoFlow, GridLine, JustifyItems, JustifySelf, ObjectFit, ObjectPosition, TableLayout, TrackEntry, TrackSize};
 use crate::transform::{TransformOp, TransformOrigin};
@@ -14,10 +14,8 @@ pub use crate::effects::{ClipPath, Filter, ShapeRadius};
 pub use crate::mask::{MaskComposite, MaskMode, MaskStyle};
 pub use crate::gradient::{Gradient, GradientShape, GradientStopSpec, LinearCorner, RadialExtent};
 pub use crate::text_props::{Hyphens, LineClamp, TabSize, TextShadow, TextWrap, MAX_TAB_STOP, MAX_TEXT_SHADOWS};
-use crate::tokenizer::Token;
 use crate::values::{LengthOrAuto, LengthPercentage};
 use makepad_web_types::{BlendMode, BorderStyle, Color, DecorationStyle, EdgeSizes, FontSpec};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use crate::prop_id::*;
@@ -38,8 +36,7 @@ impl Default for ViewportCtx {
     }
 }
 
-/// Resolved custom properties (`--name` to its substituted tokens).
-pub type CustomProperties = HashMap<String, Arc<Vec<Token>>>;
+pub use crate::custom_props::CustomProperties;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComputedStyle {
@@ -528,6 +525,20 @@ pub struct InheritedStyle {
 }
 
 impl InheritedStyle {
+    /// Computed CSS weight. Font matching uses the nearest integral weight.
+    pub fn computed_font_weight(&self) -> f32 {
+        self.ext.as_ref().and_then(|e| e.extra(PropId::FontWeight))
+            .and_then(|v| v.parse().ok()).unwrap_or(self.font_weight as f32)
+    }
+
+    pub fn set_computed_font_weight(&mut self, weight: f32) {
+        self.font_weight = weight.round() as u16;
+        let fraction = ((weight - weight.round()).abs() > 0.0001).then(|| weight.to_string());
+        if fraction.is_some() || self.ext.as_ref().is_some_and(|e| e.extra(PropId::FontWeight).is_some()) {
+            Arc::make_mut(self.ext.get_or_insert_with(Default::default)).set_extra(PropId::FontWeight, fraction);
+        }
+    }
+
     /// The font text of this element is measured and drawn with.
     pub fn font(&self) -> FontSpec {
         FontSpec {
@@ -612,10 +623,14 @@ pub struct BoxStyle {
     pub padding: Edges<LengthPercentage>,
     /// Used border widths: zero on a side whose style is `none` or `hidden`.
     pub border_width: EdgeSizes,
+    /// Absolute lengths inherited even from undrawn borders.
+    pub border_width_computed: EdgeSizes,
     /// Top, right, bottom, left.
     pub border_style: [BorderStyle; 4],
     /// Top, right, bottom, left; `currentcolor` is resolved.
     pub border_color: [Color; 4],
+    /// Bit per side whose computed color is the currentcolor keyword.
+    pub border_color_current: u8,
     /// Top-left, top-right, bottom-right, bottom-left.
     pub border_radius: [LengthPercentage; 4],
     /// `top`, `right`, `bottom`, `left`.
@@ -642,6 +657,8 @@ pub struct BoxStyle {
     pub isolation: Isolation,
     /// Used width: zero when `outline-style` is `none`.
     pub outline_width: f32,
+    /// Absolute length inherited even when the outline is undrawn.
+    pub outline_width_computed: f32,
     pub outline_style: BorderStyle,
     /// `outline-style: auto`, the UA's own focus look: a solid ring in `outline_style`, except
     /// on a form control drawn with its native face, which shows focus in that face.
@@ -665,6 +682,9 @@ pub struct BoxStyle {
     pub order: i32,
     pub row_gap: LengthPercentage,
     pub column_gap: LengthPercentage,
+    /// Whether the zero length represents the normal gap.
+    pub row_gap_normal: bool,
+    pub column_gap_normal: bool,
     pub vertical_align: VerticalAlign,
     pub text_decoration_line: TextDecorationLine,
     /// `None` is `currentcolor`.
@@ -702,6 +722,16 @@ pub struct BoxStyle {
 }
 
 impl BoxStyle {
+    #[inline]
+    pub fn row_gap_is_normal(&self) -> bool {
+        self.row_gap_normal && self.row_gap == LengthPercentage::ZERO
+    }
+
+    #[inline]
+    pub fn column_gap_is_normal(&self) -> bool {
+        self.column_gap_normal && self.column_gap == LengthPercentage::ZERO
+    }
+
     /// The CSS 2 `clip` rectangle when it applies: on an absolutely positioned box.
     pub fn legacy_clip(&self) -> Option<[Option<f32>; 4]> {
         self.clip.filter(|_| matches!(self.position, Position::Absolute | Position::Fixed))

@@ -1,12 +1,16 @@
+#![forbid(unsafe_code)]
 //! Extended `background-clip` support: `border-area`, `text`, and `border-area text`
 //! (CSS Backgrounds 4 §2.2).
 //!
 //! Both modes lower cleanly to `DisplayItem::PushMask` / `MaskSource { luminance: false }` /
-//! `PopMask` so CPU (`software.rs`) and GPU (`makepad-web-renderer`) stay 100% in sync.
+//! `PopMask` so CPU (`software.rs`) and GPU (`makepad-web-renderer`) stay 100% in sync. Text
+//! masks place their glyphs and ink bounds through [`crate::text_orient`], as the text does.
 
 use crate::effects::box_clip_item;
 use crate::painter::{overflow_clip, scroll_id, visible};
-use crate::text_paint::emit_mask_run;
+use crate::inline_tree::Ancestry;
+use crate::text_orient::{emit_glyph_run, padded_bounds};
+use crate::text_paint::{emit_mask_run, LineInk};
 use makepad_web_css::{map_point, BackgroundClip, BoxStyle, ComputedStyle, Display, Position};
 use makepad_web_layout::{LineItem, PaintContent, PaintNode, PaintableTree};
 use makepad_web_types::{BorderRadii, BorderStyle, Color, DisplayItem, Point, Rect};
@@ -228,26 +232,19 @@ fn emit_block_text_mask(
             if decoration.underline || decoration.overline || decoration.line_through {
                 decoration.color = Color::BLACK;
             }
-            out.push(DisplayItem::TextRun {
-                pos: Point::new(m.rect.x, m.rect.y),
-                max_width: m.rect.width,
-                text: m.text.clone(),
-                font: tree.fragment_font(m).clone(),
-                color: Color::BLACK,
-                decoration,
-            });
-            *bounds = union_opt(*bounds, map_rect_bounds(xf, m.rect));
+            let ink = emit_glyph_run(tree, m, Point::ZERO, Color::BLACK, decoration, out);
+            *bounds = union_opt(*bounds, map_rect_bounds(xf, ink));
         }
     }
 
     for (line_idx, lb) in n.lines.iter().enumerate() {
-        for it in &lb.items {
+        let ink = LineInk::new(tree, &lb.items);
+        for (item, it) in lb.items.iter().enumerate() {
             match it {
                 LineItem::Text(t) => {
                     if !t.text.is_empty() && visible(&tree.nodes[t.owner].style) {
-                        emit_mask_run(tree, i, line_idx, t, out);
-                        let pad = tree.fragment_font(t).size_px * 0.5;
-                        let r = Rect::new(t.rect.x, t.rect.y - pad, t.rect.width, t.rect.height + 2.0 * pad);
+                        emit_mask_run(tree, i, line_idx, item, &ink, out);
+                        let r = padded_bounds(tree, t, tree.fragment_font(t).size_px * 0.5);
                         *bounds = union_opt(*bounds, map_rect_bounds(xf, r));
                     }
                 }
@@ -301,42 +298,25 @@ pub(crate) fn text_mask_items(scope: TextClipScope<'_>) -> (Vec<DisplayItem>, Op
                 lines[li].items.iter().any(|it| matches!(it, LineItem::InlineBox { node: n, .. } if *n == node))
             };
             let is_first_frag = (0..line).all(|li| !has_box(li));
+            let ancestry = Ancestry::new(tree, block);
             for (li, lb) in lines.iter().enumerate() {
                 if li != line && !(is_first_frag && !has_box(li)) {
                     continue;
                 }
-                let mut active: Vec<(usize, Rect)> = Vec::new();
-                for it in &lb.items {
-                    let (r, owner_hint) = match it {
-                        LineItem::InlineBox { node: n, rect } => (*rect, Some(*n)),
-                        LineItem::Text(t) => (t.rect, Some(t.owner)),
-                        LineItem::Atomic { node: atom } => (tree.nodes[*atom].border_box, None),
-                    };
-                    while let Some(&(u, ur)) = active.last() {
-                        if owner_hint == Some(u) {
-                            break;
-                        }
-                        if r.width > 0.0 && ur.right() <= r.x + 0.5 {
-                            active.pop();
-                        } else {
-                            break;
-                        }
-                    }
-                    if let LineItem::InlineBox { node: n, rect } = it {
-                        active.push((*n, *rect));
+                let ink = LineInk::new(tree, &lb.items);
+                for (item, it) in lb.items.iter().enumerate() {
+                    if let LineItem::InlineBox { .. } = it {
                         continue;
                     }
-                    let in_scope = active.iter().any(|&(u, _)| u == node);
+                    let in_scope = ancestry.encloses(it, node);
                     match it {
                         LineItem::Text(t) => {
                             if !t.text.is_empty()
                                 && visible(&tree.nodes[t.owner].style)
                                 && (in_scope || is_in_flow_descendant_or_self(tree, t.owner, node))
                             {
-                                emit_mask_run(tree, block, li, t, &mut out);
-                                let pad = tree.fragment_font(t).size_px * 0.5;
-                                let r = Rect::new(t.rect.x, t.rect.y - pad, t.rect.width, t.rect.height + 2.0 * pad);
-                                bounds = union_opt(bounds, r);
+                                emit_mask_run(tree, block, li, item, &ink, &mut out);
+                                bounds = union_opt(bounds, padded_bounds(tree, t, tree.fragment_font(t).size_px * 0.5));
                             }
                         }
                         LineItem::Atomic { node: atom } => {

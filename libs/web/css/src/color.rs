@@ -424,6 +424,33 @@ pub(crate) fn is_system_color_name(lower: &str) -> bool {
     lookup(SYSTEM_COLORS, lower).is_some() || lookup(DEPRECATED_SYSTEM_COLORS, lower).is_some()
 }
 
+/// The index of a colour keyword (any ASCII case) among `NAMED_COLORS`, `SYSTEM_COLORS`,
+/// `DEPRECATED_SYSTEM_COLORS` and `transparent`, in that order; `color_keyword` reverses it.
+pub(crate) fn color_keyword_index(word: &str) -> Option<u16> {
+    fn find<T>(table: &[(&str, T)], word: &str) -> Option<usize> {
+        table.binary_search_by(|(n, _)| n.bytes().cmp(word.bytes().map(|b| b.to_ascii_lowercase()))).ok()
+    }
+    let (named, system) = (NAMED_COLORS.len(), NAMED_COLORS.len() + SYSTEM_COLORS.len());
+    let index = find(NAMED_COLORS, word)
+        .or_else(|| find(SYSTEM_COLORS, word).map(|i| named + i))
+        .or_else(|| find(DEPRECATED_SYSTEM_COLORS, word).map(|i| system + i))
+        .or_else(|| word.eq_ignore_ascii_case("transparent").then_some(system + DEPRECATED_SYSTEM_COLORS.len()))?;
+    u16::try_from(index).ok()
+}
+
+/// The lowercase colour keyword at `index` of `color_keyword_index`.
+pub(crate) fn color_keyword(index: u16) -> &'static str {
+    let i = usize::from(index);
+    let (named, system) = (NAMED_COLORS.len(), NAMED_COLORS.len() + SYSTEM_COLORS.len());
+    if i < named {
+        NAMED_COLORS[i].0
+    } else if i < system {
+        SYSTEM_COLORS[i - named].0
+    } else {
+        DEPRECATED_SYSTEM_COLORS.get(i - system).map_or("transparent", |(n, _)| *n)
+    }
+}
+
 pub(crate) fn named_color_ctx(name: &str, dark_mode: bool) -> Option<Color> {
     let find_sys = |n: &str| lookup(SYSTEM_COLORS, n).map(|(light, dark)| if dark_mode { dark } else { light });
     let v = lookup(NAMED_COLORS, name)

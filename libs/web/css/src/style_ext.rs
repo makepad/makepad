@@ -1,8 +1,8 @@
+#![forbid(unsafe_code)]
 //! Extensible style metadata held behind `Option<Box<StyleExt>>` on `BoxStyle`
 //! and `Option<Arc<InheritedExt>>` on `InheritedStyle` so adding CSS Cascade /
 //! Color / Values / Display metadata never bloats the hot structs or breaks
 //! downstream crate struct literals.
-#![forbid(unsafe_code)]
 
 use crate::prop_id::PropId;
 use crate::tokenizer::Token;
@@ -58,6 +58,14 @@ pub struct StyleExt {
     /// keyed by the `TrackEntry::Repeat` index with `tracks.len() + 1` line-name slots per repeat.
     pub grid_col_repeat_names: Option<Vec<(usize, Vec<Vec<String>>)>>,
     pub grid_row_repeat_names: Option<Vec<(usize, Vec<Vec<String>>)>>,
+    /// Authored `subgrid` line-name lists of `[columns, rows]`, beside their
+    /// layout text in `extra_props`.
+    pub subgrid_lines: [Option<Arc<crate::grid_shorthand::SubgridLineList>>; 2],
+    /// `[columns, rows]` declared `subgrid` axes that do not share the parent
+    /// grid's tracks, decided at style finalization.
+    pub subgrid_standalone: [bool; 2],
+    /// On a `display: contents` box, the grid formatting context its children join.
+    pub contents_grid: Option<crate::grid_shorthand::GridContext>,
     /// Additional non-inherited properties stored cleanly outside `BoxStyle`.
     pub extra_props: Vec<(PropId, String)>,
     /// `background-position-x` / `-y` lists, kept only while their lengths differ: then
@@ -203,6 +211,9 @@ impl crate::BoxStyle {
     /// Sets one axis list and re-pairs `background_positions`: layer `i` takes
     /// `(xs[i % xs.len()], ys[i % ys.len()])`, so a reader cycling the pairs sees both lists.
     pub fn set_bg_position_axis(&mut self, is_y: bool, vals: Vec<crate::LengthPercentage>) {
+        if let Some(ext) = &mut self.ext {
+            ext.set_extra(if is_y { PropId::BackgroundPositionY } else { PropId::BackgroundPositionX }, None);
+        }
         let other = self.bg_position_axis(!is_y);
         let (xs, ys) = if is_y { (other, vals) } else { (vals, other) };
         let (a, b) = (xs.len().max(1), ys.len().max(1));

@@ -407,6 +407,7 @@ fn webgl_vao_fbo_mrt_ubo_state_validation() {
         assertEq(gl.getError(), gl.NO_ERROR, "aligned UBO offset succeeds");
         assertEq(gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, 0), 256, "UBO start");
         assertEq(gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE, 0), 64, "UBO size");
+        gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, ubo, 256, 128); // the reflected block's 128 bytes
 
         // 4. LINE_LOOP & TRIANGLE_FAN emulated index draws + lazy render-pass batching + fenceSync
         const vs = gl.createShader(gl.VERTEX_SHADER);
@@ -813,4 +814,50 @@ fn webgl_threejs_init_probe_js() {
     assert_eq!((presented.width, presented.height), (320, 240));
     let rec = h.backend.snapshot_record();
     assert!(!rec.submitted_commands.is_empty(), "expected submitted GPU commands");
+}
+
+/// `texImage2D` with `ImageBitmap`s: through the embedder's bitmap hook (objects tagged
+/// `__bitmap`; `__closed` ones are closed), and bitmap- or `ImageData`-shaped objects read
+/// directly. Closed, empty or short sources record INVALID_OPERATION and upload nothing; a
+/// tainted one throws SecurityError.
+#[test]
+fn webgl_tex_image_2d_reads_image_bitmaps() {
+    let mut h = TestHarness::new(true);
+    h.host.webgl.set_image_bitmap_provider(Some(Box::new(
+        |vm: &mut Vm, val: JsValue| -> Result<Option<ExternalImageData>, JsException> {
+            let Some(obj) = val.as_obj() else { return Ok(None) };
+            let mut flag = |name: &str| {
+                let k = vm.atoms.intern(name);
+                matches!(vm.get_own(obj, k), Some((makepad_js::object::SlotValue::Data(v), _)) if vm.truthy(v))
+            };
+            if !flag("__bitmap") {
+                return Ok(None);
+            }
+            let (width, height, rgba8) = if flag("__closed") { (0, 0, Vec::new()) } else { (1, 1, vec![9, 8, 7, 255]) };
+            Ok(Some(ExternalImageData { width, height, rgba8, origin_clean: true }))
+        },
+    )));
+    let got = h.eval_ok(r##"
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        const up = (src) => {
+            try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src); }
+            catch (e) { return e.name; }
+            return gl.getError();
+        };
+        [
+            up({ __bitmap: true }),
+            up({ width: 1, height: 1, data: new Uint8ClampedArray([1, 2, 3, 4]) }),
+            up({ width: 1, height: 1, _mp_rgba: new Uint8Array([5, 6, 7, 8]), close() {} }),
+            up({ width: 1, height: 1, rgba8: new Uint8Array([10, 11, 12, 13]) }),
+            up({ __bitmap: true, __closed: true }),
+            up({ width: 0, height: 0, close() {} }),
+            up({ width: 2, height: 2, data: new Uint8Array(4) }),
+            up({ width: 1, height: 1, data: new Uint8Array(4), originClean: false }),
+        ].join(",");
+    "##);
+    let got = h.js.to_rust_string(got).unwrap_or_default();
+    assert_eq!(got, "0,0,0,0,1282,1282,1282,SecurityError", "per source: getError() or the thrown name");
+    let uploads: Vec<Vec<u8>> = h.backend.snapshot_record().texture_writes.into_iter().map(|w| w.data).collect();
+    assert_eq!(uploads, vec![vec![9, 8, 7, 255], vec![1, 2, 3, 4], vec![5, 6, 7, 8], vec![10, 11, 12, 13]], "only usable sources upload");
 }

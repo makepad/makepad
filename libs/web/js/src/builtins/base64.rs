@@ -3,10 +3,10 @@
 use super::typed_array::TypedArrayKind;
 use super::{arg, methods};
 use crate::error::{ErrorKind, JsResult};
-use crate::object::{utf16_len, ObjectKind, PropFlags};
+use crate::js_string::StrBuf;
+use crate::object::{utf16_len, ObjectKind, PropFlags, TypedArrayInfo};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
-use std::rc::Rc;
 
 pub(super) fn install(vm: &mut Vm) {
     let ctor = vm.realm.typed_ctors[TypedArrayKind::Uint8 as usize];
@@ -152,7 +152,7 @@ fn writable(cx: &mut JsContext, array: ObjId) -> JsResult<()> {
 
 /// The buffer and byte range of an attached Uint8Array.
 fn bounds(cx: &mut JsContext, array: ObjId) -> JsResult<(ObjId, usize, usize)> {
-    if let ObjectKind::TypedArray { buffer, byte_offset, len, .. } = cx.vm.heap.obj(array).kind {
+    if let Some(TypedArrayInfo { buffer, byte_offset, len, .. }) = cx.vm.heap.obj(array).kind.typed_array() {
         let reaches = !(len == 0 && cx.vm.heap.out_of_bounds(buffer, array));
         if reaches && cx.vm.buffer_len(buffer).is_some_and(|n| byte_offset + len <= n) {
             return Ok((buffer, byte_offset, len));
@@ -161,9 +161,9 @@ fn bounds(cx: &mut JsContext, array: ObjId) -> JsResult<(ObjId, usize, usize)> {
     Err(cx.vm.type_error("Expected an attached typed array that its buffer still reaches"))
 }
 
-fn text_arg(cx: &mut JsContext, v: JsValue) -> JsResult<Rc<str>> {
+fn text_arg(cx: &mut JsContext, v: JsValue) -> JsResult<StrBuf> {
     match v.as_str_id() {
-        Some(id) => Ok(cx.vm.str_of(id).clone()),
+        Some(id) => Ok(cx.vm.heap.str_buf(id)),
         None => Err(cx.vm.type_error("Expected a string")),
     }
 }
@@ -186,7 +186,7 @@ fn choice(cx: &mut JsContext, opts: Option<JsValue>, name: &str, allowed: &[&str
     if v.is_undefined() {
         return Ok(0);
     }
-    let found = v.as_str_id().and_then(|id| allowed.iter().position(|a| **a == **cx.vm.str_of(id)));
+    let found = v.as_str_id().and_then(|id| allowed.iter().position(|a| *a == cx.vm.str_of(id)));
     found.ok_or_else(|| cx.vm.type_error(&format!("Invalid {name} option")))
 }
 
@@ -237,7 +237,7 @@ fn to_hex(cx: &mut JsContext, this: JsValue, _: &[JsValue]) -> JsResult<JsValue>
 }
 
 /// The text and decoder settings of `fromBase64` and `setFromBase64`.
-fn base64_args(cx: &mut JsContext, a: &[JsValue]) -> JsResult<(Rc<str>, bool, LastChunk)> {
+fn base64_args(cx: &mut JsContext, a: &[JsValue]) -> JsResult<(StrBuf, bool, LastChunk)> {
     let text = text_arg(cx, arg(a, 0))?;
     let opts = options(cx, arg(a, 1))?;
     let url = choice(cx, opts, "alphabet", &ALPHABETS)? == 1;

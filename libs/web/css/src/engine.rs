@@ -1,7 +1,7 @@
+#![forbid(unsafe_code)]
 //! The style engine: rule sets indexed by bucket, cascade layers and the
 //! entry points that compute an element's style.
 
-#![forbid(unsafe_code)]
 
 use crate::bloom::AncestorBloom;
 use crate::devtools_rules::{RuleOriginKind, SelectorProfile};
@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Origin {
     UserAgent,
+    PresentationalHint,
     Author,
 }
 
@@ -36,6 +37,7 @@ pub(crate) struct ScopeEntry {
     pub(crate) end: Option<crate::selector::SelectorList>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Rule {
     pub(crate) selector: ComplexSelector,
     pub(crate) origin: Origin,
@@ -49,10 +51,6 @@ pub(crate) struct Rule {
     pub(crate) layer: u32,
     /// Zero, or the one-based index of the nearest enclosing `@scope` rule.
     pub(crate) scope: u32,
-    /// 64-bit Bloom filter of tags, IDs, and classes required on strict ancestors.
-    pub(crate) ancestor_bloom: AncestorBloom,
-    /// The tag or ID bucket itself proves the entire selector.
-    bucket_is_match: bool,
     /// The rule's sheet in `StyleEngine::sheet_sources`; 0 is the user-agent sheet.
     pub(crate) sheet_source_idx: u32,
 }
@@ -69,69 +67,230 @@ impl Rule {
         layer: u32,
         scope: u32,
     ) -> Self {
-        let ancestor_bloom = AncestorBloom::for_selector(&selector);
-        let bucket_is_match = selector.slotted.is_none() && selector.compounds.len() == 1 && !selector.has_post_pseudo()
-            && matches!(selector.compounds[0].simples.as_slice(),
-                [SimpleSelector::Type(crate::selector::NsPrefix::Any, _)] | [SimpleSelector::Id(_)]);
-        Self { selector, origin, order, block, media, container, layer, scope, ancestor_bloom, bucket_is_match, sheet_source_idx: 0 }
+        Self { selector, origin, order, block, media, container, layer, scope, sheet_source_idx: 0 }
     }
 }
 
-/// Rules keyed by the most selective subject simple selector (id > class > tag > attr > universal).
-#[derive(Default)]
+pub(crate) const HOT_BUCKET_MATCH: u32 = 1 << 2;
+pub(crate) const HOT_MEDIA: u32 = 1 << 3;
+pub(crate) const HOT_CONTAINER: u32 = 1 << 4;
+pub(crate) const HOT_SCOPE: u32 = 1 << 5;
+
+/// What candidate matching reads of a rule, kept beside `RuleSet::rules` (index for index) so
+/// rejecting or bucket-matching a candidate touches 16 bytes, four rules to a cache line.
+/// `order` stays on the cold `Rule`, read only to sort the matched rules.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RuleHot {
+    /// Up to 4 packed 24-bit hashes of strict-ancestor requirements (`0` = empty slot).
+    pub(crate) hashes: [u32; 3],
+    /// Bits 0..2 `Origin`; `HOT_BUCKET_MATCH`, `HOT_MEDIA`, `HOT_CONTAINER`, `HOT_SCOPE`.
+    pub(crate) meta: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<RuleHot>() == 16);
+
+impl RuleHot {
+    pub(crate) fn of(rule: &Rule, in_host_rules: bool) -> Self {
+        let s = &rule.selector;
+        // The `ElementBuckets` key proves the whole selector: one unscoped compound that is
+        // exactly a type (any namespace), an ID or a class, with no pseudo-element. Each bucket
+        // is looked up by that exact name (`local_name` lowercased, `id()`, the `class` tokens),
+        // as the matcher compares it. Host, slotted and part rules never take this path: the
+        // featureless host they match has no type, ID or class of its own.
+        let bucket_is_match = !in_host_rules && rule.scope == 0 && s.pseudo_element.is_none() && s.part.is_none()
+            && s.slotted.is_none() && s.compounds.len() == 1 && !s.has_post_pseudo()
+            && matches!(s.compounds[0].simples.as_slice(),
+                [SimpleSelector::Type(crate::selector::NsPrefix::Any, _)] | [SimpleSelector::Id(_)] | [SimpleSelector::Class(_)]);
+        let mut meta = rule.origin as u32;
+        if bucket_is_match { meta |= HOT_BUCKET_MATCH; }
+        if rule.media != 0 { meta |= HOT_MEDIA; }
+        if rule.container != 0 { meta |= HOT_CONTAINER; }
+        if rule.scope != 0 { meta |= HOT_SCOPE; }
+        Self { hashes: AncestorBloom::pack_selector_hashes(s), meta }
+    }
+
+    /// The selector requires some tag, ID or class on a strict ancestor.
+    #[inline(always)]
+    pub(crate) fn has_hashes(self) -> bool { self.hashes != [0; 3] }
+
+    /// The bucket that found the rule proves its selector (unscoped, no pseudo-element).
+    #[inline(always)]
+    pub(crate) fn bucket_is_match(self) -> bool { self.meta & HOT_BUCKET_MATCH != 0 }
+
+    /// A media or container condition to test on the cold rule.
+    #[inline(always)]
+    pub(crate) fn has_conditions(self) -> bool { self.meta & (HOT_MEDIA | HOT_CONTAINER) != 0 }
+}
+
+/// A sheet rule's prepared block. Rules live as long as their sheet, so its storage is
+/// exact-fit; transient inline blocks skip the reallocation.
+fn sheet_block(decls: &[Declaration]) -> Arc<Block> {
+    let mut block = prepare_block(decls);
+    block.normal.shrink_to_fit();
+    block.important.shrink_to_fit();
+    Arc::new(block)
+}
+
+/// A bucket's rule indices. Most class and ID buckets hold one rule, kept without a heap block.
+#[derive(Clone, Debug)]
+enum RuleList {
+    Inline(u32),
+    Many(Vec<u32>),
+}
+
+impl RuleList {
+    fn add(map: &mut FastMap<String, RuleList>, key: String, index: u32) {
+        map.entry(key).and_modify(|list| match list {
+            Self::Inline(first) => *list = Self::Many(vec![*first, index]),
+            Self::Many(v) => v.push(index),
+        }).or_insert(Self::Inline(index));
+    }
+
+    fn shrink_to_fit(&mut self) {
+        if let Self::Many(v) = self { v.shrink_to_fit(); }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline(index) => std::slice::from_ref(index),
+            Self::Many(v) => v,
+        }
+    }
+}
+
+/// A static subject key extracted from a compound selector for bucketed lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubjectKey {
+    Id(String),
+    Class(String),
+    /// `(lowercase_attr_name, optional_lowercase_tag)`
+    Attr(String, Option<String>),
+    Tag(String),
+    Root,
+}
+
+fn plain_subject_key(simples: &[SimpleSelector]) -> Option<SubjectKey> {
+    let mut id: Option<&String> = None;
+    let mut class: Option<&String> = None;
+    let mut attr: Option<&String> = None;
+    let mut tag: Option<&String> = None;
+    let mut is_root = false;
+    for s in simples {
+        match s {
+            SimpleSelector::Id(v) if id.is_none() => id = Some(v),
+            SimpleSelector::Class(v) if class.is_none() => class = Some(v),
+            SimpleSelector::Attr { name, .. } if attr.is_none() => attr = Some(name),
+            SimpleSelector::Type(_, v) if tag.is_none() => tag = Some(v),
+            SimpleSelector::Pseudo(PseudoClass::Root) => is_root = true,
+            _ => {}
+        }
+    }
+    if let Some(id) = id {
+        Some(SubjectKey::Id(id.clone()))
+    } else if let Some(class) = class {
+        Some(SubjectKey::Class(class.clone()))
+    } else if let Some(attr) = attr {
+        Some(SubjectKey::Attr(attr.to_ascii_lowercase(), tag.map(|t| t.to_ascii_lowercase())))
+    } else if let Some(tag) = tag {
+        Some(SubjectKey::Tag(tag.to_ascii_lowercase()))
+    } else if is_root {
+        Some(SubjectKey::Root)
+    } else {
+        None
+    }
+}
+
+/// Extracts static bucket keys for `subject`, unwrapping non-negated `:is()`/`:where()`
+/// functional selectors when every matchable branch yields a key. Returns `false` if the
+/// selector must be placed in the universal bucket.
+pub fn extract_subject_keys(subject: &[SimpleSelector], out: &mut Vec<SubjectKey>) -> bool {
+    if let Some(k) = plain_subject_key(subject) {
+        out.push(k);
+        return true;
+    }
+    for s in subject {
+        let SimpleSelector::Pseudo(PseudoClass::Is(list) | PseudoClass::Where(list)) = s else { continue };
+        let mut keys = Vec::new();
+        let mut any_branch = false;
+        let mut all_keyed = true;
+        for branch in &list.selectors {
+            // A pseudo-element inside `:is()`/`:where()` never matches (selector_match.rs:90).
+            if branch.pseudo_element.is_some() {
+                continue;
+            }
+            any_branch = true;
+            if !branch.compounds.first().is_some_and(|c| extract_subject_keys(&c.simples, &mut keys)) {
+                all_keyed = false;
+                break;
+            }
+        }
+        if any_branch && all_keyed {
+            out.extend(keys);
+            return true;
+        }
+    }
+    false
+}
+
+/// Rules keyed by the most selective subject simple selector (id > class > attr > tag > root > universal).
+#[derive(Clone, Default)]
 struct ElementBuckets {
-    by_id: FastMap<String, Vec<u32>>,
-    by_class: FastMap<String, Vec<u32>>,
-    by_tag: FastMap<String, Vec<u32>>,
+    by_id: FastMap<String, RuleList>,
+    by_class: FastMap<String, RuleList>,
+    by_tag: FastMap<String, RuleList>,
     by_attr_tag: FastMap<String, Vec<(String, usize)>>,
     by_attr_any: Vec<(String, usize)>,
+    by_attr_any_map: FastMap<String, RuleList>,
+    root: Vec<u32>,
     universal: Vec<u32>,
 }
 
 impl ElementBuckets {
     fn insert(&mut self, subject: &[SimpleSelector], index: u32) {
-        let find = |want: fn(&SimpleSelector) -> Option<&String>| subject.iter().find_map(want);
-        let id = find(|s| match s {
-            SimpleSelector::Id(v) => Some(v),
-            _ => None,
-        });
-        let class = find(|s| match s {
-            SimpleSelector::Class(v) => Some(v),
-            _ => None,
-        });
-        let tag = find(|s| match s {
-            SimpleSelector::Type(_, v) => Some(v),
-            _ => None,
-        });
-        let attr = subject.iter().find_map(|s| match s {
-            SimpleSelector::Attr { name, .. } => Some(name),
-            _ => None,
-        });
-        if let Some(id) = id {
-            self.by_id.entry(id.clone()).or_default().push(index);
-        } else if let Some(class) = class {
-            self.by_class.entry(class.clone()).or_default().push(index);
-        } else if let Some(attr) = attr {
-            let bucket = match tag {
-                Some(tag) => self.by_attr_tag.entry(tag.to_ascii_lowercase()).or_default(),
-                None => &mut self.by_attr_any,
-            };
-            bucket.push((attr.clone(), index as usize));
-        } else if let Some(tag) = tag {
-            self.by_tag.entry(tag.to_ascii_lowercase()).or_default().push(index);
-        } else {
+        let mut keys = Vec::new();
+        if !extract_subject_keys(subject, &mut keys) {
             self.universal.push(index);
+            return;
         }
+        for key in keys {
+            match key {
+                SubjectKey::Id(id) => RuleList::add(&mut self.by_id, id, index),
+                SubjectKey::Class(class) => RuleList::add(&mut self.by_class, class, index),
+                SubjectKey::Attr(attr, Some(tag)) => {
+                    self.by_attr_tag.entry(tag).or_default().push((attr, index as usize));
+                }
+                SubjectKey::Attr(attr, None) => {
+                    self.by_attr_any.push((attr.clone(), index as usize));
+                    RuleList::add(&mut self.by_attr_any_map, attr, index);
+                }
+                SubjectKey::Tag(tag) => RuleList::add(&mut self.by_tag, tag, index),
+                SubjectKey::Root => self.root.push(index),
+            }
+        }
+    }
+
+    fn shrink_to_fit(&mut self) {
+        for map in [&mut self.by_id, &mut self.by_class, &mut self.by_tag, &mut self.by_attr_any_map] {
+            map.shrink_to_fit();
+            map.values_mut().for_each(RuleList::shrink_to_fit);
+        }
+        self.by_attr_tag.shrink_to_fit();
+        self.by_attr_tag.values_mut().for_each(Vec::shrink_to_fit);
+        self.by_attr_any.shrink_to_fit();
+        self.root.shrink_to_fit();
+        self.universal.shrink_to_fit();
     }
 
     fn candidates<E: SelectorElement>(&self, el: E, out: &mut StyleScratch) {
         if !self.by_id.is_empty() {
-            if let Some(indices) = el.id().and_then(|id| self.by_id.get(id)) { out.add_candidates(indices); }
+            if let Some(indices) = el.id().and_then(|id| self.by_id.get(id)) { out.add_candidates(indices.as_slice()); }
         }
         if !self.by_class.is_empty() {
             for class in el.attr("class").unwrap_or("").split_ascii_whitespace() {
                 if let Some(indices) = self.by_class.get(class) {
-                    out.add_candidates(indices);
+                    out.add_candidates(indices.as_slice());
                 }
             }
         }
@@ -142,17 +301,39 @@ impl ElementBuckets {
             Cow::Borrowed(name)
         };
         if let Some(indices) = self.by_tag.get(tag.as_ref()) {
-            out.add_candidates(indices);
+            out.add_candidates(indices.as_slice());
         }
-        let tagged = self.by_attr_tag.get(tag.as_ref()).map_or(&[][..], Vec::as_slice);
-        for entries in [tagged, self.by_attr_any.as_slice()] {
-            for group in entries.chunk_by(|a, b| a.0 == b.0) {
-                // A wildcard namespace can match even when the ordinary lookup misses.
-                // Full matching checks the selector's actual namespace and value.
+        if let Some(tagged) = self.by_attr_tag.get(tag.as_ref()) {
+            for group in tagged.chunk_by(|a, b| a.0 == b.0) {
                 if el.attr_any_ns(&group[0].0).is_some() {
                     for (_, index) in group { out.add_candidate(*index as u32); }
                 }
             }
+        }
+        if !self.by_attr_any_map.is_empty() {
+            let map = &self.by_attr_any_map;
+            let used_fast = el.each_attr_name(|raw| {
+                let key = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+                    Cow::Owned(raw.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(raw)
+                };
+                if let Some(indices) = map.get(key.as_ref()) {
+                    out.add_candidates(indices.as_slice());
+                }
+            });
+            if !used_fast {
+                for group in self.by_attr_any.chunk_by(|a, b| a.0 == b.0) {
+                    // A wildcard namespace can match even when the ordinary lookup misses.
+                    // Full matching checks the selector's actual namespace and value.
+                    if el.attr_any_ns(&group[0].0).is_some() {
+                        for (_, index) in group { out.add_candidate(*index as u32); }
+                    }
+                }
+            }
+        }
+        if !self.root.is_empty() && el.is_root() {
+            out.add_candidates(&self.root);
         }
         out.add_candidates(&self.universal);
     }
@@ -164,13 +345,17 @@ impl ElementBuckets {
 /// never scans pseudo-element rules (and vice versa).
 /// `:host` and `::slotted()` rules sit in buckets of their own, which only
 /// the scoped cascade of a shadow tree's host or slottables reads.
-#[derive(Default)]
+/// A clone shares every rule's declaration block (`Arc<Block>`).
+#[derive(Clone, Default)]
 pub struct RuleSet {
     pub(crate) rules: Vec<Rule>,
+    /// `RuleHot` of each rule in `rules`, index for index; `insert` is the one writer of both.
+    pub(crate) rules_hot: Vec<RuleHot>,
     normal: ElementBuckets,
     pseudo: [Option<Box<ElementBuckets>>; PseudoElement::Other as usize + 1],
     pub(crate) host_rules: Vec<u32>,
     pub(crate) slotted_rules: Vec<u32>,
+    pub(crate) part_rules: Vec<u32>,
     pub(crate) pseudo_mask: u32,
     pub(crate) has_other_pseudo: bool,
     pub(crate) ahem_font_faces: Vec<AhemFaceSpec>,
@@ -184,13 +369,25 @@ impl RuleSet {
         let mut set = Self::default();
         for rule in sheet.rules {
             let CssRule::Style(style) = rule else { continue };
-            let block = Arc::new(prepare_block(&style.declarations));
+            let block = sheet_block(&style.declarations);
             for selector in style.selectors.selectors {
                 let order = set.rules.len() as u32;
-                set.insert(Rule::new(selector, Origin::Author, order, block.clone(), 0, 0, 0, 0));
+                set.insert(Rule::new(selector, Origin::Author, order, block.clone(), 0, 0, 0, 0), false);
             }
         }
+        set.shrink_to_fit();
         set
+    }
+
+    /// Exact-fit storage for an index that takes no more rules.
+    fn shrink_to_fit(&mut self) {
+        self.rules.shrink_to_fit();
+        self.rules_hot.shrink_to_fit();
+        self.normal.shrink_to_fit();
+        self.pseudo.iter_mut().flatten().for_each(|b| b.shrink_to_fit());
+        for list in [&mut self.host_rules, &mut self.slotted_rules, &mut self.part_rules] { list.shrink_to_fit(); }
+        self.ahem_font_faces.shrink_to_fit();
+        self.other_font_faces.shrink_to_fit();
     }
 
     /// Number of (selector, declaration block) pairs.
@@ -202,23 +399,37 @@ impl RuleSet {
         self.rules.is_empty()
     }
 
-    fn insert(&mut self, rule: Rule) {
+    fn insert(&mut self, mut rule: Rule, host_scope: bool) {
         let index = self.rules.len() as u32;
+        // Rules live as long as their sheet: keep their selector storage exact-fit.
+        rule.selector.compounds.shrink_to_fit();
+        for compound in rule.selector.compounds.iter_mut().chain(rule.selector.slotted.as_mut()) {
+            compound.simples.shrink_to_fit();
+        }
         if let Some(pseudo) = rule.selector.pseudo_element {
             self.pseudo_mask |= pseudo.mask();
             self.has_other_pseudo |= pseudo == PseudoElement::Other;
         }
         let subject = &rule.selector.compounds[0].simples;
         let host = subject.iter().any(|s| matches!(s, SimpleSelector::Pseudo(PseudoClass::Host(_))));
-        if rule.selector.slotted.is_some() {
+        let mut in_host_rules = false;
+        if rule.selector.part.is_some() {
+            self.part_rules.push(index);
+        } else if rule.selector.slotted.is_some() {
             self.slotted_rules.push(index);
-        } else if host {
-            self.host_rules.push(index);
-        } else if let Some(pe) = rule.selector.pseudo_element {
-            self.pseudo[pe as usize].get_or_insert_with(Default::default).insert(subject, index);
         } else {
-            self.normal.insert(subject, index);
+            // A functional selector can match the host through one arm and ordinary elements through another.
+            in_host_rules = host || rule.selector.may_match_shadow_host(host_scope);
+            if in_host_rules { self.host_rules.push(index); }
+            if !host {
+                if let Some(pe) = rule.selector.pseudo_element {
+                    self.pseudo[pe as usize].get_or_insert_with(Default::default).insert(subject, index);
+                } else {
+                    self.normal.insert(subject, index);
+                }
+            }
         }
+        self.rules_hot.push(RuleHot::of(&rule, in_host_rules));
         self.rules.push(rule);
     }
 
@@ -249,10 +460,15 @@ impl RuleSet {
 /// Computes styles: the UA sheet plus the author sheets, bucketed for lookup.
 pub struct StyleEngine {
     pub(crate) rules: RuleSet,
+    /// Dynamic HTML/SVG presentational hints (`width`, `height`, `frameborder`, `wrap`),
+    /// stored separately so updating them never rebuilds author sheets, layers, media or caches.
+    pub(crate) pres_hints: RuleSet,
     pub(crate) media: MediaEvalCache,
     containers: Vec<ContainerQuery>,
+    dynamic_containers: bool,
     scopes: Vec<ScopeEntry>,
     pub(crate) initial: ComputedStyle,
+    pub(crate) font_units: crate::font_units::FontUnitIndex,
     font_faces: Vec<FontFaceRule>,
     keyframes: Vec<(KeyframesRule, u32)>,
     property_rules: Vec<(crate::registered::PropertyRule, u32)>,
@@ -277,14 +493,26 @@ impl Default for StyleEngine {
 }
 
 impl StyleEngine {
-    /// An engine holding only the built-in HTML user-agent sheet.
+    /// An engine holding only the built-in HTML user-agent sheet. The sheet is parsed and
+    /// indexed once per process (`crate::ua::ua_rules`); each engine clones that index, sharing
+    /// every declaration block with the other engines.
     pub fn new() -> Self {
-        let mut engine = Self {
+        let mut engine = Self::without_ua();
+        engine.rules = crate::ua::ua_rules().clone();
+        engine
+    }
+
+    /// An engine with no rules at all, not even the user-agent sheet.
+    fn without_ua() -> Self {
+        Self {
             rules: RuleSet::default(),
+            pres_hints: RuleSet::default(),
             media: MediaEvalCache::default(),
             containers: Vec::new(),
+            dynamic_containers: false,
             scopes: Vec::new(),
             initial: ComputedStyle::default(),
+            font_units: Default::default(),
             font_faces: Vec::new(),
             keyframes: Vec::new(),
             property_rules: Vec::new(),
@@ -295,9 +523,22 @@ impl StyleEngine {
             media_texts: Vec::new(),
             layer_names: Vec::new(),
             selector_profile: None,
-        };
+        }
+    }
+
+    /// The user-agent sheet's rule index, built from `UA_STYLESHEET` by the ordinary path. The
+    /// sheet holds style rules only, so the index is the engine's whole state.
+    pub(crate) fn index_ua_sheet() -> RuleSet {
+        let mut engine = Self::without_ua();
         engine.add_rules(parse_stylesheet(UA_STYLESHEET).rules, Origin::UserAgent, 0, 0, 0, 0);
-        engine
+        assert!(engine.media_texts.is_empty() && engine.containers.is_empty() && engine.scopes.is_empty()
+            && engine.font_faces.is_empty() && engine.keyframes.is_empty() && engine.property_rules.is_empty()
+            && engine.layer_names.is_empty() && engine.layers.compute_ranks().len() == 1
+            && engine.registry.is_empty() && !engine.dynamic_containers,
+            "UA_STYLESHEET must hold style rules only: StyleEngine::new shares just its rule index");
+        let mut rules = engine.rules;
+        rules.shrink_to_fit();
+        rules
     }
 
     /// Adds an author sheet after those already added. Its `@import` rules
@@ -311,8 +552,9 @@ impl StyleEngine {
 
     /// `add_author_stylesheet`, naming where the sheet came from for DevTools.
     pub fn add_author_stylesheet_with_source(&mut self, sheet: Stylesheet, source: RuleOriginKind) {
+        let origin = if source == RuleOriginKind::PresentationalHint { Origin::PresentationalHint } else { Origin::Author };
         self.sheet_sources.push(source);
-        self.add_rules(sheet.rules, Origin::Author, 0, 0, 0, 0);
+        self.add_rules(sheet.rules, origin, 0, 0, 0, 0);
         self.layer_ranks = self.layers.compute_ranks();
         self.rebuild_registry_for_layers();
     }
@@ -330,6 +572,12 @@ impl StyleEngine {
         for i in order {
             self.registry.add_rule(self.property_rules[i].0.clone());
         }
+    }
+
+    /// Replaces the engine's dynamic presentational-hint rules (`width`, `height`, `frameborder`, `wrap`)
+    /// in place without rebuilding author sheets, cascade layers, media tables or registries.
+    pub fn set_presentational_hints(&mut self, sheet: Stylesheet) {
+        self.pres_hints = RuleSet::from_presentational_hints(sheet);
     }
 
     /// Drops every author sheet.
@@ -365,8 +613,32 @@ impl StyleEngine {
         }
     }
 
+    /// Replaces the document's loaded font metrics and reports whether computed lengths can change.
+    pub fn set_font_unit_table(&mut self, table: crate::FontUnitTable) -> bool {
+        self.font_units.replace(table)
+    }
+
+    /// True when loaded web-font unit metrics are installed on this engine.
+    pub fn has_font_units(&self) -> bool {
+        !self.font_units.is_empty()
+    }
+
+    /// True when any `@container` size query references dynamic tree-counting functions.
+    pub fn has_dynamic_container_queries(&self) -> bool {
+        self.dynamic_containers
+    }
+
     pub fn rule_set(&self) -> &RuleSet {
         &self.rules
+    }
+
+    /// True if any author-origin rule selector or `@scope` prelude selector in this engine matches `f`.
+    pub fn any_author_selector(&self, mut f: impl FnMut(&ComplexSelector) -> bool) -> bool {
+        self.rules.rules.iter().any(|r| r.origin == Origin::Author && f(&r.selector))
+            || self.scopes.iter().any(|sc| {
+                sc.start.as_ref().is_some_and(|l| l.selectors.iter().any(&mut f))
+                    || sc.end.as_ref().is_some_and(|l| l.selectors.iter().any(&mut f))
+            })
     }
 
     /// The `@font-face` rules of the author sheets.
@@ -376,7 +648,7 @@ impl StyleEngine {
 
     pub fn compute_keyframe_style(&self,base: &ComputedStyle,parent: Option<&ComputedStyle>,
         decls: &[Declaration],vp: ViewportCtx) -> (ComputedStyle,Vec<PropId>) {
-        crate::anim::compute_keyframe_style(&self.initial,base,parent,decls,vp,&self.registry)
+        crate::anim::compute_keyframe_style(&self.initial,base,parent,decls,vp,&self.registry,&self.font_units)
     }
 
     /// The winning `@keyframes` rule with this name, ordered by cascade layer then source order.
@@ -394,12 +666,17 @@ impl StyleEngine {
         for rule in rules {
             match rule {
                 CssRule::Style(style) => {
-                    let block = Arc::new(prepare_block(&style.declarations));
+                    let block = sheet_block(&style.declarations);
                     for selector in style.selectors.selectors {
                         let order = self.rules.rules.len() as u32;
                         let mut rule = Rule::new(selector, origin, order, block.clone(), media, container, layer, scope);
                         rule.sheet_source_idx = self.sheet_sources.len() as u32 - 1;
-                        self.rules.insert(rule);
+                        let host_scope = scope != 0 && rule.selector.has_scope() && {
+                            let mut root = &self.scopes[scope as usize - 1];
+                            while root.parent != 0 { root = &self.scopes[root.parent as usize - 1]; }
+                            root.start.as_ref().is_none_or(|l| l.selectors.iter().any(|s| s.may_match_shadow_host(false)))
+                        };
+                        self.rules.insert(rule, host_scope);
                     }
                 }
                 CssRule::LayerStatement(l) => {
@@ -424,6 +701,7 @@ impl StyleEngine {
                     self.add_rules(m.rules, origin, inner, container, layer, scope);
                 }
                 CssRule::Container(c) => {
+                    self.dynamic_containers |= crate::container::has_dynamic_condition(&c.condition);
                     self.containers.push(ContainerQuery::new(container, c.name, c.condition, c.style));
                     self.add_rules(c.rules, origin, media, self.containers.len() as u32, layer, scope);
                 }
@@ -449,14 +727,20 @@ impl StyleEngine {
     /// Evaluates a rule's selector and enclosing `@scope` chain against `el`.
     /// Returns `Some(proximity)` (number of ancestor hops to the nearest matching scope root,
     /// or `u32::MAX` for unscoped rules) when the rule matches.
-    pub(crate) fn match_rule_scope<E: SelectorElement>(&self, r: &Rule, el: E) -> Option<u32> {
+    pub(crate) fn match_rule_scope<E: SelectorElement>(&self, r: &Rule, el: E,
+        mut nth: Option<&mut crate::nth_cache::NthIndexCache>) -> Option<u32> {
         if r.scope == 0 {
-            return (r.bucket_is_match || r.selector.matches(el)).then_some(u32::MAX);
+            return r.selector.matches_in_scope_cached(el, None, nth).then_some(u32::MAX);
         }
+        self.scoped_proximity(r, el, |root| r.selector.matches_in_scope_cached(el, root, nth.as_deref_mut()))
+    }
+
+    pub(crate) fn scoped_proximity<E: SelectorElement>(&self, r: &Rule, el: E,
+        mut matches: impl FnMut(Option<&crate::selector_match::ElementPath>) -> bool) -> Option<u32> {
         // Fast reject: if the rule selector does not reference `:scope` and fails to match `el`,
         // no scope root can make it match.
         let sel_uses_scope = r.selector.has_scope();
-        if !sel_uses_scope && !r.selector.matches(el) {
+        if !sel_uses_scope && !matches(None) {
             return None;
         }
         // Collect enclosing `@scope` chain from outermost to innermost.
@@ -473,17 +757,21 @@ impl StyleEngine {
         let mut cur = Some(el);
         while let Some(e) = cur {
             chain.push(e);
+            if e.shadow_host_argument().is_some() { break; }
             cur = e.parent_element();
         }
+        if let Some(host) = chain.last().and_then(|e| e.shadow_host_above()) { chain.push(host); }
         chain.reverse();
+        let implicit_root = usize::from(chain[0].shadow_host_argument().is_some());
         let n = chain.len();
-        let mut paths: Vec<Option<crate::selector_match::ElementPath>> = vec![None; n];
+        let mut paths: Vec<Option<crate::selector_match::ElementPath>> = vec![None; n + 1];
+        paths[0] = Some(crate::selector_match::ElementPath::VIRTUAL);
         fn path_at<'a, E: SelectorElement>(
             paths: &'a mut [Option<crate::selector_match::ElementPath>],
             chain: &[E],
             idx: usize,
         ) -> &'a crate::selector_match::ElementPath {
-            paths[idx].get_or_insert_with(|| crate::selector_match::ElementPath::of(chain[idx]))
+            paths[idx].get_or_insert_with(|| crate::selector_match::ElementPath::of(chain[idx - 1]))
         }
 
         // Compute valid scope roots level by level in O(S * D^2) worst-case (O(S * D) typical).
@@ -496,11 +784,11 @@ impl StyleEngine {
                     Some(start) => {
                         for i in 0..n {
                             if start.matches(chain[i]) {
-                                next_roots.push(i);
+                                next_roots.push(i + 1);
                             }
                         }
                     }
-                    None => next_roots.push(0),
+                    None => next_roots.push(implicit_root),
                 }
             } else {
                 let prev = &self.scopes[scope_chain[level - 1] as usize - 1];
@@ -509,7 +797,7 @@ impl StyleEngine {
                 for &p in &cur_roots {
                     let lim = if let Some(end) = &prev.end {
                         let p_path = path_at(&mut paths, &chain, p);
-                        (p..n).find(|&j| end.matches_in_scope(chain[j], Some(p_path))).unwrap_or(n)
+                        (p.saturating_sub(1)..n).find(|&j| end.matches_in_scope(chain[j], Some(p_path))).unwrap_or(n)
                     } else {
                         n
                     };
@@ -517,24 +805,21 @@ impl StyleEngine {
                 }
                 match &entry.start {
                     None => {
-                        // Implicit nested scope root: root element if in parent scope.
-                        if limits.iter().any(|&(p, lim)| p == 0 && 0 < lim) {
-                            next_roots.push(0);
-                        }
+                        next_roots.extend(limits.iter().filter_map(|&(p, lim)| (p == 0 || p - 1 < lim).then_some(p)));
                     }
                     Some(start) => {
                         let start_uses_scope = start.has_scope();
                         for i in 0..n {
                             if !start_uses_scope {
-                                if limits.iter().any(|&(p, lim)| p <= i && i < lim) && start.matches(chain[i]) {
-                                    next_roots.push(i);
+                                if limits.iter().any(|&(p, lim)| p <= i + 1 && i < lim) && start.matches(chain[i]) {
+                                    next_roots.push(i + 1);
                                 }
                             } else {
                                 let ok = limits.iter().any(|&(p, lim)| {
-                                    p <= i && i < lim && start.matches_in_scope(chain[i], Some(path_at(&mut paths, &chain, p)))
+                                    p <= i + 1 && i < lim && start.matches_in_scope(chain[i], Some(path_at(&mut paths, &chain, p)))
                                 });
                                 if ok {
-                                    next_roots.push(i);
+                                    next_roots.push(i + 1);
                                 }
                             }
                         }
@@ -552,7 +837,7 @@ impl StyleEngine {
         for &p in cur_roots.iter().rev() {
             let blocked = if let Some(end) = &inner.end {
                 let p_path = path_at(&mut paths, &chain, p);
-                (p..n).any(|j| end.matches_in_scope(chain[j], Some(p_path)))
+                (p.saturating_sub(1)..n).any(|j| end.matches_in_scope(chain[j], Some(p_path)))
             } else {
                 false
             };
@@ -560,16 +845,14 @@ impl StyleEngine {
                 continue;
             }
             // CSS Cascade 6 §2.5.4: a selector without `:scope` is implicitly `:scope <sel>`,
-            // so it matches only strict descendants of an explicit scoping root (`p < n - 1`).
-            // For an implicit `@scope` (`inner.start.is_none()`), `p == 0` represents the
-            // enclosing document/shadow root, so top-level shadow children (`n == 1`) match.
+            // so it matches strict descendants. The virtual document root has index zero.
             let matched = if sel_uses_scope {
-                r.selector.matches_in_scope(el, Some(path_at(&mut paths, &chain, p)))
+                matches(Some(path_at(&mut paths, &chain, p)))
             } else {
-                inner.start.is_none() || p < n - 1
+                p < n
             };
             if matched {
-                return Some((n - 1 - p) as u32);
+                return Some((n - p) as u32);
             }
         }
         None
@@ -610,7 +893,7 @@ impl StyleEngine {
         self.compute_style_scoped(el, parent, inline, vp, None, ShadowStyleCtx::default())
     }
 
-    /// Computes the style of `el` using a caller-supplied 64-bit [`AncestorBloom`]
+    /// Computes the style of `el` using a caller-supplied 1,024-bit [`AncestorBloom`]
     /// representing `el`'s strict ancestors, avoiding repeated ancestor traversals
     /// during top-down DOM walks.
     pub fn compute_style_with_bloom<E: SelectorElement>(

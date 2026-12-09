@@ -52,6 +52,8 @@ mod software_svg_filter_ops;
 mod software_svg_geom;
 #[path = "software_svg_mask.rs"]
 mod software_svg_mask;
+#[path = "software_font.rs"]
+mod software_font;
 #[path = "software_text.rs"]
 mod software_text;
 #[path = "software_video.rs"]
@@ -62,9 +64,10 @@ pub(crate) mod svg_defs_bridge;
 pub(crate) mod transform_3d;
 pub use software_video::{nv12_to_rgba8, video_frame_to_rgba8};
 pub use software_blend::blend;
+pub use software_font::{SfntFace, SoftwareFonts};
 pub use software_fx::triple_box_blur;
 pub use software_svg::{rasterize_svg_document, rasterize_svg_document_with_measurer, SvgPicture};
-pub use software_text::{ahem_glyph_shape, is_ahem_font, AhemGlyphShape, AhemTextMeasurer};
+pub use software_text::{ahem_glyph_shape, is_ahem_font, AhemGlyphShape, AhemTextMeasurer, SoftwareTextMeasurer};
 use software_layer::{intersect, pixel_bounds, Clip, Layer, RoundedClip, Space, DEVICE_COORD_LIMIT};
 
 pub const MAX_RASTER_DIM: u32 = 4096;
@@ -97,9 +100,10 @@ impl RgbaFramebuffer {
     }
 }
 
-/// Decoded pictures the list draws, from the session's `ResourceOp`s.
+/// Decoded pictures and font faces used by the list, from the session's `ResourceOp`s.
 #[derive(Clone, Debug, Default)]
 pub struct SoftwareResources {
+    pub fonts: SoftwareFonts,
     pub images: HashMap<ImageHandle, RgbaFramebuffer>,
     pub canvases: HashMap<CanvasHandle, RgbaFramebuffer>,
     pub videos: HashMap<VideoHandle, RgbaFramebuffer>,
@@ -107,6 +111,10 @@ pub struct SoftwareResources {
 }
 
 impl SoftwareResources {
+    pub fn text_measurer(&self) -> SoftwareTextMeasurer {
+        SoftwareTextMeasurer { fonts: self.fonts.clone() }
+    }
+
     /// Parses `source` and stores it under `handle`; invalid markup removes any prior entry.
     pub fn put_svg(&mut self, handle: SvgHandle, source: &str) {
         if let Some(pic) = SvgPicture::parse(source) {

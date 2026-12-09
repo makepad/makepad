@@ -1,7 +1,6 @@
 //! Filter & delay audio nodes:
 //! - `BiquadFilterNode` (all 8 W3C §1.10 filter types + `getFrequencyResponse`)
 //! - `IIRFilterNode` (`f64` Transposed Direct Form II, order `1..=20` + `getFrequencyResponse`)
-//! - `DelayNode` (fractional linear interpolation, cycle-safe `>= 128` sample clamp)
 
 use crate::buffer::AudioBus;
 use crate::param::{AudioParamState, AutomationRate};
@@ -263,8 +262,8 @@ pub struct BiquadFilterState {
     pub q: AudioParamState,
     pub gain: AudioParamState,
     sample_rate: f32,
-    z1: [f64; MAX_CHANNELS],
-    z2: [f64; MAX_CHANNELS],
+    /// Direct-form-I history per channel: `[x1, x2, y1, y2]`.
+    state: [[f64; 4]; MAX_CHANNELS],
 }
 
 impl BiquadFilterState {
@@ -284,8 +283,7 @@ impl BiquadFilterState {
             q: AudioParamState::new(1.0, -f32::MAX, f32::MAX, AutomationRate::ARate, false, max_events),
             gain: AudioParamState::new(0.0, -f32::MAX, f32::MAX, AutomationRate::ARate, false, max_events),
             sample_rate,
-            z1: [0.0; MAX_CHANNELS],
-            z2: [0.0; MAX_CHANNELS],
+            state: [[0.0; 4]; MAX_CHANNELS],
         }
     }
 
@@ -375,63 +373,47 @@ impl BiquadFilterState {
             .gain
             .compute_quantum(start_frame, sample_rate, gain_mod, &mut g_buf, retire_curve);
 
-        let ch = input.channels().min(out.max_channels());
+        let in_ch = input.channels();
+        let tail_ch = (0..out.max_channels())
+            .rev()
+            .find(|&c| self.state[c].iter().any(|&v| v != 0.0))
+            .map_or(0, |c| c + 1);
+        let ch = in_ch.max(tail_ch).min(out.max_channels());
         out.set_active_channels(ch);
         let sr = sample_rate as f64;
-
-        if cf && cd && cq && cg {
-            let c = BiquadCoeffs::compute(
+        let constant = cf && cd && cq && cg;
+        let mut coeffs = [BiquadCoeffs::IDENTITY; RENDER_QUANTUM_FRAMES];
+        for i in 0..if constant { 1 } else { RENDER_QUANTUM_FRAMES } {
+            coeffs[i] = BiquadCoeffs::compute(
                 self.filter_type,
-                f_buf[0] as f64,
-                d_buf[0] as f64,
-                q_buf[0] as f64,
-                g_buf[0] as f64,
+                f_buf[i] as f64,
+                d_buf[i] as f64,
+                q_buf[i] as f64,
+                g_buf[i] as f64,
                 sr,
             );
-            for ch_idx in 0..ch {
-                let mut z1 = self.z1[ch_idx];
-                let mut z2 = self.z2[ch_idx];
-                let src = input.channel(ch_idx);
-                let dst = out.channel_mut(ch_idx);
-                for i in 0..RENDER_QUANTUM_FRAMES {
-                    let x = src[i] as f64;
-                    let y = c.b0 * x + z1;
-                    z1 = c.b1 * x - c.a1 * y + z2;
-                    z2 = c.b2 * x - c.a2 * y;
-                    dst[i] = y as f32;
-                }
-                self.z1[ch_idx] = if z1.is_finite() { z1 } else { 0.0 };
-                self.z2[ch_idx] = if z2.is_finite() { z2 } else { 0.0 };
-            }
-        } else {
-            let mut per_sample = [BiquadCoeffs::IDENTITY; RENDER_QUANTUM_FRAMES];
-            for i in 0..RENDER_QUANTUM_FRAMES {
-                per_sample[i] = BiquadCoeffs::compute(
-                    self.filter_type,
-                    f_buf[i] as f64,
-                    d_buf[i] as f64,
-                    q_buf[i] as f64,
-                    g_buf[i] as f64,
-                    sr,
-                );
-            }
-            for ch_idx in 0..ch {
-                let mut z1 = self.z1[ch_idx];
-                let mut z2 = self.z2[ch_idx];
-                let src = input.channel(ch_idx);
-                let dst = out.channel_mut(ch_idx);
-                for i in 0..RENDER_QUANTUM_FRAMES {
-                    let c = per_sample[i];
-                    let x = src[i] as f64;
-                    let y = c.b0 * x + z1;
-                    z1 = c.b1 * x - c.a1 * y + z2;
-                    z2 = c.b2 * x - c.a2 * y;
-                    dst[i] = y as f32;
-                }
-                self.z1[ch_idx] = if z1.is_finite() { z1 } else { 0.0 };
-                self.z2[ch_idx] = if z2.is_finite() { z2 } else { 0.0 };
-            }
         }
+        // Direct form I, as the W3C reference filter and the reference engines run it: with
+        // a-rate coefficients each sample's set applies to the past inputs and outputs, which
+        // a transposed form does not reproduce.
+        for (c, state) in self.state.iter_mut().enumerate().take(ch) {
+            let [mut x1, mut x2, mut y1, mut y2] = *state;
+            let src = (c < in_ch).then(|| input.channel(c));
+            let dst = out.channel_mut(c);
+            for i in 0..RENDER_QUANTUM_FRAMES {
+                let k = &coeffs[if constant { 0 } else { i }];
+                let x = src.map_or(0.0, |s| s[i] as f64);
+                let y = k.b0 * x + k.b1 * x1 + k.b2 * x2 - k.a1 * y1 - k.a2 * y2;
+                (x2, x1, y2, y1) = (x1, x, y1, y);
+                dst[i] = y as f32;
+            }
+            // Drop a non-finite history and flush sub-f32-normal values so tails decay cleanly.
+            *state = [x1, x2, y1, y2].map(|v| if v.is_finite() && v.abs() >= 1e-37 { v } else { 0.0 });
+        }
+    }
+
+    pub fn has_tail_state(&self) -> bool {
+        self.state.iter().any(|s| s.iter().any(|&v| v != 0.0))
     }
 }
 
@@ -466,7 +448,7 @@ impl IirFilterState {
             )));
         }
         if feedforward.iter().any(|v| !v.is_finite()) || feedback.iter().any(|v| !v.is_finite()) {
-            return Err(AudioError::Range(
+            return Err(AudioError::Type(
                 "IIRFilter coefficients must be finite".into(),
             ));
         }
@@ -481,14 +463,19 @@ impl IirFilterState {
             ));
         }
 
-        let inv_a0 = 1.0 / feedback[0];
+        let a0 = feedback[0];
         let mut b = [0.0f64; 20];
         let mut a = [0.0f64; 20];
         for (i, &v) in feedforward.iter().enumerate() {
-            b[i] = v * inv_a0;
+            b[i] = v / a0;
         }
         for (i, &v) in feedback.iter().enumerate() {
-            a[i] = v * inv_a0;
+            a[i] = v / a0;
+        }
+        if b[..feedforward.len()].iter().chain(&a[..feedback.len()]).any(|v| !v.is_finite()) {
+            return Err(AudioError::InvalidState(
+                "IIRFilter normalized coefficients must be finite".into(),
+            ));
         }
         let order = feedforward.len().max(feedback.len()) - 1;
         Ok(Self {
@@ -550,17 +537,22 @@ impl IirFilterState {
     }
 
     pub fn process(&mut self, input: &AudioBus, out: &mut AudioBus) {
-        let ch = input.channels().min(out.max_channels());
-        out.set_active_channels(ch);
+        let in_ch = input.channels();
         let m = self.order;
+        let tail_ch = (0..out.max_channels())
+            .rev()
+            .find(|&c| self.state[c][..m].iter().any(|&v| v != 0.0))
+            .map_or(0, |c| c + 1);
+        let ch = in_ch.max(tail_ch).min(out.max_channels());
+        out.set_active_channels(ch);
         let b0 = self.b[0];
 
         for c in 0..ch {
-            let src = input.channel(c);
+            let src = (c < in_ch).then(|| input.channel(c));
             let dst = out.channel_mut(c);
             let z = &mut self.state[c];
             for i in 0..RENDER_QUANTUM_FRAMES {
-                let x = src[i] as f64;
+                let x = src.map_or(0.0, |s| s[i] as f64);
                 let y = b0 * x + if m > 0 { z[0] } else { 0.0 };
                 for k in 0..m {
                     let next_z = if k + 1 < m { z[k + 1] } else { 0.0 };
@@ -569,172 +561,60 @@ impl IirFilterState {
                 dst[i] = y as f32;
             }
             for k in 0..m {
-                if !z[k].is_finite() {
+                if !z[k].is_finite() || z[k].abs() < 1e-37 {
                     z[k] = 0.0;
                 }
             }
         }
     }
+
+    pub fn has_tail_state(&self) -> bool {
+        let m = self.order;
+        self.state.iter().any(|s| s[..m].iter().any(|&v| v != 0.0))
+    }
 }
 
-/// W3C `DelayNode` DSP state with fractional linear interpolation and cycle-safe split read/write.
-#[derive(Clone, Debug)]
-pub struct DelayNodeState {
-    pub delay_time: AudioParamState,
-    max_delay_time: f64,
-    ring_len: usize,
-    max_channels: usize,
-    ring: Box<[f32]>,
-    write_pos: usize,
-    last_active_channels: usize,
-}
+pub use crate::nodes_delay::DelayNodeState;
 
-impl DelayNodeState {
-    pub fn new(
-        max_delay_time: f64,
-        max_allowed_delay_secs: f64,
-        sample_rate: f32,
-        max_events: usize,
-    ) -> Result<Self, AudioError> {
-        if !max_delay_time.is_finite()
-            || max_delay_time <= 0.0
-            || max_delay_time > max_allowed_delay_secs
-        {
-            return Err(AudioError::NotSupported(format!(
-                "maxDelayTime {max_delay_time} must be in (0, {max_allowed_delay_secs}]"
-            )));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn biquad_automation_runs_direct_form_one_like_the_w3c_reference() {
+        const Q: usize = RENDER_QUANTUM_FRAMES;
+        let sr = 16_000.0f32;
+        let mut f = BiquadFilterState::new(sr, 16);
+        f.filter_type = BiquadFilterType::Bandpass;
+        f.frequency.set_value_at_time(2_200.0, 0.0).unwrap();
+        f.frequency.linear_ramp_to_value_at_time(6_600.0, (2 * Q) as f64 / sr as f64, 0.0).unwrap();
+        let (mut input, mut out) = (AudioBus::new_max(1), AudioBus::new_max(1));
+        let signal: Vec<f32> = (0..2 * Q).map(|k| (0.3 * k as f32).sin()).collect();
+        let mut actual = Vec::new();
+        for q in 0..2 {
+            input.channel_mut(0).copy_from_slice(&signal[q * Q..(q + 1) * Q]);
+            f.process((q * Q) as u64, sr, &input, None, None, None, None, &mut out, &mut drop);
+            actual.extend_from_slice(out.channel(0));
         }
-        let ring_len = ((max_delay_time * (sample_rate as f64)).ceil() as usize)
-            + RENDER_QUANTUM_FRAMES
-            + 4;
-        // Cap per-node ring memory to ~8 MiB while keeping >= 2 channels (up to 32 for short delays).
-        let max_ch = (8 * 1024 * 1024 / (ring_len * 4)).clamp(2, MAX_CHANNELS);
-        let ring = vec![0.0f32; max_ch * ring_len].into_boxed_slice();
-        Ok(Self {
-            delay_time: AudioParamState::new(
-                0.0,
-                0.0,
-                max_delay_time as f32,
-                AutomationRate::ARate,
-                false,
-                max_events,
-            ),
-            max_delay_time,
-            ring_len,
-            max_channels: max_ch,
-            ring,
-            write_pos: 0,
-            last_active_channels: 1,
-        })
-    }
-
-    pub fn max_delay_time(&self) -> f64 {
-        self.max_delay_time
-    }
-
-    /// Normal (non-cycle) processing: writes input and reads delayed samples in one pass.
-    pub fn process(
-        &mut self,
-        start_frame: u64,
-        sample_rate: f32,
-        input: &AudioBus,
-        delay_mod: Option<&[f32; RENDER_QUANTUM_FRAMES]>,
-        out: &mut AudioBus,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
-    ) {
-        let mut d_buf = [0.0f32; RENDER_QUANTUM_FRAMES];
-        self.delay_time
-            .compute_quantum(start_frame, sample_rate, delay_mod, &mut d_buf, retire_curve);
-
-        let ch = input.channels().min(self.max_channels).min(out.max_channels());
-        out.set_active_channels(ch);
-        self.last_active_channels = ch;
-        let sr = sample_rate as f64;
-        let max_delay_samples = self.max_delay_time * sr;
-        let rlen = self.ring_len;
-
-        for i in 0..RENDER_QUANTUM_FRAMES {
-            let wp = (self.write_pos + i) % rlen;
-            let delay_s = ((d_buf[i] as f64) * sr).clamp(0.0, max_delay_samples);
-            let d_floor = delay_s.floor() as usize;
-            let frac = (delay_s - d_floor as f64) as f32;
-            let idx0 = (wp + rlen - (d_floor % rlen)) % rlen;
-            let idx1 = (idx0 + rlen - 1) % rlen;
-
-            for c in 0..ch {
-                let base = c * rlen;
-                let x = input.channel(c)[i];
-                self.ring[base + wp] = x;
-                let s0 = self.ring[base + idx0];
-                let s1 = self.ring[base + idx1];
-                out.channel_mut(c)[i] = s0 + (s1 - s0) * frac;
-            }
-        }
-        self.write_pos = (self.write_pos + RENDER_QUANTUM_FRAMES) % rlen;
-    }
-
-    /// Cycle-breaking Phase 1: emit 128 delayed samples strictly from prior quanta
-    /// (`delayTime` clamped to `>= 128 / sample_rate`).
-    pub fn read_cycle_output(
-        &mut self,
-        start_frame: u64,
-        sample_rate: f32,
-        delay_mod: Option<&[f32; RENDER_QUANTUM_FRAMES]>,
-        out_channels: usize,
-        out: &mut AudioBus,
-        retire_curve: &mut impl FnMut(Arc<[f32]>),
-    ) {
-        let mut d_buf = [0.0f32; RENDER_QUANTUM_FRAMES];
-        self.delay_time
-            .compute_quantum(start_frame, sample_rate, delay_mod, &mut d_buf, retire_curve);
-
-        let ch = out_channels
-            .max(self.last_active_channels)
-            .min(self.max_channels)
-            .min(out.max_channels());
-        out.set_active_channels(ch);
-        let sr = sample_rate as f64;
-        let min_cycle_samples = RENDER_QUANTUM_FRAMES as f64;
-        let max_delay_samples = (self.max_delay_time * sr).max(min_cycle_samples);
-        let rlen = self.ring_len;
-
-        for i in 0..RENDER_QUANTUM_FRAMES {
-            let wp = (self.write_pos + i) % rlen;
-            let delay_s = ((d_buf[i] as f64) * sr).clamp(min_cycle_samples, max_delay_samples);
-            let d_floor = delay_s.floor() as usize;
-            let frac = (delay_s - d_floor as f64) as f32;
-            let idx0 = (wp + rlen - (d_floor % rlen)) % rlen;
-            let idx1 = (idx0 + rlen - 1) % rlen;
-            for c in 0..ch {
-                let base = c * rlen;
-                let s0 = self.ring[base + idx0];
-                let s1 = self.ring[base + idx1];
-                out.channel_mut(c)[i] = s0 + (s1 - s0) * frac;
-            }
+        // The WPT `timeVaryingFilter`: y[n] = b0[n]x[n] + b1[n]x[n-1] + b2[n]x[n-2] - a1[n]y[n-1] - a2[n]y[n-2].
+        let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
+        for (n, &x) in signal.iter().enumerate() {
+            let freq = (2_200.0 + 4_400.0 * n as f64 / (2 * Q) as f64) as f32;
+            let k = BiquadCoeffs::compute(BiquadFilterType::Bandpass, freq as f64, 0.0, 1.0, 0.0, sr as f64);
+            let y = k.b0 * x as f64 + k.b1 * x1 + k.b2 * x2 - k.a1 * y1 - k.a2 * y2;
+            (x2, x1, y2, y1) = (x1, x as f64, y1, y);
+            assert!((actual[n] as f64 - y).abs() < 1e-6, "sample {n}: {} vs {y}", actual[n]);
         }
     }
 
-    /// Cycle-breaking Phase 2: write this quantum's input into the delay ring and advance `write_pos`.
-    pub fn write_cycle_input(&mut self, input: &AudioBus) {
-        let ch = input.channels().min(self.max_channels);
-        self.last_active_channels = ch;
-        let rlen = self.ring_len;
-        for c in 0..ch {
-            let base = c * rlen;
-            let src = input.channel(c);
-            for i in 0..RENDER_QUANTUM_FRAMES {
-                let wp = (self.write_pos + i) % rlen;
-                self.ring[base + wp] = src[i];
-            }
-        }
-        // Zero any channels that were previously active but dropped out.
-        for c in ch..self.max_channels.min(self.last_active_channels) {
-            let base = c * rlen;
-            for i in 0..RENDER_QUANTUM_FRAMES {
-                let wp = (self.write_pos + i) % rlen;
-                self.ring[base + wp] = 0.0;
-            }
-        }
-        self.write_pos = (self.write_pos + RENDER_QUANTUM_FRAMES) % rlen;
+    #[test]
+    fn iir_filter_validates_non_finite_as_type_error_and_handles_tiny_feedback() {
+        assert!(matches!(IirFilterState::new(&[1.0], &[f64::INFINITY], 48_000.0), Err(AudioError::Type(_))));
+        let tiny = IirFilterState::new(&[1e-310], &[1e-310], 48_000.0).unwrap();
+        let mut mag = [0.0f32; 1];
+        let mut phase = [0.0f32; 1];
+        tiny.get_frequency_response(&[1000.0], &mut mag, &mut phase).unwrap();
+        assert!((mag[0] - 1.0).abs() < 1e-6);
+        assert!(matches!(IirFilterState::new(&[1e300], &[1e-300], 48_000.0), Err(AudioError::InvalidState(_))));
     }
 }

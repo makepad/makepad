@@ -274,7 +274,8 @@ fn collect_hoisted(tree: &PaintableTree, i: usize, out: &mut Vec<usize>) {
         if tree.nodes[c].stacking_parent.is_some() {
             continue;
         }
-        if is_hoisted(tree, c) {
+        // A sticky inline inside an effect box paints in that box's group.
+        if is_hoisted(tree, c) && !crate::inline_tree::in_effect_group(tree, c) {
             out.push(c);
         }
         if !is_context(tree, c) {
@@ -631,9 +632,14 @@ impl PaintIndex {
                     flex_order.insert(i, items);
                 }
             }
-            if is_context(tree, i) {
+            // An inline holding reparented boxes paints them in its group, as the full walk's
+            // `inline_hoisted` does: only those boxes and theirs, never the enclosing context's.
+            let context = is_context(tree, i);
+            if context || (n.content == PaintContent::Inline && reparented.contains_key(&i)) {
                 let mut hoisted = Vec::new();
-                collect_hoisted(tree, i, &mut hoisted);
+                if context {
+                    collect_hoisted(tree, i, &mut hoisted);
+                }
                 if let Some(children) = reparented.get(&i) {
                     for &c in children {
                         hoisted.push(c);

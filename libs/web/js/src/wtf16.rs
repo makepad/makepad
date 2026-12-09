@@ -387,7 +387,9 @@ impl Vm {
 
     /// Concatenates two `StrId`s while preserving lone surrogates (and pairing
     /// adjacent high+low surrogates into well-formed UTF-8). Well-formed concats
-    /// of `< 32` bytes use a stack buffer (1 alloc); `>= 32` bytes build an O(1) Rope.
+    /// of `< 32` bytes use a stack buffer: inline in the string slot up to
+    /// `INLINE_STR_MAX` bytes (no allocation), else one; `>= 32` bytes build
+    /// an O(1) Rope.
     pub(crate) fn concat_str_ids(&mut self, a: StrId, b: StrId) -> JsResult<JsValue> {
         let a_len = self.heap.str_entry(a).byte_len();
         if a_len == 0 {
@@ -418,7 +420,7 @@ impl Vm {
             buf[..a_len].copy_from_slice(self.heap.str(a).as_bytes());
             buf[a_len..total].copy_from_slice(self.heap.str(b).as_bytes());
             let s = std::str::from_utf8(&buf[..total]).expect("valid utf8 concat");
-            let id = self.heap.alloc_string_meta(Rc::from(s), (a_u16 + b_u16) as u32, ascii);
+            let id = self.heap.alloc_str_meta(s, (a_u16 + b_u16) as u32, ascii);
             return Ok(JsValue::from_str_id(id));
         }
         let len = self.js_str(a).utf16_len().saturating_add(self.js_str(b).utf16_len());

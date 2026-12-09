@@ -27,7 +27,7 @@ use makepad_js::object::SlotValue;
 use makepad_js::vm::Vm;
 use makepad_js::{
     Atom, GcTracer, HostClassDef, HostClassId, JsContext, JsException, JsValue, NativeCallback,
-    ObjId, ObjectKind, PropFlags,
+    ObjId, PropFlags,
 };
 use makepad_web_types::{GpuBackend, GpuCanvasSurface, GpuError, ReadbackTarget, SanitizedAdapterInfo};
 
@@ -58,6 +58,18 @@ pub struct ExternalImageData {
 /// Embedder hook resolving DOM/Canvas/ImageBitmap sources passed to `copyExternalImageToTexture`.
 pub trait ExternalImageProvider {
     fn resolve_external_image(&mut self, vm: &Vm, source: JsValue) -> Option<ExternalImageData>;
+}
+
+/// Embedder hook resolving `ImageBitmap` sources (decoded pixels behind a host object) for
+/// `copyExternalImageToTexture`. `None`: not a bitmap. A closed bitmap resolves with zero size.
+pub trait ImageBitmapProvider {
+    fn resolve_image_bitmap(&mut self, vm: &Vm, source: JsValue) -> Option<ExternalImageData>;
+}
+
+impl<F: FnMut(&Vm, JsValue) -> Option<ExternalImageData>> ImageBitmapProvider for F {
+    fn resolve_image_bitmap(&mut self, vm: &Vm, source: JsValue) -> Option<ExternalImageData> {
+        self(vm, source)
+    }
 }
 
 /// Decision returned by [`WebGpuPolicyHook::check_request_adapter`].
@@ -218,6 +230,7 @@ pub struct WebGpuHostState {
     is_secure_context: bool,
     pub(crate) policy_hook: Option<Box<dyn WebGpuPolicyHook>>,
     pub(crate) external_image_provider: Option<Box<dyn ExternalImageProvider>>,
+    pub(crate) image_bitmap_provider: Option<Box<dyn ImageBitmapProvider>>,
     installed: bool,
     next_id: u64,
     classes: [HostClassId; HostClass::COUNT],
@@ -261,6 +274,7 @@ impl WebGpuHostState {
             is_secure_context,
             policy_hook: None,
             external_image_provider: None,
+            image_bitmap_provider: None,
             installed: false,
             next_id: 1,
             classes: [HostClassId(0); HostClass::COUNT],
@@ -321,6 +335,12 @@ impl WebGpuHostState {
         self.external_image_provider = provider;
     }
 
+    /// Sets the hook resolving `ImageBitmap` sources of `copyExternalImageToTexture`; consulted
+    /// after the external image provider, before reading bitmap-shaped objects directly.
+    pub fn set_image_bitmap_provider(&mut self, provider: Option<Box<dyn ImageBitmapProvider>>) {
+        self.image_bitmap_provider = provider;
+    }
+
     pub(crate) fn fresh_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -338,24 +358,13 @@ impl WebGpuHostState {
         data_id: u64,
         internal: Vec<JsValue>,
     ) -> ObjId {
-        vm.alloc_object(
-            Some(self.protos[class as usize]),
-            ObjectKind::Host {
-                class_id: self.classes[class as usize],
-                data_id,
-                internal,
-            },
-        )
+        vm.alloc_host_object(Some(self.protos[class as usize]), self.classes[class as usize], data_id, internal)
     }
 
     pub(crate) fn try_id(&self, vm: &Vm, value: JsValue, class: HostClass) -> Option<u64> {
         let oid = value.as_obj()?;
-        if let ObjectKind::Host { class_id, data_id, .. } = vm.heap.obj(oid).kind {
-            if class_id == self.classes[class as usize] {
-                return Some(data_id);
-            }
-        }
-        None
+        let (class_id, data_id) = vm.host_data(oid)?;
+        (class_id == self.classes[class as usize]).then_some(data_id)
     }
 
     pub(crate) fn receiver_id(&self, vm: &mut Vm, value: JsValue, class: HostClass) -> JsResult<u64> {
@@ -714,7 +723,7 @@ pub fn install_webgpu(cx: &mut JsContext<'_>, state: &mut WebGpuHostState) -> Re
             HostClass::GpuUncapturedErrorEvent => event_proto,
             _ => parent.map_or(vm.realm.object_proto, |p| state.protos[p as usize]),
         };
-        let proto = vm.alloc_object(Some(base_proto), ObjectKind::Ordinary);
+        let proto = vm.alloc_ordinary(Some(base_proto));
         state.protos[class as usize] = proto;
         let ctor_cb = error_ctor(class);
         let ctor = vm.new_native_fn(name, 0, ctor_cb, true);

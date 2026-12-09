@@ -171,6 +171,12 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
 
 /// Parse and CRC-verify the 72-byte header and validate block table lengths against `src.len()`.
 pub fn parse_header(src: &[u8], max_uncompressed: u64) -> Result<Lz4BootHeader, Lz4BootError> {
+    parse_header_prefix(src, src.len(), max_uncompressed)
+}
+
+/// Validate a complete header and block table before the payload has all arrived.
+/// `total_comp_len` is the exact length of the container, including the prefix.
+pub fn parse_header_prefix(src: &[u8], total_comp_len: usize, max_uncompressed: u64) -> Result<Lz4BootHeader, Lz4BootError> {
     if src.len() >= MKPLZ4_MAGIC.len() && src[..8] != MKPLZ4_MAGIC {
         return Err(Lz4BootError::BadMagic);
     }
@@ -200,7 +206,7 @@ pub fn parse_header(src: &[u8], max_uncompressed: u64) -> Result<Lz4BootHeader, 
     if !block_size.is_power_of_two() || !(MKPLZ4_MIN_BLOCK_SIZE..=MKPLZ4_MAX_BLOCK_SIZE).contains(&block_size) {
         return Err(Lz4BootError::InvalidBlockSize);
     }
-    if uncompressed_len > max_uncompressed {
+    if uncompressed_len > max_uncompressed || usize::try_from(uncompressed_len).is_err() {
         return Err(Lz4BootError::OutputTooLarge);
     }
 
@@ -260,11 +266,11 @@ pub fn parse_header(src: &[u8], max_uncompressed: u64) -> Result<Lz4BootHeader, 
     let expected_total = (data_offset as u64)
         .checked_add(total_comp)
         .ok_or(Lz4BootError::InvalidBlockTable)?;
-    let src_len = src.len() as u64;
+    let src_len = total_comp_len as u64;
     if src_len < expected_total {
         return Err(Lz4BootError::Truncated);
     }
-    if src_len != expected_total {
+    if src_len != expected_total || src.len() > total_comp_len {
         return Err(Lz4BootError::InvalidBlockTable);
     }
 
@@ -421,6 +427,73 @@ pub fn decompress_lz4_block(src: &[u8], dst: &mut [u8]) -> Result<usize, ()> {
 // Container decompression + CRC-32 + optional/full SHA-256 verification
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockEntry {
+    pub index: u32,
+    pub comp_off: usize,
+    pub comp_len: usize,
+    pub raw_off: usize,
+    pub raw_len: usize,
+    pub crc: u32,
+    pub raw: bool,
+}
+
+pub struct BlockIter<'a> {
+    table: core::slice::ChunksExact<'a, u8>,
+    index: u32,
+    comp_off: usize,
+    raw_off: usize,
+}
+
+/// Walk the validated table. Only the header and table need to be resident in `src`.
+pub fn blocks<'a>(src: &'a [u8], hdr: &Lz4BootHeader) -> BlockIter<'a> {
+    let bytes = (hdr.block_count as usize).saturating_mul(MKPLZ4_BLOCK_ENTRY_LEN);
+    let comp_off = MKPLZ4_HEADER_LEN.saturating_add(bytes);
+    let table = src.get(MKPLZ4_HEADER_LEN..comp_off).unwrap_or_default();
+    BlockIter { table: table.chunks_exact(MKPLZ4_BLOCK_ENTRY_LEN), index: 0, comp_off, raw_off: 0 }
+}
+
+impl Iterator for BlockIter<'_> {
+    type Item = BlockEntry;
+
+    fn next(&mut self) -> Option<BlockEntry> {
+        let entry = self.table.next()?;
+        let field = get_u32_le(entry, 0);
+        let block = BlockEntry {
+            index: self.index,
+            comp_off: self.comp_off,
+            comp_len: (field & !MKPLZ4_COMP_RAW_BIT) as usize,
+            raw_off: self.raw_off,
+            raw_len: get_u32_le(entry, 4) as usize,
+            crc: get_u32_le(entry, 8),
+            raw: field & MKPLZ4_COMP_RAW_BIT != 0,
+        };
+        self.comp_off = self.comp_off.checked_add(block.comp_len)?;
+        self.raw_off = self.raw_off.checked_add(block.raw_len)?;
+        self.index += 1;
+        Some(block)
+    }
+}
+
+/// Verify and decode one block from the available container prefix into its exact output slice.
+pub fn decode_block(e: &BlockEntry, src: &[u8], dst: &mut [u8]) -> Result<(), Lz4BootError> {
+    let end = e.comp_off.checked_add(e.comp_len).ok_or(Lz4BootError::InvalidBlockTable)?;
+    let block_src = src.get(e.comp_off..end).ok_or(Lz4BootError::Truncated)?;
+    if dst.len() < e.raw_len { return Err(Lz4BootError::OutputBufferTooSmall); }
+    if dst.len() != e.raw_len || (e.raw && e.comp_len != e.raw_len) {
+        return Err(Lz4BootError::InvalidBlockTable);
+    }
+    if crc32_ieee(block_src) != e.crc {
+        return Err(Lz4BootError::BlockCrcMismatch { block: e.index });
+    }
+    if e.raw {
+        dst.copy_from_slice(block_src);
+    } else if decompress_lz4_block(block_src, dst) != Ok(e.raw_len) {
+        return Err(Lz4BootError::CorruptBlock { block: e.index });
+    }
+    Ok(())
+}
+
 /// Full container decode + per-block CRC-32 + optional full uncompressed SHA-256 verification.
 ///
 /// Header CRC-32 and every block's CRC-32 are ALWAYS verified. Set `verify_sha256 = true` for
@@ -439,39 +512,12 @@ pub fn decompress_image_with_options(
     }
 
     let mut sha = if verify_sha256 { Some(Sha256::new()) } else { None };
-    let mut data_pos = MKPLZ4_HEADER_LEN + (hdr.block_count as usize) * MKPLZ4_BLOCK_ENTRY_LEN;
-    let mut out_pos = 0usize;
-
-    for idx in 0..hdr.block_count {
-        let entry_off = MKPLZ4_HEADER_LEN + (idx as usize) * MKPLZ4_BLOCK_ENTRY_LEN;
-        let comp_field = get_u32_le(src, entry_off);
-        let raw_len = get_u32_le(src, entry_off + 4) as usize;
-        let expected_crc = get_u32_le(src, entry_off + 8);
-        let is_raw = (comp_field & MKPLZ4_COMP_RAW_BIT) != 0;
-        let stored_len = (comp_field & !MKPLZ4_COMP_RAW_BIT) as usize;
-
-        let block_src = &src[data_pos..data_pos + stored_len];
-        data_pos += stored_len;
-
-        if crc32_ieee(block_src) != expected_crc {
-            return Err(Lz4BootError::BlockCrcMismatch { block: idx });
-        }
-
-        let block_dst = &mut dst[out_pos..out_pos + raw_len];
-        if is_raw {
-            block_dst.copy_from_slice(block_src);
-        } else {
-            let written = decompress_lz4_block(block_src, block_dst)
-                .map_err(|()| Lz4BootError::CorruptBlock { block: idx })?;
-            if written != raw_len {
-                return Err(Lz4BootError::CorruptBlock { block: idx });
-            }
-        }
-
+    for e in blocks(src, &hdr) {
+        let block_dst = &mut dst[e.raw_off..e.raw_off + e.raw_len];
+        decode_block(&e, src, block_dst)?;
         if let Some(ref mut hasher) = sha {
             hasher.update(block_dst);
         }
-        out_pos += raw_len;
     }
 
     if let Some(hasher) = sha {
@@ -480,7 +526,7 @@ pub fn decompress_image_with_options(
         }
     }
 
-    Ok((hdr, out_pos))
+    Ok((hdr, out_len))
 }
 
 /// Full container decode + per-block CRC-32 + full uncompressed SHA-256 verification.
@@ -732,6 +778,42 @@ mod tests {
                 assert_eq!(out2, expected);
             }
         }
+    }
+
+    #[test]
+    fn blocks_decode_equals_decompress_image() {
+        let bs = MKPLZ4_MIN_BLOCK_SIZE;
+        let mut raw = vec![0x7f; bs as usize];
+        raw.extend_from_slice(b"tail");
+        let src = test_encode_container(&raw, bs);
+        let table_end = MKPLZ4_HEADER_LEN + 2 * MKPLZ4_BLOCK_ENTRY_LEN;
+        let prefix = &src[..table_end];
+        let limit = raw.len() as u64;
+        let hdr = parse_header_prefix(prefix, src.len(), limit).unwrap();
+        assert_eq!(parse_header_prefix(&prefix[..table_end - 1], src.len(), limit), Err(Lz4BootError::Truncated));
+        assert_eq!(parse_header_prefix(prefix, src.len() - 1, limit), Err(Lz4BootError::Truncated));
+        assert_eq!(parse_header_prefix(prefix, src.len() + 1, limit), Err(Lz4BootError::InvalidBlockTable));
+        let mut reference = vec![0; raw.len()];
+        assert_eq!(decompress_image(&src, &mut reference, limit), Ok((hdr, raw.len())));
+        let mut streamed = vec![0; raw.len()];
+        let mut entries = blocks(prefix, &hdr);
+        let first = entries.next().unwrap();
+        let last = entries.next().unwrap();
+        assert_eq!(entries.next(), None);
+        assert_eq!((first.index, first.comp_off, first.raw_off, first.raw, first.raw_len), (0, table_end, 0, false, bs as usize));
+        assert_eq!((last.index, last.comp_off, last.raw_off, last.raw, last.raw_len), (1, table_end + first.comp_len, bs as usize, true, 4));
+        for e in [first, last] {
+            let dst = &mut streamed[e.raw_off..e.raw_off + e.raw_len];
+            let end = e.comp_off + e.comp_len;
+            assert_eq!(decode_block(&e, &src[..end - 1], dst), Err(Lz4BootError::Truncated));
+            decode_block(&e, &src[..end], dst).unwrap();
+        }
+        assert_eq!(decode_block(&last, &src, &mut [0; 3]), Err(Lz4BootError::OutputBufferTooSmall));
+        assert_eq!(decode_block(&last, &src, &mut [0; 5]), Err(Lz4BootError::InvalidBlockTable));
+        assert_eq!(decode_block(&BlockEntry { comp_off: usize::MAX, ..last }, &src, &mut [0; 4]),
+            Err(Lz4BootError::InvalidBlockTable));
+        assert_eq!(streamed, reference);
+        assert_eq!(streamed, raw);
     }
 
     #[test]

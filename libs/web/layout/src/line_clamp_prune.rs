@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Line-clamp pruning: hiding the content after a clamp point while keeping the
 //! out-of-flow boxes whose containing blocks precede it, and the subtree scans the
 //! clamp walks use to find that point (CSS Overflow 4 §5).
@@ -8,8 +9,15 @@ use crate::paintable::{AbsPending, Collapse, Frag, FragItem, FragLine, PaintCont
 use makepad_web_css::{BoxSizing, Display, Float, LengthOrAuto, LengthPercentage, Position};
 use makepad_web_types::{Point, Size};
 
-/// True for a child whose lines participate in its parent's block formatting context.
+/// True for a child whose lines participate in its horizontal parent's block formatting context.
+/// A vertical child is an orthogonal flow there, an independent formatting context.
 pub(crate) fn continues(f: &Frag<'_>) -> bool {
+    continues_flow(f) && !f.style.inherited.writing_mode().is_vertical()
+}
+
+/// True for a child that continues its parent's block formatting context in its own writing
+/// mode; the caller checks that the two modes match.
+pub(crate) fn continues_flow(f: &Frag<'_>) -> bool {
     let bs = &f.style.box_style;
     bs.float == Float::None
         && !f.style.is_out_of_flow()
@@ -74,6 +82,9 @@ pub(crate) fn hide_frag_hoist<'a>(f: &mut Frag<'a>) -> Vec<AbsPending<'a>> {
         if p.stacking_parent_order == Some(f.order) { p.stacking_parent_order = None; }
     }
     f.lines.clear();
+    // A hidden box exports no baseline: its parent's search must reach only surviving content.
+    (f.vertical_baselines, f.first_baseline, f.last_baseline) = (None, None, None);
+    if let Some(grid) = &mut f.grid_abspos { grid.block_baselines = [None, None]; }
     f.marker = None;
     f.collapsed_edges.clear();
     f.size = Size::ZERO;

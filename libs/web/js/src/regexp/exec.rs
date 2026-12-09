@@ -29,7 +29,7 @@ impl<'a> Input<'a> {
                 let piece = &s[start..end];
                 vm.check_string_len(piece.len())?;
                 if piece.len() <= 1 { Ok(vm.new_string(piece)) }
-                else { Ok(crate::value::JsValue::from_str_id(vm.heap.alloc_string_meta(std::rc::Rc::from(piece), piece.len() as u32, true))) }
+                else { Ok(crate::value::JsValue::from_str_id(vm.heap.alloc_str_meta(piece, piece.len() as u32, true))) }
             }
             Self::Utf16(u) => { let s = &u[start..end]; vm.check_string_len(s.len().saturating_mul(2))?; Ok(vm.new_string_utf16(s)) }
         }

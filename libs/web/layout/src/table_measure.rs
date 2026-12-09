@@ -122,6 +122,16 @@ pub(super) fn column_measures(ctx: &mut Ctx, t: &Table<'_>, width: Option<f32>, 
             specified[cell.cols.clone()].fill(true);
         }
     }
+    distribute_spans(&mut min, &mut max, contributions);
+    (0..t.ncols).map(|i| Column { min: min[i], max: max[i], specified: specified[i] }).collect()
+}
+
+/// Apply gap-adjusted cell contributions in increasing span order.
+pub(super) fn distribute_spans(
+    min: &mut [f32],
+    max: &mut [f32],
+    mut contributions: Vec<(std::ops::Range<usize>, f32, f32)>,
+) {
     contributions.sort_by_key(|(span, _, _)| span.len());
     for (span, lo, hi) in contributions {
         let min_sum: f32 = min[span.clone()].iter().sum();
@@ -141,7 +151,6 @@ pub(super) fn column_measures(ctx: &mut Ctx, t: &Table<'_>, width: Option<f32>, 
         }
         grow(&mut max[span], hi);
     }
-    (0..t.ncols).map(|i| Column { min: min[i], max: max[i], specified: specified[i] }).collect()
 }
 
 pub(crate) fn intrinsic_table(ctx: &mut Ctx, b: &BoxNode<'_>, table: &Table<'_>) -> (f32, f32) {
@@ -255,7 +264,7 @@ mod tests {
         let input = LayoutInputNode::element(0, "table", style(Display::Table), vec![row(1), row(4)]);
         let table = build_box_tree(&input).unwrap();
         let viewport = Size::new(200., 200.);
-        let mut ctx = Ctx { measurer: &mut FixedTextMeasurer, viewport, in_line_clamp: false, fonts: Default::default() };
+        let mut ctx = Ctx { measurer: &mut FixedTextMeasurer, viewport, clamp: Default::default(), fonts: Default::default() };
         let constraint = Constraint { cb_width: viewport.width, cb_height: Some(viewport.height),
             width: WidthMode::Stretch, forced_height: None, independent: true };
         let frag = layout_box(&mut ctx, &table, &constraint);

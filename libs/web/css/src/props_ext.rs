@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Extended longhands from CSS Writing Modes 4, Text 4, Overflow 4/5,
 //! Box 4, Sizing 4, Images 3/4/5, Transforms 2, Values 5, Position 4,
 //! Display 4 and Grid 3 (`grid-lanes`), declared in one table.
@@ -9,7 +10,6 @@
 //! it differs from the initial value, so elements that never set these
 //! properties pay nothing. Typed accessors for layout and paint live beside
 //! the types they return (`writing_mode.rs`, `sizing_ext.rs`).
-#![forbid(unsafe_code)]
 
 use crate::calc::{parse_integer, parse_length, parse_length_percentage};
 use crate::cssom_serialize::{lp_computed, px};
@@ -87,6 +87,7 @@ keywords! {
     interpolate_size = ["numeric-only", "allow-keywords"];
     image_orientation = ["from-image", "none"];
     scrollbar_none = ["auto", "none"];
+    interactivity = ["auto", "inert"];
     target_group = ["none", "auto"];
     wrap_inside = ["auto", "avoid"];
     text_group_align = ["none", "start", "end", "left", "right", "center"];
@@ -95,6 +96,14 @@ keywords! {
     continue_prop = ["normal", "discard", "collapse", "-webkit-legacy"];
     frame_sizing = ["auto", "content-width", "content-height", "content-block-size", "content-inline-size"];
     grid_lanes_pack = ["normal", "dense"];
+}
+
+fn snap_align(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
+    let ws = words(c)?;
+    if !(1..=2).contains(&ws.len()) || !ws.iter().all(|w| matches!(w.as_str(), "none" | "start" | "center" | "end")) {
+        return None;
+    }
+    same(format_pair(&ws[0], ws.last()?))
 }
 
 fn contain(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
@@ -109,6 +118,40 @@ fn writing_mode(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
     let w = one_of(c, &["horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr", "lr", "lr-tb", "rl", "rl-tb", "tb", "tb-rl"])?;
     let comp = crate::writing_mode::WritingMode::parse(&w)?.as_str().to_owned();
     Some(Val { spec: w, comp })
+}
+
+fn text_size_adjust(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
+    use crate::calc::{parse_calc, CalcUnit, CalcVal};
+    if let Some(kw) = one_of(c, &["auto", "none"]) { return same(kw); }
+    let [one] = c else { return None };
+    let percent = match one {
+        [Token::Percentage(p)] if *p >= 0.0 => *p,
+        [Token::Function(_), ..] => match parse_calc(one, ctx)? {
+            CalcVal::Lin { pct, unit: CalcUnit::Percent, .. } => pct,
+            CalcVal::Node(node, CalcUnit::Percent, _) => node.resolve(100.0),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let value = crate::cssom_serialize::num(percent.max(0.0).min(f32::MAX));
+    Some(Val { spec: ser_lp(one)?, comp: format!("{value}%") })
+}
+
+/// CSS Writing Modes 4: none | all | digits <integer [2,4]>?.
+fn text_combine_upright(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
+    match c {
+        [word] if comp_ident(word)?.eq_ignore_ascii_case("digits") => {
+            Some(Val { spec: "digits".into(), comp: "digits 2".into() })
+        }
+        [word, count] if comp_ident(word)?.eq_ignore_ascii_case("digits") => {
+            let (spec, n) = integer(count, ctx)?;
+            if matches!(count, [Token::Number { .. }]) && !(2..=4).contains(&n) {
+                return None;
+            }
+            Some(Val { spec: format!("digits {spec}"), comp: format!("digits {}", n.clamp(2, 4)) })
+        }
+        _ => same(one_of(c, &["none", "all"])?),
+    }
 }
 
 fn text_orientation(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
@@ -467,6 +510,15 @@ fn color_or_current(c: &Comps<'_>, _: &LengthCtx) -> Option<Val> {
     Some(Val { spec, comp: parsed.serialize_computed() })
 }
 
+/// Keep a rule color that depends on the element's color until the style is used.
+fn color_or_current_deferred(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
+    let mut value = color_or_current(c, ctx)?;
+    if value.spec != "currentcolor" && crate::color_rcs::contains_currentcolor(c[0]) {
+        value.comp = value.spec.clone();
+    }
+    Some(value)
+}
+
 /// `none | <image>` (CSS Lists 3 §3.2).
 fn list_style_image(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
     let [one] = c else { return None };
@@ -478,16 +530,31 @@ fn list_style_image(c: &Comps<'_>, ctx: &LengthCtx) -> Option<Val> {
         return None;
     }
     let spec = crate::cssom_specified_fx::ser_image_list(one)?;
-    let comp = crate::extra_props::serialize_bg_images_computed(one, ctx, cc).unwrap_or_else(|| spec.clone());
+    let comp = crate::extra_props::serialize_images_computed(one, ctx, cc, false).unwrap_or_else(|| spec.clone());
     Some(Val { spec, comp })
 }
 
-/// A `color_or_current` longhand as `getComputedStyle` reads it: `currentcolor` resolved.
+/// An extended longhand as `getComputedStyle` reads it: a `currentcolor` it
+/// keeps, bare or inside a color or an image, resolved against the element's color.
 pub(crate) fn computed_color(b: &BoxStyle, i: &InheritedStyle, id: PropId) -> String {
-    match computed_str(b, i, id) {
-        "currentcolor" => i.ext.as_ref().and_then(|e| e.color_css.clone()).unwrap_or_else(|| crate::cssom_serialize::color(i.color)),
-        other => other.to_owned(),
+    let v = computed_str(b, i, id);
+    if v == "currentcolor" {
+        return i.ext.as_ref().and_then(|e| e.color_css.clone()).unwrap_or_else(|| crate::cssom_serialize::color(i.color));
     }
+    let image = matches!(id, PropId::ListStyleImage | PropId::BorderImageSource);
+    let deferred = (image || id == PropId::ColumnRuleColor)
+        && v.as_bytes().windows(b"currentcolor".len()).any(|s| s.eq_ignore_ascii_case(b"currentcolor"));
+    if !deferred {
+        return v.to_owned();
+    }
+    // The stored value has its scheme picked and its lengths absolute (see `parse_computed`).
+    let (tokens, cc) = (crate::tokenizer::tokenize(v), crate::color::ColorCtx { current: i.color, dark_mode: false });
+    let resolved = if image {
+        crate::extra_props::serialize_images_computed(&tokens, &LengthCtx::default(), cc, false)
+    } else {
+        crate::color_rcs::parse_parsed_color(&tokens, cc).map(|p| p.serialize_computed())
+    };
+    resolved.unwrap_or_else(|| v.to_owned())
 }
 
 macro_rules! defs {
@@ -498,7 +565,10 @@ macro_rules! defs {
 
 defs! {
     WritingMode: "horizontal-tb" => writing_mode,
+    Interactivity: "auto" => interactivity,
+    TextSizeAdjust: "auto" => text_size_adjust,
     TextOrientation: "mixed" => text_orientation,
+    TextCombineUpright: "none" => text_combine_upright,
     HangingPunctuation: "none" => hanging_punctuation,
     WordSpaceTransform: "none" => word_space_transform,
     HyphenateCharacter: "auto" => hyphenate_character,
@@ -527,6 +597,7 @@ defs! {
     CaptionSide: "top" => caption_side,
     Perspective: "none" => perspective,
     ScrollAxisLock: "auto" => scrollbar_none,
+    ScrollSnapAlign: "none" => snap_align,
     ScrollTargetGroup: "none" => target_group,
     ScrollMarkerGroup: "none" => crate::carousel_props::scroll_marker_group,
     Overlay: "none" => overlay,
@@ -535,6 +606,10 @@ defs! {
     TextGroupAlign: "none" => text_group_align,
     GridLanesDirection: "normal" => grid_lanes_direction,
     BorderImageSource: "none" => image_or_none,
+    BorderImageOutset: "0" => crate::mask_border::outset,
+    BorderImageRepeat: "stretch" => crate::mask_border::repeat,
+    BorderImageSlice: "100%" => crate::mask_border::slice,
+    BorderImageWidth: "1" => crate::mask_border::width,
     ShapeOutside: "none" => shape_outside,
     GridLanesPack: "normal" => grid_lanes_pack,
     FitTolerance: "normal" => fit_tolerance,
@@ -570,7 +645,7 @@ defs! {
     ColumnFill: "balance" => crate::multicol_props::column_fill,
     ColumnRuleWidth: "3px" => crate::multicol_props::column_rule_width,
     ColumnRuleStyle: "none" => crate::multicol_props::column_rule_style,
-    ColumnRuleColor: "currentcolor" => color_or_current,
+    ColumnRuleColor: "currentcolor" => color_or_current_deferred,
     BreakBefore: "auto" => crate::multicol_props::break_between,
     BreakAfter: "auto" => crate::multicol_props::break_between,
     BreakInside: "auto" => crate::multicol_props::break_inside,
@@ -591,6 +666,96 @@ pub(crate) fn parse(d: &Def, v: &[Token], ctx: &LengthCtx) -> Option<Val> {
         return None;
     }
     (d.parse)(&comps, ctx)
+}
+
+/// Parses `v` for longhand `d` as an element computes it: images and colors
+/// that depend on the color scheme follow the element's context `cc`. The
+/// specified form keeps the authored `light-dark()` or system color.
+pub(crate) fn parse_computed(d: &Def, v: &[Token], ctx: &LengthCtx, cc: crate::color::ColorCtx) -> Option<Val> {
+    let comps = split_components(v);
+    if comps.is_empty() {
+        return None;
+    }
+    let mut val = (d.parse)(&comps, ctx)?;
+    let [one] = comps[..] else { return Some(val) };
+    let current = crate::color_rcs::contains_currentcolor(one);
+    match d.id {
+        // The image computes here, scheme branches picked and lengths absolute,
+        // except for each color whose picked branch keeps a `currentcolor`: the
+        // element reading it, an inheriting one too, resolves that against its own color.
+        PropId::ListStyleImage | PropId::BorderImageSource if val.comp != "none" => {
+            if let Some(comp) = crate::extra_props::serialize_images_computed(one, ctx, cc, current) {
+                val.comp = comp;
+            }
+        }
+        // `light-dark()` picks its branch and system colors resolve in the
+        // element's scheme now; a `currentcolor` that the picked branch keeps
+        // stays deferred until the style is used.
+        PropId::ColumnRuleColor if cc.dark_mode || current => {
+            val.comp = match picked_current_color(one, cc.dark_mode) {
+                Some(picked) => picked,
+                None => crate::color_rcs::parse_parsed_color(one, cc)?.serialize_computed(),
+            };
+        }
+        // Text painting reads the stored color as it is, so only a bare
+        // `currentcolor` stays for the reader; any other picked color resolves
+        // here against the element's color, keeping its color space.
+        PropId::WebkitTextFillColor if cc.dark_mode || current => {
+            let mut picked = Vec::with_capacity(one.len());
+            pick_scheme(one, cc.dark_mode, &mut picked);
+            val.comp = if comp_ident(crate::shorthand::trim(&picked)).is_some_and(|s| s.eq_ignore_ascii_case("currentcolor")) {
+                "currentcolor".to_owned()
+            } else {
+                crate::color_rcs::parse_parsed_color(&picked, cc)?.serialize_computed()
+            };
+        }
+        _ => {}
+    }
+    Some(val)
+}
+
+/// The color `tokens` specify with the `dark` scheme's `light-dark()` branches
+/// and system colors picked, when that keeps a `currentcolor`: what an element
+/// that uses the color later resolves against its own color.
+pub(crate) fn picked_current_color(tokens: &[Token], dark: bool) -> Option<String> {
+    if !crate::color_rcs::contains_currentcolor(tokens) {
+        return None;
+    }
+    let mut picked = Vec::with_capacity(tokens.len());
+    pick_scheme(tokens, dark, &mut picked);
+    crate::color_rcs::contains_currentcolor(&picked).then(|| {
+        crate::color_serialize::serialize_specified_color(&picked).unwrap_or_else(|| serialize(&picked).trim().to_owned())
+    })
+}
+
+/// `tokens` with each `light-dark(<light>, <dark>)` replaced by the branch of
+/// the `dark` scheme, nested ones included, and each system color by its
+/// `rgb()` in that scheme. Linear in the tokens.
+fn pick_scheme(tokens: &[Token], dark: bool, out: &mut Vec<Token>) {
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            Token::Function(f) if f.eq_ignore_ascii_case("light-dark") => {
+                let end = crate::tokenizer::block_end(tokens, i);
+                let parts = crate::values::split_commas(&tokens[i + 1..end.min(tokens.len())]);
+                if let [light, dark_branch] = parts.as_slice() {
+                    pick_scheme(crate::shorthand::trim(if dark { dark_branch } else { light }), dark, out);
+                    i = end + 1;
+                    continue;
+                }
+            }
+            Token::Ident(name) if crate::color::is_system_color_name(name) => {
+                if let Some(c) = crate::color::named_color_ctx(name, dark) {
+                    out.extend(crate::tokenizer::tokenize(&crate::cssom_serialize::color(c)));
+                    i += 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
 }
 
 /// The value an element's computed style holds for an extended longhand.
@@ -718,6 +883,27 @@ mod tests {
         let d = def_named(name).expect("known property");
         let ctx = LengthCtx { font_size: 16.0, ..LengthCtx::default() };
         parse(d, &tokenize(v), &ctx).map(|v| (v.spec, v.comp))
+    }
+
+    #[test]
+    fn text_size_adjust_percentage_keywords_and_inheritance() {
+        use crate::ua::tests::{read, El};
+        let engine = crate::StyleEngine::new();
+        let name = "text-size-adjust";
+        assert_eq!(crate::css_property_for_idl("textSizeAdjust"), Some(name));
+        let root = engine.compute_style(El("html"), None, &[], Default::default());
+        assert_eq!(read(&root, name), "auto");
+        for (v, expected) in [("none", "none"), ("0%", "0%"), ("150%", "150%"),
+            ("calc(3 * 50%)", "150%"), ("calc(10% - 30%)", "0%"), ("max(20%, 50%)", "50%")] {
+            let parent = engine.compute_style(El("p"), Some(&root),
+                &crate::parse_inline_style(&format!("{name}:{v}")), Default::default());
+            assert_eq!(read(&parent, name), expected, "{v}");
+            let child = engine.compute_style(El("span"), Some(&parent), &[], Default::default());
+            assert_eq!(read(&child, name), expected, "inherited {v}");
+        }
+        for invalid in ["-10%", "0", "1px", "calc(10% + 0px)", "calc(3)", "auto none"] {
+            assert!(val(name, invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]

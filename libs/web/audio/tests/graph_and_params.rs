@@ -3,7 +3,7 @@
 
 use makepad_web_audio::{
     compute_channel_count, spsc_channel, AudioBufferData, AudioBus, AudioContextController,
-    AudioError, AudioGraph, AudioLimits, AudioParamState, AudioSampleRing, AutomationRate,
+    AudioError, GraphCommand, AudioGraph, AudioLimits, AudioParamState, AudioSampleRing, AutomationRate,
     ChannelCountMode, ChannelInterpretation, EdgeTarget, GraphEdge, NodeId, NodeKind, NodeSpec,
     OfflineRenderEngine, ParamIndex, WebAudioPolicy, RENDER_QUANTUM_FRAMES,
 };
@@ -413,7 +413,7 @@ fn graph_topological_pull_and_cycle_rules() {
 
 #[test]
 fn quotas_enforced_nodes_delay_buffer_and_nan_sanitization() {
-    let limits = AudioLimits::default();
+    let limits = AudioLimits { max_nodes_per_context: 512, ..AudioLimits::default() };
     assert_eq!(WebAudioPolicy::default(), WebAudioPolicy::Disabled);
 
     // Strict opt-in policy check: Disabled refuses context creation.
@@ -448,10 +448,15 @@ fn quotas_enforced_nodes_delay_buffer_and_nan_sanitization() {
         Err(AudioError::QuotaExceeded(_))
     ));
 
-    // Delay > 10.0s or <= 0.0s rejected with NotSupported.
+    // W3C: maxDelayTime >= 180 s, over a host's lower cap, or <= 0 s is NotSupported.
     let mut g_delay = AudioGraph::new(48_000.0, 2, limits, None, None);
     assert!(matches!(
-        g_delay.add_node(NodeSpec::Delay { max_delay_time: 10.5 }),
+        g_delay.add_node(NodeSpec::Delay { max_delay_time: 180.0 }),
+        Err(AudioError::NotSupported(_))
+    ));
+    let capped = AudioLimits { max_delay_time_secs: 10.0, ..limits };
+    assert!(matches!(
+        AudioGraph::new(48_000.0, 2, capped, None, None).add_node(NodeSpec::Delay { max_delay_time: 10.5 }),
         Err(AudioError::NotSupported(_))
     ));
     assert!(matches!(
@@ -465,7 +470,7 @@ fn quotas_enforced_nodes_delay_buffer_and_nan_sanitization() {
         Err(AudioError::QuotaExceeded(_))
     ));
 
-    // NaN & Inf injection into source -> gain -> biquad -> destination is sanitized to 0.0.
+    // W3C (WPT nan-param): non-finite samples flow between nodes into an offline render.
     let mut offline = OfflineRenderEngine::new(1, 256, 48_000.0, limits).unwrap();
     let bad_buf = Arc::new(
         AudioBufferData::from_planar(48_000.0, vec![vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5]])
@@ -473,26 +478,121 @@ fn quotas_enforced_nodes_delay_buffer_and_nan_sanitization() {
     );
     let src = offline.graph_mut().add_node(NodeSpec::AudioBufferSource).unwrap();
     let gain = offline.graph_mut().add_node(NodeSpec::Gain).unwrap();
-    let biquad = offline.graph_mut().add_node(NodeSpec::BiquadFilter).unwrap();
     if let NodeKind::AudioBufferSource(b) = &mut offline.graph_mut().node_mut(src).unwrap().kind {
         b.set_buffer(Some(bad_buf)).unwrap();
         b.start(0.0, None, None).unwrap();
     }
-    if let NodeKind::Gain(g) = &mut offline.graph_mut().node_mut(gain).unwrap().kind {
-        // Also schedule param modulation with NaN via direct bus.
-        let _ = g.gain.set_value_at_time(1.0, 0.0);
-    }
-    let _ = ParamIndex(0);
     for edge in [
         GraphEdge { src_node: src, src_output: 0, target: EdgeTarget::NodeInput { node: gain, input: 0 } },
-        GraphEdge { src_node: gain, src_output: 0, target: EdgeTarget::NodeInput { node: biquad, input: 0 } },
-        GraphEdge { src_node: biquad, src_output: 0, target: EdgeTarget::NodeInput { node: NodeId::DESTINATION, input: 0 } },
+        GraphEdge { src_node: gain, src_output: 0, target: EdgeTarget::NodeInput { node: NodeId::DESTINATION, input: 0 } },
     ] {
         offline.graph_mut().connect(edge).unwrap();
     }
     let out = offline.render_to_completion().unwrap();
-    for (i, &s) in out.channel_data(0).unwrap().iter().enumerate() {
-        assert!(s.is_finite(), "output sample {i} must be finite, got {s}");
+    let d = &out.channel_data(0).unwrap()[..4];
+    assert!(
+        d[0].is_nan() && d[1] == f32::INFINITY && d[2] == f32::NEG_INFINITY && d[3] == 0.5,
+        "offline output keeps non-finite samples: {d:?}"
+    );
+
+    // The live device output never carries them: +inf and -inf summed at the destination
+    // make NaN, which reaches the device as silence.
+    let (mut ctrl, mut renderer) =
+        AudioContextController::new_pair(48_000.0, limits, WebAudioPolicy::AllowAll).unwrap();
+    let src = ctrl.create_node(NodeSpec::ConstantSource).unwrap();
+    ctrl.send(GraphCommand::ParamSetValue { node: src, param: ParamIndex(0), value: 1e30 }).unwrap();
+    for g in [1e30, -1e30] {
+        let gain = ctrl.create_node(NodeSpec::Gain).unwrap();
+        ctrl.send(GraphCommand::ParamSetValue { node: gain, param: ParamIndex(0), value: g }).unwrap();
+        ctrl.connect(GraphEdge { src_node: src, src_output: 0, target: EdgeTarget::NodeInput { node: gain, input: 0 } })
+            .unwrap();
+        ctrl.connect(GraphEdge {
+            src_node: gain,
+            src_output: 0,
+            target: EdgeTarget::NodeInput { node: NodeId::DESTINATION, input: 0 },
+        })
+        .unwrap();
     }
-    assert_eq!(out.channel_data(0).unwrap()[0], 0.0);
+    ctrl.send(GraphCommand::SourceStart { node: src, when: 0.0, offset: None, duration: None }).unwrap();
+    ctrl.set_running(true).unwrap();
+    let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+    assert!(renderer.render_add(48_000, 0, &mut l, &mut r));
+    assert!(l.iter().chain(&r).all(|s| *s == 0.0), "device output is sanitized");
+}
+
+#[test]
+fn p1_regression_checks_param_boundary_waveshaper_dc_self_delay_and_mixed_cycle() {
+    let sr = 48_000.0;
+    let limits = AudioLimits::default();
+
+    // 1. AudioParam boundary: setValue(1, 0) + setValue(2, 128/sr), render [0..128), then
+    //    cancelScheduledValues(128/sr) must revert to 1.0 (not 2.0).
+    let mut p = AudioParamState::new(0.0, -10.0, 10.0, AutomationRate::ARate, false, 64);
+    p.set_value_at_time(1.0, 0.0).unwrap();
+    p.set_value_at_time(2.0, 128.0 / sr as f64).unwrap();
+    let mut out = [0.0f32; 128];
+    p.compute_quantum(0, sr, None, &mut out, &mut drop);
+    assert_eq!(out[0], 1.0);
+    p.cancel_scheduled_values(128.0 / sr as f64, &mut drop).unwrap();
+    p.compute_quantum(128, sr, None, &mut out, &mut drop);
+    assert_eq!(out[0], 1.0, "cancelling at boundary must preserve predecessor");
+
+    // 2. WaveShaper with no input and curve mapping 0 -> 1.0 emits 1.0 DC.
+    let mut off = OfflineRenderEngine::new(1, 128, sr, limits).unwrap();
+    let ws = off.graph_mut().add_node(NodeSpec::WaveShaper).unwrap();
+    if let NodeKind::WaveShaper(w) = &mut off.graph_mut().node_mut(ws).unwrap().kind {
+        w.set_curve(Some(Arc::from([1.0f32, 1.0, 1.0])), 1024).unwrap();
+    }
+    off.graph_mut().connect(GraphEdge {
+        src_node: ws,
+        src_output: 0,
+        target: EdgeTarget::NodeInput { node: NodeId::DESTINATION, input: 0 },
+    }).unwrap();
+    let buf = off.render_to_completion().unwrap();
+    assert_near(buf.channel_data(0).unwrap()[0], 1.0, 1e-6, "WaveShaper DC with no input");
+
+    // 3. DelayNode self-edge (d -> d) preserves feedback across quanta.
+    let mut off = OfflineRenderEngine::new(1, 384, sr, limits).unwrap();
+    let mut imp = vec![0.0f32; 384];
+    imp[0] = 1.0;
+    let src = off.graph_mut().add_node(NodeSpec::AudioBufferSource).unwrap();
+    let delay = off.graph_mut().add_node(NodeSpec::Delay { max_delay_time: 1.0 }).unwrap();
+    if let NodeKind::AudioBufferSource(b) = &mut off.graph_mut().node_mut(src).unwrap().kind {
+        b.set_buffer(Some(Arc::new(AudioBufferData::from_planar(sr, vec![imp]).unwrap()))).unwrap();
+        b.start(0.0, None, None).unwrap();
+    }
+    if let NodeKind::Delay(d) = &mut off.graph_mut().node_mut(delay).unwrap().kind {
+        d.delay_time.set_value(128.0 / sr);
+    }
+    for e in [
+        GraphEdge { src_node: src, src_output: 0, target: EdgeTarget::NodeInput { node: delay, input: 0 } },
+        GraphEdge { src_node: delay, src_output: 0, target: EdgeTarget::NodeInput { node: delay, input: 0 } },
+        GraphEdge { src_node: delay, src_output: 0, target: EdgeTarget::NodeInput { node: NodeId::DESTINATION, input: 0 } },
+    ] {
+        off.graph_mut().connect(e).unwrap();
+    }
+    let buf = off.render_to_completion().unwrap();
+    let ch0 = buf.channel_data(0).unwrap();
+    assert_near(ch0[128], 1.0, 1e-6, "self-delay echo 1");
+    assert_near(ch0[256], 1.0, 1e-6, "self-delay echo 2");
+
+    // 4. Zero-delay cycle feeding Destination does not mute an independent valid source.
+    let mut off = OfflineRenderEngine::new(1, 128, sr, limits).unwrap();
+    let csrc = off.graph_mut().add_node(NodeSpec::ConstantSource).unwrap();
+    let g1 = off.graph_mut().add_node(NodeSpec::Gain).unwrap();
+    let g2 = off.graph_mut().add_node(NodeSpec::Gain).unwrap();
+    if let NodeKind::ConstantSource(c) = &mut off.graph_mut().node_mut(csrc).unwrap().kind {
+        c.offset.set_value(0.5);
+        c.start(0.0).unwrap();
+    }
+    for e in [
+        GraphEdge { src_node: g1, src_output: 0, target: EdgeTarget::NodeInput { node: g2, input: 0 } },
+        GraphEdge { src_node: g2, src_output: 0, target: EdgeTarget::NodeInput { node: g1, input: 0 } },
+        GraphEdge { src_node: g1, src_output: 0, target: EdgeTarget::NodeInput { node: NodeId::DESTINATION, input: 0 } },
+        GraphEdge { src_node: csrc, src_output: 0, target: EdgeTarget::NodeInput { node: NodeId::DESTINATION, input: 0 } },
+    ] {
+        off.graph_mut().connect(e).unwrap();
+    }
+    let buf = off.render_to_completion().unwrap();
+    assert_near(buf.channel_data(0).unwrap()[0], 0.5, 1e-6, "independent source survives cycle");
 }

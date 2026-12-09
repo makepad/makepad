@@ -7,22 +7,15 @@
 
 use crate::error::JsResult;
 use crate::js_string::{format_i32_buf, write_number_to_buf};
-use crate::object::ObjectKind;
 use crate::value::{JsValue, ObjId, StrId};
 use crate::vm::{JsContext, Vm};
-use std::rc::Rc;
 
 /// O(1) dense read for `arr[i]` that proves BOTH `HasProperty(arr, i)` AND gets its value.
 /// Returns `None` if `arr` is not an Array, is dictionary/sparse, `i >= elements.len()`, or slot is HOLE.
 #[inline]
 pub(crate) fn dense_elem_if_present(vm: &Vm, o: ObjId, i: usize) -> Option<JsValue> {
-    if let ObjectKind::Array { elements, .. } = &vm.heap.obj(o).kind {
-        let v = *elements.get(i)?;
-        if !v.is_hole() {
-            return Some(v);
-        }
-    }
-    None
+    let value = *vm.array_elements(o)?.get(i)?;
+    (!value.is_hole()).then_some(value)
 }
 
 /// True when `o` is a plain dense Array of exact length `expected_len` with no
@@ -32,12 +25,7 @@ pub(super) fn is_dense_packed(vm: &Vm, o: ObjId, expected_len: usize) -> bool {
     if vm.has_proxy_in_chain(o) {
         return false;
     }
-    match &vm.heap.obj(o).kind {
-        ObjectKind::Array { elements, len, .. } => {
-            *len as usize == expected_len && elements.len() == expected_len && !elements.iter().any(|v| v.is_hole())
-        }
-        _ => false,
-    }
+    vm.dense_elements(o).is_some_and(|elements| elements.len() == expected_len && !elements.iter().any(|v| v.is_hole()))
 }
 
 pub(super) enum ScanResult {
@@ -60,10 +48,7 @@ pub(super) fn fast_index_of(
     if cx.vm.has_proxy_in_chain(o) {
         return Ok(ScanResult::SlowFrom(start));
     }
-    let dense = matches!(
-        &cx.vm.heap.obj(o).kind,
-        ObjectKind::Array { elements, len: al, .. } if *al as usize == len && elements.len() == len
-    );
+    let dense = cx.vm.dense_elements(o).is_some_and(|elements| elements.len() == len);
     if !dense {
         return Ok(ScanResult::SlowFrom(start));
     }
@@ -71,7 +56,7 @@ pub(super) fn fast_index_of(
     while pos < len {
         let end = (pos + SCAN_CHUNK).min(len);
         let found = {
-            let ObjectKind::Array { elements, .. } = &cx.vm.heap.obj(o).kind else { unreachable!() };
+            let elements = cx.vm.array_elements(o).unwrap();
             let mut hit = None;
             for (offset, &v) in elements[pos..end].iter().enumerate() {
                 if v.is_hole() {
@@ -113,10 +98,7 @@ pub(super) fn fast_last_index_of(
     if cx.vm.has_proxy_in_chain(o) {
         return Ok(ScanResult::SlowFrom(from));
     }
-    let dense = matches!(
-        &cx.vm.heap.obj(o).kind,
-        ObjectKind::Array { elements, len: al, .. } if *al as usize == len && elements.len() == len
-    );
+    let dense = cx.vm.dense_elements(o).is_some_and(|elements| elements.len() == len);
     if !dense {
         return Ok(ScanResult::SlowFrom(from));
     }
@@ -124,7 +106,7 @@ pub(super) fn fast_last_index_of(
     while hi > 0 {
         let lo = hi.saturating_sub(SCAN_CHUNK);
         let found = {
-            let ObjectKind::Array { elements, .. } = &cx.vm.heap.obj(o).kind else { unreachable!() };
+            let elements = cx.vm.array_elements(o).unwrap();
             let mut hit = None;
             for idx in (lo..hi).rev() {
                 let v = elements[idx];
@@ -167,10 +149,7 @@ pub(super) fn fast_includes(
     if cx.vm.has_proxy_in_chain(o) {
         return Ok(ScanResult::SlowFrom(start));
     }
-    let dense = matches!(
-        &cx.vm.heap.obj(o).kind,
-        ObjectKind::Array { elements, len: al, .. } if *al as usize == len && elements.len() == len
-    );
+    let dense = cx.vm.dense_elements(o).is_some_and(|elements| elements.len() == len);
     if !dense {
         return Ok(ScanResult::SlowFrom(start));
     }
@@ -178,7 +157,7 @@ pub(super) fn fast_includes(
     while pos < len {
         let end = (pos + SCAN_CHUNK).min(len);
         let found = {
-            let ObjectKind::Array { elements, .. } = &cx.vm.heap.obj(o).kind else { unreachable!() };
+            let elements = cx.vm.array_elements(o).unwrap();
             let mut hit = None;
             for (offset, &v) in elements[pos..end].iter().enumerate() {
                 if v.is_hole() {
@@ -229,18 +208,16 @@ pub(super) fn fast_fill(
         return Ok(false);
     }
     let extensible = obj_ref.extensible();
-    let has_hole = match &obj_ref.kind {
-        ObjectKind::Array { elements, len: al, .. } if *al as usize == len && elements.len() == len && end <= len => {
-            elements[start..end].iter().any(|v| v.is_hole())
-        }
+    let has_hole = match cx.vm.dense_elements(o) {
+        Some(elements) if elements.len() == len && end <= len => elements[start..end].iter().any(|v| v.is_hole()),
         _ => return Ok(false),
     };
     if has_hole && (!extensible || cx.vm.proto_guards_index(o, start, end)) {
         return Ok(false);
     }
     cx.vm.charge_fuel(((end - start) / 64 + 1) as u64)?;
-    if let ObjectKind::Array { elements, .. } = &mut cx.vm.heap.obj_mut(o).kind {
-        elements[start..end].fill(val);
+    if let Some(array) = cx.vm.array_data_mut(o) {
+        array.elements[start..end].fill(val);
     }
     Ok(true)
 }
@@ -256,18 +233,15 @@ pub(super) fn fast_join(
     if sep.is_some_and(|s| cx.vm.heap.is_ill_formed(s)) || cx.vm.has_proxy_in_chain(o) {
         return Ok(None);
     }
-    let dense = matches!(
-        &cx.vm.heap.obj(o).kind,
-        ObjectKind::Array { elements, len: al, .. } if *al as usize == len && elements.len() == len
-    );
+    let dense = cx.vm.dense_elements(o).is_some_and(|elements| elements.len() == len);
     if !dense {
         return Ok(None);
     }
     if len == 0 {
         return Ok(Some(JsValue::from_str_id(cx.vm.empty_str)));
     }
-    let sep_rc: Option<Rc<str>> = sep.map(|s| cx.vm.heap.str(s).clone());
-    let sep_str: &str = sep_rc.as_deref().unwrap_or(",");
+    let separator = sep.map(|s| cx.vm.heap.str_buf(s));
+    let sep_str = separator.as_deref().unwrap_or(",");
     let sep_big = sep_str.len() > 16;
     let mut out = String::with_capacity((len.saturating_mul(2 + sep_str.len())).min(1 << 20));
     let mut int_buf = [0u8; 16];
@@ -318,9 +292,9 @@ pub(super) fn fast_concat_item(cx: &mut JsContext<'_>, out_obj: ObjId, src: ObjI
     cx.vm.check_alloc(len.saturating_mul(8))?;
     cx.vm.charge_fuel((len / 64 + 1) as u64)?;
     let copied = cx.vm.dense_elements(src).unwrap().clone();
-    if let ObjectKind::Array { elements, len: out_len, .. } = &mut cx.vm.heap.obj_mut(out_obj).kind {
-        elements.extend_from_slice(&copied);
-        *out_len = elements.len() as u32;
+    if let Some(array) = cx.vm.array_data_mut(out_obj) {
+        array.elements.extend_from_slice(&copied);
+        array.len = u32::try_from(array.elements.len()).expect("an array's length fits u32");
     }
     cx.vm.heap.note_alloc(len.saturating_mul(8));
     Ok(true)
@@ -334,8 +308,8 @@ pub(super) fn fast_sort_collect(cx: &mut JsContext<'_>, o: ObjId, len: usize) ->
     cx.vm.charge_fuel((len / 64 + 1) as u64)?;
     let mut items = Vec::with_capacity(len);
     let mut undefined_count = 0usize;
-    if let ObjectKind::Array { elements, .. } = &cx.vm.heap.obj(o).kind {
-        for &v in elements {
+    if let Some(array) = cx.vm.array_data(o) {
+        for &v in &array.elements {
             if v.is_undefined() {
                 undefined_count += 1;
             } else {
@@ -387,8 +361,9 @@ pub(super) fn fast_sort_writeback(
     if obj_ref.is_proto() || cx.vm.heap.shapes.is_dictionary(obj_ref.shape()) {
         return false;
     }
-    if let ObjectKind::Array { elements, len: al, .. } = &mut cx.vm.heap.obj_mut(o).kind {
-        if *al as usize == len && elements.len() == len && !elements.iter().any(|v| v.is_hole()) {
+    if let Some(array) = cx.vm.array_data_mut(o) {
+        let elements = &mut array.elements;
+        if array.len as usize == len && elements.len() == len && !elements.iter().any(|v| v.is_hole()) {
             elements[..items.len()].copy_from_slice(items);
             elements[items.len()..len].fill(JsValue::UNDEFINED);
             return true;

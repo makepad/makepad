@@ -239,6 +239,10 @@ fn shift_contents(f: &mut Frag<'_>, dx: f32, dy: f32) {
         m.rect.x += dx;
         m.rect.y += dy;
     }
+    if let Some((_, rect)) = &mut f.marker_image {
+        rect.x += dx;
+        rect.y += dy;
+    }
     f.first_baseline = f.first_baseline.map(|v| v + dy);
     f.last_baseline = f.last_baseline.map(|v| v + dy);
 }
@@ -563,17 +567,29 @@ pub(crate) fn layout_table<'a>(
                         + f.padding.bottom
                         + f.border.bottom
                 };
-                let room = (h - content_extent).max(0.0);
-                let dy = match cell.node.style.box_style.vertical_align {
-                    VerticalAlign::Middle => room / 2.0,
-                    VerticalAlign::Bottom => room,
-                    VerticalAlign::Baseline => (baselines[r]
-                        - f.first_baseline.unwrap_or_else(|| cell_flow_bottom(&f)))
-                    .max(0.0),
-                    _ => 0.0,
-                };
-                if dy > 0.0 {
-                    shift_contents(&mut f, 0.0, dy);
+                let cell_bs = &cell.node.style.box_style;
+                if crate::align_util::has_block_align_content(cell_bs) {
+                    // CSS Align 3 §5.2: a cell's non-`normal` `align-content` replaces `vertical-align`.
+                    let pb_v = f.padding.vertical() + f.border.vertical();
+                    let cell_content_h = (h - pb_v).max(0.0);
+                    let subject_h = (content_extent - pb_v).max(0.0);
+                    let dy = crate::align_util::block_align_content_offset(cell_bs, cell_content_h, subject_h, false);
+                    if dy.abs() > 0.0 {
+                        shift_contents(&mut f, 0.0, dy);
+                    }
+                } else {
+                    let room = (h - content_extent).max(0.0);
+                    let dy = match cell_bs.vertical_align {
+                        VerticalAlign::Middle => room / 2.0,
+                        VerticalAlign::Bottom => room,
+                        VerticalAlign::Baseline => (baselines[r]
+                            - f.first_baseline.unwrap_or_else(|| cell_flow_bottom(&f)))
+                        .max(0.0),
+                        _ => 0.0,
+                    };
+                    if dy > 0.0 {
+                        shift_contents(&mut f, 0.0, dy);
+                    }
                 }
                 f.size.height = h;
                 if any_col_collapsed && cell.cols.clone().any(|c| table.col_collapsed[c]) {
@@ -637,7 +653,7 @@ mod tests {
             let input = make(8,Display::Table,LengthOrAuto::px(200.),vec![row]);
             let tree = build_box_tree(&input).unwrap();
             let table = Table::new(&tree);
-            let mut cx = Ctx { measurer: &mut FixedTextMeasurer, viewport: Size::new(500.,500.), in_line_clamp: false, fonts: Default::default() };
+            let mut cx = Ctx { measurer: &mut FixedTextMeasurer, viewport: Size::new(500.,500.), clamp: Default::default(), fonts: Default::default() };
             let cols = column_measures(&mut cx,&table,Some(200.),false);
             assert!((cols[0].max - 120.).abs() < 0.01, "wrapped preferred width {}", cols[0].max);
             assert_eq!(column_widths(&cols,200.), [100.,100.], "two preferred widths shrink to fit");

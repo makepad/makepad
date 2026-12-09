@@ -34,7 +34,7 @@ use crate::{
     EOPNOTSUPP, EPERM, ERANGE, EROFS, ESPIPE,
 };
 #[cfg(not(test))]
-use crate::{EAGAIN, EIO, ENOSPC, EXDEV};
+use crate::{EAGAIN, EFAULT, EIO, ENOMEM, ENOSPC, EXDEV};
 #[cfg(test)]
 #[path = "mnt.rs"]
 pub mod mnt;
@@ -44,8 +44,9 @@ use crate::sync::{FutexRwLock, RawFutexMutex, RawFutexMutexGuard};
 #[cfg(test)]
 pub(crate) use test_env::{
     console, cstr, fail, fail_long, heap, net_sock, pal, pthread, pthread::pthread_once, set_errno, syscall, Console, Racy, __errno_location, EACCES, EBADF, EEXIST, EFAULT, EIO,
-    EAGAIN, EINVAL, EISDIR, ELOOP, EMFILE, ENAMETOOLONG, ENODEV, ENOENT, ENOSPC, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, ERANGE, EROFS, ESPIPE, EXDEV,
+    EAGAIN, ENOMEM, EINVAL, EISDIR, ELOOP, EMFILE, ENAMETOOLONG, ENODEV, ENOENT, ENOSPC, ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, EOPNOTSUPP, EPERM, ERANGE, EROFS, ESPIPE, EXDEV,
 };
+use crate::fs_store_lazy::{self, LazyStored};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -174,7 +175,7 @@ fn boot_id_bytes() -> [u8; 37] {
     *cache = Some((epoch, out));
     out
 }
-/// The date every file outside `/cache` carries: the image's own files do not change while it runs.
+/// Timestamp of unchanged files supplied by the image.
 const FILE_TIME: i64 = 1_767_225_600;
 /// `futimens`' "now" and "leave it" times.
 const UTIME_NOW: i64 = (1 << 30) - 1;
@@ -203,15 +204,78 @@ fn boot_secs() -> i64 {
     }
 }
 const PAGE: usize = 4096;
+const NS_PER_SEC: i64 = 1_000_000_000;
+static RAM_MTIME_SEQ: AtomicU64 = AtomicU64::new(1);
+static SOURCE_OVERLAY_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_ram_mtime() -> i64 {
+    let now = wall_secs().max(FILE_TIME).saturating_mul(NS_PER_SEC) as u64;
+    let prev = RAM_MTIME_SEQ.try_update(Ordering::Relaxed, Ordering::Relaxed,
+        |v| Some(now.max(v + 1))).unwrap();
+    now.max(prev + 1) as i64
+}
+
+pub fn source_overlay_gen() -> u64 { SOURCE_OVERLAY_GEN.load(Ordering::Acquire) }
+
+#[derive(Clone, Copy)]
+struct RenameFence {
+    tid: u64,
+    versions: (u64, u64),
+    destination_prefix: &'static [u8],
+}
+
+static RENAME_FENCES: Lock<Vec<RenameFence>> = Lock::new(Vec::new());
+
+/// A producer may spend time resolving or encoding after checking its input versions.
+/// Recheck `(store_source_seq, source_overlay_gen)` just before its atomic rename writes
+/// a matching destination to the store. Cache-only writes never bump `store_source_seq`,
+/// while any source-affecting store commit (including an edit later reverted to the same
+/// bytes) advances it monotonically.
+pub fn with_source_fence<T>(versions: (u64, u64), destination_prefix: &'static [u8], produce: impl FnOnce() -> T) -> T {
+    struct Guard(u64);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut active = RENAME_FENCES.lock();
+            let index = active.iter().rposition(|f| f.tid == self.0).unwrap();
+            active.remove(index);
+        }
+    }
+    let tid = (pal().thread_current)();
+    RENAME_FENCES.lock().push(RenameFence { tid, versions, destination_prefix });
+    let _guard = Guard(tid);
+    produce()
+}
+
+fn check_rename_fence(new: &[u8]) -> Result<(), i32> {
+    let tid = (pal().thread_current)();
+    let active = RENAME_FENCES.lock();
+    let stale = active.iter().any(|f| {
+        f.tid == tid
+            && new.starts_with(f.destination_prefix)
+            && ((pal().store_source_seq)(), source_overlay_gen()) != f.versions
+    });
+    if stale { Err(EAGAIN) } else { Ok(()) }
+}
+
+fn source_path(path: &[u8]) -> bool {
+    [b"/src".as_slice(), b"/std", b"/overlay"].iter().any(|root|
+        path == *root || path.strip_prefix(*root).is_some_and(|tail| tail.starts_with(b"/")))
+}
+
+fn source_changed() { SOURCE_OVERLAY_GEN.fetch_add(1, Ordering::Release); }
 
 /// A file in RAM.
 struct RamFile {
     bytes: Lock<Vec<u8>>,
+    // A file renamed into the store can still have open RAM descriptors.
+    renamed_ino: AtomicU64,
+    write_gen: AtomicU64,
+    source: AtomicBool,
     /// Below `/cache` or a `/src` overlay: its bytes are persisted to the store.
     persist: AtomicBool,
     /// Written since its bytes last went to the store.
     dirty: AtomicBool,
-    /// Below `/cache` or `/src` overlay: when it was last written or stamped this boot (0: not since the boot).
+    /// Nanoseconds since the epoch of the last mutation or explicit stamp (zero uses the backing default).
     mtime: AtomicI64,
     /// Optional explicit store KV key (e.g. `/overlay/src/<rel>` for a `/src/<rel>` edit);
     /// when empty, the file's VFS path is used directly.
@@ -224,9 +288,12 @@ impl RamFile {
     }
 
     fn new_with_key(bytes: Vec<u8>, persist: bool, dirty: bool, store_key: Vec<u8>) -> Arc<RamFile> {
-        let mtime = if persist && dirty { wall_secs() } else { 0 };
+        let mtime = if dirty { next_ram_mtime() } else { 0 };
         Arc::new(RamFile {
             bytes: Lock::new(bytes),
+            renamed_ino: AtomicU64::new(0),
+            write_gen: AtomicU64::new(0),
+            source: AtomicBool::new(false),
             persist: AtomicBool::new(persist),
             dirty: AtomicBool::new(dirty),
             mtime: AtomicI64::new(mtime),
@@ -234,20 +301,28 @@ impl RamFile {
         })
     }
 
+    // Called with bytes locked, including the generation bump and metadata publication.
     fn mark_written(&self) {
+        self.write_gen.fetch_add(1, Ordering::Release);
+        self.mtime.store(next_ram_mtime(), Ordering::Relaxed);
+        if self.source.load(Ordering::Acquire) { source_changed(); }
         if self.persist.load(Ordering::Relaxed) {
             self.dirty.store(true, Ordering::Release);
-            self.mtime.store(wall_secs(), Ordering::Relaxed);
+        }
+    }
+
+    fn ino(&self, path: &[u8]) -> u64 {
+        match self.renamed_ino.load(Ordering::Acquire) {
+            0 => fs_store_lazy::ino(path, 0),
+            ino => ino,
         }
     }
 
     /// The modification time it shows.
     fn mtime(&self) -> i64 {
-        if !self.persist.load(Ordering::Relaxed) {
-            return FILE_TIME;
-        }
         match self.mtime.load(Ordering::Relaxed) {
-            0 => boot_secs(),
+            0 if self.persist.load(Ordering::Relaxed) => boot_secs().saturating_mul(NS_PER_SEC),
+            0 => FILE_TIME * NS_PER_SEC,
             t => t,
         }
     }
@@ -294,14 +369,36 @@ fn is_transient(path: &[u8]) -> bool {
 
 /// Puts `bytes` in the store under `path` (one committed transaction).
 fn persist_put(path: &[u8], bytes: &[u8]) -> Result<(), i32> {
+    persist_put_inner(path, bytes, None)
+}
+
+fn persist_put_ident(path: &[u8], bytes: &[u8]) -> Result<u64, i32> {
+    let mut ident = 0;
+    persist_put_inner(path, bytes, Some(&mut ident))?;
+    Ok(ident)
+}
+
+fn persist_put_inner(path: &[u8], bytes: &[u8], ident: Option<&mut u64>) -> Result<(), i32> {
     if path.len() > STORE_MAX_KEY_LEN {
         return Err(ENAMETOOLONG);
     }
-    let put = (pal().store_put)(path.as_ptr(), path.len(), bytes.as_ptr(), bytes.len());
-    if put < 0 {
-        Err(if -put == ENOSPC { ENOSPC } else { EIO })
-    } else {
-        Ok(())
+    let put = match ident {
+        Some(out) => (pal().store_put_ident)(path.as_ptr(), path.len(), bytes.as_ptr(), bytes.len(), out),
+        None => (pal().store_put)(path.as_ptr(), path.len(), bytes.as_ptr(), bytes.len()),
+    };
+    if put >= 0 {
+        if source_path(path) { source_changed(); }
+        return Ok(());
+    }
+    let raw = -put;
+    let _ = writeln!(crate::Console, "[fs] store put {} ({} bytes) failed: errno {}", String::from_utf8_lossy(path), bytes.len(), raw);
+    Err(persist_errno(raw))
+}
+
+fn persist_errno(raw: i32) -> i32 {
+    match raw {
+        ENOSPC | ENOMEM | EINVAL | EFAULT | ENAMETOOLONG => raw,
+        _ => EIO,
     }
 }
 
@@ -309,8 +406,11 @@ fn persist_put(path: &[u8], bytes: &[u8]) -> Result<(), i32> {
 fn persist_delete(path: &[u8]) -> Result<(), i32> {
     let deleted = (pal().store_delete)(path.as_ptr(), path.len());
     if deleted < 0 && -deleted != ENOENT {
-        Err(EIO)
+        let raw = -deleted;
+        let _ = writeln!(crate::Console, "[fs] store delete {} failed: errno {}", String::from_utf8_lossy(path), raw);
+        Err(persist_errno(raw))
     } else {
+        if deleted >= 0 && source_path(path) { source_changed(); }
         Ok(())
     }
 }
@@ -320,10 +420,11 @@ fn write_back(file: &Arc<RamFile>, path: &[u8]) -> Result<bool, i32> {
     if !file.persist.load(Ordering::Acquire) || !file.dirty.swap(false, Ordering::AcqRel) {
         return Ok(false);
     }
-    let key = if file.store_key.is_empty() { path } else { &file.store_key };
+    let key = if !file.store_key.is_empty() && is_src_overlay_file(path) { &file.store_key } else { path };
     // A copy, so the file's lock is not held across the store's commit. A copy of a secret's
     // plaintext is wiped before it goes back to the allocator.
     let mut bytes = file.bytes.lock().clone();
+    WRITE_BACKS.note(bytes.len());
     let result = if vault_fs::contains(key) {
         let sealed = vault_fs::seal_put(key, &bytes);
         makepad_os_core::aead::wipe_bytes(&mut bytes);
@@ -344,6 +445,7 @@ fn current_path(file: &Arc<RamFile>) -> Option<Vec<u8>> {
 /// The number written back; `Err` with the first error (the others are still tried).
 pub fn flush_persistent_cache() -> Result<usize, i32> {
     let dirty: Vec<(Vec<u8>, Arc<RamFile>)> = {
+        let _ns = PERSIST_NS.lock();
         let fs = FS.lock();
         fs.ram
             .iter()
@@ -358,7 +460,8 @@ pub fn flush_persistent_cache() -> Result<usize, i32> {
     let mut first_err = retry.err();
     for (path, file) in dirty {
         let _guard = vault_fs::serialize(&path);
-        if _guard.is_some() && !matches!(FS.lock().ram.get(&path), Some(RamNode::File(f)) if Arc::ptr_eq(f, &file)) { continue; }
+        let _ns = (!vault_fs::contains(&path)).then(|| PERSIST_NS.lock());
+        if !matches!(FS.lock().ram.get(&path), Some(RamNode::File(f)) if Arc::ptr_eq(f, &file)) { continue; }
         match write_back(&file, &path) {
             Ok(true) => written += 1,
             Ok(false) => {}
@@ -386,6 +489,7 @@ enum Node {
     /// A read-only snapshot of a persisted `/cache/*` KV value or virtual `/proc/*` file;
     /// NOT pinned in `FS.ram` and freed immediately on `close` (avoids 2x RAM copy with `mmap`).
     StoredSnapshot(Arc<[u8]>),
+    StoredLazy(Arc<LazyStored>),
     Ram(Arc<RamFile>),
     Dir,
     /// A file open on a mounted volume under `/mnt/<name>`.
@@ -421,7 +525,7 @@ impl Drop for SocketHandle {
     }
 }
 
-struct OpenFile {
+pub(crate) struct OpenFile {
     node: Node,
     /// The status flags (`O_ACCMODE`, `O_APPEND`, `O_NONBLOCK`): `fcntl(F_SETFL)` and
     /// `ioctl(FIONBIO)` change `O_NONBLOCK` on an open file.
@@ -462,10 +566,11 @@ enum RamNode {
 struct Fs {
     fds: Vec<Option<Arc<OpenFile>>>,
     ram: BTreeMap<Vec<u8>, RamNode>,
+    dir_mtimes: BTreeMap<Vec<u8>, i64>,
     cwd: Vec<u8>,
 }
 
-static FS: Lock<Fs> = Lock::new(Fs { fds: Vec::new(), ram: BTreeMap::new(), cwd: Vec::new() });
+static FS: Lock<Fs> = Lock::new(Fs { fds: Vec::new(), ram: BTreeMap::new(), dir_mtimes: BTreeMap::new(), cwd: Vec::new() });
 
 fn open_file(node: Node, flags: c_int, path: &[u8]) -> Arc<OpenFile> {
     Arc::new(OpenFile { node, flags: AtomicI32::new(flags), pos: Lock::new(0), path: path.to_vec() })
@@ -494,6 +599,43 @@ pub(crate) fn set_socket_nonblock(fd: c_int, on: bool) {
 }
 
 impl Fs {
+    fn namespace_changed(&mut self, path: &[u8]) {
+        let end = path.iter().rposition(|b| *b == b'/').unwrap_or(0).max(1);
+        self.dir_mtimes.insert(path[..end].to_vec(), next_ram_mtime());
+        if source_path(path) { source_changed(); }
+    }
+
+    fn ram_file(&mut self, path: &[u8], file: Arc<RamFile>) -> Result<Arc<RamFile>, i32> {
+        match self.ram.get(path) {
+            Some(RamNode::File(f)) => return Ok(f.clone()),
+            Some(RamNode::Dir) => return Err(EISDIR),
+            _ => {}
+        }
+        file.source.store(source_path(path), Ordering::Release);
+        if !file.persist.load(Ordering::Acquire) {
+            file.mtime.store(next_ram_mtime(), Ordering::Relaxed);
+        }
+        self.ram.insert(path.to_vec(), RamNode::File(file.clone()));
+        self.namespace_changed(path);
+        Ok(file)
+    }
+
+    fn moved_node(&mut self, old: &[u8], new: &[u8], node: &RamNode) {
+        match node {
+            RamNode::File(f) => {
+                let _bytes = f.bytes.lock();
+                f.source.store(source_path(new), Ordering::Release);
+                f.mtime.store(next_ram_mtime(), Ordering::Relaxed);
+            }
+            RamNode::Dir => {
+                self.dir_mtimes.remove(old);
+                self.dir_mtimes.insert(new.to_vec(), next_ram_mtime());
+            }
+            RamNode::Tombstone => {}
+        }
+        self.namespace_changed(old);
+        self.namespace_changed(new);
+    }
     fn table(&mut self) -> &mut Vec<Option<Arc<OpenFile>>> {
         if self.fds.is_empty() {
             self.fds.push(Some(open_file(Node::Stdin, 0, b"/dev/stdin")));
@@ -631,7 +773,12 @@ unsafe fn resolve(dirfd: c_int, path: *const c_char) -> Result<(Vec<u8>, Option<
 /// key is what the path names: after a `store_put` the next open reads what was put.
 pub fn invalidate_ram_path(path: &str) {
     let _guard = vault_fs::serialize(path.as_bytes());
-    let removed = FS.lock().ram.remove(path.as_bytes());
+    let removed = {
+        let mut fs = FS.lock();
+        let removed = fs.ram.remove(path.as_bytes());
+        if removed.is_some() { fs.namespace_changed(path.as_bytes()); }
+        removed
+    };
     if _guard.is_some() { vault_fs::revoke(removed); }
 }
 
@@ -714,33 +861,173 @@ fn stored_len(key: &[u8]) -> Option<usize> {
     usize::try_from((pal().store_get)(key.as_ptr(), key.len(), core::ptr::NonNull::<u8>::dangling().as_ptr(), 0)).ok()
 }
 
+struct IoCount {
+    calls: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl IoCount {
+    const fn new() -> Self { Self { calls: AtomicU64::new(0), bytes: AtomicU64::new(0) } }
+
+    fn note(&self, bytes: usize) -> bool {
+        if IO_MAIN.load(Ordering::Relaxed) == IO_INACTIVE { return false; }
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        true
+    }
+}
+
+struct StoreReads {
+    io: IoCount,
+    ns: AtomicU64,
+}
+
+const IO_CLASSES: [&str; 5] = ["front_run", "collected_graph", ".rcs", "shader", "other"];
+static STORED_READS: [[StoreReads; 2]; IO_CLASSES.len()] =
+    [const { [const { StoreReads { io: IoCount::new(), ns: AtomicU64::new(0) } }; 2] }; IO_CLASSES.len()];
+const IO_INACTIVE: u64 = u64::MAX;
+static IO_MAIN: AtomicU64 = AtomicU64::new(IO_INACTIVE);
+static WRITABLE_OPEN_COPIES: IoCount = IoCount::new();
+static WRITE_BACKS: IoCount = IoCount::new();
+static FALLBACK_MMAP_COPIES: IoCount = IoCount::new();
+
+/// The boot coordinator is the foreground reader until it hands off to app-main.
+pub fn set_boot_io_main() { IO_MAIN.store((pal().thread_current)(), Ordering::Relaxed); }
+
+pub fn end_boot_io_prof() { IO_MAIN.store(IO_INACTIVE, Ordering::Relaxed); }
+
+pub(crate) fn note_fallback_mmap_copy(bytes: usize) { FALLBACK_MMAP_COPIES.note(bytes); }
+
+pub fn format_boot_io_prof(tag: &str) -> String {
+    let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    let mut line = alloc::format!("[boot-prof] shim-io({tag}): stored_value main|other=calls/bytes/ns");
+    for (name, readers) in IO_CLASSES.iter().zip(&STORED_READS) {
+        let _ = write!(line, " {name}=");
+        for (i, r) in readers.iter().enumerate() {
+            if i != 0 { line.push('|'); }
+            let _ = write!(line, "{}/{}/{}", count(&r.io.calls), count(&r.io.bytes), count(&r.ns));
+        }
+    }
+    for (name, io) in [("writable_open_copies", &WRITABLE_OPEN_COPIES), ("write_back", &WRITE_BACKS),
+                       ("fallback_mmap_copies", &FALLBACK_MMAP_COPIES)] {
+        let _ = write!(line, " {name}={}/{}B", count(&io.calls), count(&io.bytes));
+    }
+    line
+}
+
 fn stored_value(key: &[u8]) -> Option<Vec<u8>> {
-    loop {
+    let main = IO_MAIN.load(Ordering::Relaxed);
+    let profile = (main != IO_INACTIVE).then(|| {
+        let name = key.rsplit(|&b| b == b'/').next().unwrap_or(key);
+        let class = if name.starts_with(b"front_run-") { 0 }
+            else if name.starts_with(b"collected_graph-") { 1 }
+            else if name.ends_with(b".rcs") || name.windows(5).any(|s| s == b".rcs.") { 2 }
+            else if name.ends_with(b"_shaders.bin") { 3 }
+            else { 4 };
+        let other = (pal().thread_current)() != main;
+        (&STORED_READS[class][usize::from(other)], (pal().monotonic_ns)())
+    });
+    let mut copied = 0;
+    let value = (|| loop {
         let len = stored_len(key)?;
         let mut value = alloc::vec![0u8; len];
         unsafe { touch(value.as_mut_ptr(), len) };
         let got = usize::try_from((pal().store_get)(key.as_ptr(), key.len(), value.as_mut_ptr(), len)).ok()?;
+        copied += got.min(len);
         // Rewritten with another length in between: once more.
         if got == len {
             return Some(value);
         }
+    })();
+    if let Some((reads, start)) = profile {
+        if reads.io.note(copied) {
+            reads.ns.fetch_add((pal().monotonic_ns)().saturating_sub(start), Ordering::Relaxed);
+        }
     }
+    value
 }
 
 /// The store's keys that start with `prefix`.
 fn stored_keys(prefix: &[u8]) -> Vec<Vec<u8>> {
+    try_stored_keys(prefix).unwrap_or_default()
+}
+
+fn try_stored_keys(prefix: &[u8]) -> Option<Vec<Vec<u8>>> {
     let table = pal();
     loop {
-        let Ok(need) = usize::try_from((table.store_list)(prefix.as_ptr(), prefix.len(), core::ptr::NonNull::<u8>::dangling().as_ptr(), 0)) else { return Vec::new() };
+        let need = usize::try_from((table.store_list)(prefix.as_ptr(), prefix.len(), core::ptr::NonNull::<u8>::dangling().as_ptr(), 0)).ok()?;
         if need == 0 {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let mut names = alloc::vec![0u8; need];
         unsafe { touch(names.as_mut_ptr(), need) };
-        let Ok(got) = usize::try_from((table.store_list)(prefix.as_ptr(), prefix.len(), names.as_mut_ptr(), need)) else { return Vec::new() };
+        let got = usize::try_from((table.store_list)(prefix.as_ptr(), prefix.len(), names.as_mut_ptr(), need)).ok()?;
         if got <= need {
-            return names[..got].split(|&b| b == 0).filter(|key| !key.is_empty()).map(<[u8]>::to_vec).collect();
+            return Some(names[..got].split(|&b| b == 0).filter(|key| !key.is_empty()).map(<[u8]>::to_vec).collect());
         }
+    }
+}
+
+struct KeyMirror {
+    seq: u64,
+    keys: BTreeSet<Vec<u8>>,
+    // On a list error this caller falls back to individual probes. Only complete
+    // snapshots are shared with other readers.
+    complete: bool,
+}
+
+impl KeyMirror {
+    fn has(&self, key: &[u8]) -> bool {
+        if self.complete { self.keys.contains(key) } else { stored_len(key).is_some() }
+    }
+
+    fn below<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        use core::ops::Bound::{Included, Unbounded};
+        self.keys.range::<[u8], _>((Included(prefix), Unbounded))
+            .map(Vec::as_slice).take_while(move |key| key.starts_with(prefix))
+    }
+
+    fn has_below(&self, prefix: &[u8]) -> bool {
+        if self.complete { return self.below(prefix).next().is_some(); }
+        (pal().store_list)(prefix.as_ptr(), prefix.len(), core::ptr::NonNull::<u8>::dangling().as_ptr(), 0) > 0
+    }
+}
+
+static MIRROR: FutexRwLock<Option<Arc<KeyMirror>>> = FutexRwLock::new(None);
+
+fn mirror() -> Arc<KeyMirror> {
+    loop {
+        let seq = {
+            let current = MIRROR.read();
+            let seq = (pal().store_seq)();
+            if let Some(m) = current.as_ref().filter(|m| m.seq == seq) { return m.clone(); }
+            seq
+        };
+        let overlay = try_stored_keys(b"/overlay/");
+        let src = try_stored_keys(b"/src/");
+        let (keys, complete) = match (overlay, src) {
+            (Some(overlay), Some(src)) => (overlay.into_iter().chain(src).collect(), true),
+            _ => (BTreeSet::new(), false),
+        };
+        let snapshot = Arc::new(KeyMirror { seq, keys, complete });
+        let mut current = MIRROR.write();
+        if (pal().store_seq)() != seq { continue; }
+        if let Some(m) = current.as_ref().filter(|m| m.seq == seq) { return m.clone(); }
+        // A transient list failure must not cache a negative result until the next commit.
+        if complete {
+            let old = current.replace(snapshot.clone());
+            drop(current);
+            drop(old);
+        }
+        return snapshot;
+    }
+}
+
+fn visit_stored_keys(m: Option<&KeyMirror>, prefix: &[u8], mut visit: impl FnMut(&[u8])) {
+    if let Some(m) = m.filter(|m| m.complete) {
+        m.below(prefix).for_each(visit);
+    } else {
+        for key in stored_keys(prefix) { visit(&key); }
     }
 }
 
@@ -1848,10 +2135,12 @@ pub fn reload_git_mount() -> Result<GitMountStatus, i32> {
         None => mount.entries.iter().filter(|e| e.mode != 0o040000).map(|e| e.path.clone()).collect(),
     };
     *slot = Some(Arc::new(mount));
-    *GIT_COMMERCIAL_MOUNT.write() = commercial.map(|mut m| {
+    let mut commercial_slot = GIT_COMMERCIAL_MOUNT.write();
+    *commercial_slot = commercial.map(|mut m| {
         m.generation = generation;
         Arc::new(m)
     });
+    source_changed();
     GIT_MOUNT_TRIED.store(true, Ordering::Release);
 
     Ok(GitMountStatus {
@@ -1925,65 +2214,58 @@ pub unsafe extern "C" fn makepad_os_git_tree_oid(out_20: *mut u8) -> c_int {
     0
 }
 
-/// Deterministic SHA-256 over all sorted `/overlay/src/*` contents and `/overlay/deleted/*`
-/// tombstones (persisted store keys overlaid with any live in-memory `/src/*` edits/tombstones).
+pub fn ensure_git_mount() {
+    let _ = git_mount(&GIT_MOUNT);
+}
+
+pub fn git_mount_has_std() -> bool {
+    git_mount(&GIT_MOUNT).is_some_and(|m| m.has_std)
+}
+
+/// Hash effective overlay contents in path order, with distinct directory, file and tombstone tags.
 pub fn overlay_diff_sha256() -> [u8; 32] {
-    let mut src_entries: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut entries = BTreeMap::new();
     for key in stored_keys(OVERLAY_SRC_PREFIX) {
         if let Some(val) = stored_value(&key) {
-            src_entries.insert(key, val);
+            entries.insert((false, key), (b'F', val));
         }
     }
-    let mut del_entries: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for key in stored_keys(OVERLAY_DELETED_PREFIX) {
-        del_entries.insert(key);
-    }
+    for key in stored_keys(OVERLAY_DELETED_PREFIX) { entries.insert((false, key), (b'T', Vec::new())); }
 
-    // Snapshot any uncommitted RAM edits/tombstones under `/src/*` without nesting locks.
-    let ram_src: Vec<(Vec<u8>, Option<Arc<RamFile>>)> = {
+    let ram = {
+        use core::ops::Bound::{Included, Unbounded};
         let fs = FS.lock();
-        let prefix = b"/src/";
-        fs.ram
-            .range::<[u8], _>((core::ops::Bound::Included(&prefix[..]), core::ops::Bound::Unbounded))
-            .take_while(|(k, _)| k.starts_with(prefix))
-            .filter_map(|(k, node)| match node {
-                RamNode::File(f) => Some((k.clone(), Some(f.clone()))),
-                RamNode::Tombstone => Some((k.clone(), None)),
-                RamNode::Dir => None,
-            })
-            .collect()
-    };
-    for (path, maybe_file) in ram_src {
-        if let Some(rel) = src_relative(&path).filter(|r| !r.is_empty()) {
-            let ov_key = overlay_src_key(rel);
-            let del_key = overlay_deleted_key(rel);
-            match maybe_file {
-                Some(file) => {
-                    let bytes = file.bytes.lock().clone();
-                    src_entries.insert(ov_key, bytes);
-                    del_entries.remove(&del_key);
-                }
-                None => {
-                    src_entries.remove(&ov_key);
-                    del_entries.insert(del_key);
-                }
+        let mut ram = Vec::new();
+        for prefix in [b"/src/".as_slice(), b"/std/", b"/overlay/"] {
+            let below = fs.ram.range::<[u8], _>((Included(prefix), Unbounded)).take_while(|(k, _)| k.starts_with(prefix));
+            for (k, node) in fs.ram.get_key_value(&prefix[..prefix.len() - 1]).into_iter().chain(below) {
+                let (tag, file) = match node {
+                    RamNode::File(f) => (b'F', Some(f.clone())),
+                    RamNode::Dir => (b'D', None),
+                    RamNode::Tombstone => (b'T', None),
+                };
+                ram.push((k.clone(), tag, file));
             }
         }
+        ram
+    };
+    for (path, tag, file) in ram {
+        let key = if let Some(rel) = src_relative(&path) {
+            let src = (false, overlay_src_key(rel));
+            let deleted = (false, overlay_deleted_key(rel));
+            if tag == b'T' { entries.remove(&src); deleted } else { entries.remove(&deleted); src }
+        } else { (true, path) };
+        let value = file.map_or_else(Vec::new, |f| f.bytes.lock().clone());
+        entries.insert(key, (tag, value));
     }
-
     let mut h = Sha256::new();
-    h.update(b"MKPOVLY1");
-    h.update(&(src_entries.len() as u64).to_le_bytes());
-    for (k, v) in &src_entries {
-        h.update(&(k.len() as u64).to_le_bytes());
-        h.update(k);
-        h.update(&(v.len() as u64).to_le_bytes());
-        h.update(v);
-    }
-    h.update(&(del_entries.len() as u64).to_le_bytes());
-    for k in &del_entries {
-        h.update(&(k.len() as u64).to_le_bytes());
-        h.update(k);
+    h.update(b"MKPOVLY2");
+    for ((raw, key), (tag, value)) in entries {
+        h.update(&[u8::from(raw), tag]);
+        h.update(&(key.len() as u64).to_le_bytes());
+        h.update(&key);
+        h.update(&(value.len() as u64).to_le_bytes());
+        h.update(&value);
     }
     h.finalize()
 }
@@ -2307,29 +2589,37 @@ fn lookup(path: &[u8]) -> Option<Found> {
     }
     // Layer 2 & 3 for `/src/...`: persistent `/overlay/src/...` then `GitTreeMount`.
     if let Some(rel) = src_relative(path) {
+        let m = mirror();
         if !rel.is_empty() {
             let del_key = overlay_deleted_key(rel);
-            if stored_len(&del_key).is_some() {
+            if m.has(&del_key) {
                 return None;
             }
             let ov_key = overlay_src_key(rel);
-            if let Some(len) = stored_len(&ov_key) {
-                return Some(Found::Overlay(ov_key, len));
+            if m.has(&ov_key) {
+                if let Some(len) = stored_len(&ov_key) {
+                    return Some(Found::Overlay(ov_key, len));
+                }
             }
             let ov_prefix = dir_prefix(&ov_key);
-            if (pal().store_list)(ov_prefix.as_ptr(), ov_prefix.len(), core::ptr::NonNull::<u8>::dangling().as_ptr(), 0) > 0 {
+            if m.has_below(&ov_prefix) {
                 return Some(Found::Dir);
             }
         }
         if let Some(found) = lookup_src_git(rel) {
             return Some(found);
         }
-        if rel.is_empty() {
-            // Expose `/src` if persistent overlays exist even without `MKPGIT01`.
-            if (pal().store_list)(OVERLAY_SRC_PREFIX.as_ptr(), OVERLAY_SRC_PREFIX.len(), core::ptr::NonNull::<u8>::dangling().as_ptr(), 0) > 0 {
-                return Some(Found::Dir);
+        if !rel.is_empty() {
+            if m.has(path) {
+                if let Some(len) = stored_len(path) { return Some(Found::Stored(len)); }
             }
+            return m.has_below(&dir_prefix(path)).then_some(Found::Dir);
         }
+        if m.has_below(OVERLAY_SRC_PREFIX) {
+            return Some(Found::Dir);
+        }
+        // The literal /src key is outside the mirrored /src/ prefix.
+        return stored_len(path).map(Found::Stored).or_else(|| m.has_below(b"/src/").then_some(Found::Dir));
     }
     // Layer 3 for `/std/...`: alias to `GitTreeMount`'s `libs/relax/compiler/std/...` if present,
     // otherwise fall back to legacy `STD_BUNDLE` (`MKPSTD01`).
@@ -2414,6 +2704,7 @@ fn list_dir(path: &[u8]) -> Option<Vec<(Vec<u8>, u8)>> {
         add(b"boot_id", false);
     }
     let prefix = dir_prefix(path);
+    let m = (prefix.starts_with(b"/src/") || prefix.starts_with(b"/overlay/")).then(mirror);
     if let Some(rel) = src_relative(path) {
         if let Ok(rel) = core::str::from_utf8(rel) {
             if let Some(commercial) = git_mount(&GIT_COMMERCIAL_MOUNT) {
@@ -2437,9 +2728,9 @@ fn list_dir(path: &[u8]) -> Option<Vec<(Vec<u8>, u8)>> {
         } else {
             dir_prefix(&overlay_src_key(rel))
         };
-        for key in stored_keys(&ov_prefix) {
+        visit_stored_keys(m.as_deref(), &ov_prefix, |key| {
             add(&key[ov_prefix.len()..], false);
-        }
+        });
     }
     if let Some(relative) = std_relative(path) {
         if let Some(mount) = gm.as_ref().filter(|m| m.has_std) {
@@ -2466,10 +2757,9 @@ fn list_dir(path: &[u8]) -> Option<Vec<(Vec<u8>, u8)>> {
             }
         }
     }
-    for key in stored_keys(&prefix) {
-        if vault_fs::hidden(&key) { continue; }
-        add(&key[prefix.len()..], false);
-    }
+    visit_stored_keys(m.as_deref(), &prefix, |key| {
+        if !vault_fs::hidden(key) { add(&key[prefix.len()..], false); }
+    });
     if path == b"/dev" {
         list_usb_nodes(&mut entries);
     }
@@ -2484,7 +2774,7 @@ fn list_dir(path: &[u8]) -> Option<Vec<(Vec<u8>, u8)>> {
         }
     });
     // Filter out entries explicitly deleted via tombstone.
-    if src_relative(path).is_some() {
+    if let Some(m) = m.as_ref().filter(|_| src_relative(path).is_some()) {
         entries.retain(|(name, _)| {
             let mut child = prefix.clone();
             child.extend_from_slice(name);
@@ -2492,7 +2782,7 @@ fn list_dir(path: &[u8]) -> Option<Vec<(Vec<u8>, u8)>> {
                 return false;
             }
             if let Some(rel) = src_relative(&child) {
-                if !rel.is_empty() && stored_len(&overlay_deleted_key(rel)).is_some() {
+                if !rel.is_empty() && m.has(&overlay_deleted_key(rel)) {
                     return false;
                 }
             }
@@ -2602,28 +2892,51 @@ unsafe fn open_path(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
         }
         Some(Found::BootId) if writes => return fail(EROFS),
         Some(Found::BootId) => Node::StoredSnapshot(Arc::from(&boot_id_bytes()[..])),
-        // Read-only open of a persisted `/cache/*` file that is not currently dirty in `FS.ram`:
-        // return an ephemeral `StoredSnapshot` dropped on `close` instead of pinning in `FS.ram`
-        // (eliminating the 2x RAM duplication when callers subsequently `mmap` + `close`).
+        Some(Found::Stored(_)) if is_persistent(&path) && !writes && !vault_fs::contains(&path) => {
+            match fs_store_lazy::open(&path) {
+                Ok(snapshot) => Node::StoredLazy(Arc::new(snapshot)),
+                Err(ENOMEM) => {
+                    let Some(bytes) = stored_value(&path) else { return fail(ENOENT) };
+                    Node::StoredSnapshot(Arc::from(bytes))
+                }
+                Err(e) => return fail(e),
+            }
+        }
         Some(Found::Stored(_)) if is_persistent(&path) && !writes => {
             let Some(value) = stored_value(&path) else { return fail(ENOENT) };
             Node::StoredSnapshot(Arc::from(value))
         }
         // Writable open of a stored file below `/cache` is read into RAM, where every descriptor
         // shares it and writes go; its bytes go back to the store at a close, an fsync or a rename.
+        // Serialize promotion with persistent rename/unlink under `PERSIST_NS`.
         Some(Found::Stored(_)) if is_persistent(&path) => {
-            let Some(value) = stored_value(&path) else { return fail(ENOENT) };
-            let file = RamFile::new(value, true, false);
-            let file = match FS.lock().ram.entry(path.clone()).or_insert_with(|| RamNode::File(file)) {
-                RamNode::File(file) => file.clone(),
-                RamNode::Dir => return fail(EISDIR),
-                RamNode::Tombstone => return fail(ENOENT),
+            let _ns = PERSIST_NS.lock();
+            let existing = match FS.lock().ram.get(&path) {
+                Some(RamNode::File(f)) => Some(Ok(f.clone())),
+                Some(RamNode::Dir) => Some(Err(EISDIR)),
+                Some(RamNode::Tombstone) => Some(Err(ENOENT)),
+                None => None,
             };
-            if flags & O_TRUNC != 0 && writes {
-                file.bytes.lock().clear();
-                file.mark_written();
+            if let Some(existing) = existing {
+                let file = match existing { Ok(f) => f, Err(e) => return fail(e) };
+                if flags & O_TRUNC != 0 && writes {
+                    let mut bytes = file.bytes.lock();
+                    bytes.clear();
+                    file.mark_written();
+                }
+                Node::Ram(file)
+            } else {
+                let Some(value) = stored_value(&path) else { return fail(ENOENT) };
+                WRITABLE_OPEN_COPIES.note(value.len());
+                let file = RamFile::new(value, true, false);
+                let file = match FS.lock().ram_file(&path, file) { Ok(f) => f, Err(e) => return fail(e) };
+                if flags & O_TRUNC != 0 && writes {
+                    let mut bytes = file.bytes.lock();
+                    bytes.clear();
+                    file.mark_written();
+                }
+                Node::Ram(file)
             }
-            Node::Ram(file)
         }
         Some(Found::Fixed(_) | Found::Stored(_)) if writes => return fail(EROFS),
         Some(Found::Fixed(bytes)) => Node::Fixed(bytes),
@@ -2641,13 +2954,10 @@ unsafe fn open_path(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
             if matches!(fs.ram.get(&path), Some(RamNode::Tombstone)) {
                 fs.ram.remove(&path);
             }
-            let file = match fs.ram.entry(path.clone()).or_insert_with(|| RamNode::File(file)) {
-                RamNode::File(file) => file.clone(),
-                RamNode::Dir => return fail(EISDIR),
-                RamNode::Tombstone => return fail(ENOENT),
-            };
+            let file = match fs.ram_file(&path, file) { Ok(f) => f, Err(e) => return fail(e) };
             if flags & O_TRUNC != 0 {
-                file.bytes.lock().clear();
+                let mut bytes = file.bytes.lock();
+                bytes.clear();
                 file.mark_written();
             }
             Node::Ram(file)
@@ -2678,13 +2988,10 @@ unsafe fn open_path(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
             if matches!(fs.ram.get(&path), Some(RamNode::Tombstone)) {
                 fs.ram.remove(&path);
             }
-            let file = match fs.ram.entry(path.clone()).or_insert_with(|| RamNode::File(file)) {
-                RamNode::File(file) => file.clone(),
-                RamNode::Dir => return fail(EISDIR),
-                RamNode::Tombstone => return fail(ENOENT),
-            };
+            let file = match fs.ram_file(&path, file) { Ok(f) => f, Err(e) => return fail(e) };
             if flags & O_TRUNC != 0 {
-                file.bytes.lock().clear();
+                let mut bytes = file.bytes.lock();
+                bytes.clear();
                 file.mark_written();
             }
             Node::Ram(file)
@@ -2699,7 +3006,8 @@ unsafe fn open_path(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
         },
         Some(Found::Ram(file)) => {
             if flags & O_TRUNC != 0 {
-                if let Err(e) = vault_fs::resize(&path, &mut file.bytes.lock(), 0) { return fail(e); }
+                let mut bytes = file.bytes.lock();
+                if let Err(e) = vault_fs::resize(&path, &mut bytes, 0) { return fail(e); }
                 file.mark_written();
             }
             Node::Ram(file)
@@ -2718,22 +3026,56 @@ unsafe fn open_path(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
             if matches!(fs.ram.get(&path), Some(RamNode::Tombstone)) {
                 fs.ram.remove(&path);
             }
-            match fs.ram.entry(path.clone()).or_insert_with(|| RamNode::File(file)) {
-                RamNode::File(file) => Node::Ram(file.clone()),
-                RamNode::Dir => return fail(EISDIR),
-                RamNode::Tombstone => return fail(ENOENT),
-            }
+            match fs.ram_file(&path, file) { Ok(f) => Node::Ram(f), Err(e) => return fail(e) }
         }
         None if is_persistent(&path) && path.len() > STORE_MAX_KEY_LEN => return fail(ENAMETOOLONG),
-        None => {
-            let persist = is_persistent(&path);
-            let file = RamFile::new(Vec::new(), persist, persist);
-            // Two threads may create the same name at once: the first one's file is the file.
-            match FS.lock().ram.entry(path.clone()).or_insert_with(|| RamNode::File(file)) {
-                RamNode::File(file) => Node::Ram(file.clone()),
-                RamNode::Dir => return fail(EISDIR),
-                RamNode::Tombstone => return fail(ENOENT),
+        None if is_persistent(&path) => {
+            let _ns = PERSIST_NS.lock();
+            let existing = match FS.lock().ram.get(&path) {
+                Some(RamNode::File(f)) => Some(Ok(f.clone())),
+                Some(RamNode::Dir) => Some(Err(EISDIR)),
+                Some(RamNode::Tombstone) => Some(Err(ENOENT)),
+                None => None,
+            };
+            if let Some(existing) = existing {
+                let file = match existing { Ok(f) => f, Err(e) => return fail(e) };
+                if flags & O_EXCL != 0 { return fail(EEXIST); }
+                if flags & O_TRUNC != 0 && writes {
+                    let mut bytes = file.bytes.lock();
+                    bytes.clear();
+                    file.mark_written();
+                }
+                Node::Ram(file)
+            } else if let Some(value) = stored_value(&path) {
+                if flags & O_EXCL != 0 { return fail(EEXIST); }
+                if !writes && !vault_fs::contains(&path) {
+                    match fs_store_lazy::open(&path) {
+                        Ok(snapshot) => Node::StoredLazy(Arc::new(snapshot)),
+                        Err(ENOMEM) => Node::StoredSnapshot(Arc::from(value)),
+                        Err(e) => return fail(e),
+                    }
+                } else if !writes {
+                    Node::StoredSnapshot(Arc::from(value))
+                } else {
+                    WRITABLE_OPEN_COPIES.note(value.len());
+                    let file = RamFile::new(value, true, false);
+                    let file = match FS.lock().ram_file(&path, file) { Ok(f) => f, Err(e) => return fail(e) };
+                    if flags & O_TRUNC != 0 {
+                        let mut bytes = file.bytes.lock();
+                        bytes.clear();
+                        file.mark_written();
+                    }
+                    Node::Ram(file)
+                }
+            } else {
+                let file = RamFile::new(Vec::new(), true, true);
+                match FS.lock().ram_file(&path, file) { Ok(f) => Node::Ram(f), Err(e) => return fail(e) }
             }
+        }
+        None => {
+            let file = RamFile::new(Vec::new(), false, false);
+            // Two threads may create the same name at once: the first one's file is the file.
+            match FS.lock().ram_file(&path, file) { Ok(f) => Node::Ram(f), Err(e) => return fail(e) }
         }
     };
     if flags & O_DIRECTORY != 0 && !matches!(node, Node::Dir | Node::MountedDir { .. }) {
@@ -2823,10 +3165,14 @@ fn sync_persistent(file: &OpenFile, fsync: bool) -> Result<(), i32> {
         Err(_) => return Ok(()), // a revoked descriptor can still be closed
     };
     let Node::Ram(ram) = &file.node else { return Ok(()) };
-    if !ram.persist.load(Ordering::Acquire) || !ram.dirty.load(Ordering::Acquire) {
+    if !ram.persist.load(Ordering::Acquire) {
         return Ok(());
     }
     if !fsync && file.flags() & O_ACCMODE == 0 {
+        return Ok(());
+    }
+    let _ns = (!vault_fs::contains(&file.path)).then(|| PERSIST_NS.lock());
+    if !ram.dirty.load(Ordering::Acquire) {
         return Ok(());
     }
     // Renamed while open: what it is called now.
@@ -2972,6 +3318,10 @@ fn read_file(file: &OpenFile, offset: Option<u64>, out: &mut [u8]) -> isize {
         Node::Dir | Node::MountedDir { .. } => return fail_long(EISDIR),
         Node::Fixed(bytes) => copy_out(bytes, at, out),
         Node::GitBlob(bytes) => copy_out(bytes, at, out),
+        Node::StoredLazy(snapshot) => match fs_store_lazy::read_at(snapshot, at, out) {
+            Ok(n) => n,
+            Err(e) => return fail_long(e),
+        },
         Node::StoredSnapshot(bytes) => copy_out(bytes, at, out),
         Node::Ram(ram) => copy_out(&ram.bytes.lock(), at, out),
         Node::MountedFile(_) | Node::Socket(_) | Node::UsbSerial { .. } | Node::UsbBlk { .. } => unreachable!(), // answered above
@@ -3101,6 +3451,7 @@ fn node_len(node: &Node) -> u64 {
         Node::Fixed(bytes) => bytes.len() as u64,
         Node::GitBlob(bytes) => bytes.len() as u64,
         Node::StoredSnapshot(bytes) => bytes.len() as u64,
+        Node::StoredLazy(snapshot) => snapshot.len,
         Node::Ram(ram) => ram.bytes.lock().len() as u64,
         Node::MountedFile(mf) => mf.size,
         Node::UsbBlk { block_size, blocks, .. } => u64::from(*block_size) * blocks,
@@ -3114,7 +3465,7 @@ pub extern "C" fn lseek64(fd: c_int, offset: i64, whence: c_int) -> i64 {
     let _guard = match vault_fs::fd_access(&file) { Ok(g) => g, Err(e) => return fail_long(e) as i64 };
     if !matches!(
         file.node,
-        Node::Fixed(_) | Node::GitBlob(_) | Node::StoredSnapshot(_) | Node::Ram(_) | Node::MountedFile(_) | Node::Null | Node::UsbBlk { .. }
+        Node::Fixed(_) | Node::GitBlob(_) | Node::StoredSnapshot(_) | Node::StoredLazy(_) | Node::Ram(_) | Node::MountedFile(_) | Node::Null | Node::UsbBlk { .. }
     ) {
         return fail_long(ESPIPE) as i64;
     }
@@ -3145,7 +3496,8 @@ pub extern "C" fn ftruncate64(fd: c_int, len: i64) -> c_int {
     let _guard = match vault_fs::fd_access(&file) { Ok(g) => g, Err(e) => return fail(e) };
     match (&file.node, usize::try_from(len)) {
         (Node::Ram(ram), Ok(len)) if file.flags() & O_ACCMODE != 0 => {
-            if let Err(e) = vault_fs::resize(&file.path, &mut ram.bytes.lock(), len) { return fail(e); }
+            let mut bytes = ram.bytes.lock();
+            if let Err(e) = vault_fs::resize(&file.path, &mut bytes, len) { return fail(e); }
             ram.mark_written();
             0
         }
@@ -3153,57 +3505,50 @@ pub extern "C" fn ftruncate64(fd: c_int, len: i64) -> c_int {
     }
 }
 
-/// Whether `fd` is a file whose bytes can be mapped.
-pub(crate) fn is_file(fd: c_int) -> bool {
-    file(fd).is_some_and(|file| {
-        matches!(
-            file.node,
-            Node::Fixed(_) | Node::GitBlob(_) | Node::StoredSnapshot(_) | Node::Ram(_) | Node::MountedFile(_)
-        )
-    })
+/// Hold the open file through a mapping attempt even if another thread reuses the fd.
+pub(crate) fn mmap_file(fd: c_int) -> Option<Arc<OpenFile>> {
+    file(fd).filter(|f| matches!(f.node, Node::Fixed(_) | Node::GitBlob(_) | Node::StoredSnapshot(_) |
+        Node::StoredLazy(_) | Node::Ram(_) | Node::MountedFile(_)))
 }
 
-/// Copies the file's bytes from `offset` into `out`; what lies past its end stays as it is.
-/// Returns `Err(errno)` if a mounted external volume fails or detaches (`ENODEV`).
-pub(crate) fn read_at(fd: c_int, offset: u64, out: &mut [u8]) -> Result<(), i32> {
-    let Some(file) = file(fd) else {
-        return Err(EBADF);
-    };
-    let _guard = vault_fs::fd_access(&file)?;
-    match &file.node {
-        Node::Fixed(bytes) => {
-            copy_out(bytes, offset, out);
-            Ok(())
-        }
-        Node::GitBlob(bytes) => {
-            copy_out(bytes, offset, out);
-            Ok(())
-        }
-        Node::StoredSnapshot(bytes) => {
-            copy_out(bytes, offset, out);
-            Ok(())
-        }
-        Node::Ram(ram) => {
-            copy_out(&ram.bytes.lock(), offset, out);
-            Ok(())
-        }
-        Node::MountedFile(mf) => {
-            let mut pos = 0usize;
-            while pos < out.len() {
-                let at = offset.checked_add(pos as u64).ok_or(EINVAL)?;
-                let got = mf.slot.read_file(mf.handle, at, &mut out[pos..])?;
-                if got == 0 {
-                    break;
-                }
-                pos += got;
-            }
-            if out.is_empty() && !mf.slot.is_mounted() {
-                return Err(ENODEV);
-            }
-            Ok(())
-        }
-        _ => Err(EINVAL),
+impl OpenFile {
+    pub(crate) fn is_snapshot(&self) -> bool { matches!(self.node, Node::StoredLazy(_) | Node::StoredSnapshot(_)) }
+    pub(crate) fn is_secret(&self) -> bool { vault_fs::contains(&self.path) }
+
+    pub(crate) fn map_lazy(&self, off: u64, len: usize, flags: u32, hint: u64) -> Option<u64> {
+        let Node::StoredLazy(snap) = &self.node else { return None };
+        fs_store_lazy::map(snap, off, len, flags, hint)
     }
+    pub(crate) fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<usize, i32> {
+        let _guard = vault_fs::fd_access(self)?;
+        match &self.node {
+            Node::Fixed(bytes) => Ok(copy_out(bytes, offset, out)),
+            Node::GitBlob(bytes) | Node::StoredSnapshot(bytes) => Ok(copy_out(bytes, offset, out)),
+            Node::StoredLazy(snapshot) => fs_store_lazy::read_at(snapshot, offset, out),
+            Node::Ram(ram) => Ok(copy_out(&ram.bytes.lock(), offset, out)),
+            Node::MountedFile(mf) => {
+                let mut pos = 0usize;
+                while pos < out.len() {
+                    let at = offset.checked_add(pos as u64).ok_or(EINVAL)?;
+                    let got = mf.slot.read_file(mf.handle, at, &mut out[pos..])?;
+                    if got == 0 {
+                        break;
+                    }
+                    pos += got;
+                }
+                if out.is_empty() && !mf.slot.is_mounted() {
+                    return Err(ENODEV);
+                }
+                Ok(pos)
+            }
+            _ => Err(EINVAL),
+        }
+    }
+}
+
+#[cfg(test)]
+fn lazy_backing(fd: c_int) -> Option<Arc<LazyStored>> {
+    match &file(fd)?.node { Node::StoredLazy(s) => Some(s.clone()), _ => None }
 }
 
 const POLLIN: i16 = 1;
@@ -3343,8 +3688,10 @@ unsafe fn fill_stat(out: *mut Stat64, path: &[u8], mode: u32, size: u64) -> c_in
 
 /// `fill_stat` with the file's modification time (`/cache` files: `RamFile::mtime`).
 unsafe fn fill_stat_at(out: *mut Stat64, path: &[u8], mode: u32, size: u64, mtime: i64) -> c_int {
-    // A file's number is a hash of its path: stable, and never 0.
-    let ino = path.iter().fold(0xCBF2_9CE4_8422_2325u64, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3)) | 1;
+    fill_stat_ino(out, fs_store_lazy::ino(path, 0), mode, size, mtime)
+}
+
+unsafe fn fill_stat_ino(out: *mut Stat64, ino: u64, mode: u32, size: u64, mtime: i64) -> c_int {
     #[cfg(target_arch = "x86_64")]
     out.write(Stat64 {
         dev: 1,
@@ -3383,6 +3730,19 @@ unsafe fn fill_stat_at(out: *mut Stat64, path: &[u8], mode: u32, size: u64, mtim
         _unused: [0; 2],
     });
     0
+}
+
+unsafe fn fill_ram_stat(out: *mut Stat64, ino: u64, mode: u32, size: u64, ns: i64) -> c_int {
+    let sec = ns.div_euclid(NS_PER_SEC);
+    fill_stat_ino(out, ino, mode, size, sec);
+    (*out).mtime[1] = ns.rem_euclid(NS_PER_SEC);
+    (*out).ctime = (*out).mtime;
+    0
+}
+
+unsafe fn fill_dir_stat(out: *mut Stat64, path: &[u8]) -> c_int {
+    let ns = FS.lock().dir_mtimes.get(path).copied().unwrap_or(FILE_TIME * NS_PER_SEC);
+    fill_ram_stat(out, fs_store_lazy::ino(path, 0), S_IFDIR, 0, ns)
 }
 
 unsafe fn fill_stat_vfs(out: *mut Stat64, mount_id: u32, st: &mnt::VfsStat) -> c_int {
@@ -3433,7 +3793,7 @@ unsafe fn stat_path(dirfd: c_int, path: *const c_char, out: *mut Stat64, follow:
         Err(e) => return fail(e),
     };
     match lookup_with_follow(&path, follow) {
-        Ok(Some(Found::Dir)) => fill_stat(out, &path, S_IFDIR, 0),
+        Ok(Some(Found::Dir)) => fill_dir_stat(out, &path),
         Ok(Some(Found::Null | Found::UsbSerial(_))) => fill_stat(out, &path, S_IFCHR, 0),
         Ok(Some(Found::UsbBlk(info))) => match usb_blk_size(&info) {
             Ok(size) => fill_stat(out, &path, usb_blk_mode(info.flags & USB_BLK_WRITE_PROTECTED == 0), size),
@@ -3446,9 +3806,15 @@ unsafe fn stat_path(dirfd: c_int, path: *const c_char, out: *mut Stat64, follow:
             Ok(len) => fill_stat(out, &path, S_IFREG_READ_ONLY, len),
             Err(e) => fail(e),
         },
+        Ok(Some(Found::Stored(len))) if is_persistent(&path) && !vault_fs::contains(&path) => {
+            match fs_store_lazy::stat_ident(&path) {
+                Some((size, id)) => fill_stat_ino(out, fs_store_lazy::ino(&path, id), S_IFREG, size, boot_secs()),
+                None => fill_stat_at(out, &path, S_IFREG, len as u64, boot_secs()),
+            }
+        }
         Ok(Some(Found::Stored(len))) if is_persistent(&path) => fill_stat_at(out, &path, S_IFREG, len as u64, boot_secs()),
         Ok(Some(Found::Stored(len))) => fill_stat(out, &path, S_IFREG_READ_ONLY, len as u64),
-        Ok(Some(Found::Ram(file))) => fill_stat_at(out, &path, S_IFREG, file.bytes.lock().len() as u64, file.mtime()),
+        Ok(Some(Found::Ram(file))) => fill_ram_stat(out, file.ino(&path), S_IFREG, file.bytes.lock().len() as u64, file.mtime()),
         Ok(Some(Found::Mounted { slot, stat })) => fill_stat_vfs(out, slot.id(), &stat),
         Ok(None) => fail(ENOENT),
         Err(e) => fail(e),
@@ -3472,9 +3838,10 @@ pub unsafe extern "C" fn fstat64(fd: c_int, out: *mut Stat64) -> c_int {
     match &file.node {
         Node::Stdin | Node::Console { .. } | Node::Null | Node::UsbSerial { .. } => fill_stat(out, &file.path, S_IFCHR, 0),
         Node::UsbBlk { writable, .. } => fill_stat(out, &file.path, usb_blk_mode(*writable), node_len(&file.node)),
-        Node::Dir => fill_stat(out, &file.path, S_IFDIR, 0),
+        Node::Dir => fill_dir_stat(out, &file.path),
         Node::Fixed(bytes) => fill_stat(out, &file.path, S_IFREG_READ_ONLY, bytes.len() as u64),
         Node::GitBlob(bytes) => fill_stat(out, &file.path, S_IFREG_READ_ONLY, bytes.len() as u64),
+        Node::StoredLazy(snap) => fill_stat_ino(out, fs_store_lazy::ino(&file.path, snap.ident), S_IFREG, snap.len, boot_secs()),
         Node::StoredSnapshot(bytes) => {
             if is_persistent(&file.path) {
                 fill_stat_at(out, &file.path, S_IFREG, bytes.len() as u64, boot_secs())
@@ -3482,7 +3849,7 @@ pub unsafe extern "C" fn fstat64(fd: c_int, out: *mut Stat64) -> c_int {
                 fill_stat(out, &file.path, S_IFREG_READ_ONLY, bytes.len() as u64)
             }
         }
-        Node::Ram(ram) => fill_stat_at(out, &file.path, S_IFREG, ram.bytes.lock().len() as u64, ram.mtime()),
+        Node::Ram(ram) => fill_ram_stat(out, ram.ino(&file.path), S_IFREG, ram.bytes.lock().len() as u64, ram.mtime()),
         Node::MountedFile(mf) => {
             let _ = (mf.mode, mf.mtime);
             match mf.slot.stat_ino(mf.ino) {
@@ -3718,9 +4085,16 @@ pub unsafe extern "C" fn mkdir(path: *const c_char, _mode: u32) -> c_int {
     if std_relative(&path).is_some() || is_proc_path(&path) {
         return fail(EROFS);
     }
-    FS.lock().ram.insert(path, RamNode::Dir);
+    let mut fs = FS.lock();
+    fs.namespace_changed(&path);
+    fs.dir_mtimes.insert(path.clone(), next_ram_mtime());
+    fs.ram.insert(path, RamNode::Dir);
     0
 }
+
+/// Serializes persistent namespace mutations (rename/unlink/rmdir) across the store I/O window.
+/// Lock order: `PERSIST_NS` -> `FS` -> `RamFile::bytes`.
+static PERSIST_NS: Lock<()> = Lock::new(());
 
 unsafe fn remove(dirfd: c_int, path: *const c_char, folder: bool) -> c_int {
     let (path, _guard) = match resolve(dirfd, path) {
@@ -3730,7 +4104,10 @@ unsafe fn remove(dirfd: c_int, path: *const c_char, folder: bool) -> c_int {
     if is_mnt_path(&path) {
         return fail(EROFS);
     }
-    if vault_fs::contains(&path) { return vault_fs::remove(&path, folder).map_or_else(|e| fail(e), |_| 0); }
+    if vault_fs::contains(&path) {
+        return vault_fs::remove(&path, folder).map_or_else(fail, |_| { FS.lock().namespace_changed(&path); 0 });
+    }
+    let _ns = (is_persistent(&path) || is_src_overlay_file(&path)).then(|| PERSIST_NS.lock());
     let removed;
     {
         let mut fs = FS.lock();
@@ -3739,7 +4116,11 @@ unsafe fn remove(dirfd: c_int, path: *const c_char, folder: bool) -> c_int {
             Some(RamNode::File(_)) if folder => return fail(ENOTDIR),
             Some(RamNode::Dir) if !folder => return fail(EISDIR),
             Some(RamNode::Dir) if fs.ram_has_below(&path) => return fail(ENOTEMPTY),
-            Some(_) => removed = fs.ram.remove(&path),
+            Some(_) => {
+                removed = fs.ram.remove(&path);
+                fs.namespace_changed(&path);
+                fs.dir_mtimes.remove(&path);
+            }
             None => removed = None,
         }
     }
@@ -3751,9 +4132,14 @@ unsafe fn remove(dirfd: c_int, path: *const c_char, folder: bool) -> c_int {
             if let Err(e) = persist_delete(&ov_key) {
                 return fail(e);
             }
+            if removed.is_none() { FS.lock().namespace_changed(&path); }
         }
         if matches!(lookup_src_git(rel), Some(Found::GitBlob(..))) {
-            FS.lock().ram.insert(path.clone(), RamNode::Tombstone);
+            {
+                let mut fs = FS.lock();
+                fs.ram.insert(path.clone(), RamNode::Tombstone);
+                fs.namespace_changed(&path);
+            }
             let del_key = overlay_deleted_key(rel);
             if del_key.len() <= STORE_MAX_KEY_LEN {
                 let _ = persist_put(&del_key, b"1");
@@ -3769,6 +4155,7 @@ unsafe fn remove(dirfd: c_int, path: *const c_char, folder: bool) -> c_int {
             if let Err(e) = persist_delete(&path) {
                 return fail(e);
             }
+            if removed.is_none() { FS.lock().namespace_changed(&path); }
         }
         return if removed.is_some() || stored { 0 } else { fail(ENOENT) };
     }
@@ -3806,7 +4193,15 @@ pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int
         (Err(e), _) | (_, Err(e)) => return fail(e),
     };
     if vault_fs::contains(&old) || vault_fs::contains(&new) {
-        return vault_fs::rename(&old, &new).map_or_else(|e| fail(e), |_| 0);
+        return vault_fs::rename(&old, &new).map_or_else(fail, |_| {
+            let mut fs = FS.lock();
+            fs.namespace_changed(&old);
+            fs.namespace_changed(&new);
+            if let Some(RamNode::File(file)) = fs.ram.get(&new) {
+                file.mtime.store(next_ram_mtime(), Ordering::Relaxed);
+            }
+            0
+        });
     }
     if old == b"/" || new == b"/" { return fail(EROFS); }
     if std_relative(&new).is_some() || is_proc_path(&old) || is_proc_path(&new) || is_mnt_path(&old) || is_mnt_path(&new) {
@@ -3831,9 +4226,11 @@ pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int
             if let Some(child) = fs.ram.remove(&key) {
                 let mut to = dir_prefix(&new);
                 to.extend_from_slice(&key[below.len()..]);
+                fs.moved_node(&key, &to, &child);
                 fs.ram.insert(to, child);
             }
         }
+        fs.moved_node(&old, &new, &node);
         replaced = fs.ram.insert(new, node);
     }
     drop(replaced);
@@ -3843,6 +4240,7 @@ pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int
 /// A rename from or to a path below `/cache`. A file's bytes go to the store under the new
 /// name before the old key is deleted: a cut in between leaves both, never neither.
 fn rename_persistent(old: &[u8], new: &[u8]) -> Result<(), i32> {
+    let _ns = PERSIST_NS.lock();
     if old == new {
         return if lookup(old).is_some() { Ok(()) } else { Err(ENOENT) };
     }
@@ -3854,14 +4252,17 @@ fn rename_persistent(old: &[u8], new: &[u8]) -> Result<(), i32> {
         RamNode::Dir => Some(None),
         RamNode::Tombstone => None,
     });
-    let file = match in_ram {
-        Some(Some(file)) => file,
+    let (file, old_was_ram) = match in_ram {
+        Some(Some(file)) => (file, true),
         Some(None) => {
             // A folder: one the image made, with nothing below it in the store.
             if is_persistent(old) && !stored_keys(&dir_prefix(old)).is_empty() {
                 return Err(EXDEV);
             }
             let mut fs = FS.lock();
+            if !matches!(fs.ram.get(old), Some(RamNode::Dir)) {
+                return Err(ENOENT);
+            }
             if fs.ram.contains_key(new) {
                 return Err(EEXIST);
             }
@@ -3870,19 +4271,21 @@ fn rename_persistent(old: &[u8], new: &[u8]) -> Result<(), i32> {
             if moved.iter().any(|key| matches!(fs.ram.get(key), Some(RamNode::File(f)) if f.persist.load(Ordering::Relaxed))) {
                 return Err(EXDEV);
             }
-            let node = fs.ram.remove(old).expect("looked up above");
+            let Some(node) = fs.ram.remove(old) else { return Err(ENOENT); };
             for key in moved {
                 if let Some(child) = fs.ram.remove(&key) {
                     let mut to = dir_prefix(new);
                     to.extend_from_slice(&key[below.len()..]);
+                    fs.moved_node(&key, &to, &child);
                     fs.ram.insert(to, child);
                 }
             }
+            fs.moved_node(old, new, &node);
             fs.ram.insert(new.to_vec(), node);
             return Ok(());
         }
         None if is_persistent(old) => match lookup(old) {
-            Some(Found::Stored(_)) => RamFile::new(stored_value(old).ok_or(ENOENT)?, true, false),
+            Some(Found::Stored(_)) => (RamFile::new(stored_value(old).ok_or(ENOENT)?, true, false), false),
             Some(Found::Dir) => return Err(EXDEV),
             Some(_) => return Err(EROFS),
             None => return Err(ENOENT),
@@ -3892,22 +4295,55 @@ fn rename_persistent(old: &[u8], new: &[u8]) -> Result<(), i32> {
     if matches!(lookup(new), Some(Found::Dir)) {
         return Err(EISDIR);
     }
-    let old_stored = is_persistent(old) && stored_len(old).is_some();
-    if is_persistent(new) {
-        let bytes = file.bytes.lock().clone();
-        persist_put(new, &bytes)?;
-        file.persist.store(true, Ordering::Release);
-        file.dirty.store(false, Ordering::Release);
-    } else {
-        file.persist.store(false, Ordering::Release);
-    }
+    // PERSIST_NS covers promotion, rename, unlink and write-back through the old
+    // name until deletion. Resolve all store metadata before replacing the destination.
+    let old_stored = is_persistent(old) && fs_store_lazy::stat_ident_result(old)?.is_some();
+    let committed = if is_persistent(new) {
+        let (snapshot, generation) = {
+            let bytes = file.bytes.lock();
+            (bytes.clone(), file.write_gen.load(Ordering::Acquire))
+        };
+        check_rename_fence(new)?;
+        let ident = persist_put_ident(new, &snapshot)?;
+        let ino = fs_store_lazy::ino(new, ident);
+        Some((generation, ino))
+    } else { None };
+    let mut delete_old_store = old_stored;
     let replaced = {
         let mut fs = FS.lock();
-        fs.ram.remove(old);
-        fs.ram.insert(new.to_vec(), RamNode::File(file))
+        let _bytes = file.bytes.lock();
+        // Revalidate source identity under `FS` without holding an extra strong `Arc` that
+        // would defeat clean eviction below.
+        let same_old = if old_was_ram {
+            matches!(fs.ram.get(old), Some(RamNode::File(cur)) if Arc::ptr_eq(cur, &file))
+        } else {
+            !fs.ram.contains_key(old)
+        };
+        if same_old {
+            fs.ram.remove(old);
+            fs.namespace_changed(old);
+        } else {
+            delete_old_store = false;
+        }
+        fs.namespace_changed(new);
+        file.source.store(source_path(new), Ordering::Release);
+        file.mtime.store(next_ram_mtime(), Ordering::Relaxed);
+        file.persist.store(committed.is_some(), Ordering::Release);
+        let mut evict = false;
+        if let Some((generation, ino)) = committed {
+            file.renamed_ino.store(ino, Ordering::Release);
+            let changed = file.write_gen.load(Ordering::Acquire) != generation;
+            file.dirty.store(changed, Ordering::Release);
+            evict = !changed && Arc::strong_count(&file) == 1;
+        }
+        if evict {
+            fs.ram.remove(new)
+        } else {
+            fs.ram.insert(new.to_vec(), RamNode::File(file.clone()))
+        }
     };
     drop(replaced);
-    if old_stored {
+    if delete_old_store {
         persist_delete(old)?;
     }
     Ok(())
@@ -3939,12 +4375,15 @@ pub unsafe extern "C" fn futimens(fd: c_int, times: *const c_void) -> c_int {
         if ram.persist.load(Ordering::Relaxed) {
             // (a null `times` and UTIME_NOW are now; UTIME_OMIT leaves the time as it is)
             let (sec, nsec) = if times.is_null() { (0, UTIME_NOW) } else { let t = times as *const [i64; 2]; ((*t.add(1))[0], (*t.add(1))[1]) };
-            match nsec {
-                UTIME_OMIT => {}
-                UTIME_NOW => ram.mtime.store(wall_secs(), Ordering::Relaxed),
+            let stamp = match nsec {
+                UTIME_OMIT => return 0,
+                UTIME_NOW => next_ram_mtime(),
                 _ if sec <= 0 => return fail(EINVAL),
-                _ => ram.mtime.store(sec, Ordering::Relaxed),
-            }
+                _ => sec.saturating_mul(NS_PER_SEC).saturating_add(nsec),
+            };
+            let _bytes = ram.bytes.lock();
+            ram.mtime.store(stamp, Ordering::Relaxed);
+            if ram.source.load(Ordering::Acquire) { source_changed(); }
         }
     }
     0
@@ -4212,16 +4651,17 @@ pub unsafe extern "C" fn closedir(stream: *mut DirStream) -> c_int {
 pub(crate) mod test_env {
     use core::cell::UnsafeCell;
     use core::ffi::{c_char, c_int};
-    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use makepad_os_core::abi::{
         CpuTopoEntry, FramebufferInfo, KernelPalTable, PalFaultHandler, PciDeviceDesc, RtThreadConfig, VirtioInputEvent, KERNEL_PAL_MAGIC, KERNEL_PAL_VERSION,
         UsbAudioStreamCfg, UsbBlkDeviceInfo, UsbMidiEvent, UsbSerialConfig, UsbSerialPortInfo,
-        UsbVideoFrameMeta, UsbVideoStreamCfg, UsbXferReq,
+        UsbVideoFrameMeta, UsbVideoStreamCfg, UsbXferReq, StoreKvSnap, PAL_MAP_DECOMMIT, PAL_MAP_FIXED, PAL_MAP_FIXED_NOREPLACE,
     };
     use makepad_os_core::ota::OtaPatchMeta;
     use makepad_os_core::hal::HalError;
     use makepad_os_core::store::{workspace_len, BlockDevice, Store, STORE_BLOCK_SIZE};
     use std::alloc::Layout;
+    use std::collections::BTreeMap;
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::thread::ThreadId;
     use std::time::Duration;
@@ -4232,6 +4672,7 @@ pub(crate) mod test_env {
     pub const EIO: i32 = 5;
     pub const EBADF: i32 = 9;
     pub const EAGAIN: i32 = 11;
+    pub const ENOMEM: i32 = 12;
     pub const EACCES: i32 = 13;
     pub const EFAULT: i32 = 14;
     pub const EEXIST: i32 = 17;
@@ -4533,23 +4974,57 @@ pub(crate) mod test_env {
     pub struct TestStoreState {
         pub disk: MemDisk,
         pub ws: Vec<u8>,
+        next_handle: u64,
+        pub direct_maps: bool,
+        snapshots: BTreeMap<u64, (Vec<u8>, u64)>,
+        pub counts: StoreCounts,
     }
 
+    #[derive(Copy, Clone, Default)]
+    pub struct StoreCounts {
+        pub gets: usize,
+        pub lists: usize,
+        pub gets_with_buffer: usize,
+        pub opens: usize,
+        pub range_calls: usize,
+        pub range_bytes: usize,
+        pub last_range_len: usize,
+        pub map_calls: usize,
+    }
+
+    pub fn store_counts() -> StoreCounts { TEST_STORE.lock().unwrap().as_ref().unwrap().counts }
+
+    pub fn open_handles() -> usize { TEST_STORE.lock().unwrap().as_ref().unwrap().snapshots.len() }
+
     pub static TEST_STORE: Mutex<Option<TestStoreState>> = Mutex::new(None);
+    static STORE_SEQ: AtomicU64 = AtomicU64::new(1);
+    static STORE_SOURCE_SEQ: AtomicU64 = AtomicU64::new(1);
+    extern "C" fn pal_store_seq() -> u64 { STORE_SEQ.load(Ordering::Acquire) }
+    extern "C" fn pal_store_source_seq() -> u64 { STORE_SOURCE_SEQ.load(Ordering::Acquire) }
     pub static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     pub fn install_fresh_store(blocks: usize) {
+        crate::heap::clear_file_maps_for_test();
         let mut disk = MemDisk::new(blocks);
         let mut ws = vec![0u8; workspace_len(blocks as u64)];
         Store::format(&mut disk, &mut ws).unwrap();
-        *TEST_STORE.lock().unwrap() = Some(TestStoreState { disk, ws });
         // Reset global VFS state cleanly for the test.
         {
             let mut fs = super::FS.lock();
             fs.fds.clear();
             fs.ram.clear();
+            fs.dir_mtimes.clear();
             fs.cwd.clear();
         }
+        let mut slot = TEST_STORE.lock().unwrap();
+        *slot = Some(TestStoreState {
+            disk, ws, next_handle: 1,
+            direct_maps: false, snapshots: BTreeMap::new(), counts: StoreCounts::default(),
+        });
+        STORE_SEQ.fetch_add(1, Ordering::Release);
+        STORE_SOURCE_SEQ.fetch_add(1, Ordering::Release);
+        drop(slot);
+        *super::MIRROR.write() = None;
         *super::GIT_MOUNT.write() = None;
         *super::GIT_COMMERCIAL_MOUNT.write() = None;
         super::GIT_MOUNT_TRIED.store(false, Ordering::Release);
@@ -4567,7 +5042,12 @@ pub(crate) mod test_env {
         let mut guard = TEST_STORE.lock().unwrap();
         let st = guard.as_mut().expect("test store installed");
         let mut store = Store::mount(&mut st.disk, &mut st.ws).unwrap();
-        f(&mut store)
+        let before = (store.superblock().generation, store.source_generation());
+        let result = f(&mut store);
+        let after = (store.superblock().generation, store.source_generation());
+        if after.0 != before.0 { STORE_SEQ.fetch_add(after.0 - before.0, Ordering::Release); }
+        if after.1 != before.1 { STORE_SOURCE_SEQ.fetch_add(after.1 - before.1, Ordering::Release); }
+        result
     }
 
     pub fn tamper_disk_byte(byte_offset: usize) {
@@ -4578,10 +5058,16 @@ pub(crate) mod test_env {
 
     extern "C" fn pal_store_get(key: *const u8, key_len: usize, out: *mut u8, cap: usize) -> i64 {
         let k = unsafe { core::slice::from_raw_parts(key, key_len) };
+        {
+            let mut slot = TEST_STORE.lock().unwrap();
+            let counts = &mut slot.as_mut().unwrap().counts;
+            counts.gets += 1;
+            counts.gets_with_buffer += usize::from(cap > 0);
+        }
         with_store(|store| match store.stat_kv(k) {
             Ok(Some(rec)) => {
                 let len = rec.byte_len as usize;
-                if cap < len {
+                if cap == 0 || cap < len {
                     return len as i64;
                 }
                 let dst = unsafe { core::slice::from_raw_parts_mut(out, len) };
@@ -4595,14 +5081,107 @@ pub(crate) mod test_env {
         })
     }
 
+    std::thread_local! {
+        pub static PUT_ERRNO: core::cell::Cell<i32> = const { core::cell::Cell::new(0) };
+        pub static LIST_ERRNO: core::cell::Cell<i32> = const { core::cell::Cell::new(0) };
+        pub static BEFORE_PUT: core::cell::Cell<Option<Box<dyn FnOnce()>>> = const { core::cell::Cell::new(None) };
+        pub static RANGE_ERRNO: core::cell::Cell<i32> = const { core::cell::Cell::new(0) };
+        pub static BEFORE_SRC_LIST: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
+    }
+
     extern "C" fn pal_store_put(key: *const u8, key_len: usize, data: *const u8, data_len: usize) -> i32 {
+        pal_store_put_ident(key, key_len, data, data_len, core::ptr::null_mut())
+    }
+
+    extern "C" fn pal_store_put_ident(key: *const u8, key_len: usize, data: *const u8, data_len: usize, out: *mut u64) -> i32 {
         let k = unsafe { core::slice::from_raw_parts(key, key_len) };
+        if let Some(hook) = BEFORE_PUT.take() { hook(); }
+        let err = PUT_ERRNO.with(|e| e.replace(0));
+        if err != 0 { return -err; }
         let v = unsafe { core::slice::from_raw_parts(data, data_len) };
-        with_store(|store| match store.put_kv(k, v) {
-            Ok(()) => 0,
+        let mut guard = TEST_STORE.lock().unwrap();
+        let st = guard.as_mut().unwrap();
+        let mut store = Store::mount(&mut st.disk, &mut st.ws).unwrap();
+        match store.put_kv_ident(k, v) {
+            Ok(ident) => {
+                STORE_SEQ.fetch_add(1, Ordering::Release);
+                if !k.starts_with(b"/cache/") { STORE_SOURCE_SEQ.fetch_add(1, Ordering::Release); }
+                if !out.is_null() { unsafe { out.write(ident); } }
+                0
+            }
             Err(HalError::NoSpace) => -ENOSPC,
             Err(_) => -EIO,
+        }
+    }
+
+    extern "C" fn pal_store_kv_stat(key: *const u8, key_len: usize, len: *mut u64, ident: *mut u64) -> i32 {
+        let key = unsafe { core::slice::from_raw_parts(key, key_len) };
+        with_store(|s| match s.snapshot_kv(key) {
+            Ok(snap) => {
+                if !len.is_null() { unsafe { len.write(u64::from(snap.byte_len)); } }
+                if !ident.is_null() { unsafe { ident.write(snap.ident()); } }
+                0
+            }
+            Err(HalError::NotFound) => -ENOENT,
+            Err(_) => -EIO,
         })
+    }
+
+    extern "C" fn pal_store_kv_open(key: *const u8, key_len: usize, out: *mut StoreKvSnap) -> i32 {
+        let key = unsafe { core::slice::from_raw_parts(key, key_len) };
+        let mut guard = TEST_STORE.lock().unwrap();
+        let st = guard.as_mut().unwrap();
+        st.counts.opens += 1;
+        let mut store = Store::mount(&mut st.disk, &mut st.ws).unwrap();
+        let snap = match store.snapshot_kv(key) {
+            Ok(snap) => snap,
+            Err(HalError::NotFound) => return -ENOENT,
+            Err(_) => return -EIO,
+        };
+        if st.snapshots.len() == 64 { return -ENOMEM; }
+        let mut bytes = vec![0; snap.byte_len as usize];
+        if store.get_kv(key, &mut bytes).is_err() { return -EIO; }
+        let ident = snap.ident();
+        let handle = st.next_handle;
+        st.next_handle += 1;
+        unsafe { out.write(StoreKvSnap { handle, ident, byte_len: bytes.len() as u64 }); }
+        st.snapshots.insert(handle, (bytes, ident));
+        0
+    }
+
+    extern "C" fn pal_store_read_kv_range(handle: u64, off: u64, out: *mut u8, len: usize) -> i64 {
+        let err = RANGE_ERRNO.replace(0);
+        if err != 0 { return -i64::from(err); }
+        let mut guard = TEST_STORE.lock().unwrap();
+        let st = guard.as_mut().unwrap();
+        st.counts.range_calls += 1;
+        st.counts.last_range_len = len;
+        let Some((bytes, _)) = st.snapshots.get(&handle) else { return -i64::from(EBADF) };
+        let start = off.min(bytes.len() as u64) as usize;
+        let n = len.min(bytes.len() - start);
+        if n != 0 { unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr().add(start), out, n) }; }
+        st.counts.range_bytes += n;
+        n as i64
+    }
+
+    extern "C" fn pal_vm_map_store_kv(handle: u64, off: u64, len: usize, prot: u32, flags: u32, hint: u64) -> u64 {
+        let data = {
+            let mut store = TEST_STORE.lock().unwrap();
+            let st = store.as_mut().unwrap();
+            st.counts.map_calls += 1;
+            if !st.direct_maps { return 0; }
+            let Some((bytes, _)) = st.snapshots.get(&handle) else { return 0 };
+            bytes.get(off as usize..).unwrap_or_default().to_vec()
+        };
+        let va = stub_vm_map(hint, len, prot, flags);
+        if va != 0 {
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, len.min(data.len())) };
+        }
+        va
+    }
+
+    extern "C" fn pal_store_kv_close(handle: u64) -> i32 {
+        if TEST_STORE.lock().unwrap().as_mut().unwrap().snapshots.remove(&handle).is_some() { 0 } else { -EBADF }
     }
 
     extern "C" fn pal_store_delete(key: *const u8, key_len: usize) -> i32 {
@@ -4615,7 +5194,13 @@ pub(crate) mod test_env {
     }
 
     extern "C" fn pal_store_list(prefix: *const u8, prefix_len: usize, out: *mut u8, cap: usize) -> i64 {
+        TEST_STORE.lock().unwrap().as_mut().unwrap().counts.lists += 1;
         let p = unsafe { core::slice::from_raw_parts(prefix, prefix_len) };
+        let err = LIST_ERRNO.take();
+        if err != 0 { return -i64::from(err); }
+        if p == b"/src/" {
+            if let Some(commit) = BEFORE_SRC_LIST.take() { commit(); }
+        }
         with_store(|store| {
             let mut buf = Vec::new();
             if store.for_each_kv(p, |rec| {
@@ -4679,6 +5264,7 @@ pub(crate) mod test_env {
     static VM_MAP_CALLS: AtomicUsize = AtomicUsize::new(0);
     static VM_UNMAP_CALLS: AtomicUsize = AtomicUsize::new(0);
     static VM_UNMAP_RELEASED: AtomicUsize = AtomicUsize::new(0);
+    pub static LAST_PROTECT: Mutex<(u64, usize, u32)> = Mutex::new((0, 0, 0));
 
     /// `vm_map_anon` calls, `vm_unmap` calls, and the unmaps that gave a whole mapping back.
     pub fn vm_counts() -> [usize; 3] {
@@ -4701,16 +5287,66 @@ pub(crate) mod test_env {
         VmHooks(())
     }
 
-    extern "C" fn stub_vm_map(_: u64, len: usize, _: u32, _: u32) -> u64 {
+    extern "C" fn stub_vm_map(hint: u64, len: usize, _: u32, flags: u32) -> u64 {
         VM_MAP_CALLS.fetch_add(1, Ordering::Relaxed);
         let hook = VM_HOOKS.lock().unwrap_or_else(PoisonError::into_inner).0;
         if let Some(hook) = hook {
             hook();
         }
-        let Some(layout) = len.max(1).checked_next_multiple_of(4096).and_then(|size| Layout::from_size_align(size, 4096).ok()) else { return 0 };
-        let base = unsafe { std::alloc::alloc_zeroed(layout) } as u64;
-        if base != 0 {
-            VM_REGIONS.lock().unwrap_or_else(PoisonError::into_inner).push((base, len, layout));
+        stub_map_bytes(hint, len, flags, &[])
+    }
+
+    pub static LAST_COPY: Mutex<(u64, usize, u32)> = Mutex::new((0, 0, 0));
+
+    extern "C" fn stub_vm_map_copy(hint: u64, len: usize, prot: u32, flags: u32, src: *const u8, src_len: usize) -> u64 {
+        if !makepad_os_core::abi::valid_map_copy(len, prot, flags, src, src_len) { return 0; }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(src_len).is_err() { return 0; }
+        if src_len != 0 { bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(src, src_len) }); }
+        let va = stub_map_bytes(hint, len, flags, &bytes);
+        if va != 0 { *LAST_COPY.lock().unwrap() = (va, len, prot); }
+        va
+    }
+
+    fn stub_map_bytes(hint: u64, len: usize, flags: u32, bytes: &[u8]) -> u64 {
+        let page = pal().page_size as usize;
+        let Some(layout) = len.max(1).checked_next_multiple_of(page).and_then(|size| Layout::from_size_align(size, page).ok()) else { return 0 };
+        let mut regions = VM_REGIONS.lock().unwrap_or_else(PoisonError::into_inner);
+        let fixed = flags & (PAL_MAP_FIXED | PAL_MAP_FIXED_NOREPLACE | PAL_MAP_DECOMMIT) != 0;
+        let mut within_backing = false;
+        if fixed {
+            let Some(end) = hint.checked_add(layout.size() as u64) else { return 0 };
+            if hint == 0 || hint % page as u64 != 0 { return 0; }
+            for (base, mapped, backing) in &mut *regions {
+                let live_end = *base + *mapped as u64;
+                let backing_end = *base + backing.size() as u64;
+                if hint >= backing_end || end <= *base { continue; }
+                if hint < *base || hint > live_end || end > backing_end { return 0; }
+                if hint < live_end && flags == PAL_MAP_FIXED_NOREPLACE { return 0; }
+                if end > live_end && flags & PAL_MAP_DECOMMIT != 0 { return 0; }
+                // A shrink retains the host allocation. Its vacant suffix can be
+                // mapped again, including with NOREPLACE.
+                *mapped = (*mapped).max((end - *base) as usize);
+                within_backing = true;
+                break;
+            }
+        }
+        let base = if within_backing { hint } else {
+            if flags & PAL_MAP_DECOMMIT != 0 { return 0; }
+            let base = unsafe { std::alloc::alloc_zeroed(layout) } as u64;
+            if base == 0 { return 0; }
+            if fixed && base != hint {
+                unsafe { std::alloc::dealloc(base as *mut u8, layout); }
+                return 0;
+            }
+            regions.push((base, layout.size(), layout));
+            base
+        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), base as *mut u8, bytes.len());
+            if within_backing {
+                core::ptr::write_bytes((base as *mut u8).add(bytes.len()), 0, layout.size() - bytes.len());
+            }
         }
         base
     }
@@ -4720,18 +5356,33 @@ pub(crate) mod test_env {
         if let Some(hook) = hook {
             hook();
         }
+        let Some(len) = len.checked_next_multiple_of(pal().page_size as usize) else { return -EINVAL };
         let region = {
             let mut regions = VM_REGIONS.lock().unwrap_or_else(PoisonError::into_inner);
-            regions.iter().position(|&(base, mapped, _)| base == addr && mapped == len).map(|at| regions.swap_remove(at))
+            if let Some(at) = regions.iter().position(|&(base, mapped, _)| base == addr && mapped == len) {
+                Some(regions.swap_remove(at))
+            } else {
+                // A shrink releases the tail logically; deallocate the original Layout
+                // when the remaining prefix is unmapped.
+                for (base, mapped, _) in regions.iter_mut() {
+                    if addr > *base && addr.checked_add(len as u64) == base.checked_add(*mapped as u64) {
+                        *mapped = (addr - *base) as usize;
+                        break;
+                    }
+                }
+                None
+            }
         };
-        // Part of a mapping stays allocated, as the old stub left every mapping.
         if let Some((base, _, layout)) = region {
             VM_UNMAP_RELEASED.fetch_add(1, Ordering::Relaxed);
             unsafe { std::alloc::dealloc(base as *mut u8, layout) };
         }
         0
     }
-    extern "C" fn stub_vm_protect(_: u64, _: usize, _: u32) -> i32 { 0 }
+    extern "C" fn stub_vm_protect(addr: u64, len: usize, prot: u32) -> i32 {
+        *LAST_PROTECT.lock().unwrap() = (addr, len, prot);
+        0
+    }
     extern "C" fn stub_vm_arena() -> u64 { 0 }
     extern "C" fn stub_heap_alloc(_: usize, _: usize) -> *mut u8 { core::ptr::null_mut() }
     extern "C" fn stub_heap_dealloc(_: *mut u8, _: usize, _: usize) {}
@@ -5024,6 +5675,18 @@ pub(crate) mod test_env {
         if class <= SCHED_CLASS_IDLE && pref <= CORE_PREF_LITTLE_ONLY { 0 } else { -EINVAL }
     }
     extern "C" fn stub_thread_current_cpu() -> u32 { 0 }
+    extern "C" fn reboot_mode(mode: u32) -> i32 {
+        if mode > makepad_os_core::abi::REBOOT_SAFE_MODE { -EINVAL } else { -ENOSYS }
+    }
+
+    extern "C" fn boot_notify(event: u32) -> i32 {
+        use makepad_os_core::abi::{BOOT_NOTIFY_APP_FIRST_FRAME, BOOT_NOTIFY_APP_EXITED, BOOT_NOTIFY_APP_FAILED, BOOT_NOTIFY_APP_VERIFIED};
+        match event {
+            BOOT_NOTIFY_APP_FIRST_FRAME | BOOT_NOTIFY_APP_EXITED | BOOT_NOTIFY_APP_FAILED | BOOT_NOTIFY_APP_VERIFIED => 0,
+            _ => -EINVAL,
+        }
+    }
+
     extern "C" fn stub_thread_cpu_ns() -> u64 { stub_monotonic_ns() }
 
     static MOCK_PAL: KernelPalTable = KernelPalTable {
@@ -5142,10 +5805,23 @@ pub(crate) mod test_env {
         thread_set_sched: stub_thread_set_sched,
         thread_current_cpu: stub_thread_current_cpu,
         thread_cpu_ns: stub_thread_cpu_ns,
+        reboot_mode,
+        boot_notify,
+        store_kv_open: pal_store_kv_open,
+        store_read_kv_range: pal_store_read_kv_range,
+        vm_map_store_kv: pal_vm_map_store_kv,
+        store_kv_close: pal_store_kv_close,
+        store_seq: pal_store_seq,
+        store_source_seq: pal_store_source_seq,
+        store_put_ident: pal_store_put_ident,
+        store_kv_stat: pal_store_kv_stat,
+        vm_map_copy: stub_vm_map_copy,
     };
 
+    static MOCK_PAL_16K: KernelPalTable = KernelPalTable { page_size: 16384, ..MOCK_PAL };
+    std::thread_local! { pub static USE_16K: core::cell::Cell<bool> = const { core::cell::Cell::new(false) }; }
     pub fn pal() -> &'static KernelPalTable {
-        &MOCK_PAL
+        if USE_16K.get() { &MOCK_PAL_16K } else { &MOCK_PAL }
     }
 }
 
@@ -5367,6 +6043,14 @@ mod tests {
     }
 
     #[test]
+    fn persist_put_preserves_errno() {
+        for raw in [ENOMEM, EINVAL, EFAULT, ENOSPC, ENAMETOOLONG, ENODEV] {
+            test_env::PUT_ERRNO.with(|e| e.set(raw));
+            assert_eq!(persist_put(b"/cache/test", b"bytes"), Err(if raw == ENODEV { EIO } else { raw }));
+        }
+    }
+
+    #[test]
     fn dev_usb_serial_and_block_nodes() {
         let _guard = test_env::TEST_SERIAL.lock().unwrap();
         test_env::install_fresh_store(makepad_os_core::store::STORE_MIN_BLOCKS as usize);
@@ -5475,6 +6159,7 @@ mod tests {
             &built.idx,
         );
         assert!(std_bundle().is_none(), "MKPSTD01 must be completely absent");
+        assert!(git_mount_has_std());
 
         // 1. Read /std/core/src/lib.rs (aliased from /src/libs/relax/compiler/std/...) and
         //    /src/os/makepad_os/kernel/src/main.rs.
@@ -5547,7 +6232,7 @@ mod tests {
         let base = build_pack_and_index(&base_objects, PackBuildOptions::default()).unwrap();
         let commercial = build_pack_and_index(&objects, PackBuildOptions::default()).unwrap();
         install_pack_extent(
-            STORE_EXTENT_ID_GIT_PACK, base_head, base_tree, GIT_EXTENT_FLAG_SPARSE_TREE,
+            STORE_EXTENT_ID_GIT_PACK, base_head, base_tree, GIT_EXTENT_FLAG_SPARSE_TREE | GIT_EXTENT_FLAG_CONTAINS_STD,
             &base.pack, &base.idx,
         );
         let (lba, _, _) = install_pack_extent(
@@ -5560,6 +6245,7 @@ mod tests {
         assert_eq!(git_commercial_tree_oid(), Some(*tree.as_bytes()));
         assert_eq!(git_head_oid(), Some(*base_head.as_bytes()));
         assert_eq!(git_tree_oid(), Some(*base_tree.as_bytes()));
+        assert!(!git_mount_has_std(), "the flag alone cannot establish a mounted /std");
         assert_eq!(read_all_via_c_api("/src/apps/wm/Cargo.toml").unwrap(), b"wm");
         assert_eq!(list_dir_via_c_api("/src/apps"), [("commercial".into(), DT_DIR), ("wm".into(), DT_DIR)]);
         assert_eq!(list_dir_via_c_api("/src/apps/commercial"), [("dso".into(), DT_DIR)]);
@@ -5586,6 +6272,83 @@ mod tests {
         assert_eq!(git_commercial_tree_oid(), None);
         assert!(lookup(b"/src/apps/commercial").is_none());
         assert_eq!(list_dir_via_c_api("/src/apps"), [("wm".into(), DT_DIR)]);
+    }
+
+    #[test]
+    fn src_lookup_makes_no_store_calls_with_empty_overlay() {
+        let _guard = test_env::TEST_SERIAL.lock().unwrap();
+        install_mirror_test_tree();
+        let _ = mirror();
+        let before = test_env::store_counts();
+        assert!(matches!(lookup(b"/src/a.rs"), Some(Found::GitBlob(..))));
+        assert!(matches!(lookup(b"/src/sub"), Some(Found::Dir)));
+        assert!(lookup(b"/src/missing").is_none());
+        let after = test_env::store_counts();
+        assert_eq!((after.gets, after.lists), (before.gets, before.lists));
+    }
+
+    fn install_mirror_test_tree() {
+        test_env::install_fresh_store(64);
+        let (commit, tree, objects) = make_git_commit(&[("a.rs", b"a"), ("sub/b.rs", b"b")], None, "mirror");
+        let pack = build_pack_and_index(&objects, PackBuildOptions::default()).unwrap();
+        install_pack_extent(STORE_EXTENT_ID_GIT_PACK, commit, tree, GIT_EXTENT_FLAG_SPARSE_TREE, &pack.pack, &pack.idx);
+        reload_git_mount().unwrap();
+    }
+
+    #[test]
+    fn overlay_put_visible_after_seq_bump() {
+        let _guard = test_env::TEST_SERIAL.lock().unwrap();
+        install_mirror_test_tree();
+        let old = mirror();
+        persist_put(b"/overlay/src/a.rs", b"edited").unwrap();
+        assert!(mirror().seq > old.seq);
+        assert!(!old.has(b"/overlay/src/a.rs"));
+        assert_eq!(read_all_via_c_api("/src/a.rs").unwrap(), b"edited");
+    }
+
+    #[test]
+    fn deleted_tombstone_hides_git_file() {
+        let _guard = test_env::TEST_SERIAL.lock().unwrap();
+        install_mirror_test_tree();
+        assert!(lookup(b"/src/a.rs").is_some());
+        persist_put(b"/overlay/deleted/a.rs", b"").unwrap();
+        test_env::LIST_ERRNO.set(EIO);
+        assert!(lookup(b"/src/a.rs").is_none(), "a failed overlay list must still respect the tombstone");
+        assert!(lookup(b"/src/a.rs").is_none());
+        assert_eq!(list_dir_via_c_api("/src"), [("sub".into(), DT_DIR)]);
+        persist_delete(b"/overlay/deleted/a.rs").unwrap();
+        assert!(matches!(lookup(b"/src/a.rs"), Some(Found::GitBlob(..))));
+    }
+
+    #[test]
+    fn list_dir_src_has_no_per_entry_stats() {
+        let _guard = test_env::TEST_SERIAL.lock().unwrap();
+        install_mirror_test_tree();
+        persist_put(b"/overlay/deleted/a.rs", b"").unwrap();
+        persist_put(b"/overlay/src/new.rs", b"overlay").unwrap();
+        persist_put(b"/src/raw.rs", b"raw").unwrap();
+        let _ = mirror();
+        let before = test_env::store_counts();
+        assert_eq!(list_dir_via_c_api("/src"), [("new.rs".into(), DT_REG), ("raw.rs".into(), DT_REG), ("sub".into(), DT_DIR)]);
+        let after = test_env::store_counts();
+        assert_eq!((after.gets, after.lists), (before.gets, before.lists));
+    }
+
+    #[test]
+    fn external_commit_invalidates_mirror() {
+        let _guard = test_env::TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        assert!(lookup(b"/src/sub/new").is_none());
+        test_env::with_store(|s| s.put_kv(b"/src/sub/new", b"external").unwrap());
+        assert!(matches!(lookup(b"/src/sub"), Some(Found::Dir)));
+        assert!(matches!(lookup(b"/src/sub/new"), Some(Found::Stored(8))));
+        // The overlay enumeration sees the old generation. Commit its tombstone
+        // before the /src/ enumeration so only a retried snapshot can see it.
+        test_env::with_store(|s| s.put_kv(b"/src/other", b"").unwrap());
+        test_env::BEFORE_SRC_LIST.set(Some(|| {
+            test_env::with_store(|s| s.put_kv(b"/overlay/deleted/sub/new", b"").unwrap());
+        }));
+        assert!(lookup(b"/src/sub/new").is_none(), "published a snapshot assembled across a commit");
     }
 
     #[test]
@@ -5802,7 +6565,7 @@ mod tests {
             for (j, b) in payload.iter_mut().enumerate() {
                 *b = ((i * 37 + j * 13) & 0xff) as u8;
             }
-            test_env::with_store(|store| store.put_kv(key.as_bytes(), &payload).unwrap());
+            persist_put(key.as_bytes(), &payload).unwrap();
         }
 
         // Verify free space dropped by at least 20 MiB.
@@ -5814,19 +6577,42 @@ mod tests {
         for i in 0..20usize {
             let path = format!("/cache/relax/crate_{i:02}.rcs");
             let c_path = CString::new(path.as_str()).unwrap();
+            let before = test_env::store_counts();
             let fd = unsafe { open(c_path.as_ptr(), 0, 0) }; // O_RDONLY == 0
             assert!(fd >= 0, "O_RDONLY open of {path} failed");
-            assert!(is_file(fd), "StoredSnapshot must be mappable");
+            let opened = test_env::store_counts();
+            assert_eq!(opened.opens, before.opens + 1);
+            assert_eq!(opened.gets_with_buffer, 0, "read-only open fetched a whole KV value");
+            assert_eq!(opened.range_calls, before.range_calls, "read-only open read file data");
+            assert!(mmap_file(fd).is_some() && lazy_backing(fd).is_some());
 
             let mut st = unsafe { core::mem::zeroed::<Stat64>() };
             assert_eq!(unsafe { fstat64(fd, &mut st) }, 0);
             assert_eq!(st.size as usize, chunk_len);
+            let ino = st.ino;
+            assert_eq!(unsafe { stat64(c_path.as_ptr(), &mut st) }, 0);
+            assert_eq!(st.ino, ino, "stat and fstat must identify the same snapshot");
             assert_eq!(lseek64(fd, 0, 2) as usize, chunk_len);
 
-            let mut head = [0u8; 64];
-            read_at(fd, 0, &mut head).unwrap();
-            for (j, &b) in head.iter().enumerate() {
-                assert_eq!(b, ((i * 37 + j * 13) & 0xff) as u8);
+            for off in [0, 4091, chunk_len - 10, chunk_len] {
+                let mut buf = [0xa5; 64];
+                let n = buf.len().min(chunk_len - off);
+                assert_eq!(unsafe { pread64(fd, buf.as_mut_ptr().cast(), buf.len(), off as i64) }, n as isize);
+                for (j, &b) in buf[..n].iter().enumerate() {
+                    assert_eq!(b, ((i * 37 + (off + j) * 13) & 0xff) as u8);
+                }
+                assert!(buf[n..].iter().all(|&b| b == 0xa5));
+            }
+            if i == 0 {
+                let mut whole = vec![0xa5; chunk_len + 5];
+                let before = test_env::store_counts();
+                file(fd).unwrap().read_at(0, &mut whole).unwrap();
+                let after = test_env::store_counts();
+                assert_eq!(after.range_calls - before.range_calls, 1, "whole-record CRC needs one request");
+                assert_eq!(after.last_range_len, chunk_len);
+                assert_eq!(after.range_bytes - before.range_bytes, chunk_len);
+                assert!(whole[..chunk_len].iter().enumerate().all(|(j, &b)| b == (j * 13) as u8));
+                assert_eq!(whole[chunk_len..], [0xa5; 5]);
             }
             assert_eq!(close(fd), 0);
         }
@@ -5855,6 +6641,392 @@ mod tests {
         assert_eq!(unsafe { rename(c_tmp.as_ptr(), c_dst.as_ptr()) }, 0);
         assert_eq!(stored_value(b"/cache/jit_boot_manifest.bin"), Some(payload.to_vec()));
         assert_eq!(stored_len(b"/cache/jit_boot_manifest.bin.tmp"), None);
+    }
+
+    #[test]
+    fn fs_store_lazy_snapshot_survives_rename_replace() {
+        let _serial = test_env::TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        let (a, b) = (c"/cache/a", c"/cache/b");
+        persist_put(a.to_bytes(), b"first").unwrap();
+        persist_put(b.to_bytes(), b"later").unwrap();
+        unsafe {
+            let old = open(a.as_ptr(), 0, 0);
+            let mut st: Stat64 = core::mem::zeroed();
+            assert_eq!(fstat64(old, &mut st), 0);
+            let first_ino = st.ino;
+            assert_eq!(rename(b.as_ptr(), a.as_ptr()), 0);
+            let mut buf = [0; 5];
+            assert_eq!(pread64(old, buf.as_mut_ptr().cast(), buf.len(), 0), 5);
+            assert_eq!(&buf, b"first");
+            assert_eq!(fstat64(old, &mut st), 0);
+            assert_eq!(st.ino, first_ino);
+            assert_eq!(stat64(a.as_ptr(), &mut st), 0);
+            assert_ne!(st.ino, first_ino);
+            let second_ino = st.ino;
+            let new = open(a.as_ptr(), 0, 0);
+            let new_snapshot = lazy_backing(new).unwrap();
+            assert_eq!(second_ino, fs_store_lazy::ino(a.to_bytes(), new_snapshot.ident));
+            drop(new_snapshot);
+            assert_eq!(fstat64(new, &mut st), 0);
+            assert_eq!(st.ino, second_ino);
+            assert_eq!(read(new, buf.as_mut_ptr().cast(), buf.len()), 5);
+            assert_eq!(&buf, b"later");
+            assert_eq!(close(new), 0);
+            assert_eq!(close(old), 0);
+            assert_eq!(test_env::open_handles(), 0);
+            assert!(!FS.lock().ram.contains_key(a.to_bytes()),
+                "clean rename of closed temp file must evict RAM copy once committed to store");
+
+            // A writer that remains open across rename still owns the live destination.
+            let writer = open(b.as_ptr(), O_RDWR | O_CREAT, 0);
+            assert!(writer >= 0);
+            assert_eq!(write(writer, b"third".as_ptr().cast(), 5), 5);
+            assert_eq!(rename(b.as_ptr(), a.as_ptr()), 0);
+            let (_, id) = fs_store_lazy::stat_ident(a.to_bytes()).unwrap();
+            assert_eq!(stat64(a.as_ptr(), &mut st), 0);
+            assert_eq!(st.ino, fs_store_lazy::ino(a.to_bytes(), id));
+            assert_eq!(fstat64(writer, &mut st), 0);
+            assert_eq!(st.ino, fs_store_lazy::ino(a.to_bytes(), id));
+            assert_eq!(pwrite64(writer, b"T".as_ptr().cast(), 1, 0), 1);
+            assert_eq!(close(writer), 0);
+            assert_eq!(stored_value(a.to_bytes()).unwrap(), b"Third");
+
+            // Interleave a same-length edit and the last writer close between the snapshot
+            // and its store commit. Only the dirty RAM entry can preserve this edit.
+            let tmp = c"/tmp/rename-race";
+            let writer = open(tmp.as_ptr(), O_RDWR | O_CREAT, 0);
+            assert_eq!(write(writer, b"old".as_ptr().cast(), 3), 3);
+            test_env::BEFORE_PUT.set(Some(Box::new(move || {
+                assert_eq!(pwrite64(writer, b"new".as_ptr().cast(), 3, 0), 3);
+                assert_eq!(close(writer), 0);
+            })));
+            assert_eq!(rename(tmp.as_ptr(), a.as_ptr()), 0);
+            assert_eq!(stored_value(a.to_bytes()).unwrap(), b"old");
+            assert_eq!(read_all_via_c_api("/cache/a").unwrap(), b"new");
+            assert_eq!(flush_persistent_cache(), Ok(1));
+            assert_eq!(stored_value(a.to_bytes()).unwrap(), b"new");
+        }
+    }
+
+    #[test]
+    fn persistent_rename_with_all_mock_pin_slots_in_use() {
+        let _serial = test_env::TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        let old = b"/cache/before";
+        let new = b"/cache/after";
+        persist_put(old, b"source").unwrap();
+        persist_put(new, b"previous").unwrap();
+        let held: Vec<_> = (0..64).map(|_| fs_store_lazy::open(new).unwrap()).collect();
+        assert_eq!(fs_store_lazy::open(new).err(), Some(ENOMEM));
+        let opens = test_env::store_counts().opens;
+        assert_eq!(rename_persistent(old, new), Ok(()));
+        assert_eq!(stored_value(new).unwrap(), b"source");
+        assert_eq!(fs_store_lazy::stat_ident_result(old), Ok(None));
+        assert_eq!(test_env::store_counts().opens, opens);
+        drop(held);
+        assert_eq!(test_env::open_handles(), 0);
+    }
+
+    #[test]
+    fn rename_waits_for_selected_write_back() {
+        let _serial = test_env::TEST_SERIAL.lock().unwrap();
+        for flush_all in [false, true] {
+            test_env::install_fresh_store(64);
+            let old = c"/cache/before";
+            let new = b"/cache/after";
+            persist_put(old.to_bytes(), b"before").unwrap();
+            let fd = unsafe { open(old.as_ptr(), O_RDWR, 0) };
+            assert!(fd >= 0);
+            assert_eq!(unsafe { write(fd, b"latest".as_ptr().cast(), 6) }, 6);
+            let (start, go) = std::sync::mpsc::channel();
+            let renamer = std::thread::spawn(move || {
+                go.recv().unwrap();
+                rename_persistent(old.to_bytes(), new)
+            });
+            test_env::BEFORE_PUT.set(Some(Box::new(move || {
+                start.send(()).unwrap();
+                test_env::await_parked(1);
+            })));
+            if flush_all { assert_eq!(flush_persistent_cache(), Ok(1)); } else { assert_eq!(fsync(fd), 0); }
+            assert_eq!(renamer.join().unwrap(), Ok(()));
+            assert_eq!(close(fd), 0);
+            assert_eq!(stored_value(old.to_bytes()), None);
+            assert_eq!(stored_value(new).unwrap(), b"latest");
+        }
+    }
+
+    #[test]
+    fn fs_store_mmap_falls_back_when_map_unsupported() {
+        use crate::heap::{madvise_impl, mmap_impl, mprotect, mremap, munmap_impl, MADV_DONTNEED, MAP_FAILED};
+        let _serial = test_env::TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        let path = c"/cache/map";
+        let bytes: Vec<u8> = (0..PAGE + 13).map(|i| (1 + i % 251) as u8).collect();
+        persist_put(path.to_bytes(), &bytes).unwrap();
+        unsafe {
+            let fd = open(path.as_ptr(), 0, 0);
+            let calls_before = FALLBACK_MMAP_COPIES.calls.load(Ordering::Relaxed);
+            let bytes_before = FALLBACK_MMAP_COPIES.bytes.load(Ordering::Relaxed);
+            set_boot_io_main();
+            let p = mmap_impl(core::ptr::null_mut(), bytes.len(), PAL_PROT_READ as i32, 2, fd, 0);
+            end_boot_io_prof();
+            assert_eq!(FALLBACK_MMAP_COPIES.calls.load(Ordering::Relaxed) - calls_before, 1);
+            assert_eq!(FALLBACK_MMAP_COPIES.bytes.load(Ordering::Relaxed) - bytes_before, bytes.len() as u64,
+                "fallback records file bytes, excluding zero-filled page padding");
+            assert_ne!(p, MAP_FAILED);
+            let counts = test_env::store_counts();
+            assert_eq!((counts.map_calls, counts.range_calls, counts.range_bytes), (1, 1, bytes.len()));
+            assert_eq!(core::slice::from_raw_parts(p.cast::<u8>(), bytes.len()), bytes);
+            assert_eq!(close(fd), 0);
+            assert_eq!(test_env::open_handles(), 0, "an eager copy no longer needs a store pin");
+            let rw = PAL_PROT_READ | PAL_PROT_WRITE;
+            assert_eq!(mprotect(p, PAGE, rw as i32), 0);
+            p.cast::<u8>().write(0x99);
+            // Growing a fallback file copy is refused until mremap can extend with file bytes.
+            assert_eq!(mremap(p, bytes.len(), 3 * PAGE, 1, core::ptr::null_mut()), MAP_FAILED);
+            assert_eq!(test_env::last_errno(), EACCES);
+            // PROT_NONE -> PROT_READ preserves resident contents even when kernel releases pages on PROT_NONE.
+            assert_eq!(mprotect(p, bytes.len(), 0), 0);
+            assert_eq!(mprotect(p, bytes.len(), PAL_PROT_READ as i32), 0);
+            assert_eq!(p.cast::<u8>().read(), 0x99, "PROT_NONE roundtrip keeps private edits");
+            assert_eq!(&core::slice::from_raw_parts(p.cast::<u8>(), bytes.len())[1..], &bytes[1..]);
+            assert_eq!(madvise_impl(p, PAGE, MADV_DONTNEED), 0);
+            assert_eq!(p.cast::<u8>().read(), 0x99, "advisory discard keeps a file copy resident");
+            // Fixed-address mremap must be rejected rather than succeeding in place or unmapping tail.
+            assert_eq!(mremap(p, 2 * PAGE, PAGE, 1 | 2, p.add(4 * PAGE)), MAP_FAILED);
+            assert_eq!(test_env::last_errno(), crate::EOPNOTSUPP);
+            assert_eq!(&core::slice::from_raw_parts(p.cast::<u8>(), bytes.len())[1..], &bytes[1..]);
+            assert_eq!(mremap(p, 2 * PAGE, PAGE, 0, core::ptr::null_mut()), p);
+            assert_eq!(munmap_impl(p, PAGE), 0);
+            // Fallback mmap created directly with PROT_NONE must preserve file contents once made readable.
+            let fd2 = open(path.as_ptr(), 0, 0);
+            let p2 = mmap_impl(core::ptr::null_mut(), bytes.len(), 0, 2 | crate::heap::MAP_ANONYMOUS, -1, 0);
+            assert_ne!(p2, MAP_FAILED);
+            let maps_before = test_env::vm_counts();
+            *test_env::LAST_PROTECT.lock().unwrap() = (0, 0, 0);
+            assert_eq!(mmap_impl(p2, bytes.len(), 0, 2 | crate::heap::MAP_FIXED, fd2, 0), p2);
+            assert_eq!(*test_env::LAST_COPY.lock().unwrap(), (p2 as u64, bytes.len(), 0));
+            assert_eq!(*test_env::LAST_PROTECT.lock().unwrap(), (0, 0, 0));
+            assert_eq!(test_env::vm_counts(), maps_before, "fixed copy must publish directly with PROT_NONE");
+            assert_eq!(close(fd2), 0);
+            assert_eq!(mprotect(p2, bytes.len(), PAL_PROT_READ as i32), 0);
+            assert_eq!(core::slice::from_raw_parts(p2.cast::<u8>(), bytes.len()), bytes);
+            assert_eq!(munmap_impl(p2, bytes.len()), 0);
+            assert_eq!(test_env::open_handles(), 0, "munmap must release the copy's last reference");
+        }
+    }
+
+    #[test]
+    fn fs_store_dontneed_keeps_file_copies_and_discards_anonymous_holes() {
+        use crate::heap::{madvise_impl, mmap_impl, munmap_impl, MADV_DONTNEED, MADV_FREE,
+            MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED};
+        let _serial = test_env::TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        let path = c"/cache/discard";
+        let bytes: Vec<u8> = (0..3 * PAGE + 317).map(|i| (1 + i % 251) as u8).collect();
+        persist_put(path.to_bytes(), &bytes).unwrap();
+        let len = bytes.len() - PAGE;
+        unsafe {
+            let fd = open(path.as_ptr(), 0, 0);
+            let p = mmap_impl(core::ptr::null_mut(), len, PAL_PROT_READ as i32, 2, fd, PAGE as i64);
+            assert_ne!(p, MAP_FAILED);
+            assert_eq!(close(fd), 0);
+            assert_eq!(unlink(path.as_ptr()), 0);
+            let before = test_env::store_counts();
+            assert_eq!(madvise_impl(p, len, MADV_DONTNEED), 0);
+            let after = test_env::store_counts();
+            assert_eq!((after.range_calls - before.range_calls, after.range_bytes - before.range_bytes), (0, 0));
+            assert_eq!(core::slice::from_raw_parts(p.cast::<u8>(), len), &bytes[PAGE..]);
+            assert!(core::slice::from_raw_parts(p.cast::<u8>().add(len), 3 * PAGE - len).iter().all(|&b| b == 0));
+
+            // Replacing the middle page splits the backing. Discard must leave that page
+            // anonymous while leaving the surviving file pages intact.
+            let middle = p.add(PAGE);
+            assert_eq!(mmap_impl(middle, PAGE, (PAL_PROT_READ | PAL_PROT_WRITE) as i32,
+                2 | MAP_FIXED | MAP_ANONYMOUS, -1, 0), middle);
+            middle.cast::<u8>().write(0xdd);
+            assert_eq!(madvise_impl(p, len, MADV_FREE), 0);
+            let contents = core::slice::from_raw_parts(p.cast::<u8>(), len);
+            assert_eq!(&contents[..PAGE], &bytes[PAGE..2 * PAGE]);
+            assert!(contents[PAGE..2 * PAGE].iter().all(|&b| b == 0), "decommit must zero the replacement");
+            assert_eq!(&contents[2 * PAGE..], &bytes[3 * PAGE..]);
+            assert_eq!(test_env::store_counts().range_calls - after.range_calls, 0);
+            assert_eq!(munmap_impl(p, len), 0);
+            assert_eq!(test_env::open_handles(), 0);
+        }
+    }
+
+    #[test]
+    fn direct_store_remap_preserves_both_ranges_and_fixed_retires_tracking() {
+        use crate::heap::{mmap_impl, mremap, munmap_impl, MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED};
+        let _serial = test_env::TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        persist_put(b"/cache/direct", b"store").unwrap();
+        test_env::TEST_STORE.lock().unwrap().as_mut().unwrap().direct_maps = true;
+        unsafe {
+            let fd = open(c"/cache/direct".as_ptr(), 0, 0);
+            let p = mmap_impl(core::ptr::null_mut(), PAGE, 1, 2, fd, 0);
+            assert_ne!(p, MAP_FAILED);
+            assert_eq!(close(fd), 0);
+            let before = test_env::vm_counts();
+            assert_eq!(mremap(p, PAGE, PAGE, 1 | 2, p.add(PAGE)), MAP_FAILED);
+            assert_eq!(test_env::last_errno(), crate::EOPNOTSUPP);
+            assert_eq!(mremap(p, PAGE, 2 * PAGE, 1, core::ptr::null_mut()), MAP_FAILED);
+            assert_eq!(test_env::last_errno(), EACCES);
+            assert_eq!(test_env::vm_counts(), before, "rejection cannot change either VA");
+            assert_eq!(core::slice::from_raw_parts(p.cast::<u8>(), 5), b"store");
+            assert_eq!(mmap_impl(p, PAGE, 3, 2 | MAP_FIXED | MAP_ANONYMOUS, -1, 0), p);
+            let grown = mremap(p, PAGE, 2 * PAGE, 1, core::ptr::null_mut());
+            assert_ne!(grown, MAP_FAILED);
+            assert_eq!(munmap_impl(grown, 2 * PAGE), 0);
+
+            // Anonymous PROT_NONE and PROT_READ mappings reject mremap growth before mutating
+            // either VA range, and RW -> RO -> RW transitions track/release the guard cleanly.
+            for prot in [0i32, PAL_PROT_READ as i32] {
+                let a = mmap_impl(core::ptr::null_mut(), PAGE, prot, 2 | MAP_ANONYMOUS, -1, 0);
+                assert_ne!(a, MAP_FAILED);
+                let before = test_env::vm_counts();
+                assert_eq!(mremap(a, PAGE, 2 * PAGE, 0, core::ptr::null_mut()), MAP_FAILED);
+                assert_eq!(test_env::last_errno(), EACCES);
+                assert_eq!(mremap(a, PAGE, 2 * PAGE, 1, core::ptr::null_mut()), MAP_FAILED);
+                assert_eq!(test_env::last_errno(), EACCES);
+                assert_eq!(test_env::vm_counts(), before, "non-RW anon mremap rejection must not mutate VM");
+                assert_eq!(munmap_impl(a, PAGE), 0);
+            }
+            let rw = (PAL_PROT_READ | PAL_PROT_WRITE) as i32;
+            let b = mmap_impl(core::ptr::null_mut(), PAGE, rw, 2 | MAP_ANONYMOUS, -1, 0);
+            assert_ne!(b, MAP_FAILED);
+            assert_eq!(crate::heap::mprotect(b, PAGE, PAL_PROT_READ as i32), 0);
+            let before = test_env::vm_counts();
+            assert_eq!(mremap(b, PAGE, 2 * PAGE, 1, core::ptr::null_mut()), MAP_FAILED);
+            assert_eq!(test_env::last_errno(), EACCES);
+            assert_eq!(test_env::vm_counts(), before);
+            assert_eq!(crate::heap::mprotect(b, PAGE, rw), 0);
+            let grown_b = mremap(b, PAGE, 2 * PAGE, 1, core::ptr::null_mut());
+            assert_ne!(grown_b, MAP_FAILED);
+            assert_eq!(munmap_impl(grown_b, 2 * PAGE), 0);
+        }
+    }
+
+    #[test]
+    fn snapshot_discard_and_failed_fixed_copy_preserve_resident_bytes() {
+        use crate::heap::{madvise_impl, mmap_impl, munmap_impl, MADV_DONTNEED, MAP_FAILED, MAP_FIXED};
+        let _serial = test_env::TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        persist_put(b"/cache/replacement", b"replacement").unwrap();
+        unsafe {
+            let fd = open(c"/proc/sys/kernel/random/boot_id".as_ptr(), 0, 0);
+            assert!(matches!(file(fd).unwrap().node, Node::StoredSnapshot(_)));
+            test_env::USE_16K.set(true);
+            assert_eq!(crate::heap::page_size(), 16384);
+            assert_eq!(mmap_impl(core::ptr::null_mut(), PAGE, 1, 2, fd, PAGE as i64), MAP_FAILED);
+            assert_eq!(test_env::last_errno(), EINVAL, "the file offset must use the PAL granule");
+            test_env::USE_16K.set(false);
+            let p = mmap_impl(core::ptr::null_mut(), PAGE, 1, 2, fd, 0);
+            assert_ne!(p, MAP_FAILED);
+            assert_eq!(close(fd), 0);
+            let expected = boot_id_bytes();
+            let before = test_env::vm_counts();
+            assert_eq!(madvise_impl(p, PAGE, MADV_DONTNEED), 0);
+            let replacement = open(c"/cache/replacement".as_ptr(), 0, 0);
+            test_env::RANGE_ERRNO.set(EIO);
+            assert_eq!(mmap_impl(p, PAGE, 1, 2 | MAP_FIXED, replacement, 0), MAP_FAILED);
+            assert_eq!(test_env::last_errno(), EIO);
+            assert_eq!(test_env::vm_counts(), before);
+            assert_eq!(core::slice::from_raw_parts(p.cast::<u8>(), expected.len()), expected);
+            assert_eq!(close(replacement), 0);
+            assert_eq!(munmap_impl(p, PAGE), 0);
+        }
+    }
+
+    #[test]
+    fn source_generation_and_mtimes_follow_namespace_and_open_writers() {
+        let _serial = test_env::TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        let empty = overlay_diff_sha256();
+        let initial = source_overlay_gen();
+        unsafe {
+            let dir = c"/src/new-dir";
+            let path = c"/tmp/edited";
+            let dest = c"/src/new-dir/source";
+            assert_eq!(mkdir(dir.as_ptr(), 0), 0);
+            assert!(source_overlay_gen() > initial);
+            let dirs = overlay_diff_sha256();
+            assert_ne!(dirs, empty);
+            let writer = open(path.as_ptr(), O_CREAT | O_RDWR, 0);
+            let mut st: Stat64 = core::mem::zeroed();
+            assert_eq!(write(writer, b"A".as_ptr().cast(), 1), 1);
+            assert_eq!(fstat64(writer, &mut st), 0);
+            let t = st.mtime;
+            assert_eq!(pwrite64(writer, b"B".as_ptr().cast(), 1, 0), 1);
+            assert_eq!(fstat64(writer, &mut st), 0);
+            assert!(st.mtime > t);
+            assert_eq!(stat64(dir.as_ptr(), &mut st), 0);
+            let t = st.mtime;
+            assert_eq!(rename(path.as_ptr(), dest.as_ptr()), 0);
+            assert_eq!(stat64(dir.as_ptr(), &mut st), 0);
+            assert!(st.mtime > t);
+            let fence = ((pal().store_source_seq)(), source_overlay_gen());
+            let digest = overlay_diff_sha256();
+            assert_eq!(pwrite64(writer, b"C".as_ptr().cast(), 1, 0), 1);
+            assert_ne!(digest, overlay_diff_sha256());
+            assert!(source_overlay_gen() > fence.1, "an older fd follows a rename into the source tree");
+            let tmp = c"/cache/memo.tmp";
+            let fd = open(tmp.as_ptr(), O_RDWR | O_CREAT, 0);
+            assert_eq!(write(fd, b"memo".as_ptr().cast(), 4), 4);
+            assert_eq!(close(fd), 0);
+            let publish = || rename(tmp.as_ptr(), c"/cache/memo".as_ptr());
+            assert_eq!(with_source_fence(fence, b"/cache/memo", publish), -1);
+            assert_eq!(test_env::last_errno(), EAGAIN);
+            assert!(stored_value(b"/cache/memo").is_none());
+            // Cache-only store commits do NOT invalidate source publication fences.
+            let fence = ((pal().store_source_seq)(), source_overlay_gen());
+            persist_put(b"/cache/other", b"x").unwrap();
+            assert_eq!(((pal().store_source_seq)(), source_overlay_gen()), fence);
+            // An external OTA write to /overlay/src/ followed by a revert to identical state
+            // MUST still invalidate the fence (no ABA false hit).
+            test_env::with_store(|s| s.put_kv(b"/overlay/src/aba.rs", b"v2").unwrap());
+            test_env::with_store(|s| s.delete_kv(b"/overlay/src/aba.rs").unwrap());
+            assert_eq!(with_source_fence(fence, b"/cache/memo", publish), -1, "source-affecting store ABA must invalidate publication");
+            assert_eq!(test_env::last_errno(), EAGAIN);
+            let current = ((pal().store_source_seq)(), source_overlay_gen());
+            assert_eq!(with_source_fence(current, b"/cache/memo", publish), 0);
+            assert_eq!(ftruncate64(writer, 0), 0);
+            assert!(source_overlay_gen() > current.1);
+            assert_eq!(close(writer), 0);
+            assert_eq!(unlink(dest.as_ptr()), 0);
+            assert_eq!(overlay_diff_sha256(), dirs);
+            assert_eq!(rmdir(dir.as_ptr()), 0);
+            assert_eq!(overlay_diff_sha256(), empty);
+        }
+    }
+
+    #[test]
+    fn fs_store_vault_paths_never_lazy() {
+        let _serial = test_env::TEST_SERIAL.lock().unwrap();
+        test_env::install_fresh_store(64);
+        let path = c"/secrets/private";
+        let pass = b"vault test";
+        unsafe {
+            assert_eq!(vault_fs::makepad_os_vault_create(pass.as_ptr(), pass.len(), 1, 0), 0);
+            let fd = open(path.as_ptr(), O_RDWR | O_CREAT, 0);
+            assert!(fd >= 0);
+            assert_eq!(write(fd, b"secret".as_ptr().cast(), 6), 6);
+            assert_eq!(close(fd), 0);
+            assert_eq!(vault_fs::makepad_os_vault_lock(), 0);
+            assert_eq!(vault_fs::makepad_os_vault_unlock_passphrase(pass.as_ptr(), pass.len()), 0);
+            let fd = open(path.as_ptr(), 0, 0);
+            assert!(matches!(file(fd).unwrap().node, Node::Ram(_)));
+            assert_eq!(test_env::store_counts().opens, 0);
+            let mut buf = [0u8; 6];
+            assert_eq!(pread64(fd, buf.as_mut_ptr().cast(), buf.len(), 0), 6);
+            assert_eq!(&buf, b"secret");
+            assert_eq!(vault_fs::makepad_os_vault_lock(), 0);
+            assert_eq!(pread64(fd, buf.as_mut_ptr().cast(), buf.len(), 0), -1);
+            assert_eq!(test_env::last_errno(), EACCES);
+            assert_eq!(close(fd), 0);
+        }
     }
 
     #[test]
@@ -6086,7 +7258,7 @@ mod tests {
         let c_hello = CString::new("/mnt/usb0p1/hello.txt").unwrap();
         let fd = unsafe { open(c_hello.as_ptr(), 0, 0) };
         assert!(fd >= 0);
-        assert!(is_file(fd));
+        assert!(mmap_file(fd).is_some());
         assert_eq!(lseek64(fd, 0, 2) as usize, payload.len());
         assert_eq!(lseek64(fd, 100, 0), 100);
         let mut chunk = [0u8; 64];
@@ -6096,7 +7268,7 @@ mod tests {
         assert_eq!(unsafe { pread64(fd, pread_buf.as_mut_ptr() as *mut c_void, pread_buf.len(), 5000) }, 32);
         assert_eq!(&pread_buf, &payload[5000..5032]);
         let mut mmap_buf = vec![0u8; 4096];
-        assert_eq!(read_at(fd, 4096, &mut mmap_buf), Ok(()));
+        assert_eq!(file(fd).unwrap().read_at(4096, &mut mmap_buf), Ok(4096));
         assert_eq!(&mmap_buf[..], &payload[4096..8192]);
         assert_eq!(close(fd), 0);
         assert_eq!(close_calls.load(Ordering::SeqCst), 1);
@@ -6167,7 +7339,7 @@ mod tests {
         assert_eq!(test_env::last_errno(), ENODEV);
         assert_eq!(unsafe { fstat64(open_fd, &mut st) }, -1);
         assert_eq!(test_env::last_errno(), ENODEV);
-        assert_eq!(read_at(open_fd, 0, &mut after_buf), Err(ENODEV));
+        assert_eq!(file(open_fd).unwrap().read_at(0, &mut after_buf), Err(ENODEV));
         test_env::set_errno(0);
         assert!(unsafe { readdir64(open_dir) }.is_null());
         assert_eq!(test_env::last_errno(), ENODEV);

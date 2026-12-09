@@ -1,4 +1,5 @@
 //! `WebSurface` scroll bars and display-list installation.
+#![forbid(unsafe_code)]
 use super::*;
 
 fn list(viewport: (f32, f32), content: (f32, f32), scroll: Option<(f32, f32)>) -> wt::DisplayList {
@@ -123,5 +124,86 @@ fn set_display_list_with_gen_reuses_spatial_index_without_eq_scan() {
         // The legacy install never trusts a generation.
         surface.set_display_list(&mut cx, page(300.0, 90));
         assert_eq!((surface.spatial_structure_gen, surface.spatial_reuse_count()), (None, 3), "a legacy scroll reuse still counts");
+    });
+}
+
+/// While the site is busy the compositor scrolls the shown list in place; a frame the site
+/// committed before the newest scroll is shown at the compositor's scroll, never its own.
+#[test]
+fn late_site_commit_never_snaps_scroll_backwards() {
+    use crate::compositor::*;
+    use crate::wt::DisplayItem::*;
+    use makepad_widgets::test_cx::{checkout_test_cx, on_test_cx};
+    on_test_cx(|| {
+        let mut cx = checkout_test_cx(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::script_mod(vm);
+        });
+        let mut surface = cx.with_vm(WebSurface::script_new_with_default);
+        // 300 rows scrolled to `y` under a fixed header (item 301).
+        let page = |y: f32, shade: u8| {
+            let fill = |top: f32, color| FillRect { rect: wt::Rect::new(0.0, top, 400.0, 30.0), color, radii: wt::BorderRadii::ZERO };
+            let mut items = vec![PushScroll { id: wt::ScrollId(0), offset: wt::Point::new(0.0, y) }];
+            items.extend((0..300).map(|i| fill(i as f32 * 40.0, wt::Color::rgb(shade, shade, shade))));
+            items.extend([PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, y]), fill(0.0, wt::Color::BLACK), PopTransform, PopScroll]);
+            wt::DisplayList { viewport: wt::Size::new(400.0, 300.0), content_size: wt::Size::new(400.0, 12_000.0), background: wt::Color::WHITE, items }
+        };
+        let plan = Arc::new(ScrollShiftPlan { fixed_indices: vec![301], sticky_slots: Vec::new() });
+        // The site's frame at `y`, covering 384 px above and below the viewport.
+        let frame = |ack: u64, y: f32, shade: u8| CompositorFrame {
+            nav_epoch: 1, ack_scroll_seq: ack, viewport: wt::Size::new(400.0, 300.0), scroll_offset: wt::Point::new(0.0, y),
+            content_size: wt::Size::new(400.0, 12_000.0), can_shift_scroll: true, shift_plan: plan.clone(),
+            overscan_rect: wt::Rect::new(-128.0, y - 384.0, 656.0, 1068.0), display_list: Arc::new(page(y, shade)), ..Default::default()
+        };
+        // The host's install: the new list, shifted where the compositor says, then shown.
+        let install = |surface: &mut WebSurface, cx: &mut Cx, f: CompositorFrame| {
+            let list = f.display_list.clone();
+            let action = surface.install_compositor_frame(cx, f, 1.0);
+            if let FrameInstallAction::Install { scroll, shifted } = action {
+                let mut list = (*list).clone();
+                assert!(!shifted || makepad_web_paint::shift_display_list_root_scroll(&mut list, &plan, 0, scroll, 1.0));
+                surface.set_display_list_with_gen(cx, Rc::new(list), 7, 1.0);
+            }
+            action
+        };
+        install(&mut surface, &mut cx, frame(0, 1000.0, 200));
+        let before = Rc::as_ptr(surface.display_list().unwrap());
+        for tick in 1..=3u64 {
+            let r = surface.apply_compositor_scroll(&mut cx, 10.0, 10.0, 0.0, 60.0, 1.0);
+            let CompositorScrollResult::AsyncShifted { scroll_seq, target, .. } = r else { panic!("tick {tick}: {r:?}") };
+            assert_eq!((scroll_seq, target.y), (tick, 1000.0 + 60.0 * tick as f32), "each wheel moves at once");
+        }
+        assert_eq!(Rc::as_ptr(surface.display_list().unwrap()), before, "shifted in place, never copied");
+        assert_eq!((surface.scroll.y, surface.compositor().displayed_scroll.y), (1180.0, 1180.0));
+        assert!(matches!(surface.display_list().unwrap().items[301], PushTransform(m) if m[5] == 1180.0), "the fixed header follows");
+
+        // The site commits against the first tick only now: its new content, at the compositor's scroll.
+        assert_eq!(install(&mut surface, &mut cx, frame(1, 1060.0, 90)), FrameInstallAction::Install { scroll: wt::Point::new(0.0, 1180.0), shifted: true });
+        assert_eq!(surface.scroll.y, 1180.0, "no snap back to the frame's own 1060");
+        assert!(matches!(&surface.display_list().unwrap().items[1], FillRect { color, .. } if color.r == 90), "the late frame's content shows");
+        assert_eq!(install(&mut surface, &mut cx, frame(0, 1000.0, 200)), FrameInstallAction::Drop, "an older ack never replaces it");
+        assert_eq!(install(&mut surface, &mut cx, frame(3, 1180.0, 90)), FrameInstallAction::Install { scroll: wt::Point::new(0.0, 1180.0), shifted: false });
+        assert_eq!(surface.scroll.y, 1180.0);
+
+        // At 200% the list sits under one scale transform: the shift skips it and scales the root.
+        let base = page(1180.0, 90);
+        let mut items = vec![PushScroll { id: wt::ScrollId(0), offset: wt::Point::new(0.0, 2360.0) }, PushTransform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0])];
+        items.extend_from_slice(&base.items[1..base.items.len() - 1]);
+        items.extend([PopTransform, PopScroll]);
+        surface.set_display_list_with_gen(&mut cx, Rc::new(wt::DisplayList { items, ..base }), 8, 2.0);
+        assert!(surface.shift_active_display_list(&mut cx, wt::Point::new(0.0, 1240.0), 2.0));
+        let list = surface.display_list().unwrap();
+        assert!(matches!(list.items[0], PushScroll { offset, .. } if offset.y == 2480.0), "the root scroll is in surface points");
+        assert!(matches!(list.items[302], PushTransform(m) if m[5] == 1240.0), "the fixed header stays in CSS px");
+        assert_eq!((surface.scroll.y, surface.compositor().displayed_scroll.y), (2480.0, 1240.0), "the shown scroll in CSS px");
+
+        // The shown list again, with a plan naming another item: nothing moves, and the shown
+        // scroll stays where the list is, which tells the host to install the list afresh.
+        let shown = surface.compositor().committed.as_ref().unwrap().display_list.clone();
+        surface.compositor_mut().move_to(wt::Point::new(0.0, 1300.0));
+        let stale_plan = Arc::new(ScrollShiftPlan { fixed_indices: vec![1], sticky_slots: Vec::new() });
+        let bad = CompositorFrame { display_list: shown, shift_plan: stale_plan, ..frame(3, 1180.0, 90) };
+        assert_eq!(surface.install_compositor_frame(&mut cx, bad, 2.0), FrameInstallAction::Install { scroll: wt::Point::new(0.0, 1300.0), shifted: true });
+        assert_eq!((surface.scroll.y, surface.compositor().displayed_scroll.y), (2480.0, 1240.0), "a failed shift is never recorded");
     });
 }

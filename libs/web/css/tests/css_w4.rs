@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use makepad_web_css::{
     parse_stylesheet, PseudoState, SelectorElement, StyleEngine, ViewportCtx,
 };
@@ -139,9 +140,9 @@ fn container_chains_select_the_nearest_eligible_ancestor() {
     let vp = ViewportCtx::default();
     let el = Element::new("p");
     let entries = [
-        ContainerEntry { names: vec!["Outer".into()], kind: ContainerType::Size, size: Some(Size::new(300.0, 200.0)) },
-        ContainerEntry { names: vec!["Rail".into()], kind: ContainerType::InlineSize, size: Some(Size::new(200.0, 400.0)) },
-        ContainerEntry { names: vec!["Rail".into()], kind: ContainerType::Normal, size: Some(Size::ZERO) },
+        ContainerEntry { tree: None, names: vec!["Outer".into()], kind: ContainerType::Size, size: Some(Size::new(300.0, 200.0)) },
+        ContainerEntry { tree: None, names: vec!["Rail".into()], kind: ContainerType::InlineSize, size: Some(Size::new(200.0, 400.0)) },
+        ContainerEntry { tree: None, names: vec!["Rail".into()], kind: ContainerType::Normal, size: Some(Size::ZERO) },
     ];
     let compute = |ancestors| engine.compute_style_scoped_cq(
         el, None, &[], vp, None, ShadowStyleCtx::default(), ContainerScope { ancestors },

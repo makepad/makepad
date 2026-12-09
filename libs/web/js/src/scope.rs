@@ -327,6 +327,35 @@ impl ScopeChain {
         }
     }
 
+    /// Seeds a deferred compile's root (`lazy.rs`) with the upvalues its
+    /// first compile resolved, at the same indices.
+    pub fn seed_upvalues(&mut self, names: &[(Atom, BindingKind)], descs: &[UpvalueDesc]) {
+        let root = self.top();
+        for (&(name, kind), &desc) in names.iter().zip(descs) {
+            root.upvalues.push(UpvalueRef { key: UpvalueKey::Name(name), kind, desc, is_simple_catch: false });
+            root.seeded_env_depths.push(0);
+        }
+    }
+
+    /// The innermost function's upvalue names and kinds, in index order;
+    /// `None` when one is an environment rather than a name.
+    pub fn upvalue_names(&self) -> Option<Vec<(Atom, BindingKind)>> {
+        let f = self.funcs.last()?;
+        f.upvalues.iter().map(|u| match u.key { UpvalueKey::Name(n) => Some((n, u.kind)), _ => None }).collect()
+    }
+
+    /// Resolves `name` as a free name of the innermost function, the way a
+    /// reference to it in the function's own code first does.
+    pub fn replay_capture(&mut self, name: Atom) -> Option<(u16, BindingKind)> {
+        let top = self.funcs.len().checked_sub(1)?;
+        self.resolve_upvalue(top, name)
+    }
+
+    /// Some scope in scope binds names dynamically (`with`, eval).
+    pub fn has_dynamic_envs(&self) -> bool {
+        self.eval_env_count != 0
+    }
+
     pub fn seed_eval(&mut self, site: &DirectEvalSite) {
         self.root_own_eval_env = site.own_eval_env_index;
         self.eval_env_count += site.envs.len();

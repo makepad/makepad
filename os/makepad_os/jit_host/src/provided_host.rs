@@ -180,27 +180,226 @@ pub fn build_host_abi_descriptor(pal: &KernelPalTable, host_c_abi_exports: &[(&'
     }
 }
 
-/// Checks each provided crate's `/src` copy against the one this image was built from, one crate
-/// at a time (so one edited crate does not keep the others from binding). An edited crate
-/// (an `/overlay/src` change) is compiled from `/src` by Relax instead of bound, with a warning;
-/// except makepad_hal, which owns `Hal::global()` and must stay the image's: that is an error.
-pub fn check_provided_sources_for_makepados(pkgs: &[relax_compiler::srchash::SrcPkg]) -> Result<(), String> {
-    for name in CRATES {
-        match relax_compiler::provided::check_sources(pkgs, Some(name)) {
-            Ok(()) => {}
-            Err(relax_compiler::provided::SourceCheckError::Changed(change)) if name == "makepad_hal" => {
-                return Err(format!("makepad_hal in /overlay/src differs from makepad-jit; rebuild makepad-jit ({change:?})"));
+mod memo {
+    use makepad_os_core::{crc32::crc32_ieee, ota::Sha256};
+    const MAGIC: &[u8; 8] = b"MKPPRV02";
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum Status { Matched, Absent, Changed, Invalid, Uncovered }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Entry {
+        pub name: String,
+        pub status: Status,
+        pub detail: String,
+    }
+
+    pub fn field(hash: &mut Sha256, bytes: &[u8]) {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+
+    pub fn key(tree: &[u8; 32], abi: &[u8; 32], sources: &[u64; 8], schema: &[u8], front: &[u8; 16],
+               cfgs: &[String], target: &str, graph: &[u8; 32]) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(MAGIC);
+        hash.update(tree);
+        hash.update(abi);
+        for source in sources { hash.update(&source.to_le_bytes()); }
+        field(&mut hash, schema);
+        hash.update(front);
+        hash.update(&(cfgs.len() as u64).to_le_bytes());
+        for cfg in cfgs { field(&mut hash, cfg.as_bytes()); }
+        field(&mut hash, target.as_bytes());
+        hash.update(graph);
+        hash.finalize()
+    }
+
+    fn put_text(out: &mut Vec<u8>, text: &str) -> Option<()> {
+        out.extend_from_slice(&u32::try_from(text.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+        Some(())
+    }
+
+    pub fn encode(key: &[u8; 32], entries: &[Entry]) -> Option<Vec<u8>> {
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(key);
+        out.extend_from_slice(&u32::try_from(entries.len()).ok()?.to_le_bytes());
+        for entry in entries {
+            put_text(&mut out, &entry.name)?;
+            out.push(entry.status as u8);
+            put_text(&mut out, &entry.detail)?;
+        }
+        let crc = crc32_ieee(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Some(out)
+    }
+
+    fn text<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
+        let (size, rest) = input.split_first_chunk::<4>()?;
+        let (bytes, rest) = rest.split_at_checked(u32::from_le_bytes(*size) as usize)?;
+        *input = rest;
+        std::str::from_utf8(bytes).ok()
+    }
+
+    pub fn decode(bytes: &[u8], key: &[u8; 32], names: &[&str]) -> Option<Vec<Entry>> {
+        let (payload, crc) = bytes.split_last_chunk::<4>()?;
+        if crc32_ieee(payload) != u32::from_le_bytes(*crc) { return None; }
+        let (count, mut input) = payload.strip_prefix(MAGIC)?.strip_prefix(key.as_slice())?.split_first_chunk::<4>()?;
+        if u32::from_le_bytes(*count) as usize != names.len() { return None; }
+        let mut entries = Vec::with_capacity(names.len());
+        for &expected in names {
+            let name = text(&mut input)?;
+            if name != expected { return None; }
+            let (&code, rest) = input.split_first()?;
+            input = rest;
+            let status = match code {
+                0 => Status::Matched, 1 => Status::Absent, 2 => Status::Changed, 3 => Status::Invalid, 4 => Status::Uncovered, _ => return None,
+            };
+            let detail = text(&mut input)?;
+            entries.push(Entry { name: name.into(), status, detail: detail.into() });
+        }
+        input.is_empty().then_some(entries)
+    }
+
+    #[test]
+    fn provided_memo_roundtrip() {
+        let names = ["matched", "absent", "changed", "makepad_hal", "uncovered"];
+        let statuses = [Status::Matched, Status::Absent, Status::Changed, Status::Invalid, Status::Uncovered];
+        let entries: Vec<_> = names.iter().zip(statuses).map(|(name, status)| {
+            let detail = if status == Status::Uncovered { String::new() } else { format!("{name} detail λ") };
+            Entry { name: name.to_string(), status, detail }
+        }).collect();
+        let k = [7; 32];
+        let bytes = encode(&k, &entries).unwrap();
+        assert_eq!(decode(&bytes, &k, &names), Some(entries));
+        for n in 0..bytes.len() { assert!(decode(&bytes[..n], &k, &names).is_none()); }
+        let mut bad = bytes.clone();
+        bad[44] ^= 1;
+        assert!(decode(&bad, &k, &names).is_none());
+        assert!(decode(&bytes, &k, &["absent", "matched", "changed", "makepad_hal", "uncovered"]).is_none());
+        let status_at = 44 + 4 + names[0].len();
+        let n = bad.len() - 4;
+        bad[..n].copy_from_slice(&bytes[..n]);
+        bad[status_at] = 5;
+        let crc = crc32_ieee(&bad[..n]);
+        bad[n..].copy_from_slice(&crc.to_le_bytes());
+        assert!(decode(&bad, &k, &names).is_none());
+    }
+
+    #[test]
+    fn provided_memo_misses_on_any_key_field() {
+        let cfgs = ["ab".into(), "c".into()];
+        let k = key(&[1; 32], &[2; 32], &[3; 8], b"v1", &[4; 16], &cfgs, "app", &[5; 32]);
+        let bytes = encode(&k, &[]).unwrap();
+        let miss = |candidate| assert!(decode(&bytes, &candidate, &[]).is_none());
+        for i in 0..8 {
+            let mut sources = [3; 8];
+            sources[i] += 1;
+            miss(key(&[1; 32], &[2; 32], &sources, b"v1", &[4; 16], &cfgs, "app", &[5; 32]));
+        }
+        for i in 0..7 {
+            let (mut tree, mut abi, mut front, mut graph) = ([1; 32], [2; 32], [4; 16], [5; 32]);
+            let (mut schema, mut target, mut cfg) = ("v1", "app", cfgs.clone());
+            match i {
+                0 => tree[0] += 1, 1 => abi[0] += 1, 2 => schema = "v2", 3 => front[0] += 1,
+                4 => cfg = ["a".into(), "bc".into()], 5 => target = "other", _ => graph[0] += 1,
             }
-            Err(relax_compiler::provided::SourceCheckError::Changed(change)) => {
-                println!("[provided-host] WARNING: {name} in /src differs from makepad-jit's ({change:?}); it is compiled from /src");
-            }
-            Err(relax_compiler::provided::SourceCheckError::Invalid(why)) if name == "makepad_hal" => {
-                return Err(format!("makepad_hal source check failed: {why}"));
-            }
-            Err(relax_compiler::provided::SourceCheckError::Invalid(why)) => {
-                println!("[provided-host] WARNING: {name} source check failed ({why}); it is compiled from /src");
-            }
+            miss(key(&tree, &abi, &[3; 8], schema.as_bytes(), &front, &cfg, target, &graph));
+        }
+    }
+}
+
+const MEMO_PATH: &str = "/cache/jit_provided.bin";
+
+/// Include the resolved package graph: an external Cargo config can change the selected roots,
+/// features or dependencies while the mounted source tree remains the same.
+fn graph_digest(pkgs: &[relax_compiler::srchash::SrcPkg]) -> [u8; 32] {
+    let mut hash = makepad_os_core::ota::Sha256::new();
+    for pkg in pkgs {
+        for s in [&pkg.name, &pkg.version, &pkg.dir] { memo::field(&mut hash, s.as_bytes()); }
+        hash.update(&[u8::from(pkg.proc_macro)]);
+        hash.update(&(pkg.features.len() as u64).to_le_bytes());
+        for feature in &pkg.features { memo::field(&mut hash, feature.as_bytes()); }
+        hash.update(&(pkg.deps.len() as u64).to_le_bytes());
+        for &dep in &pkg.deps { hash.update(&(dep as u64).to_le_bytes()); }
+    }
+    hash.finalize()
+}
+
+pub fn provided_memo_key(tree: [u8; 32], manifest: &makepad_os_core::jit_manifest::JitBootManifest,
+                         cfgs: &[String], target: &str, pkgs: &[relax_compiler::srchash::SrcPkg]) -> [u8; 32] {
+    memo::key(&tree, &manifest.provided_host_abi_sha256, &CRATES.map(src), b"relax-srchash-v1",
+        &manifest.relax_front_id, cfgs, target, &graph_digest(pkgs))
+}
+
+/// Both paths use the same diagnostics and HAL ownership rule.
+fn report(entries: &[memo::Entry]) -> Result<(), String> {
+    use memo::Status::*;
+    for memo::Entry { name, status, detail } in entries {
+        match status {
+            Matched | Absent | Uncovered => {}
+            Changed if name == "makepad_hal" => return Err(format!("makepad_hal in /overlay/src differs from makepad-jit; rebuild makepad-jit ({detail})")),
+            Invalid if name == "makepad_hal" => return Err(format!("makepad_hal source check failed: {detail}")),
+            Changed => println!("[provided-host] WARNING: {name} in /src differs from makepad-jit's ({detail}); it is compiled from /src"),
+            Invalid => println!("[provided-host] WARNING: {name} source check failed ({detail}); it is compiled from /src"),
         }
     }
     Ok(())
+}
+
+pub fn check_provided_sources_for_makepados(pkgs: &[relax_compiler::srchash::SrcPkg], key: Option<[u8; 32]>, warm: bool) -> Result<(), String> {
+    use memo::Status::*;
+    use relax_compiler::provided::{self, SourceCheckError};
+    let live_entry = |name: String, verdict| {
+        let (status, detail) = match verdict {
+            Ok(()) if pkgs.iter().any(|p| p.name.replace('-', "_") == name) => (Matched, String::new()),
+            Ok(()) => (Absent, String::new()),
+            Err(SourceCheckError::Invalid(why)) => (Invalid, why),
+            Err(SourceCheckError::Changed(change)) => (Changed, format!("{change:?}")),
+        };
+        memo::Entry { name, status, detail }
+    };
+    if let Some(key) = key.filter(|_| warm) {
+        if let Some(mut entries) = std::fs::read(MEMO_PATH).ok().and_then(|b| memo::decode(&b, &key, &CRATES)) {
+            report(&entries)?;
+            let uncovered: Vec<_> = entries.iter().filter(|e| e.status == Uncovered).map(|e| e.name.as_str()).collect();
+            if !uncovered.is_empty() {
+                let checked = provided::check_sources_each(pkgs, &uncovered);
+                for (slot, (name, verdict)) in entries.iter_mut().filter(|e| e.status == Uncovered).zip(checked) {
+                    *slot = live_entry(name, verdict);
+                    report(std::slice::from_ref(slot))?;
+                }
+            }
+            let matched: Vec<_> = entries.into_iter().filter(|e| e.status == Matched).map(|e| e.name).collect();
+            provided::adopt_verdicts(&matched);
+            return Ok(());
+        }
+    }
+
+    let verdicts = if key.is_some() {
+        provided::check_sources_each_in_tree_per_crate(pkgs, &CRATES, &["/src".into(), "/std".into()])
+    } else {
+        provided::check_sources_each(pkgs, &CRATES).into_iter().map(|(name, verdict)| (name, verdict, false)).collect()
+    };
+    let (entries, covered): (Vec<_>, Vec<_>) = verdicts.into_iter()
+        .map(|(name, verdict, covered)| (live_entry(name, verdict), covered)).unzip();
+    let result = report(&entries);
+    if let Some(k) = key.filter(|_| covered.contains(&true)) {
+        let mut memo_entries = entries;
+        for (entry, covered) in memo_entries.iter_mut().zip(covered) {
+            if !covered {
+                entry.status = Uncovered;
+                entry.detail.clear();
+            }
+        }
+        if let Some(bytes) = memo::encode(&k, &memo_entries) {
+            let tmp = "/cache/jit_provided.bin.tmp";
+            if let Err(e) = std::fs::create_dir_all("/cache").and_then(|()| std::fs::write(tmp, bytes)).and_then(|()| std::fs::rename(tmp, MEMO_PATH)) {
+                println!("[provided-host] could not save verdicts: {e}");
+            }
+        }
+    }
+    result
 }

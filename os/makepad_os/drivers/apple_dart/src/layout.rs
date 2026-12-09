@@ -1,4 +1,5 @@
 //! Register layouts and page-table entry formats of the three DART generations.
+#![forbid(unsafe_code)]
 
 /// 16 KiB pages and tables on every Apple Silicon DART.
 pub const DART_PAGE_SHIFT: u32 = 14;
@@ -73,6 +74,9 @@ pub mod t8110 {
     pub const DISABLE_STREAMS: u32 = 0xc20;
     pub const TCR_BASE: u32 = 0x1000;
     pub const TCR_TRANSLATE_ENABLE: u32 = 1 << 0;
+    pub const TCR_REMAP_ENABLE: u32 = 1 << 7;
+    pub const TCR_REMAP_SID_SHIFT: u32 = 8;
+    pub const TCR_REMAP_SID_MASK: u32 = 0xff;
     pub const TCR_BYPASS_DART: u32 = 1 << 1;
     pub const TCR_BYPASS_DAPF: u32 = 1 << 2;
     /// The walk starts one level higher: three in-memory tables for a 37..=47-bit IOVA space.

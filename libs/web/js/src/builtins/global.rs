@@ -5,7 +5,7 @@ use super::{arg, constant, methods};
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsResult};
 use crate::object::{ObjectKind, PropFlags};
-use crate::value::{is_js_whitespace, number_to_string, JsValue};
+use crate::value::{is_js_whitespace, number_to_string, JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 
 pub(super) fn install(vm: &mut Vm) {
@@ -71,7 +71,7 @@ fn indirect_eval(cx: &mut JsContext<'_>, _: JsValue, args: &[JsValue]) -> JsResu
         None => value.as_str_id(),
     };
     let Some(s) = source else { return Ok(value) };
-    let active_module = cx.vm.frames.last().and_then(|f| cx.vm.heap.func(f.func).module_id);
+    let active_module = cx.vm.frames.last().and_then(|f| cx.vm.heap.func(f.func).module_id());
     let func = cx.compile_eval_id(s, false, false, crate::compiler::CompileMode::IndirectEval(active_module))?;
     let closure = cx.closure_object(func, Vec::new(), None);
     cx.call(closure, JsValue::from_obj(cx.vm.global), &[])
@@ -176,7 +176,7 @@ fn encode(cx: &mut JsContext<'_>, v: JsValue, keep: &str) -> JsResult<JsValue> {
     if cx.vm.heap.is_ill_formed(id) {
         return Err(cx.vm.throw_error(ErrorKind::UriError, "URI malformed"));
     }
-    let text = cx.vm.str_of(id).clone();
+    let text = cx.vm.str_of(id);
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_ascii_alphanumeric() || keep.contains(c) {
@@ -204,7 +204,7 @@ fn decode(cx: &mut JsContext<'_>, v: JsValue, keep_escaped: &str) -> JsResult<Js
     if let Some(units) = cx.vm.heap.ill_formed.get(&id.0).cloned() {
         return decode_utf16(cx, &units, keep_escaped);
     }
-    let text = cx.vm.str_of(id).clone();
+    let text = cx.vm.str_of(id);
     let b = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -349,7 +349,7 @@ fn inspect(cx: &mut JsContext<'_>, v: JsValue, depth: usize) -> String {
         _ => None,
     };
     match &cx.vm.heap.obj(o).kind {
-        ObjectKind::Proxy { target, .. } => return if target.is_some() { "[Proxy]" } else { "[Revoked Proxy]" }.into(),
+        ObjectKind::Proxy { target, .. } => return if *target != ObjId::NONE { "[Proxy]" } else { "[Revoked Proxy]" }.into(),
         _ if cx.vm.is_callable(v) => {
             let name = data(cx, Atom::NAME).and_then(|n| n.as_str_id()).map(|s| cx.vm.str_of(s).to_string());
             return format!("[Function: {}]", name.filter(|n| !n.is_empty()).unwrap_or_else(|| "(anonymous)".into()));

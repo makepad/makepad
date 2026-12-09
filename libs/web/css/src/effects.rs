@@ -1,8 +1,8 @@
+#![forbid(unsafe_code)]
 //! `clip-path` basic shapes (CSS Shapes 1 §3, CSS Masking 1 §5.1) and the
 //! `filter` / `backdrop-filter` function lists (Filter Effects 1 §5):
 //! their computed-value types and parsers. The reference box of a shape is
 //! always the border box.
-#![forbid(unsafe_code)]
 
 use crate::bg_parse::{parse_position, BackgroundPosition};
 use crate::shorthand::{ident_in, single, Builder};
@@ -79,7 +79,11 @@ impl crate::ComputedStyle {
                 PropId::BackgroundColor => self.box_style.background_color = rgba,
                 PropId::OutlineColor => self.box_style.outline_color = rgba,
                 PropId::TextDecorationColor => self.box_style.text_decoration_color = Some(rgba),
-                _ => self.box_style.border_color[id as usize - PropId::BorderTopColor as usize] = rgba,
+                _ => {
+                    let i = id as usize - PropId::BorderTopColor as usize;
+                    self.box_style.border_color[i] = rgba;
+                    self.box_style.border_color_current &= !(1 << i);
+                }
             }
             let ext = self.box_style.ext.get_or_insert_with(Default::default);
             ext.set_computed_color(id, Some(color.serialize_computed()));
@@ -475,9 +479,9 @@ pub(crate) fn parse_filters_ext(v: &[Token], ctx: &LengthCtx, current: Color) ->
     let mut parts: Vec<String> = Vec::new();
     let mut has_url = false;
     for c in split_components(v) {
-        if let Some(url) = crate::bg_parse::url_value(c) {
+        if let Some(request) = crate::url_mod::parse_url_request(c) {
             has_url = true;
-            parts.push(format!("url(\"{url}\")"));
+            parts.push(request.css());
             continue;
         }
         let (name, args) = comp_function(c)?;

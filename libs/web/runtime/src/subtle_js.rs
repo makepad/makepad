@@ -11,7 +11,7 @@ use crypto::{
 };
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId, PropFlags};
 use makepad_web_crypto as crypto;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
@@ -187,7 +187,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     let kc = WebHost::register_dynamic_class(vm, "CryptoKey");
     h.sub.crypto.key_class = Some(kc);
     h.sub.crypto.subtle_class = Some(sc);
-    let wrapper = vm.alloc_object(Some(s), ObjectKind::Host { class_id: sc, data_id: 0, internal: vec![] });
+    let wrapper = vm.alloc_host_object(Some(s), sc, 0, vec![]);
     h.sub.crypto.singletons = Some((obj, wrapper));
     accessor(
         vm,
@@ -228,10 +228,8 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     accessor(vm, k, "usages", Some(key_slot::<3>), None);
 }
 fn branded(vm: &Vm, v: JsValue, class: Option<HostClassId>) -> Option<u64> {
-    match vm.heap.obj(v.as_obj()?).kind {
-        ObjectKind::Host { class_id, data_id, .. } if class == Some(class_id) => Some(data_id),
-        _ => None,
-    }
+    let (class_id, data_id) = vm.host_data(v.as_obj()?)?;
+    (class == Some(class_id)).then_some(data_id)
 }
 fn key_slot<const I: usize>(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     with_host(cx, |vm, h| {
@@ -402,10 +400,7 @@ fn key_alg(cx: &mut JsContext, v: JsValue, generate: bool) -> JsResult<KeyAlgori
                 }
                 let e = prop(cx, v, "publicExponent")?;
                 if !e.as_obj().is_some_and(|o| {
-                    matches!(
-                        cx.vm.heap.obj(o).kind,
-                        ObjectKind::TypedArray { kind: makepad_js::object::TypedArrayKind::Uint8, .. }
-                    )
+                    cx.vm.typed_array_info(o).is_some_and(|view| view.kind == makepad_js::object::TypedArrayKind::Uint8)
                 }) {
                     return Err(cx.vm.type_error("publicExponent must be a Uint8Array"));
                 }
@@ -568,10 +563,7 @@ fn store(vm: &mut Vm, h: &mut WebHost, k: StoredCryptoKey) -> JsResult<JsValue> 
     let internal = vec![ty, JsValue::from_bool(k.extractable), alg_object(vm, &k.algorithm), strings(vm, k.usages)];
     let id = h.fresh_id();
     h.sub.crypto.keys.insert(id, Arc::new(k));
-    Ok(JsValue::from_obj(vm.alloc_object(
-        Some(h.protos["CryptoKey"]),
-        ObjectKind::Host { class_id: h.sub.crypto.key_class.unwrap(), data_id: id, internal },
-    )))
+    Ok(JsValue::from_obj(vm.alloc_host_object(Some(h.protos["CryptoKey"]), h.sub.crypto.key_class.unwrap(), id, internal)))
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Op {

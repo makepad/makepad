@@ -41,22 +41,25 @@ fn reserved<T>(capacity: usize) -> Vec<T> {
 
 impl Invocation {
     pub fn new(store: &WasmStore, func: FuncAddr, args: &[Val]) -> Result<Self> {
+        Self::with_limits(store, func, args, store.limits.max_call_depth, store.limits.max_value_stack)
+    }
+
+    fn with_limits(store: &WasmStore, func: FuncAddr, args: &[Val], depth: usize, limit: usize) -> Result<Self> {
         let f = store.functions.get(func).ok_or(HostException)?;
         check_values(args, &f.ty.params)?;
-        let depth = store.limits.max_call_depth;
         let (slots, depth, tagged, vectors) = match &f.body {
             Body::Host(_) => (args.len().max(f.ty.results.len()), 0, true, true),
-            Body::Wasm(_, code) if !code.can_call =>
+            Body::Wasm(_, _, code) if !code.can_call =>
                 (code.local_types.len() + code.max_operands, 1, code.uses_tagged, code.uses_vectors),
-            Body::Wasm(owner, _) => {
+            Body::Wasm(owner, _, _) => {
                 let module = &store.instances[*owner].module;
                 match module.closed_frame_slots {
                     Some(size) => (size.saturating_mul(depth), depth, module.uses_tagged, module.uses_vectors),
-                    None => (store.limits.max_value_stack, depth, true, true),
+                    None => (limit, depth, true, true),
                 }
             }
         };
-        let slots = slots.min(store.limits.max_value_stack);
+        let slots = slots.min(limit);
         let mut stack = FlatStack::with_capacity(slots, if tagged { slots } else { 0 }, if vectors { slots } else { 0 });
         for &v in args { stack.push(v); }
         Ok(Self { stack, frames: reserved(depth), depth: 0, root: f.ty.clone(), next_call: Some(func), awaiting: None })
@@ -77,29 +80,60 @@ impl Invocation {
     pub fn run(&mut self, store: &mut WasmStore, fuel: &mut u64, mut allow_growth: impl FnMut(usize) -> bool) -> Result<Step> {
         if self.awaiting.is_some() { return Err(HostException.into()); }
         let mut local_fuel = *fuel;
-        let result = self.run_metered(store, &mut local_fuel, &mut allow_growth);
+        let result = self.run_metered_inner(store, &mut local_fuel, store.limits.max_call_depth,
+            store.limits.max_value_stack, true, &mut allow_growth);
         *fuel = local_fuel;
         result
     }
 
-    fn run_metered(&mut self, store: &mut WasmStore, local_fuel: &mut u64, allow_growth: &mut impl FnMut(usize) -> bool) -> Result<Step> {
+    /// Executes a closed Wasm subtree on heap-backed frames using the caller's remaining limits.
+    pub fn run_sub_interp(store: &mut WasmStore, func: FuncAddr, args: &[Val], fuel: &mut u64,
+        max_call_depth: usize, max_value_stack: usize, allow_growth: &mut dyn FnMut(usize) -> bool) -> Result<Vec<Val>> {
+        let mut invocation = Self::with_limits(store, func, args, max_call_depth, max_value_stack)?;
+        match invocation.run_metered_inner(store, fuel, max_call_depth, max_value_stack, false, allow_growth)? {
+            Step::Done(values) => Ok(values),
+            Step::Host { .. } => Err(HostException.into()),
+        }
+    }
+
+    fn run_metered_inner(&mut self, store: &mut WasmStore, local_fuel: &mut u64, max_call_depth: usize,
+        limit: usize, allow_jit: bool, allow_growth: &mut dyn FnMut(usize) -> bool) -> Result<Step> {
         let stack = &mut self.stack;
         loop {
-            let limit = store.limits.max_value_stack;
             if stack.words.len() > limit { return Err(CallStackExhausted.into()); }
             if let Some(addr) = self.next_call {
                 charge(local_fuel, 1)?;
                 self.next_call = None;
                 let f = store.functions.get(addr).ok_or(UndefinedElement)?;
-                if self.depth >= store.limits.max_call_depth { return Err(CallStackExhausted.into()); }
+                if self.depth >= max_call_depth { return Err(CallStackExhausted.into()); }
                 match &f.body {
                     Body::Host(id) => {
                         let args = stack.take_values(&f.ty.params);
                         self.awaiting = Some(f.ty.clone());
                         return Ok(Step::Host { id: *id, args, signature: f.ty.clone() });
                     }
-                    Body::Wasm(owner, code) => {
+                    Body::Wasm(owner, defined_idx, code) => {
                         let locals_base = stack.words.len() - code.ty.params.len();
+                        let jit = if allow_jit && store.jit_backend.is_some() && store.jit_eligible(*owner, *defined_idx) {
+                            store.instances[*owner].jit_module.clone()
+                        } else { None };
+                        let (owner, code) = if let Some(jit) = jit {
+                            let ty = code.ty.clone();
+                            let args = stack.peek_values(&ty.params);
+                            if let crate::jit::JitCallOutcome::Done(results) = jit.call_func(store, *owner,
+                                *defined_idx, &args, local_fuel, max_call_depth - self.depth,
+                                limit - locals_base, allow_growth)? {
+                                check_values(&results, &ty.results)?;
+                                stack.keep(locals_base, 0, None);
+                                for value in results { stack.push(value); }
+                                continue;
+                            }
+                            // The backend held the exclusive store reference during the call.
+                            match &store.functions.get(addr).ok_or(UndefinedElement)?.body {
+                                Body::Wasm(owner, _, code) => (owner, code),
+                                Body::Host(_) => return Err(HostException.into()),
+                            }
+                        } else { (owner, code) };
                         let count = code.non_param_locals as usize;
                         if count > limit - stack.words.len() { return Err(CallStackExhausted.into()); }
                         let wide_base = if code.has_v128_locals { stack.wide_base(locals_base) } else { stack.wide.len() };
@@ -139,6 +173,13 @@ impl Invocation {
                 else { execute::<true>(frame, stack, store, local_fuel, limit) };
             match edge? {
                 Edge::Call(addr) => self.next_call = Some(addr),
+                // The callee's arguments replace this frame, which leaves the depth unchanged.
+                Edge::TailCall(addr) => {
+                    let params = store.signature(addr).ok_or(UndefinedElement)?.params.len();
+                    stack.keep(frame.locals_base, params, Some(frame.wide_base));
+                    self.depth -= 1;
+                    self.next_call = Some(addr);
+                }
                 Edge::Return => {
                     if frame.code.word_result {
                         stack.return_word(frame.locals_base, frame.wide_base);
@@ -158,7 +199,16 @@ impl Invocation {
     }
 }
 
-enum Edge { Call(FuncAddr), Return, Bulk(u8, u32, u32), Grow(usize) }
+enum Edge { Call(FuncAddr), TailCall(FuncAddr), Return, Bulk(u8, u32, u32), Grow(usize) }
+
+/// The callee of call_indirect: past the table end is an undefined element, null is uninitialized.
+fn indirect(stack: &mut FlatStack, store: &WasmStore, owner: usize, ty: u32, table: u32) -> Result<FuncAddr> {
+    let inst = &store.instances[owner];
+    let entry = store.tables[inst.tables[table as usize]].elements.get(stack.n()).ok_or(UndefinedElement)?;
+    let Val::FuncRef(Some(addr)) = *entry else { return Err(UninitializedElement.into()) };
+    if store.signature(addr) != inst.module.signature(ty) { return Err(IndirectCallTypeMismatch.into()); }
+    Ok(addr)
+}
 
 fn execute<const CHECK_LIMIT: bool>(frame: &mut WasmFrame, stack: &mut FlatStack,
     store: &mut WasmStore, fuel: &mut u64, limit: usize) -> Result<Edge> {
@@ -204,13 +254,9 @@ fn execute<const CHECK_LIMIT: bool>(frame: &mut WasmFrame, stack: &mut FlatStack
                     }
                     Instr::Return => return Ok(Edge::Return),
                     Instr::Call(i) => return Ok(Edge::Call(inst.funcs[i as usize])),
-                    Instr::Indirect(ty, table) => {
-                        let index = stack.n();
-                        let entry = store.tables[inst.tables[table as usize]].elements.get(index).ok_or(TableOutOfBounds)?;
-                        let Val::FuncRef(Some(addr)) = entry else { return Err(UndefinedElement.into()); };
-                        if store.signature(*addr) != inst.module.signature(ty) { return Err(IndirectCallTypeMismatch.into()); }
-                        return Ok(Edge::Call(*addr));
-                    }
+                    Instr::Indirect(ty, table) => return Ok(Edge::Call(indirect(stack, store, frame.owner, ty, table)?)),
+                    Instr::TailCall(i) => return Ok(Edge::TailCall(inst.funcs[i as usize])),
+                    Instr::TailIndirect(ty, table) => return Ok(Edge::TailCall(indirect(stack, store, frame.owner, ty, table)?)),
                     Instr::Drop => stack.drop_slot(),
                     Instr::Select => {
                         if stack.n() != 0 { stack.drop_slot(); }
@@ -259,17 +305,15 @@ fn execute<const CHECK_LIMIT: bool>(frame: &mut WasmFrame, stack: &mut FlatStack
                         let at = address(stack.pop_scalar(), offset, 1, mem.len())?.start;
                         mem[at] = value;
                     }
-                    Instr::Memory(op, offset) => {
-                        let addr = inst.memories[0];
-                        match op {
-                            0x3f => stack.words.push((store.memories[addr].bytes.len() / PAGE_SIZE) as u64),
-                            0x40 => return Ok(Edge::Grow(addr)),
-                            _ => memory(stack, &mut store.memories[addr].bytes, op, offset)?,
-                        }
-                    }
+                    Instr::Memory(op, imm) => match op {
+                        0x3f => stack.words.push((store.memories[inst.memories[imm as usize]].bytes.len() / PAGE_SIZE) as u64),
+                        0x40 => return Ok(Edge::Grow(inst.memories[imm as usize])),
+                        _ => memory(stack, &mut store.memories[inst.memories[0]].bytes, op, imm)?,
+                    },
+                    Instr::MemoryAt(op, mem, offset) => memory(stack, &mut store.memories[inst.memories[mem as usize]].bytes, op, offset)?,
                     Instr::ConstI32(n) => stack.words.push(n as u32 as u64),
                     Instr::ConstF32(n) => stack.words.push(u64::from(n)),
-                    Instr::Const64Idx(i) => stack.words.push(func.consts_u64[i as usize]),
+                    Instr::ConstI64Idx(i) | Instr::ConstF64Idx(i) => stack.words.push(func.consts_u64[i as usize]),
                     Instr::ConstV128Idx(i) => stack.push_vector(func.consts_v128[i as usize]),
                     Instr::I32Eqz => { let top = stack.words.last_mut().unwrap(); *top = u64::from(*top as u32 == 0); }
                     Instr::I32Add => binary32(stack, i32::wrapping_add),
@@ -296,11 +340,12 @@ fn execute<const CHECK_LIMIT: bool>(frame: &mut WasmFrame, stack: &mut FlatStack
                                 let mask = if op.opcode == 13 { &func.consts_v128[imm as usize] } else { &[0;16] };
                                 *a = simd::arithmetic(op.opcode, a, &b, mask);
                             }
-                            SimdForm::Other => {
+                            SimdForm::Other | SimdForm::MemoryAt => {
+                                let (mem, imm) = if matches!(op.form, SimdForm::MemoryAt) { func.mem_args[imm as usize] } else { (0, imm) };
                                 let types = simd::signature(op.opcode).unwrap().0;
                                 let mut args = [Val::I32(0); 3];
                                 for (dst, &ty) in args.iter_mut().zip(types).rev() { *dst = stack.pop(ty); }
-                                let mem = if simd::alignment(op.opcode).is_some() { &mut store.memories[inst.memories[0]].bytes[..] } else { &mut [][..] };
+                                let mem = if simd::alignment(op.opcode).is_some() { &mut store.memories[inst.memories[mem as usize]].bytes[..] } else { &mut [][..] };
                                 if let Some(v) = simd::execute(op.opcode, imm, op.lane, &[0;16], &args[..types.len()], mem)? { stack.push(v); }
                             }
                         }
@@ -366,6 +411,8 @@ fn memory(stack: &mut FlatStack, bytes: &mut [u8], op: u8, offset: u32) -> Resul
     }
     Ok(())
 }
+/// Every bulk operation checks its bounds before it is charged, so an out-of-bounds operation
+/// traps with its spec trap whatever the remaining budget.
 fn bulk(s:&mut FlatStack, store:&mut WasmStore, id:usize, op:u8, a:usize, b:usize, fuel:&mut u64) -> Result<()> {
     let inst=&mut store.instances[id];
     match op {
@@ -373,30 +420,48 @@ fn bulk(s:&mut FlatStack, store:&mut WasmStore, id:usize, op:u8, a:usize, b:usiz
             let v=s.pop(if op&2==0 {ValType::F32} else {ValType::F64}); let n=if op&2==0 {as_f32(v) as f64} else {as_f64(v)};
             s.push(convert(n,op,true)?);
         }
-        8|10|11=>{
-            let n=s.n(); let src=s.n(); let dst=s.n(); charge(fuel,n as u64/64)?;
-            let mem=&mut store.memories[inst.memories[0]].bytes;
-            let to=region(dst,n,mem.len(),MemoryOutOfBounds)?;
-            match op {
-                8=>{let data=inst.data[a].as_deref().unwrap_or(&[]); mem[to].copy_from_slice(&data[region(src,n,data.len(),MemoryOutOfBounds)?]);}
-                10=>{let from=region(src,n,mem.len(),MemoryOutOfBounds)?;mem.copy_within(from,dst);}
-                _=>mem[to].fill(src as u8),
+        8=>{
+            let n=s.n(); let src=s.n(); let dst=s.n();
+            let mem=&mut store.memories[inst.memories[b]].bytes;
+            let data=inst.data[a].as_deref().unwrap_or(&[]);
+            let (to,from)=(region(dst,n,mem.len(),MemoryOutOfBounds)?,region(src,n,data.len(),MemoryOutOfBounds)?);
+            charge(fuel,n as u64/64)?;
+            mem[to].copy_from_slice(&data[from]);
+        }
+        10=>{
+            let n=s.n(); let src=s.n(); let dst=s.n();
+            let (to,from)=(inst.memories[a],inst.memories[b]);
+            let dest=region(dst,n,store.memories[to].bytes.len(),MemoryOutOfBounds)?;
+            let source=region(src,n,store.memories[from].bytes.len(),MemoryOutOfBounds)?;
+            charge(fuel,n as u64/64)?;
+            if from==to {store.memories[to].bytes.copy_within(source,dst);} else {
+                let (out,input)=store.memories.pair(to,from);
+                out.bytes[dest].copy_from_slice(&input.bytes[source]);
             }
+        }
+        11=>{
+            let n=s.n(); let val=s.n(); let dst=s.n();
+            let mem=&mut store.memories[inst.memories[a]].bytes;
+            let to=region(dst,n,mem.len(),MemoryOutOfBounds)?;
+            charge(fuel,n as u64/64)?;
+            mem[to].fill(val as u8);
         }
         9=>inst.data[a]=None,
         12=>{
-            let n=s.n(); let src=s.n(); let dst=s.n(); charge(fuel,n as u64)?;
+            let n=s.n(); let src=s.n(); let dst=s.n();
             let elem=inst.elements[a].as_deref().unwrap_or(&[]);
             let tab=&mut store.tables[inst.tables[b]].elements;
-            let to=region(dst,n,tab.len(),TableOutOfBounds)?;
-            tab[to].copy_from_slice(&elem[region(src,n,elem.len(),TableOutOfBounds)?]);
+            let (to,from)=(region(dst,n,tab.len(),TableOutOfBounds)?,region(src,n,elem.len(),TableOutOfBounds)?);
+            charge(fuel,n as u64)?;
+            tab[to].copy_from_slice(&elem[from]);
         }
         13=>inst.elements[a]=None,
         14=>{
-            let n=s.n(); let src=s.n(); let dst=s.n(); charge(fuel,n as u64)?;
+            let n=s.n(); let src=s.n(); let dst=s.n();
             let (to,from)=(inst.tables[a],inst.tables[b]);
             let source=region(src,n,store.tables[from].elements.len(),TableOutOfBounds)?;
             let dest=region(dst,n,store.tables[to].elements.len(),TableOutOfBounds)?;
+            charge(fuel,n as u64)?;
             if from==to {store.tables[to].elements.copy_within(source,dst);} else {
                 let (out,input)=store.tables.pair(to,from);
                 out.elements[dest].copy_from_slice(&input.elements[source]);
@@ -408,8 +473,10 @@ fn bulk(s:&mut FlatStack, store:&mut WasmStore, id:usize, op:u8, a:usize, b:usiz
         }
         16=>s.push(Val::I32(store.tables[inst.tables[a]].elements.len() as i32)),
         17=>{
-            let n=s.n(); let val=s.pop(store.tables[inst.tables[a]].ty.element); let dst=s.n(); charge(fuel,n as u64)?;
-            let tbl=&mut store.tables[inst.tables[a]].elements; let to=region(dst,n,tbl.len(),TableOutOfBounds)?;
+            let n=s.n(); let val=s.pop(store.tables[inst.tables[a]].ty.element); let dst=s.n();
+            let tbl=&mut store.tables[inst.tables[a]].elements;
+            let to=region(dst,n,tbl.len(),TableOutOfBounds)?;
+            charge(fuel,n as u64)?;
             tbl[to].fill(val);
         }
         _=>unreachable!(),
@@ -493,4 +560,43 @@ fn numeric(s:&mut FlatStack,op:u8) -> Result<()> {
         _=>unreachable!(),
     };
     s.push(out); Ok(())
+}
+
+/// Shared semantics for individual operations on the JIT helper path. Control transfers
+/// are always handled by the invoking engine. All indices come from a validated body.
+pub fn jit_operation(store: &mut WasmStore, owner: usize, defined_idx: usize, pc: usize,
+    args: &[Val], fuel: &mut u64) -> Result<Option<Val>> {
+    let inst = store.instances.get(owner).ok_or(UndefinedElement)?;
+    let code = inst.module.code.get(defined_idx).ok_or(UndefinedElement)?;
+    let ins = *code.code.get(pc).ok_or(HostException)?;
+    let signature = crate::jit::helper_signature(&inst.module, ins).ok_or(HostException)?;
+    check_values(args, signature.params())?;
+    match ins {
+        Instr::Numeric(op) => {
+            let mut s = FlatStack::default();
+            for &v in args { s.push(v); }
+            numeric(&mut s, op)?;
+            Ok(Some(s.pop(crate::validate::numeric_type(op).1)))
+        }
+        Instr::Bulk(op, a, b) => {
+            let mut s = FlatStack::default();
+            for &v in args { s.push(v); }
+            bulk(&mut s, store, owner, op, a as usize, b as usize, fuel)?;
+            let ty = match op { 0..=3 | 15 | 16 => ValType::I32, 4..=7 => ValType::I64, _ => return Ok(None) };
+            Ok(Some(s.pop(ty)))
+        }
+        Instr::MemoryAt(op, i, offset) => {
+            let mut s = FlatStack::default();
+            for &v in args { s.push(v); }
+            memory(&mut s, &mut store.memories[inst.memories[i as usize]].bytes, op, offset)?;
+            Ok((op < 0x36).then(|| s.pop(crate::validate::memory_type(op).0)))
+        }
+        Instr::SimdImm(op, imm) => {
+            let (i, offset) = if matches!(op.form, SimdForm::MemoryAt) { code.mem_args[imm as usize] } else { (0, imm) };
+            let mask = if op.opcode == 13 { &code.consts_v128[imm as usize] } else { &[0; 16] };
+            let mem = if simd::alignment(op.opcode).is_some() { &mut store.memories[inst.memories[i as usize]].bytes[..] } else { &mut [] };
+            simd::execute(op.opcode, offset, op.lane, mask, args, mem)
+        }
+        _ => Err(HostException.into())
+    }
 }

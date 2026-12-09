@@ -38,6 +38,9 @@ pub struct ClientProfile {
     pub sec_ch_ua: Option<String>,
     pub sec_ch_ua_mobile: Option<String>,
     pub sec_ch_ua_platform: Option<String>,
+    /// The `Sec-CH-Prefers-Color-Scheme` wire value (`"dark"` or `"light"`, quoted), sent on
+    /// secure Chromium-profile requests. `None` sends nothing.
+    pub sec_ch_prefers_color_scheme: Option<String>,
 }
 impl ClientProfile {
     pub fn safari_macos() -> Self {
@@ -49,6 +52,7 @@ impl ClientProfile {
             sec_ch_ua: None,
             sec_ch_ua_mobile: None,
             sec_ch_ua_platform: None,
+            sec_ch_prefers_color_scheme: None,
         }
     }
     pub fn chromium_macos(major_version: u32) -> Self {
@@ -60,7 +64,14 @@ impl ClientProfile {
             sec_ch_ua: Some(format!(r#""Not.A/Brand";v="24", "Chromium";v="{major_version}""#)),
             sec_ch_ua_mobile: Some("?0".into()),
             sec_ch_ua_platform: Some(r#""macOS""#.into()),
+            sec_ch_prefers_color_scheme: None,
         }
+    }
+    /// Advertises the user's colour scheme (`"light"` or `"dark"`) in
+    /// `Sec-CH-Prefers-Color-Scheme`, so servers render the matching theme.
+    pub fn with_prefers_color_scheme(mut self, scheme: &str) -> Self {
+        self.sec_ch_prefers_color_scheme = Some(format!("\"{}\"", scheme.trim().trim_matches('"')));
+        self
     }
 }
 impl Default for ClientProfile {
@@ -353,6 +364,7 @@ impl ClientProfile {
                         push("Sec-CH-UA", self.sec_ch_ua.as_deref());
                         push("Sec-CH-UA-Mobile", self.sec_ch_ua_mobile.as_deref());
                         push("Sec-CH-UA-Platform", self.sec_ch_ua_platform.as_deref());
+                        push("Sec-CH-Prefers-Color-Scheme", self.sec_ch_prefers_color_scheme.as_deref());
                     }
                     push("Upgrade-Insecure-Requests", upgrade.then_some("1"));
                     push("User-Agent", ua);
@@ -362,6 +374,7 @@ impl ClientProfile {
                     if secure {
                         push("Sec-CH-UA", self.sec_ch_ua.as_deref());
                         push("Sec-CH-UA-Mobile", self.sec_ch_ua_mobile.as_deref());
+                        push("Sec-CH-Prefers-Color-Scheme", self.sec_ch_prefers_color_scheme.as_deref());
                     }
                 }
                 push("Accept", Some(accept));
@@ -376,5 +389,47 @@ impl ClientProfile {
                 push("Priority", Some(priority));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::http::values;
+    use crate::*;
+
+    #[test]
+    fn client_profile_emits_sec_ch_prefers_color_scheme_on_secure_chromium_requests() {
+        let secure = Url::parse("https://hints.test/").unwrap();
+        let plain = Url::parse("http://hints.test/").unwrap();
+        let mut mock = MockTransport::default();
+        for url in [&secure, &plain] {
+            mock.insert("GET", url, RawHttpResponse::new(200, []));
+        }
+        let mut client = FetchClient::new(mock);
+        let hint = |client: &FetchClient<MockTransport>| {
+            let last = client.transport.requests().pop().unwrap();
+            let hint = values(&last.headers, "sec-ch-prefers-color-scheme").next().map(str::to_owned);
+            hint
+        };
+        assert_eq!(ClientProfile::chromium_macos(158).sec_ch_prefers_color_scheme, None, "default chromium sends no hint");
+        assert_eq!(ClientProfile::safari_macos().sec_ch_prefers_color_scheme, None, "default safari sends no hint");
+        client.profile = ClientProfile::chromium_macos(158).with_prefers_color_scheme("dark");
+        client.fetch(FetchRequest::get(secure.clone())).unwrap();
+        assert_eq!(hint(&client).as_deref(), Some("\"dark\""), "secure chromium navigation");
+        let names: Vec<String> = client.transport.requests().pop().unwrap().headers.into_iter().map(|(k, _)| k).collect();
+        let at = |n: &str| names.iter().position(|k| k == n).unwrap();
+        assert_eq!(at("Sec-CH-Prefers-Color-Scheme"), at("Sec-CH-UA-Platform") + 1, "hint joins the client hints");
+        client.fetch_with_meta(FetchRequest::no_cors(secure.clone(), secure.origin()), FetchMetadata {
+            destination: RequestDestination::Image, ..Default::default()
+        }).unwrap();
+        assert_eq!(hint(&client).as_deref(), Some("\"dark\""), "secure chromium subresource");
+        client.fetch(FetchRequest::get(plain)).unwrap();
+        assert_eq!(hint(&client), None, "insecure request");
+        client.profile = ClientProfile::chromium_macos(158).with_prefers_color_scheme("\"light\"");
+        client.fetch(FetchRequest::get(secure.clone())).unwrap();
+        assert_eq!(hint(&client).as_deref(), Some("\"light\""), "a quoted value is not quoted twice");
+        client.profile = ClientProfile::safari_macos().with_prefers_color_scheme("dark");
+        client.fetch(FetchRequest::get(secure)).unwrap();
+        assert_eq!(hint(&client), None, "safari sends no client hints");
     }
 }

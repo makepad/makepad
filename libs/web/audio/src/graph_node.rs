@@ -193,6 +193,27 @@ impl NodeKind {
         matches!(self, Self::Delay(_))
     }
 
+    /// The node's tail once its inputs stop actively processing.
+    pub fn tail(&self, sample_rate: f32) -> Tail {
+        match self {
+            Self::Delay(d) => Tail::Frames(
+                (d.max_delay_time() * sample_rate as f64).ceil() as u64 + RENDER_QUANTUM_FRAMES as u64,
+            ),
+            Self::Convolver(c) => match c.tail_frames() {
+                0 => Tail::None,
+                n => Tail::Frames(n),
+            },
+            Self::BiquadFilter(_) | Self::IirFilter(_) | Self::DynamicsCompressor(_) | Self::Panner(_) => {
+                Tail::Ringing
+            }
+            Self::WaveShaper(w) => match w.tail_frames() {
+                0 => Tail::None,
+                n => Tail::Frames(n),
+            },
+            _ => Tail::None,
+        }
+    }
+
     pub fn is_sink(&self) -> bool {
         matches!(
             self,
@@ -204,7 +225,7 @@ impl NodeKind {
 
     pub fn is_active_scheduled_source(&self) -> bool {
         match self {
-            Self::Worklet(w) => w.active,
+            Self::Worklet(w) => w.is_callable(),
             Self::Oscillator(n) => n.is_active_or_pending(),
             Self::AudioBufferSource(n) => n.is_active_or_pending(),
             Self::ConstantSource(n) => n.is_active_or_pending(),
@@ -226,6 +247,24 @@ pub struct GraphNode {
     pub outputs: Vec<AudioBus>,
     pub param_mod: Vec<[f32; RENDER_QUANTUM_FRAMES]>,
     pub param_has_mod: Vec<bool>,
+    /// Whether the node was actively processing in the last rendered quantum (W3C §AudioNode
+    /// lifetime). A node that is not outputs a single channel of silence.
+    pub active: bool,
+    /// Frames a tail node keeps actively processing after its inputs stopped.
+    pub tail_left: u64,
+    /// Per input: whether any actively processing node is connected to it this quantum.
+    pub input_active: Vec<bool>,
+}
+
+/// How long a node keeps actively processing after its inputs stop (W3C tail-time reference).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tail {
+    /// No tail: active exactly while an input is.
+    None,
+    /// A fixed tail in frames (a delay line, an impulse response).
+    Frames(u64),
+    /// A recursive filter: active until its output decays to silence.
+    Ringing,
 }
 
 impl GraphNode {
@@ -244,6 +283,9 @@ impl GraphNode {
             outputs: Vec::new(),
             param_mod: Vec::new(),
             param_has_mod: Vec::new(),
+            active: false,
+            tail_left: 0,
+            input_active: vec![false],
         }
     }
 
@@ -475,6 +517,9 @@ impl GraphNode {
             outputs,
             param_mod,
             param_has_mod,
+            active: false,
+            tail_left: 0,
+            input_active: vec![false; n_in],
         })
     }
 

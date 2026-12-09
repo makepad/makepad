@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Inline layout: white-space collapsing, greedy line breaking measured
 //! through the caller's `TextMeasurer`, vertical alignment inside the line
 //! and `text-align`.
@@ -6,16 +7,22 @@
 //! on the box, as they do not depend on the available width), then placed
 //! into lines chunk by chunk, a chunk being what lies between two break
 //! opportunities.
-#![forbid(unsafe_code)]
 
 use crate::bfc::{FloatContext, box_edges, layout_box, Constraint, Ctx, Inner, WidthMode};
 use crate::box_tree::{BoxKind, BoxNode, InlineItem};
 use crate::ifc_wrap::Chunk;
 use crate::paintable::{AbsPending, Frag, PaintContent};
-use makepad_web_css::{Direction, Overflow, TextOverflow, VerticalAlign};
+use makepad_web_css::{Direction, VerticalAlign};
 use makepad_web_types::{Point, Rect, Size};
 use crate::inline_segs::*;
 pub(crate) use crate::inline_segs::Segs;
+
+#[cfg(test)]
+#[path = "b2b_tests.rs"]
+mod b2b_tests;
+
+#[path = "first_line.rs"]
+pub(crate) mod first_line;
 
 #[path = "text_fit.rs"]
 mod text_fit;
@@ -41,6 +48,7 @@ pub(crate) enum PieceKind {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Piece {
+    pub(crate) seg_idx: usize,
     pub(crate) kind: PieceKind,
     pub(crate) width: f32,
     /// The inline box the piece sits in (index into `Lines::boxes`).
@@ -53,6 +61,7 @@ pub(crate) struct Piece {
     /// Tab stop distance when `split == SPLIT_TAB`.
     pub(crate) tab_stop: f32,
     /// See `Seg::hyphen_end`.
+    pub(crate) hyphen_start: usize,
     pub(crate) hyphen_end: usize,
     /// See `Seg::ov_break_depth`.
     pub(crate) ov_break_depth: u8,
@@ -116,6 +125,7 @@ pub(crate) struct Lines<'a, 's> {
     /// Optional per-forced-break-segment wrap widths for `text-wrap: balance`.
     pub(crate) para_wraps: &'s [f32],
     pub(crate) para_idx: usize,
+    pub(crate) bidi_para_idx: usize,
     pub(crate) para_lines: Vec<usize>,
     pub(crate) floats: &'s mut FloatContext,
     pub(crate) origin: Point,
@@ -155,6 +165,8 @@ pub(crate) struct Lines<'a, 's> {
     pub(crate) width: f32,
     pub(crate) has_content: bool,
     pub(crate) first_line: bool,
+    pub(crate) first_style: Option<&'s first_line::Styles>,
+    pub(crate) first_break: Option<&'s std::cell::Cell<Option<first_line::Break>>>,
     pub(crate) line_float_count: usize,
     pub(crate) y: f32,
 }
@@ -170,7 +182,7 @@ pub(crate) fn layout_inline<'a>(
     floats: &mut FloatContext,
     origin: Point,
 ) -> Inner<'a> {
-    let want_balance = !ctx.in_line_clamp && b.style.inherited.text_wrap == makepad_web_css::TextWrap::Balance;
+    let want_balance = !ctx.clamp.defer_balance && b.style.inherited.text_wrap == makepad_web_css::TextWrap::Balance;
     let saved_floats = want_balance.then(|| floats.clone());
     let (inner, para_lines) = lay_paras(ctx, b, content_w, definite_h, floats, origin, f32::INFINITY, &[]);
     if !want_balance {
@@ -250,10 +262,48 @@ fn lay_lines<'a>(
     para_wraps: &[f32],
     group: Option<(f32, f32)>,
 ) -> (Inner<'a>, Vec<usize>) {
-    let segs = segments(ctx, b);
+    let Some(pseudo) = first_line::effective_first_line_style(b) else {
+        let mut segs = segments(ctx, b);
+        // The cached build resolved percentage box edges at zero for intrinsic sizing.
+        // Where one decided a cursive join, the final width rebuilds at the used basis.
+        if segs.joining.basis_dependent && content_w > 0.0 {
+            segs = std::rc::Rc::new(build_segments(ctx, b, None, None, content_w));
+        }
+        return lay_segments(ctx, b, content_w, definite_h, floats, origin, wrap, para_wraps, group, &segs, None, None);
+    };
+    let styles = first_line::Styles::new(b, pseudo);
+    let styled = build_segments(ctx, b, Some(&styles), None, content_w);
+    let split = std::cell::Cell::new(None);
+    let mut trial_floats = floats.clone();
+    let trial = lay_segments(ctx, b, content_w, definite_h, &mut trial_floats, origin, wrap,
+        para_wraps, group, &styled, Some(&styles), Some(&split));
+    let Some(cut) = split.get() else {
+        *floats = trial_floats;
+        return trial;
+    };
+    let mut mixed = build_segments(ctx, b, Some(&styles), Some(first_line::source_cut(&styled, cut)), content_w);
+    mixed.first_line_hyphenated = cut.hyphenated;
+    lay_segments(ctx, b, content_w, definite_h, floats, origin, wrap, para_wraps, group, &mixed, Some(&styles), None)
+}
+
+fn lay_segments<'a>(
+    ctx: &mut Ctx,
+    b: &'a BoxNode<'a>,
+    content_w: f32,
+    definite_h: Option<f32>,
+    floats: &mut FloatContext,
+    origin: Point,
+    wrap: f32,
+    para_wraps: &[f32],
+    group: Option<(f32, f32)>,
+    segs: &Segs,
+    first_style: Option<&first_line::Styles>,
+    first_break: Option<&std::cell::Cell<Option<first_line::Break>>>,
+) -> (Inner<'a>, Vec<usize>) {
     let inh = &b.style.inherited;
     let ltr = inh.direction == Direction::Ltr;
-    let bidi_data = crate::text_hang::resolve_bidi(&segs, ltr);
+    let bidi_data = crate::text_hang::resolve_bidi(segs, b);
+    let ltr = bidi_data.as_ref().map_or(ltr, |data| data.para_levels[0] == 0);
     let alignments = crate::text_hang::line_alignments(&b.style, ltr);
     let indent_flags = inh.ext.as_deref().map_or(0, |e| e.text_indent_flags);
     let indent_hanging = indent_flags & 1 != 0;
@@ -263,12 +313,12 @@ fn lay_lines<'a>(
     let init_floats = floats.shelves.len();
     let mut st = Lines {
         b,
-        segs: &segs,
+        segs,
         bidi: bidi_data.as_ref(),
         avail: content_w,
         wrap,
         para_wraps,
-        para_idx: 0,
+        para_idx: 0, bidi_para_idx: 0,
         para_lines: vec![0],
         left: 0.0, full_width: content_w, definite_h, floats, origin,
         align: alignments.0, alignments, group, left_hang: 0.0, right_hang: 0.0,
@@ -277,8 +327,7 @@ fn lay_lines<'a>(
         has_hanging: segs.fonts.iter().any(|f| f.hang.active()),
         ltr,
         ellipsize_overflow: b.anon_ellipsize
-            || (b.style.box_style.text_overflow == TextOverflow::Ellipsis
-                && b.style.box_style.overflow_x != Overflow::Visible),
+            || crate::line_ellipsis::clips_inline_axis(&b.style),
         indent,
         indent_hanging,
         indent_each_line,
@@ -310,7 +359,7 @@ fn lay_lines<'a>(
         has_inline_subtrees: false,
         width: if first_indented { indent } else { 0.0 },
         has_content: false,
-        first_line: true,
+        first_line: true, first_style, first_break,
         line_float_count: init_floats,
         y: 0.0,
     };
@@ -319,7 +368,22 @@ fn lay_lines<'a>(
     let mut scan: Vec<usize> = vec![0];
     let mut chunk = Chunk::default();
     let mut pending_commit = false;
+    let mut switched_first_line = false;
     for (seg_idx, seg) in segs.segs.iter().enumerate() {
+        if first_break.is_some_and(|split| split.get().is_some()) { break; }
+        if !switched_first_line && seg.after_first_line {
+            switched_first_line = true;
+            let fonts = segs.first_line_fonts.as_deref().expect("normal fonts for first-line continuation");
+            st.commit(ctx, &mut chunk);
+            if st.first_line { st.finish_first_line_prefix(ctx); }
+            for &owner in &scan {
+                if let Some(&(_, normal)) = fonts.iter().find(|&&(styled, _)| styled == st.boxes[owner].font) {
+                    st.boxes[owner].font = normal;
+                }
+            }
+            pending_commit = false;
+            st.sync_band(0.0);
+        }
         if seg.kind == SegKind::Bidi {
             continue;
         }
@@ -343,6 +407,11 @@ fn lay_lines<'a>(
                 }
                 st.para_idx += 1;
                 st.para_lines.push(0);
+                if let Some(data) = &bidi_data {
+                    st.bidi_para_idx += usize::from(!seg.continues_bidi_paragraph);
+                    st.ltr = data.para_levels[st.bidi_para_idx] == 0;
+                    st.alignments = crate::text_hang::line_alignments(&b.style, st.ltr);
+                }
                 continue;
             }
             (SegKind::Float, InlineItem::Float(child)) => {
@@ -385,8 +454,8 @@ fn lay_lines<'a>(
             }
             (SegKind::Word | SegKind::Space, _) => {
                 let width = if seg.split == SPLIT_TAB && seg.tab_stop > 0.0 {
-                    let half_ch = ctx.measurer.measure_width(&segs.fonts[0].font, "0") / 2.0;
-                    tab_advance(st.left + st.width + chunk.width, seg.tab_stop, half_ch)
+                    let half_ch = ctx.measurer.measure_width(&segs.fonts[st.boxes[0].font].font, "0") / 2.0;
+                    tab_advance(st.tab_origin() + st.width + chunk.width, seg.tab_stop, half_ch)
                 } else {
                     seg.width + seg.intrinsic_hang
                 };
@@ -518,6 +587,7 @@ fn lay_lines<'a>(
         }
         let hyphen_end = seg.hyphen_end;
         chunk.push(Piece {
+            seg_idx,
             kind,
             width,
             owner: piece_owner,
@@ -527,12 +597,12 @@ fn lay_lines<'a>(
             drop_at_line_end: seg.hang_uncond && &segs.buf[seg.start..seg.end] == "\u{1680}",
             autospace_before: seg.autospace_before,
             tab_stop: seg.tab_stop,
-            hyphen_end,
+            hyphen_start: seg.hyphen_start, hyphen_end,
             ov_break_depth: seg.ov_break_depth,
             after_zwsp: seg.after_zwsp,
             bidi_level: bidi_data.as_ref().map_or(0, |bd| bd.seg_levels[seg_idx]),
         });
-        if seg.break_after {
+        if seg.break_after || seg.keep_all_fallback_after {
             pending_commit = true;
         }
     }

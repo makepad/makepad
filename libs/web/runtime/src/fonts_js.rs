@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Per-document downloadable fonts. Workers return validated bytes, while this realm owns
 //! the wrappers, promise capabilities, stylesheet membership and renderer handles.
 use crate::events_js::LiveEvent;
@@ -5,10 +6,10 @@ use crate::fetch_js::{option, Capability};
 use crate::js_host::{accessor, arg, method, own, prop, report_throw, with_host, HostAction, HostClass, WebHost};
 use crate::platform_js::{new_pair_iterator, PairKind};
 use crate::session::{Events, PageSession};
+use crate::fetch_worker::{ResourceFetchOverride, ResourceOverrideKey};
 use crate::{DecodedPayload, FontHandle, ResourceKind, ResourceOp, RuntimeEvent};
 use makepad_js::{
-    error::JsResult, vm::Vm, Atom, GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectKind,
-    PropFlags,
+    error::JsResult, vm::Vm, Atom, GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId, PropFlags,
 };
 use makepad_web_css::{self as css, FontSrc, ParsedFontFace, ViewportCtx};
 use makepad_web_net::{decode_webfont, FontLimits, Url};
@@ -35,7 +36,8 @@ impl FontFaceStatus {
 }
 
 pub(crate) enum FontFaceSource {
-    Urls { candidates: Vec<Url>, next_idx: usize },
+    /// Each `src` URL with what its request modifiers and style sheet change about its fetch.
+    Urls { candidates: Vec<(Url, ResourceFetchOverride)>, next_idx: usize },
     Bytes(Arc<Vec<u8>>),
 }
 pub(crate) struct FontFaceRecord {
@@ -58,11 +60,14 @@ pub(crate) struct FontFaceRecord {
     status: FontFaceStatus,
     source: FontFaceSource,
     handle: Option<FontHandle>,
+    unit_metrics: Option<css::FaceUnitMetrics>,
     loaded_cap: Option<Capability>,
     loaded_settled: bool,
     fetch_active: bool,
     wait_caps: Vec<Capability>,
     error: &'static str,
+    /// The URL its bytes came from, kept once they replace the source list.
+    loaded_url: Option<Url>,
 }
 
 impl FontFaceRecord {
@@ -70,6 +75,7 @@ impl FontFaceRecord {
         let (min, max) = (desc.weight_min, desc.weight_max);
         Self {
             id,
+            loaded_url: None,
             obj: None,
             css_connected: false,
             css_key: None,
@@ -98,6 +104,7 @@ impl FontFaceRecord {
             display_str: format!("{:?}", desc.display).to_ascii_lowercase(),
             source,
             handle: None,
+            unit_metrics: None,
             status: Unloaded,
             loaded_cap: None,
             loaded_settled: false,
@@ -117,9 +124,9 @@ impl FontFaceRecord {
     fn covers(&self, c: char) -> bool {
         self.unicode_ranges.iter().any(|&(a, b)| (a..=b).contains(&(c as u32)))
     }
-    fn candidate(&self) -> Option<&Url> {
+    fn candidate_request(&self) -> Option<(&Url, &ResourceFetchOverride)> {
         match &self.source {
-            FontFaceSource::Urls { candidates, next_idx } => candidates.get(*next_idx),
+            FontFaceSource::Urls { candidates, next_idx } => candidates.get(*next_idx).map(|(url, r)| (url, r)),
             _ => None,
         }
     }
@@ -137,6 +144,7 @@ pub(crate) struct FontListener {
 
 #[derive(Default)]
 pub(crate) struct DocumentFonts {
+    pub(crate) software: Option<makepad_web_paint::SoftwareFonts>,
     set_obj: Option<ObjId>,
     faces: Vec<FontFaceRecord>,
     last_font_order: Vec<FontHandle>,
@@ -153,6 +161,36 @@ pub(crate) struct DocumentFonts {
     pub css_viewport: Option<ViewportCtx>,
 }
 impl DocumentFonts {
+    pub(crate) fn for_document(config: &crate::RuntimeConfig) -> Self {
+        Self { software: config.enable_ahem_font.then(Default::default), ..Self::default() }
+    }
+
+    pub(crate) fn mirror(&mut self, op: &ResourceOp) {
+        let Some(fonts) = &mut self.software else { return };
+        match op {
+            ResourceOp::PutFont { handle, family, weight_min, weight_max, italic, unicode_ranges, sfnt_bytes } => {
+                fonts.put(handle.0, family, *weight_min, *weight_max, *italic, unicode_ranges, sfnt_bytes);
+            }
+            ResourceOp::RemoveFont { handle } => { fonts.remove(handle.0); }
+            ResourceOp::SetFontOrder { handles } => { fonts.set_order(&handles.iter().map(|h| h.0).collect::<Vec<_>>()); }
+            ResourceOp::Clear => { fonts.clear(); }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn has_unit_metrics(&self) -> bool {
+        self.faces.iter().any(|f| f.in_set && f.status == Loaded && f.unit_metrics.is_some())
+    }
+
+    pub(crate) fn unit_table(&self) -> css::FontUnitTable {
+        let members = self.faces.iter().filter(|f| f.in_set);
+        if !members.clone().any(|f| f.status == Loaded && f.unit_metrics.is_some()) { return Default::default(); }
+        members.map(|f| {
+            css::FaceUnitEntry { family_lower: f.family_lower.clone(), weight_min: f.weight_min,
+                weight_max: f.weight_max, italic: f.italic, unicode_ranges: f.unicode_ranges.clone(), metrics: if f.status == Loaded { f.unit_metrics } else { None } }
+        }).collect()
+    }
+
     fn cache(&mut self, key: String, data: Arc<Vec<u8>>, capacity: usize) {
         if capacity == 0 { return; }
         if !self.url_cache.contains_key(&key) {
@@ -222,172 +260,6 @@ impl DocumentFonts {
     }
 }
 
-fn candidates(srcs: &[FontSrc], base: &Url) -> FontFaceSource {
-    let urls = srcs
-        .iter()
-        .filter_map(|src| match src {
-            FontSrc::Url { url, .. } => Url::parse_with_base(url, base).ok(),
-            FontSrc::Local(_) => None,
-        })
-        .collect();
-    FontFaceSource::Urls { candidates: urls, next_idx: 0 }
-}
-impl WebHost {
-    fn sync_font_order(&mut self) {
-        let members = self.fonts.faces.iter().filter(|f| f.in_set).filter_map(|f| f.handle);
-        if members.clone().eq(self.fonts.last_font_order.iter().copied()) { return; }
-        let handles: Vec<_> = members.collect();
-        self.fonts.last_font_order.clone_from(&handles);
-        self.events_out.push(RuntimeEvent::Resource(ResourceOp::SetFontOrder { handles }));
-        self.text_cache = Default::default();
-        self.dirty.layout = true;
-    }
-
-    fn sync_css_faces(&mut self) {
-        let vp = self.media_ctx();
-        if self.fonts.css_viewport == Some(vp) { return; }
-        self.fonts.css_viewport = Some(vp);
-        let mut existing = std::mem::take(&mut self.fonts.faces);
-        let js_members = existing.iter().filter(|f| !f.css_connected && f.in_set).count();
-        let limit = self.config.max_fonts_per_document.saturating_sub(js_members);
-        for key in self.page.sheets.font_faces(&vp).into_iter().take(limit) {
-            let base_key = key.1.to_string();
-            let face = if let Some(pos) = existing
-                .iter()
-                .position(|f| f.css_key.as_ref().is_some_and(|(desc, base)| *desc == key.0 && *base == base_key))
-            {
-                existing.remove(pos)
-            } else {
-                let mut f = FontFaceRecord::new(self.fresh_id(), &key.0, candidates(&key.0.srcs, &key.1));
-                f.css_connected = true;
-                f.in_set = true;
-                f.css_key = Some((key.0, base_key));
-                f
-            };
-            self.fonts.faces.push(face);
-        }
-        let mut removed = Vec::new();
-        for mut f in existing {
-            if f.css_connected {
-                removed.extend(f.handle.take());
-                f.css_connected = false;
-                f.css_key = None;
-                f.in_set = false;
-                if f.obj.is_none() && !f.fetch_active && f.wait_caps.is_empty() {
-                    continue;
-                }
-            }
-            self.fonts.faces.push(f);
-        }
-        for handle in removed { self.events_out.push(RuntimeEvent::Resource(ResourceOp::RemoveFont { handle })); }
-        self.fonts.update_loading();
-        self.sync_font_order();
-    }
-    fn unpublish_font(&mut self, handle: FontHandle) {
-        self.events_out.push(RuntimeEvent::Resource(ResourceOp::RemoveFont { handle }));
-        self.sync_font_order();
-    }
-    fn publish_font(&mut self, i: usize, handle: Option<FontHandle>) {
-        let f = &mut self.fonts.faces[i];
-        if !f.in_set || f.handle.is_some() || f.status != Loaded { return; }
-        let FontFaceSource::Bytes(bytes) = &f.source else { return };
-        let handle = handle.unwrap_or(FontHandle((1u64 << 63) | f.id));
-        f.handle = Some(handle);
-        self.events_out.push(RuntimeEvent::Resource(ResourceOp::PutFont {
-            handle,
-            family: f.family.clone(),
-            weight_min: f.weight_min,
-            weight_max: f.weight_max,
-            italic: f.italic,
-            unicode_ranges: f.unicode_ranges.clone(),
-            sfnt_bytes: bytes.clone(),
-        }));
-        self.sync_font_order();
-    }
-    fn start_font(&mut self, i: usize) {
-        let f = &mut self.fonts.faces[i];
-        if f.status != Unloaded { return; }
-        f.status = Loading;
-        self.fonts.update_loading();
-        self.try_candidate(i);
-    }
-    fn try_candidate(&mut self, i: usize) {
-        let f = &mut self.fonts.faces[i];
-        if let Some(url) = f.candidate().cloned() {
-            let Some(bytes) = self.fonts.url_cache.get(&url.to_string()) else {
-                f.fetch_active = true;
-                self.actions.push(HostAction::Resource(ResourceKind::Font { face_id: f.id }, url));
-                return;
-            };
-            f.source = FontFaceSource::Bytes(bytes.clone());
-            f.status = Loaded;
-            self.publish_font(i, None);
-        } else {
-            f.status = Error;
-            self.fonts.had_error |= f.in_set;
-        }
-        self.fonts.pending = true;
-        self.fonts.update_loading();
-    }
-    pub(crate) fn sync_document_fonts(&mut self) {
-        self.sync_css_faces();
-        if !self.fonts.faces.iter().any(|f| f.in_set && f.status == Unloaded) { return; }
-        let mut needed = HashSet::new();
-        let mut note = |s: &css::ComputedStyle, text: &str| {
-            if text.is_empty() { return; }
-            for i in matching(
-                &self.fonts.faces,
-                &s.inherited.font_family,
-                s.inherited.font_weight,
-                s.inherited.font_italic,
-                text,
-            ) {
-                if self.fonts.faces[i].status == Unloaded {
-                    needed.insert(i);
-                }
-            }
-        };
-        for (&node, s) in &self.styles.elements {
-            if s.box_style.display == css::Display::None || s.inherited.visibility != css::Visibility::Visible {
-                continue;
-            }
-            for child in self.page.dom.children(node) {
-                if let Some(makepad_web_dom::NodeData::Text(t)) = self.page.dom.node(child).map(|n| &n.data) {
-                    note(s, t);
-                }
-            }
-        }
-        for s in self.styles.before.values().chain(self.styles.after.values()) {
-            if let css::Content::Text(t) = &s.box_style.content {
-                note(s, t);
-            }
-        }
-        for i in 0..self.fonts.faces.len() {
-            if needed.contains(&i) {
-                self.start_font(i);
-            }
-        }
-    }
-    fn font_set(&mut self, vm: &mut Vm) -> JsValue {
-        if let Some(o) = self.fonts.set_obj { return JsValue::from_obj(o); }
-        let set = self.alloc(vm, HostClass::FontFaceSet, 0, vec![]);
-        self.fonts.set_obj = set.as_obj();
-        set
-    }
-    fn face_obj(&mut self, vm: &mut Vm, i: usize) -> JsValue {
-        if let Some(o) = self.fonts.faces[i].obj { return JsValue::from_obj(o); }
-        let obj = self.alloc(vm, HostClass::FontFace, self.fonts.faces[i].id, vec![]);
-        self.fonts.faces[i].obj = obj.as_obj();
-        obj
-    }
-    fn member_objects(&mut self, vm: &mut Vm, ids: &[u64]) -> Vec<JsValue> {
-        ids.iter().filter_map(|&id| self.fonts.index(id).map(|i| self.face_obj(vm, i))).collect()
-    }
-    fn face_index(&self, vm: &mut Vm, t: JsValue) -> JsResult<usize> {
-        let id = self.receiver_id(vm, t, HostClass::FontFace)?;
-        self.fonts.index(id).ok_or_else(|| vm.type_error("Unknown FontFace"))
-    }
-}
 fn matching(faces: &[FontFaceRecord], families: &[String], weight: u16, italic: bool, text: &str) -> Vec<usize> {
     let mut matched = Vec::new();
     for family in families {
@@ -454,9 +326,9 @@ fn construct(cx:&mut JsContext,_:JsValue,a:&[JsValue]) -> JsResult<JsValue> {
     let ranges = descriptor(cx,d,"unicodeRange","U+0-10FFFF")?;
     let display = descriptor(cx,d,"display","auto")?;
     let stretch = descriptor(cx,d,"stretch","normal")?;
-    let is_buffer = a[1].as_obj().is_some_and(|o| matches!(cx.vm.heap.obj(o).kind,
-        ObjectKind::ArrayBuffer {..} | ObjectKind::TypedArray {..} | ObjectKind::DataView {..}));
-    let srcs = if is_buffer { vec![] } else { css::parse_font_src_list(&css::tokenize(&cx.to_string(a[1])?)) };
+    let is_buffer = a[1].as_obj().is_some_and(|o| cx.vm.is_buffer_source(o));
+    let requests = if is_buffer { vec![] } else { css::parse_font_src_requests(&css::tokenize(&cx.to_string(a[1])?)) };
+    let srcs: Vec<FontSrc> = requests.iter().map(|r| r.src.clone()).collect();
     with_host(cx,|vm,h| {
         if h.fonts.faces.len() >= h.config.max_fonts_per_document {
             return Err(h.dom_exception(vm,"QuotaExceededError","Document font limit reached"));
@@ -467,7 +339,7 @@ fn construct(cx:&mut JsContext,_:JsValue,a:&[JsValue]) -> JsResult<JsValue> {
         let mode = css::FontDisplay::parse(&display);
         let valid = family.is_some() && weight_range.is_some() && italics.is_some() && mode.is_some() && unicode.is_some();
         let (weight_min,weight_max) = weight_range.unwrap_or((400,400));
-        let mut source = candidates(&srcs,&h.page.base);
+        let mut source = candidates(&requests,&h.page.base,&h.page.sheet_url_referrers);
         let desc = ParsedFontFace { family:family.unwrap_or_default(),srcs,weight_min,weight_max, italic:italics.unwrap_or(false),
             display:mode.unwrap_or_default(),unicode_ranges:unicode.unwrap_or_default() };
         let status = if !valid { Error } else if is_buffer {
@@ -849,55 +721,5 @@ fn notify(cx: &mut JsContext, ids: &[u64], notices: VecDeque<&'static str>) -> J
     Ok(())
 }
 
-impl PageSession {
-    pub(crate) fn font_arrived(&mut self,face_id:u64,result:Result<DecodedPayload,String>,events:&mut Events) {
-        let Some(i) = self.host.fonts.index(face_id) else { return };
-        let f = &mut self.host.fonts.faces[i];
-        if !std::mem::take(&mut f.fetch_active) { return; }
-        match result {
-            Ok(DecodedPayload::Font {sfnt_bytes}) => {
-                let key = f.candidate().map(Url::to_string);
-                let bytes = Arc::new(sfnt_bytes);
-                f.source = FontFaceSource::Bytes(bytes.clone());
-                f.status = Loaded;
-                if let Some(key) = key { self.host.fonts.cache(key,bytes,self.config.max_fonts_per_document); }
-                let handle = FontHandle(self.handle());
-                self.host.publish_font(i,Some(handle));
-                self.stats.fonts_loaded += 1;
-                self.invalidate_fonts();
-            }
-            _ => {
-                if let FontFaceSource::Urls { next_idx,.. } = &mut f.source { *next_idx += 1; }
-                self.host.try_candidate(i);
-            }
-        }
-        self.host.fonts.pending = true;
-        self.host.fonts.update_loading();
-        self.deliver_font_updates(events);
-        self.host.fonts.faces.retain(|f| f.in_set || f.fetch_active || f.obj.is_some() || !f.wait_caps.is_empty());
-    }
-    pub(crate) fn deliver_font_updates(&mut self,events:&mut Events) {
-        if !std::mem::take(&mut self.host.fonts.pending) { return; }
-        if self.js.is_none() { self.host.fonts.notices.clear(); return; }
-        let ids:Vec<_> = self.host.fonts.faces.iter().filter(|f| f.loaded_cap.is_some() && !f.loaded_settled &&
-            matches!(f.status,Loaded|Error)).map(|f| f.id).collect();
-        let notices = std::mem::take(&mut self.host.fonts.notices);
-        self.set_fuel(self.config.turn_ops_budget);
-        let result = self.js.as_mut().unwrap().with_context(Some(&mut self.host),|cx| {
-            let mark = cx.root_mark();
-            let result = notify(cx, &ids, notices);
-            cx.root_reset(mark);
-            result
-        });
-        self.record_ops();
-        if let Err(e) = result { self.report_error(e); }
-        self.microtasks(events);
-    }
-    pub(crate) fn cancel_font_loads(&mut self,events:&mut Events) {
-        for f in &mut self.host.fonts.faces {
-            if f.fetch_active { f.fetch_active = false; f.status = Error; f.error = "AbortError"; self.host.fonts.pending = true; }
-        }
-        self.host.fonts.update_loading();
-        self.deliver_font_updates(events);
-    }
-}
+#[path = "fonts_load.rs"] mod fonts_load;
+use fonts_load::candidates;

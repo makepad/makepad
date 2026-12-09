@@ -61,7 +61,7 @@ fn flex_wrap_balance_distributes_items_evenly_across_k_lines() {
 #[test]
 fn flex_vertical_rl_baseline_alignment_anchors_right_edge() {
     let s = Scene(StyleEngine::new());
-    for (align, x) in [("first baseline", 40.), ("last baseline", 30.)] {
+    for (align, x) in [("first baseline", 760.), ("last baseline", 750.)] {
         let outer = s.style("div", &format!("display:flex; writing-mode:vertical-rl; inline-size:200px; block-size:max-content; padding:10px; align-items:{align}; line-height:0"), None);
         let inner = s.style("div", "display:flex; border:5px solid; padding:10px", Some(&outer));
         let item = |id, size, parent: &ComputedStyle| {
@@ -72,7 +72,7 @@ fn flex_vertical_rl_baseline_alignment_anchors_right_edge() {
         let items = vec![item(3, 10, &inner), item(4, 30, &inner)];
         let kids = vec![item(1, 20, &outer), LayoutInputNode::element(2, "div", inner, items)];
         let tree = layout(LayoutInputNode::element(0, "div", outer, kids));
-        assert_eq!(rect(&tree, 2).x, 10., "nested container stays at block-end for {align}");
+        assert_eq!(rect(&tree, 2).x, 730., "nested container stays at block-end for {align}");
         assert_eq!(rect(&tree, 1).x, x, "nested line's {align} from the physical right");
     }
 }

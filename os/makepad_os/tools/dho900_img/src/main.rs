@@ -2,18 +2,18 @@
 
 //! Build offline boot images and exchange RAM-only OTA frames.
 
+use dho900_img::flags::{adb_addr, Flags};
 use dho900_img::sha1::hex;
-use dho900_img::{adb_tcp, bootimg, image, install, recovery, rsce, sd_make, store_img, usb_make, Result};
+use dho900_img::{adb_tcp, bootimg, image, install, install_backup, pkg_cli, recovery, rsce, sd_make, store_img, usb_make, Result};
 use std::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 const USAGE: &str = "dho900-img image <kernel ELF or Image> <out Image>      flatten and check the kernel
-dho900-img ota ping|console|pstore|reboot <ip[:port]> [--key <64-hex>]
+dho900-img ota ping|console|pstore|reboot|reboot-stock <ip[:port]> [--key <64-hex>]
 dho900-img ota kexec <ip[:port]> <Image> [--dry-run] [--key <64-hex>]
-dho900-img ota put <ip[:port]> <store-key> <local-file> [--key <64-hex>]
+dho900-img ota put <ip[:port]> <store-key> <local-file> [--lz4] [--key <64-hex>]
 dho900-img ota start-jit <ip[:port]> [store-key] [--key <64-hex>]
 dho900-img ota stage <ip[:port]> <A|B> <Image> [--tries 1..5] [--key <64-hex>]
 dho900-img ota commit <ip[:port]> [--key <64-hex>]
@@ -21,13 +21,32 @@ dho900-img ota commit <ip[:port]> [--key <64-hex>]
 dho900-img usb-make --out IMAGE --jit-elf FILE --std-bundle FILE|DIR --git-pack FILE
                     [--size-mib 2048] [--commercial-pack FILE|--commercial-git-pack FILE]
                     [--kernel IMAGE|ELF] [--compress-jit|--no-compress-jit] [--ota-key HEX]
+  an image with --ota-key is written 0600 (it holds the key)
 dho900-img build-recovery --out IMAGE --stage1 IMAGE|ELF --factory-stage2 IMAGE|ELF --dtb FILE
                           [--ip CIDR] [--gw IP] [--mac MAC] [--ota-key HEX]
 dho900-img backup --ip IP [--port 55555] --dir DIR [--include-rigol]
+  DIR must hold no backup yet: a backup is never overwritten
 dho900-img install --ip IP [--port 55555] --recovery IMAGE --backup-dir DIR
                    [--max-strikes 3] [--internal-store-mib 0] [--dry-run]
-dho900-img uninstall --ip IP [--port 55555] [--restore-recovery FILE] [--remove-internal-store]
+  DIR empty: backs up into it; DIR holding this scope's stock backup: keeps it; else refused
+dho900-img uninstall --ip IP [--port 55555] [--backup-dir DIR | --restore-recovery FILE]
+                     [--remove-internal-store]
+  --backup-dir restores recovery.bin from a verified stock backup; the image must be a valid
+  stock recovery, never a MakepadOS loader
 dho900-img sd-make --out IMAGE --stock-backup-dir DIR --recovery IMAGE --store-img FILE [--makepad-mib 2048]
+dho900-img keygen --out-secret FILE --out-public FILE      Ed25519 release key (secret 0600)
+dho900-img pack --out FILE.mkp-dho900 --sign-key FILE --version VER --jit-elf FILE
+                --std-bundle FILE|DIR --git-pack FILE [--recovery IMAGE] [--kernel IMAGE|ELF]
+                [--commercial-pack FILE] [--notes TEXT] [--min-recovery VER] [--hotload-doc FILE]
+dho900-img verify-pkg FILE.mkp-dho900 --pubkey HEX|FILE [--extract DIR]
+dho900-img inspect-pkg FILE.mkp-dho900 [--pubkey HEX|FILE]
+dho900-img install-pkg --pkg FILE.mkp-dho900 --pubkey HEX|FILE [--manifest-sha256 HEX] [--dry-run]
+                       (--usb-out IMAGE [--size-mib 2048] [--ota-key HEX]
+                       | --ip IP --backup-dir DIR --ota-key HEX [--port 55555] [--max-strikes 3]
+                         [--internal-store-mib 0] [--net-ip CIDR] [--net-gw IP] [--net-mac MAC])
+  --pubkey falls back to MAKEPAD_DHO900_PUBKEY, --ota-key to MAKEPAD_OTA_KEY (required for --ip).
+  --ip is the stock firmware's ADB address; --net-ip/--net-gw/--net-mac set the address MakepadOS
+  answers at after the install. --manifest-sha256 refuses any other release than the one reviewed.
 dho900-img patch-dtb <in> <out> --append|--set-bootargs <args>
 dho900-img check-image <Image>                            check an arm64 Image header
 dho900-img rsce <device tree> <out>                       an RSCE with rk-kernel.dtb
@@ -54,52 +73,6 @@ fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
-/// Strict option parsing for image builders: catch spelling mistakes before creating output.
-struct Flags<'a>(std::collections::BTreeMap<&'a str, &'a str>);
-
-impl<'a> Flags<'a> {
-    fn parse(args: &'a [String], values: &[&str], switches: &[&str]) -> Result<Self> {
-        let mut flags = std::collections::BTreeMap::new();
-        let mut iter = args.iter().map(String::as_str);
-        while let Some(flag) = iter.next() {
-            let value = if switches.contains(&flag) {
-                ""
-            } else if values.contains(&flag) {
-                iter.next().filter(|v| !v.starts_with("--")).ok_or_else(|| format!("{flag} requires a value"))?
-            } else {
-                return Err(format!("unknown option {flag}"));
-            };
-            if flags.insert(flag, value).is_some() {
-                return Err(format!("duplicate option {flag}"));
-            }
-        }
-        Ok(Self(flags))
-    }
-    fn get(&self, key: &str) -> Option<&'a str> {
-        self.0.get(key).copied()
-    }
-    fn require(&self, key: &str) -> Result<&'a str> {
-        self.get(key).ok_or_else(|| format!("{key} is required"))
-    }
-    fn mib(&self, key: &str, min: u64) -> Result<u64> {
-        self.get(key)
-            .unwrap_or("2048")
-            .parse::<u64>()
-            .ok()
-            .filter(|&n| n >= min)
-            .ok_or_else(|| format!("{key} must be a whole number of at least {min} MiB"))
-    }
-}
-
-fn adb_addr(ip: &str, port: Option<&str>) -> Result<SocketAddr> {
-    let port: u16 = port
-        .unwrap_or("55555")
-        .parse()
-        .map_err(|_| "--port must be a valid TCP port (default 55555)".to_string())?;
-    let ip: Ipv4Addr = ip.parse().map_err(|_| format!("invalid IPv4 address {ip:?}"))?;
-    Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
-}
-
 fn print_image(info: &image::ImageInfo) {
     println!(
         "arm64 Image: {} bytes, image_size {:#x}, flags {:#x}, text_offset 0, entered at {:#x}, ends at {:#x} (limit {:#x})",
@@ -124,6 +97,11 @@ fn run(args: &[String]) -> Result<()> {
     let arg = |i: usize| args.get(i).map(String::as_str).ok_or_else(|| USAGE.to_string());
     match arg(0)? {
         "ota" => dho900_img::ota::run(&args[1..], &mut std::io::stdout().lock())?,
+        "keygen" => pkg_cli::keygen(&args[1..], &mut std::io::stdout().lock())?,
+        "pack" => pkg_cli::pack(&args[1..], &mut std::io::stdout().lock())?,
+        "verify-pkg" => pkg_cli::verify_pkg(&args[1..], &mut std::io::stdout().lock())?,
+        "inspect-pkg" => pkg_cli::inspect_pkg(&args[1..], &mut std::io::stdout().lock())?,
+        "install-pkg" => pkg_cli::install_pkg(&args[1..], &mut std::io::stdout().lock())?,
         "usb-make" => {
             let f = Flags::parse(
                 &args[1..],
@@ -192,7 +170,7 @@ fn run(args: &[String]) -> Result<()> {
             let addr = adb_addr(f.require("--ip")?, f.get("--port"))?;
             let dir = Path::new(f.require("--dir")?);
             let mut adb = adb_tcp::AdbClient::connect(addr, Duration::from_secs(30)).map_err(|e| e.to_string())?;
-            let manifest = install::run_backup(&mut adb, dir, f.get("--include-rigol").is_some())
+            let manifest = install_backup::run_backup(&mut adb, dir, f.get("--include-rigol").is_some())
                 .map_err(|e| e.to_string())?;
             println!("Backed up {} partitions to {} (manifest.sha256 verified)", manifest.len(), dir.display());
         }
@@ -203,58 +181,38 @@ fn run(args: &[String]) -> Result<()> {
                 &["--dry-run"],
             )?;
             let addr = adb_addr(f.require("--ip")?, f.get("--port"))?;
-            let max_strikes: u8 = f
-                .get("--max-strikes")
-                .unwrap_or("3")
-                .parse()
-                .map_err(|_| "--max-strikes must be an integer 2..=5".to_string())?;
-            if !(2..=5).contains(&max_strikes) {
-                return Err("--max-strikes must be in 2..=5".into());
-            }
-            let internal_store_mib: u32 = f
-                .get("--internal-store-mib")
-                .unwrap_or("0")
-                .parse()
-                .map_err(|_| "--internal-store-mib must be 0 or >= 1024".to_string())?;
-            if internal_store_mib != 0 && internal_store_mib < 1024 {
-                return Err("--internal-store-mib must be 0 or >= 1024".into());
-            }
             let plan = install::InstallPlan {
                 recovery_img: read(f.require("--recovery")?)?,
                 backup_dir: PathBuf::from(f.require("--backup-dir")?),
-                max_strikes,
-                internal_store_mib,
+                max_strikes: f.max_strikes()?,
+                internal_store_mib: f.internal_store_mib()?,
                 dry_run: f.get("--dry-run").is_some(),
             };
-            let mut adb = adb_tcp::AdbClient::connect(addr, Duration::from_secs(60)).map_err(|e| e.to_string())?;
-            let summary = install::run_install(&mut adb, &plan).map_err(|e| e.to_string())?;
-            if summary.dry_run {
-                println!(
-                    "Dry-run OK: verified PARM, backup KRNL interlock, and recovery SHA-256 {} (zero bytes written; backup in {})",
-                    summary.recovery_sha256,
-                    summary.backup_dir.display()
-                );
-            } else {
-                println!(
-                    "Installed Zero-OOS MakepadOS (recovery SHA-256 {}, boot flipped={}, backup in {})",
-                    summary.recovery_sha256,
-                    summary.boot_flipped,
-                    summary.backup_dir.display()
-                );
-            }
+            pkg_cli::network_install(addr, &plan, &mut std::io::stdout().lock())?;
         }
         "uninstall" => {
             let f = Flags::parse(
                 &args[1..],
-                &["--ip", "--port", "--restore-recovery"],
+                &["--ip", "--port", "--restore-recovery", "--backup-dir"],
                 &["--remove-internal-store"],
             )?;
             let addr = adb_addr(f.require("--ip")?, f.get("--port"))?;
-            let restore_recovery = f.get("--restore-recovery").map(read).transpose()?;
+            let restore_recovery = match (f.get("--backup-dir"), f.get("--restore-recovery")) {
+                (Some(_), Some(_)) => return Err("give --backup-dir or --restore-recovery, not both".into()),
+                (Some(dir), None) => Some(install_backup::stock_recovery(Path::new(dir)).map_err(|e| e.to_string())?),
+                (None, Some(file)) => Some(install_backup::restore_file(Path::new(file)).map_err(|e| e.to_string())?),
+                (None, None) => None,
+            };
+            if let Some(rec) = &restore_recovery {
+                install_backup::check_restore_recovery(rec).map_err(|e| e.to_string())?;
+            }
             let mut adb = adb_tcp::AdbClient::connect(addr, Duration::from_secs(60)).map_err(|e| e.to_string())?;
             install::run_uninstall(&mut adb, restore_recovery.as_deref(), f.get("--remove-internal-store").is_some())
                 .map_err(|e| e.to_string())?;
-            println!("Uninstalled MakepadOS: restored stock KRNL boot selector and reset misc strike records");
+            println!(
+                "Uninstalled MakepadOS: restored stock KRNL boot selector and reset misc strike records{}",
+                if restore_recovery.is_some() { "; restored the stock recovery partition" } else { "" }
+            );
         }
         "sd-make" => {
             let f = Flags::parse(

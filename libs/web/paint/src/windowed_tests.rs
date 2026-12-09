@@ -155,9 +155,7 @@ fn windowed_paint_and_indexed_hit_test_match_full_walk_pixel_for_pixel() {
     }
 
     // Also verify after scrolling the inner overflow: auto box (PaintIndex must remain valid!).
-    if let Some(sc_idx) = tree.index_of(makepad_web_layout::LayoutNodeId(900)) {
-        tree.nodes[sc_idx].scroll_offset = Point::new(0.0, 120.0);
-    }
+    assert_eq!(tree.set_scroll_offset(LayoutNodeId(900), Point::new(0., 120.)), Some(Point::new(0., 120.)));
     tree.set_viewport_scroll(Point::new(0.0, 4720.0));
     let full = build_display_list(&tree, viewport);
     let win = build_display_list_windowed(&tree, &index, viewport, Size::new(0.0, 80.0));
@@ -280,8 +278,7 @@ fn nested_scroller_sticky_falls_back_to_full_window_rebuild() {
         let dest = tree.set_viewport_scroll(Point::new(0.0, s.y + 20.0));
         if case == "in a nested scroller" {
             assert_shift_pixels(&tree, &index, &mut win, overscan);
-            let inner = tree.index_of(LayoutNodeId(20)).unwrap();
-            tree.nodes[inner].scroll_offset.y = 36.0;
+            assert_eq!(tree.set_scroll_offset(LayoutNodeId(20), Point::new(0., 36.)), Some(Point::new(0., 36.)));
             win = build_display_list_windowed(&tree, &index, viewport, overscan);
             assert_shift_pixels(&tree, &index, &mut win, overscan);
             tree.set_viewport_scroll(Point::new(0.0, dest.y + 10.0));
@@ -348,12 +345,12 @@ fn windowed_shift_scroll_matches_full_paint_with_overflow_sticky() {
     let index = PaintIndex::build(&tree);
     let inline = tree.index_of(LayoutNodeId(11)).unwrap();
     assert!(tree.nodes[tree.nodes[inline].parent.unwrap()].id.is_none(), "sticky inline has an anonymous parent");
-    let wrap = tree.index_of(LayoutNodeId(9)).unwrap();
     let mixed = tree.index_of(LayoutNodeId(21)).unwrap();
-    tree.nodes[mixed].scroll_offset.x = 7.0;
+    tree.nodes[mixed].overflow_rect.width = tree.nodes[mixed].padding_box.width + 7.;
+    assert_eq!(tree.set_scroll_offset(LayoutNodeId(21), Point::new(7., 0.)), Some(Point::new(7., 0.)));
     let mut previous = Vec::new();
     for inner_x in [0.0, 24.0] {
-        tree.nodes[wrap].scroll_offset.x = inner_x;
+        assert_eq!(tree.set_scroll_offset(LayoutNodeId(9), Point::new(inner_x, 0.)), Some(Point::new(inner_x, 0.)));
         tree.set_viewport_scroll(Point::ZERO);
         let mut win = build_display_list_windowed(&tree, &index, viewport, overscan);
         for y in [0.0, 16.0, 52.0] {
@@ -409,4 +406,148 @@ fn sticky_header_page_scrolls_by_in_place_shift() {
     eprintln!("STICKY_SCROLL shifted={shifted}/40 shift_us_per_tick={:.2} rebuild_us_per_tick={:.2}",
         shift_time * 1e6 / shifted.max(1) as f64, rebuild_time * 1e6 / (40 - shifted).max(1) as f64);
     assert!(shifted >= 30, "three of four 120 px ticks stay inside a 400 px overscan: {shifted}/40");
+}
+
+/// A compositor's copy of the list, plain or zoomed the way the browser draws it (one scale
+/// transform at index 1), shifts exactly like the page's own cached list; the inner scroll
+/// containers, one of them in a fixed box, are found where they are painted.
+#[test]
+fn compositor_shift_of_a_zoomed_copy_matches_the_cached_shift() {
+    use crate::{collect_nested_scroll_rects, shift_display_list_root_scroll};
+    use makepad_web_types::{DisplayItem as D, DisplayList};
+    let bar = BoxStyle { position: Position::Fixed, ..sized(Some(120.0), 24.0, Color::rgb(20, 40, 80)) };
+    let scroller = BoxStyle { overflow_y: Overflow::Auto, ..sized(Some(180.0), 100.0, Color::WHITE) };
+    let fixed_scroller = BoxStyle { position: Position::Fixed, overflow_y: Overflow::Auto, ..sized(Some(60.0), 50.0, Color::WHITE) };
+    let root = block(1, sized(Some(200.0), 2000.0, Color::WHITE), vec![
+        block(2, bar, vec![]),
+        block(10, sized(None, 300.0, Color::rgb(240, 240, 240)), vec![]),
+        sticky(11, (80.0, 20.0, 0.0), [Some(4.0), None, None, None], Color::rgb(200, 40, 40)),
+        block(20, scroller, vec![block(21, sized(None, 400.0, Color::rgb(230, 230, 250)), vec![])]),
+        block(30, fixed_scroller, vec![block(31, sized(None, 90.0, Color::rgb(250, 230, 230)), vec![])]),
+        block(40, sized(None, 900.0, Color::rgb(240, 240, 240)), vec![]),
+    ]);
+    let viewport = Size::new(200.0, 160.0);
+    let overscan = Size::new(0.0, 256.0);
+    let mut tree = compute_layout(&root, viewport, &mut FixedTextMeasurer);
+    let index = PaintIndex::build(&tree);
+    tree.set_viewport_scroll(Point::new(0.0, 300.0));
+    let mut win = build_display_list_windowed(&tree, &index, viewport, overscan);
+    assert!(win.can_compositor_shift(), "a root-sticky, fixed-box page shifts in the compositor");
+    let plan = win.shift_plan();
+    assert!(!plan.fixed_indices.is_empty() && !plan.sticky_slots.is_empty(), "{plan:?}");
+    let z = 1.5;
+    let zoomed = |list: &DisplayList| {
+        let D::PushScroll { id, offset } = list.items[0] else { panic!("no root scroll") };
+        let mut items = vec![D::PushScroll { id, offset: Point::new(offset.x * z, offset.y * z) }, D::PushTransform([z, 0.0, 0.0, z, 0.0, 0.0])];
+        items.extend_from_slice(&list.items[1..list.items.len() - 1]);
+        items.extend([D::PopTransform, D::PopScroll]);
+        DisplayList { items, ..list.clone() }
+    };
+    let (mut copy, mut zoomed_copy) = (win.list.clone(), zoomed(&win.list));
+    for y in [310.0, 360.0, 420.0] {
+        let s = tree.set_viewport_scroll(Point::new(0.0, y));
+        assert!(win.can_shift_scroll(viewport, s) && win.shift_scroll(s), "inside the window at {s:?}");
+        assert!(shift_display_list_root_scroll(&mut copy, &plan, 0, s, 1.0));
+        assert!(copy == win.list, "the plain copy follows the cache at {s:?}");
+        assert!(shift_display_list_root_scroll(&mut zoomed_copy, &plan, 1, s, z));
+        assert!(zoomed_copy == zoomed(&win.list), "the zoomed copy follows the cache at {s:?}");
+    }
+    let full = rasterize_display_list(&build_display_list(&tree, viewport), &Default::default());
+    assert_eq!(full.rgba, rasterize_display_list(&copy, &Default::default()).rgba, "the shifted copy paints the full walk");
+    let mut other = copy.clone();
+    other.items.remove(0);
+    let before = other.clone();
+    assert!(!shift_display_list_root_scroll(&mut other, &plan, 0, Point::ZERO, 1.0) && other == before, "another shape is left alone");
+
+    let nested = collect_nested_scroll_rects(&tree);
+    assert_eq!(nested.len(), 2, "{nested:?}");
+    let (inner, fixed) = (nested.iter().find(|r| !r.is_fixed).unwrap(), nested.iter().find(|r| r.is_fixed).unwrap());
+    let inner_box = tree.nodes[tree.index_of(LayoutNodeId(20)).unwrap()].border_box;
+    assert_eq!((inner.rect, inner.scroll_offset, inner.max_scroll), (inner_box, Point::ZERO, Point::new(0.0, 300.0)));
+    let s = tree.viewport_scroll;
+    let over = Point::new(inner_box.x + 5.0 - s.x, inner_box.y + 5.0 - s.y);
+    assert!(inner.contains_for_wheel(over, s, 0.0, 10.0), "a wheel down over the scroller is its own");
+    assert!(!inner.contains_for_wheel(over, s, 0.0, -10.0), "a wheel up: the scroller is at its top already");
+    assert!(!inner.contains_for_wheel(Point::new(over.x, over.y - 30.0), s, 0.0, 10.0), "above the scroller");
+    let at = Point::new(fixed.rect.x + 1.0, fixed.rect.y + 1.0);
+    assert!(fixed.contains_for_wheel(at, Point::new(0.0, 900.0), 0.0, 5.0), "a fixed scroller stays put as the root scrolls");
+}
+
+/// Wheel routing sees inner scrollers where they are painted and as far as they go: a sticky
+/// scroller rides the live root scroll, an iframe holding scrollers takes every wheel over it
+/// (also at its own viewport's end), and reversed axes scroll over negative offsets. A shift
+/// plan that names anything but the painter's plain translations, or overflows, patches nothing.
+#[test]
+fn nested_scroll_rects_follow_sticky_iframes_and_signed_ranges() {
+    use crate::{collect_nested_scroll_rects, root_scroll_bounds, scroll_bounds, shift_display_list_root_scroll, ScrollShiftPlan};
+    use makepad_web_css::{Direction, FlexDirection, FlexWrap};
+    use makepad_web_types::{DisplayItem as D, DisplayList};
+    let mut pinned = BoxStyle { position: Position::Sticky, overflow_y: Overflow::Auto, ..sized(Some(180.0), 100.0, Color::WHITE) };
+    pinned.inset.top = LengthOrAuto::px(0.0);
+    let reversed = BoxStyle { display: Display::Flex, flex_direction: FlexDirection::ColumnReverse, overflow_y: Overflow::Auto,
+        ..sized(Some(180.0), 100.0, Color::WHITE) };
+    let root = block(1, sized(Some(200.0), 3000.0, Color::WHITE), vec![
+        block(10, sized(None, 2000.0, Color::rgb(245, 245, 245)), vec![
+            block(11, pinned, vec![block(12, sized(None, 400.0, Color::rgb(230, 230, 250)), vec![])]),
+        ]),
+        LayoutInputNode::element(20, "div", ComputedStyle { box_style: reversed, ..Default::default() },
+            vec![block(21, BoxStyle { flex_shrink: 0.0, ..sized(None, 400.0, Color::rgb(250, 230, 230)) }, vec![])]),
+        block(30, sized(Some(180.0), 100.0, Color::WHITE), vec![]),
+    ]);
+    let viewport = Size::new(200.0, 160.0);
+    let mut tree = compute_layout(&root, viewport, &mut FixedTextMeasurer);
+    // The iframe's document scrolls and holds a scroller; it is scrolled to its bottom.
+    let frame_doc = block(1, sized(Some(180.0), 500.0, Color::WHITE), vec![
+        block(2, BoxStyle { overflow_y: Overflow::Auto, ..sized(Some(100.0), 50.0, Color::WHITE) }, vec![block(3, sized(None, 90.0, Color::WHITE), vec![])]),
+    ]);
+    let mut sub = compute_layout(&frame_doc, Size::new(180.0, 100.0), &mut FixedTextMeasurer);
+    sub.set_viewport_scroll(Point::new(0.0, 400.0));
+    tree.subframes.insert(LayoutNodeId(30), std::sync::Arc::new(sub));
+    let nested = collect_nested_scroll_rects(&tree);
+    let of = |id: u32| *nested.iter().find(|r| r.rect == tree.nodes[tree.index_of(LayoutNodeId(id)).unwrap()].border_box)
+        .unwrap_or_else(|| panic!("no rect for {id}: {nested:?}"));
+
+    let stuck = of(11);
+    assert!(stuck.sticky.is_some(), "a root-sticky scroller carries its clamp: {stuck:?}");
+    assert!(stuck.hit(Point::new(5.0, 5.0), Point::new(0.0, 1000.0)), "pinned at the viewport top at root 1000: {:?}",
+        stuck.viewport_rect(Point::new(0.0, 1000.0)));
+    assert!(stuck.contains_for_wheel(Point::new(5.0, 95.0), Point::new(0.0, 1000.0), 0.0, 10.0));
+
+    let rev = of(20);
+    assert_eq!((rev.min_scroll, rev.max_scroll, rev.scroll_offset), (Point::new(0.0, -300.0), Point::ZERO, Point::ZERO),
+        "column-reverse starts at its end, 0, and scrolls into negative offsets");
+    let over = Point::new(rev.rect.x + 5.0, rev.rect.y + 5.0);
+    assert!(!rev.contains_for_wheel(over, Point::ZERO, 0.0, 10.0) && rev.contains_for_wheel(over, Point::ZERO, 0.0, -10.0));
+
+    let frame = of(30);
+    let over = Point::new(frame.rect.x + 5.0, frame.rect.y + 5.0);
+    assert!(frame.contains_for_wheel(over, Point::ZERO, 0.0, 10.0), "the iframe at its bottom still takes a wheel down: {frame:?}");
+
+    let style = |direction, display, flex_direction, flex_wrap| {
+        let mut s = ComputedStyle { box_style: BoxStyle { display, flex_direction, flex_wrap, ..Default::default() }, ..Default::default() };
+        std::sync::Arc::make_mut(&mut s.inherited).direction = direction;
+        s
+    };
+    let e = Point::new(10.0, 20.0);
+    for (s, want, why) in [
+        (style(Direction::Ltr, Display::Block, FlexDirection::Row, FlexWrap::NoWrap), ((0.0, 0.0), (10.0, 20.0)), "left-to-right"),
+        (style(Direction::Rtl, Display::Block, FlexDirection::Row, FlexWrap::NoWrap), ((-10.0, 0.0), (0.0, 20.0)), "right-to-left"),
+        (style(Direction::Ltr, Display::Flex, FlexDirection::ColumnReverse, FlexWrap::NoWrap), ((0.0, -20.0), (10.0, 0.0)), "column-reverse"),
+        (style(Direction::Ltr, Display::Flex, FlexDirection::RowReverse, FlexWrap::WrapReverse), ((-10.0, -20.0), (0.0, 0.0)), "both reversed"),
+    ] {
+        let (min, max) = scroll_bounds(&s, e);
+        assert_eq!(((min.x, min.y), (max.x, max.y)), want, "{why}");
+    }
+    let extent = Point::new((tree.content_size.width - 200.0).max(0.0), (tree.content_size.height - 160.0).max(0.0));
+    assert_eq!(root_scroll_bounds(&tree), (Point::ZERO, extent), "a left-to-right root scrolls from 0");
+
+    let list = |m: [f32; 6]| DisplayList { items: vec![D::PushScroll { id: makepad_web_types::ScrollId(0), offset: Point::ZERO },
+        D::PushTransform(m), D::PopTransform, D::PopScroll], ..Default::default() };
+    let plan = |i| ScrollShiftPlan { fixed_indices: vec![i], sticky_slots: Vec::new() };
+    let mut plain = list([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    assert!(shift_display_list_root_scroll(&mut plain, &plan(1), 0, Point::new(0.0, 50.0), 1.0));
+    let mut scaled = list([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+    assert!(!shift_display_list_root_scroll(&mut scaled, &plan(1), 0, Point::new(0.0, 50.0), 1.0), "a CSS transform is not the plan's");
+    assert!(!shift_display_list_root_scroll(&mut plain, &plan(usize::MAX), 1, Point::ZERO, 1.0), "an index past usize patches nothing");
+    assert!(matches!(plain.items[1], D::PushTransform(m) if m[5] == 50.0), "and leaves the list as it was");
 }

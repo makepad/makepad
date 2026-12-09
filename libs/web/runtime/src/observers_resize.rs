@@ -57,15 +57,18 @@ fn box_size(vm: &mut Vm,width: f32,height: f32) -> JsValue {
 }
 
 fn resize_entries(vm: &mut Vm,h: &mut WebHost,id: u64) -> Option<(JsValue,JsValue,JsValue)> {
+    // Each target's boxes are in its own document's tree (the page's, or a frame's).
+    let measured: Vec<_> = h.resize_observers.get(&id)?.targets.iter().map(|&target| {
+        let tree = h.holder_tree(target).unwrap_or(&h.paint_tree);
+        (target, tree.find(crate::tree_build::layout_id(target)).map_or((0.,0.,0.,0.,0.,0.), |n| {
+            let c = n.content_box; let b = n.border_box;
+            (c.x-n.padding_box.x,c.y-n.padding_box.y,c.width,c.height,b.width,b.height)
+        }))
+    }).collect();
     let r = h.resize_observers.get_mut(&id)?;
     let (obj,callback) = (JsValue::from_obj(r.obj),JsValue::from_obj(r.callback));
     let mut changed = Vec::new();
-    for &target in &r.targets {
-        let (x,y,w,height,bw,bh) = h.paint_tree.find(crate::tree_build::layout_id(target)).map_or(
-            (0.,0.,0.,0.,0.,0.), |n| {
-                let c = n.content_box; let b = n.border_box;
-                (c.x-n.padding_box.x,c.y-n.padding_box.y,c.width,c.height,b.width,b.height)
-            });
+    for (target,(x,y,w,height,bw,bh)) in measured {
         let sizes = (w,height,bw,bh);
         if r.last_sizes.get(&target) == Some(&sizes) { continue; }
         r.last_sizes.insert(target,sizes);
@@ -112,7 +115,10 @@ impl PageSession {
                 let result = js.with_context(Some(&mut self.host),|cx| {
                     let Some((cb,obj,entries)) = with_host(cx,|vm,h| Ok(resize_entries(vm,h,id)))? else { return Ok(false); };
                     let mark = cx.root_mark(); cx.root(cb); cx.root(obj); cx.root(entries);
-                    let result = cx.call(cb,obj,&[entries,obj]);
+                    // A frame's observer runs its callback in that frame's realm.
+                    let realm = with_host(cx,|vm,h| Ok(cb.as_obj().and_then(|o| crate::frames_nav::callback_realm(vm,h,o))
+                        .and_then(|(doc,_)| h.frames.frame_of_doc(doc))))?;
+                    let result = crate::frames::with_frame(cx,realm.map(Some),|cx| cx.call(cb,obj,&[entries,obj]));
                     cx.root_reset(mark); result.map(|_| true)
                 });
                 match result { Ok(false) => continue, Err(e) => self.report_error(e), Ok(true) => {} }
@@ -126,6 +132,30 @@ impl PageSession {
         self.host.resize_pending = true;
         laid_out
     }
+}
+
+/// The overflow clip edge in client coordinates. Each clipped axis uses its own overflow mode.
+fn client_overflow_clip(tree: &makepad_web_layout::PaintableTree, i: usize) -> Rect {
+    use makepad_web_css::{Overflow, VisualBox};
+    let n = &tree.nodes[i];
+    let bs = &n.style.box_style;
+    let mut local = n.padding_box;
+    if bs.overflow_x == Overflow::Clip || bs.overflow_y == Overflow::Clip {
+        let (visual, margin) = bs.overflow_clip_margin();
+        let edge = match visual {
+            VisualBox::BorderBox => n.border_box,
+            VisualBox::PaddingBox => n.padding_box,
+            VisualBox::ContentBox => n.content_box,
+        };
+        let margin = margin.max(0.0);
+        if bs.overflow_x == Overflow::Clip {
+            (local.x, local.width) = (edge.x - margin, edge.width + 2.0 * margin);
+        }
+        if bs.overflow_y == Overflow::Clip {
+            (local.y, local.height) = (edge.y - margin, edge.height + 2.0 * margin);
+        }
+    }
+    super::mapped_rect(tree, i, local, None)
 }
 
 impl PageSession {
@@ -143,7 +173,7 @@ impl PageSession {
             let root_box = if root.is_none() {
                 Rect::new(0., 0., tree.viewport.width, tree.viewport.height)
             } else {
-                root_index.map_or(Rect::ZERO, |i| *clips.entry(i).or_insert_with(|| client_padding(tree, i)))
+                root_index.map_or(Rect::ZERO, |i| client_padding(tree, i))
             };
             let [top, right, bottom, left] = std::array::from_fn(|i| {
                 let edge = o.root_margin[i];
@@ -169,7 +199,7 @@ impl PageSession {
                     let (clip_x, clip_y) = n.style.box_style.clip_axes();
                     if i != 0 && (clip_x || clip_y) {
                         intersection = intersection.and_then(|b| {
-                            let mut clip = *clips.entry(i).or_insert_with(|| client_padding(tree, i));
+                            let mut clip = *clips.entry(i).or_insert_with(|| client_overflow_clip(tree, i));
                             if !clip_x { (clip.x, clip.width) = (b.x, b.width); }
                             if !clip_y { (clip.y, clip.height) = (b.y, b.height); }
                             overlap(b, clip)

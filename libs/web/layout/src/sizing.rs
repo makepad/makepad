@@ -43,6 +43,7 @@ pub(crate) struct NaturalSize {
     pub width: f32,
     pub height: f32,
     ratio: Option<f32>,
+    ratio_only: bool,
 }
 
 pub(crate) fn natural_size(ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced) -> NaturalSize {
@@ -69,6 +70,19 @@ fn natural_size_in(ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced, cb: [Option<f32
             }
         }
     }
+    if let Some(dims) = r.natural {
+        let ratio = dims.ratio.filter(|r| r.is_finite() && *r > 0.0);
+        let width = dims.width.or_else(|| Some(dims.height? * ratio?));
+        let height = dims.height.or_else(|| Some(dims.width? / ratio?));
+        let ratio_only = width.is_none() && height.is_none() && ratio.is_some();
+        let fallback = if ratio_only { Size::ZERO } else { Size::new(300.0, 150.0) };
+        return NaturalSize {
+            width: overrides[0].or(width).unwrap_or(fallback.width),
+            height: overrides[1].or(height).unwrap_or(fallback.height),
+            ratio: ratio.filter(|_| !contained),
+            ratio_only: ratio_only && !contained,
+        };
+    }
     let natural = if overrides.iter().all(Option::is_some) { Size::ZERO } else { intrinsic_replaced_size(ctx, b, r) };
     // A handle-less replacement has no element kind or HTML dimension hints.
     // Retain its supplied ratio for bare size containment until the caller can
@@ -84,13 +98,14 @@ fn natural_size_in(ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced, cb: [Option<f32
     NaturalSize {
         width: overrides[0].unwrap_or(natural.width),
         height: overrides[1].unwrap_or(natural.height),
+        ratio_only: false,
         ratio: ratio_source.filter(|s| s.width > 0.0 && s.height > 0.0).map(|s| s.width / s.height),
     }
 }
 
 /// A substitute dimension does not itself establish a new aspect ratio.
 pub(crate) fn natural_ratio(r: &Replaced, natural: NaturalSize) -> Option<f32> {
-    if r.has_natural_ratio { natural.ratio } else { None }
+    if r.natural.is_some() || r.has_natural_ratio { natural.ratio } else { None }
 }
 
 pub(crate) fn compressible_control(r: &Replaced) -> bool {
@@ -254,6 +269,22 @@ pub(crate) fn replaced_size_with_edges(
         (Some(w), None) => (w, ratio.map_or(natural.height, |r| ratio_h(w, r, pb_w, pb_h, rbox))),
         (None, Some(h)) => (ratio.map_or(natural.width, |r| ratio_w(h, r, pb_w, pb_h, rbox)), h),
         (None, None) => {
+            if natural.ratio_only {
+                let vertical = b.style.inherited.writing_mode().is_vertical();
+                if let (Some(space), Some(r)) = (available[usize::from(vertical)], ratio) {
+                    let (w, h) = if vertical {
+                        let h = (space - e.margin.vertical() - pb_h).max(0.0);
+                        (ratio_w(h, r, pb_w, pb_h, rbox), h)
+                    } else {
+                        let w = (space - e.margin.horizontal() - pb_w).max(0.0);
+                        (w, ratio_h(w, r, pb_w, pb_h, rbox))
+                    };
+                    if w > 0.0 || h > 0.0 {
+                        let (w, h) = constrain_with_ratio(w, h, min_w, max_w, min_h, max_h);
+                        return Size::new(w, h);
+                    }
+                }
+            }
             let height = ratio
                 .filter(|_| natural.width > 0.0)
                 .map_or(natural.height, |r| ratio_h(natural.width, r, pb_w, pb_h, rbox));

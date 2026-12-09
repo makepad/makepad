@@ -112,6 +112,7 @@ fn move_boundary(dom: &Dom, r: &mut LiveRange, p: Point, start: bool) {
     }
 }
 fn points(h: &mut WebHost, mut update: impl FnMut(&Dom, &mut Point)) {
+    h.bump_reap_epoch();
     for r in h.ranges.values_mut() {
         update(&h.page.dom, &mut r.start);
         update(&h.page.dom, &mut r.end);
@@ -548,7 +549,9 @@ fn operation(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResul
                 }
             }
         }
-        h.ranges.insert(id, r);
+        if h.ranges.insert(id, r) != Some(r) {
+            h.bump_reap_epoch();
+        }
         Ok(JsValue::UNDEFINED)
     })?;
     if matches!(
@@ -678,10 +681,7 @@ fn selection_install(vm: &mut Vm, h: &WebHost) {
                     return Ok(JsValue::NULL);
                 }
                 let obj = *h.selection.get_or_insert_with(|| {
-                    vm.alloc_object(
-                        Some(h.protos["Selection"]),
-                        makepad_js::object::ObjectKind::Ordinary,
-                    )
+                    vm.alloc_ordinary(Some(h.protos["Selection"]))
                 });
                 Ok(JsValue::from_obj(obj))
             })

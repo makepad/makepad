@@ -3,6 +3,9 @@
 //! spacing resolution & trailing-edge helpers.
 #![forbid(unsafe_code)]
 
+#[path = "text_case_lang.rs"]
+pub(crate) mod lang;
+
 use crate::bfc::Ctx;
 use crate::inline_segs::{Seg, SegBuilder, SegKind};
 use crate::line_break::is_segment_break_removable;
@@ -132,6 +135,16 @@ pub(crate) fn is_cursive(ch: char) -> bool {
         0x07C0..=0x07FF | 0x0840..=0x085F | 0x0860..=0x08FF | 0x1800..=0x18AF |
         0xFB50..=0xFDFF | 0xFE70..=0xFEFC | 0x10AC0..=0x10AFF | 0x10B80..=0x10BAF |
         0x10D00..=0x10D3F | 0x1E900..=0x1E95F)
+}
+
+/// CSS Text §8.2 preserves cursive connections across inline style boundaries.
+pub(crate) fn boundary_tracking(spacing: f32, before: &str, after: &str) -> f32 {
+    if spacing != 0.0 && before.chars().rev().find(|&c| !crate::line_break::is_grapheme_extend(c))
+        .is_some_and(is_cursive) && after.chars().next().is_some_and(is_cursive) {
+        0.0
+    } else {
+        spacing
+    }
 }
 
 /// A format control or trailing mark cannot introduce an inter-character gap.

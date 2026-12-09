@@ -200,7 +200,7 @@ pub(crate) fn post_pseudo_allowed(pe: PseudoElement, pc: &PseudoClass) -> bool {
             matches!(pe, PseudoElement::ScrollMarker | PseudoElement::ColumnScrollMarker)
         }
         C::Not(l) | C::Is(l) | C::Where(l) => !l.selectors.is_empty() && l.selectors.iter().all(|s| {
-            s.pseudo_element.is_none() && s.slotted.is_none() && s.compounds.len() == 1
+            s.pseudo_element.is_none() && s.slotted.is_none() && s.part.is_none() && s.compounds.len() == 1
                 && s.compounds[0].simples.iter().all(|x| matches!(x, SimpleSelector::Pseudo(p) if post_pseudo_allowed(pe, p)))
         }),
         _ => false,

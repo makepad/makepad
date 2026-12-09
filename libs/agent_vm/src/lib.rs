@@ -7,6 +7,7 @@ pub mod cow_workspace;
 pub mod hv_virtio;
 pub mod makepados_vm;
 pub mod proxy;
+pub mod softvm_backend;
 pub mod supervisor;
 pub mod terminal;
 #[cfg(target_os = "macos")]

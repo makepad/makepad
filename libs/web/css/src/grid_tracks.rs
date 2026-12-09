@@ -4,7 +4,7 @@
 //! `<track-list>` / `<auto-track-list>`, `grid-template-areas`, grid line
 //! placement and the used sizes of an empty grid's explicit tracks.
 
-use crate::layout_props::{GridArea, GridAutoFlow, GridLine, LineName, TrackBreadth, TrackEntry, TrackRepeat, TrackSize, MAX_GRID_TRACKS};
+use crate::layout_props::{GridArea, GridAutoFlow, GridLine, LineName, TrackBreadth, TrackEntry, TrackRepeat, TrackSize, MAX_GRID_LINE};
 use crate::shorthand::{ident_in, kw, parse_lp, trim};
 use crate::tokenizer::Token;
 use crate::values::{comp_function, split_commas, split_components, LengthCtx, LengthPercentage};
@@ -22,7 +22,7 @@ pub(crate) fn line_name(c: &[Token]) -> Option<String> {
 
 /// `auto | <custom-ident> | [<integer> && <custom-ident>?] | [span && [<integer> || <custom-ident>]]`.
 pub(crate) fn grid_line(v: &[Token]) -> Option<GridLine> {
-    let limit = MAX_GRID_TRACKS as i32;
+    let limit = MAX_GRID_LINE;
     if ident_in(v, &["auto"]) {
         return Some(GridLine::Auto);
     }
@@ -184,7 +184,7 @@ fn track_sizes_with_names(v: &[Token], ctx: &LengthCtx, allow_names: bool) -> Op
         }
         prev_names = false;
         let size = track(part, ctx)?;
-        if sizes.len() < MAX_GRID_TRACKS {
+        if sizes.len() < MAX_GRID_LINE as usize {
             sizes.push(size);
             line_names.push(Vec::new());
         }
@@ -238,7 +238,7 @@ pub(crate) fn template_ext(v: &[Token], ctx: &LengthCtx) -> Option<(Vec<TrackEnt
                 if n <= 0 {
                     return None;
                 }
-                TrackRepeat::Count(n.min(MAX_GRID_TRACKS as i32) as u16)
+                TrackRepeat::Count(n.min(MAX_GRID_LINE) as u16)
             };
             let (sizes, lns) = track_sizes_with_names(pattern, ctx, true)?;
             if lns.iter().any(|slot| !slot.is_empty()) {
@@ -261,7 +261,7 @@ pub(crate) fn template_ext(v: &[Token], ctx: &LengthCtx) -> Option<(Vec<TrackEnt
             }
             TrackEntry::Size(sz)
         };
-        if result.len() < MAX_GRID_TRACKS {
+        if result.len() < MAX_GRID_LINE as usize {
             if let Some(lns) = rnames {
                 repeat_names.push((result.len(), lns));
             }
@@ -365,7 +365,7 @@ pub(crate) fn resolve_template_tracks_px(entries: &[TrackEntry], available: f32,
     let mut tracks: Vec<(f32, Option<f32>, f32, bool, bool)> = Vec::new();
     for e in entries {
         match e {
-            TrackEntry::Size(t) if tracks.len() < MAX_GRID_TRACKS => {
+            TrackEntry::Size(t) if tracks.len() < MAX_GRID_LINE as usize => {
                 let (b, m, f, a) = limits(t);
                 tracks.push((b, m, f, a, false));
             }
@@ -387,7 +387,7 @@ pub(crate) fn resolve_template_tracks_px(entries: &[TrackEntry], available: f32,
                 // The cap counts every track of the axis, not each repeat alone.
                 'repeat: for _ in 0..n {
                     for t in sizes {
-                        if tracks.len() >= MAX_GRID_TRACKS {
+                        if tracks.len() >= MAX_GRID_LINE as usize {
                             break 'repeat;
                         }
                         let (b, m, f, a) = limits(t);

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Intrinsic min-content and max-content sizing for inline formatting contexts
 //! (CSS Sizing 3 §5 / CSS Text 3 §5, §8.2).
 
@@ -92,6 +94,8 @@ pub(crate) fn intrinsic_inline_with_height(ctx: &mut Ctx, b: &BoxNode<'_>, cb_h:
                         && seg_owner[pi] != seg_owner[idx]
                         && ends_with_spacing_cluster(&segs.buf[prev_seg.start..prev_seg.end])
                     {
+                        let lca_ls = crate::text_transform::boundary_tracking(lca_ls,
+                            &segs.buf[prev_seg.start..prev_seg.end], &segs.buf[seg.start..seg.end]);
                         let own_ls = segs.fonts[prev_seg.font].font.letter_spacing;
                         if (lca_ls - own_ls).abs() > EPS {
                             seg_ls_adj[pi] += lca_ls - own_ls;
@@ -134,10 +138,29 @@ pub(crate) fn intrinsic_inline_with_height(ctx: &mut Ctx, b: &BoxNode<'_>, cb_h:
     let mut open_end: Vec<f32> = Vec::new();
     let mut pending_break = false;
     let mut pending_hyphen = None;
+    // The last word and its width on the unbroken line: it may hold the lam of a pair the next
+    // word's alef completes.
+    let mut joinable: Option<(usize, f32)> = None;
 
     for (idx, seg) in segs.segs.iter().enumerate() {
         if seg.kind == SegKind::Bidi {
             continue;
+        }
+        // Max-content keeps the line whole, so a lam-alef that a hyphenation or overflow-only
+        // opportunity splits draws one ligature there, as line breaking measures it; min-content
+        // breaks there and keeps the pieces' own widths.
+        if seg.kind == SegKind::Word {
+            let mut own = seg.width;
+            if let Some((p, w)) = joinable {
+                let lam = (segs.segs[p].start, segs.segs[p].end, segs.segs[p].font, w);
+                if let Some((lam_w, alef_w)) = crate::ifc_wrap::join_split_pair(ctx.measurer, &segs, lam, (seg.start, seg.end, seg.font, seg.width)) {
+                    line += lam_w - w + alef_w - seg.width;
+                    own = alef_w;
+                }
+            }
+            joinable = Some((idx, own));
+        } else if !matches!(seg.kind, SegKind::Open | SegKind::Close | SegKind::OutOfFlow) {
+            joinable = None;
         }
         if pending_break && seg.kind != SegKind::Close {
             min = min.max(chunk + pending_hyphen.take().unwrap_or(-chunk_space - chunk_ls));
@@ -313,7 +336,7 @@ pub(crate) fn intrinsic_inline_with_height(ctx: &mut Ctx, b: &BoxNode<'_>, cb_h:
             (chunk_ls, line_ls) = (ls, ls);
         }
         if seg.hyphen_end != 0 && allow_hyphenation {
-            let hyphen = &segs.buf[seg.end..seg.hyphen_end];
+            let hyphen = &segs.buf[seg.hyphen_start..seg.hyphen_end];
             let font = &segs.fonts[seg.font].font;
             let hw = ctx.measurer.measure_width(font, hyphen);
             let hls = trailing_letter_spacing(font, hyphen);

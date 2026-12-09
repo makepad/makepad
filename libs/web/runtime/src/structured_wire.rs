@@ -14,7 +14,7 @@ use crate::js_host::{own, prop, with_host, HostClass};
 use makepad_js::bigint::JsBigInt;
 use makepad_js::error::JsResult;
 use makepad_js::object::TypedArrayKind;
-use makepad_js::{Atom, JsContext, JsValue, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, JsContext, JsValue, ObjId, ObjectClass, PropFlags};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -123,19 +123,28 @@ impl Writer {
         let window = with_host(cx, |vm, h| Ok(src == vm.global || src == h.frames.root_global_or(vm) || h.frames.by_window.contains_key(&src)))?;
         if window { return clone_error(cx, "Cannot clone Window"); }
         cx.root(v);
-        let shape = match &cx.vm.heap.obj(src).kind {
-            ObjectKind::Ordinary => Shape::Plain,
-            ObjectKind::Array { len, .. } => Shape::Array(*len),
-            ObjectKind::Date(ms) => Shape::Date(*ms),
-            ObjectKind::BoxedPrimitive(p) => Shape::Boxed(*p),
-            ObjectKind::RegExp(_) => Shape::RegExp,
-            ObjectKind::ArrayBuffer { data, detached: false } => Shape::Buffer(data.len()),
-            ObjectKind::TypedArray { kind, buffer, byte_offset, len } => Shape::Typed(*kind, *buffer, *byte_offset, *len),
-            ObjectKind::DataView { buffer, byte_offset, byte_len } => Shape::View(*buffer, *byte_offset, *byte_len),
-            ObjectKind::Map(_) => Shape::Map(true),
-            ObjectKind::Set(_) => Shape::Map(false),
-            ObjectKind::Error => Shape::Error,
-            ObjectKind::Host { .. } => Shape::Host,
+        let shape = match cx.vm.object_class(src) {
+            ObjectClass::Ordinary => Shape::Plain,
+            ObjectClass::Array => Shape::Array(cx.vm.array_len(src).unwrap()),
+            ObjectClass::Date => Shape::Date(cx.vm.date_value(src).unwrap()),
+            ObjectClass::BoxedPrimitive => Shape::Boxed(cx.vm.boxed_primitive(src).unwrap()),
+            ObjectClass::RegExp => Shape::RegExp,
+            ObjectClass::ArrayBuffer => {
+                let Some(bytes) = crate::js_host::buffer_or_shared_placeholder(cx.vm, src) else { return clone_error(cx, "Cannot serialize this value") };
+                Shape::Buffer(bytes.len())
+            }
+            ObjectClass::TypedArray => {
+                let view = cx.vm.typed_array_info(src).unwrap();
+                Shape::Typed(view.kind, view.buffer, view.byte_offset, view.len)
+            }
+            ObjectClass::DataView => {
+                let view = cx.vm.data_view_info(src).unwrap();
+                Shape::View(view.buffer, view.byte_offset, view.byte_len)
+            }
+            ObjectClass::Map => Shape::Map(true),
+            ObjectClass::Set => Shape::Map(false),
+            ObjectClass::Error => Shape::Error,
+            ObjectClass::Host => Shape::Host,
             _ => return clone_error(cx, "Cannot serialize this value"),
         };
         let idx = self.nodes.len() as u32;
@@ -166,8 +175,8 @@ impl Writer {
                 } else {
                     self.add_bytes(cx, len)?;
                     cx.vm.check_alloc(len)?;
-                    let ObjectKind::ArrayBuffer { data, .. } = &cx.vm.heap.obj(src).kind else { unreachable!() };
-                    WireNode::ArrayBuffer(data.clone())
+                    let bytes = crate::js_host::buffer_or_shared_placeholder(cx.vm, src).unwrap().to_vec();
+                    WireNode::ArrayBuffer(bytes)
                 }
             }
             Shape::Typed(kind, buffer, byte_offset, len) => {
@@ -179,8 +188,7 @@ impl Writer {
                 WireNode::DataView { buffer_node, byte_offset, byte_len }
             }
             Shape::Map(is_map) => {
-                let (ObjectKind::Map(d) | ObjectKind::Set(d)) = &cx.vm.heap.obj(src).kind else { unreachable!() };
-                let entries: Vec<(JsValue, JsValue)> = d.entries.iter().flatten().copied().collect();
+                let entries: Vec<(JsValue, JsValue)> = cx.vm.collection_entries(src).unwrap().iter().flatten().copied().collect();
                 for &(k, val) in &entries { cx.root(k); cx.root(val); }
                 let mut pairs = Vec::with_capacity(entries.len());
                 for (k, val) in entries {
@@ -309,24 +317,37 @@ pub(crate) fn serialize_with_transfer(cx: &mut JsContext<'_>, value: JsValue, tr
 /// transfer list, in its order. The ports stay pinned until the caller hands them to script
 /// (`messaging_js::take_ports` or `unpin`).
 pub(crate) fn deserialize_wire(cx: &mut JsContext<'_>, payload: WirePayload) -> JsResult<(JsValue, Vec<JsValue>)> {
+    let (value, ports, _) = deserialize_wire_inner(cx, payload, true)?;
+    Ok((value, ports))
+}
+
+pub(crate) fn deserialize_wire_for_worker(cx: &mut JsContext<'_>, payload: WirePayload) -> JsResult<(JsValue, Vec<JsValue>, Vec<ObjId>)> {
+    deserialize_wire_inner(cx, payload, false)
+}
+
+fn deserialize_wire_inner(cx: &mut JsContext<'_>, payload: WirePayload, validate_views: bool) -> JsResult<(JsValue, Vec<JsValue>, Vec<ObjId>)> {
     let mark = cx.root_mark();
-    let result = deserialize_rooted(cx, payload);
+    let result = deserialize_rooted(cx, payload, validate_views);
     cx.root_reset(mark);
     result
 }
 
-fn deserialize_rooted(cx: &mut JsContext<'_>, payload: WirePayload) -> JsResult<(JsValue, Vec<JsValue>)> {
+fn deserialize_rooted(cx: &mut JsContext<'_>, payload: WirePayload, validate_views: bool) -> JsResult<(JsValue, Vec<JsValue>, Vec<ObjId>)> {
     let WirePayload { root, mut nodes, ports } = payload;
     let ports = with_host(cx, |vm, h| Ok(ports.iter().map(|&id| crate::messaging_js::adopt_port(vm, h, id)).collect::<Vec<_>>()))?;
     for &p in &ports { cx.root(p); }
     cx.vm.check_alloc(nodes.len().saturating_mul(64))?;
     let mut objs: Vec<Option<ObjId>> = vec![None; nodes.len()];
+    let mut views: Vec<ObjId> = Vec::new();
     // Objects first, views after the buffers they look into.
     for pass in 0..2 {
         for i in 0..nodes.len() {
             let is_view = matches!(nodes[i], WireNode::TypedArray { .. } | WireNode::DataView { .. });
             if is_view != (pass == 1) { continue; }
-            let obj = materialize(cx, &mut nodes[i], &objs, &ports)?;
+            let obj = materialize(cx, &mut nodes[i], &objs, &ports, validate_views)?;
+            if is_view && !validate_views {
+                views.push(obj);
+            }
             cx.root(JsValue::from_obj(obj));
             objs[i] = Some(obj);
         }
@@ -361,7 +382,7 @@ fn deserialize_rooted(cx: &mut JsContext<'_>, payload: WirePayload) -> JsResult<
         }
     }
     let value = value_of(cx, &root, &objs)?;
-    Ok((value, ports))
+    Ok((value, ports, views))
 }
 
 fn fill(cx: &mut JsContext, obj: ObjId, props: &[(String, WireValue)], objs: &[Option<ObjId>]) -> JsResult<()> {
@@ -391,32 +412,42 @@ fn value_of(cx: &mut JsContext, v: &WireValue, objs: &[Option<ObjId>]) -> JsResu
     })
 }
 
-fn materialize(cx: &mut JsContext, node: &mut WireNode, objs: &[Option<ObjId>], ports: &[JsValue]) -> JsResult<ObjId> {
+fn materialize(cx: &mut JsContext, node: &mut WireNode, objs: &[Option<ObjId>], ports: &[JsValue], validate_views: bool) -> JsResult<ObjId> {
     let r = &cx.vm.realm;
-    let (proto, kind) = match node {
-        WireNode::PlainObject(_) => (r.object_proto, ObjectKind::Ordinary),
-        WireNode::Array { len, .. } => (r.array_proto, ObjectKind::Array { elements: vec![], len: *len, length_writable: true }),
-        WireNode::Date(ms) => (r.date_proto, ObjectKind::Date(*ms)),
-        WireNode::BoxedBool(b) => (r.boolean_proto, ObjectKind::BoxedPrimitive(JsValue::from_bool(*b))),
-        WireNode::BoxedNumber(n) => (r.number_proto, ObjectKind::BoxedPrimitive(JsValue::number(*n))),
+    let obj = match node {
+        WireNode::PlainObject(_) => cx.vm.alloc_ordinary(Some(r.object_proto)),
+        WireNode::Array { len, .. } => cx.vm.new_array_with_len(*len),
+        WireNode::Date(ms) => cx.vm.alloc_date(*ms),
+        WireNode::BoxedBool(b) => cx.vm.alloc_boxed_primitive(Some(r.boolean_proto), JsValue::from_bool(*b)),
+        WireNode::BoxedNumber(n) => cx.vm.alloc_boxed_primitive(Some(r.number_proto), JsValue::number(*n)),
         WireNode::BoxedString(s) => {
             let s = cx.vm.new_string(s);
-            (cx.vm.realm.string_proto, ObjectKind::BoxedPrimitive(s))
+            cx.vm.alloc_boxed_primitive(Some(cx.vm.realm.string_proto), s)
         }
-        WireNode::Map(_) => (r.collection_protos[0], ObjectKind::Map(Default::default())),
-        WireNode::Set(_) => (r.collection_protos[1], ObjectKind::Set(Default::default())),
+        WireNode::Map(_) => cx.vm.alloc_map(Some(r.collection_protos[0])),
+        WireNode::Set(_) => cx.vm.alloc_set(Some(r.collection_protos[1])),
         WireNode::ArrayBuffer(bytes) => {
             cx.vm.check_alloc(bytes.len())?;
-            return Ok(cx.vm.new_array_buffer(std::mem::take(bytes)));
+            cx.vm.new_array_buffer(std::mem::take(bytes))
         }
         &mut WireNode::TypedArray { kind, buffer_node, byte_offset, len } => {
             let buffer = view_buffer(cx, objs, buffer_node)?;
             let kind = *TYPED_KINDS.get(kind as usize).ok_or_else(|| cx.vm.type_error("Corrupt typed array"))?;
-            (cx.vm.realm.typed_protos[kind as usize], ObjectKind::TypedArray { kind, buffer, byte_offset, len })
+            if validate_views {
+                cx.vm.try_alloc_typed_array(kind, buffer, byte_offset, len)
+            } else {
+                cx.vm.alloc_typed_array_deferred(kind, buffer, byte_offset, len)
+            }
+            .ok_or_else(|| cx.vm.type_error("Corrupt typed array"))?
         }
         &mut WireNode::DataView { buffer_node, byte_offset, byte_len } => {
             let buffer = view_buffer(cx, objs, buffer_node)?;
-            (cx.vm.realm.data_view_proto, ObjectKind::DataView { buffer, byte_offset, byte_len })
+            if validate_views {
+                cx.vm.try_alloc_data_view(buffer, byte_offset, byte_len)
+            } else {
+                cx.vm.alloc_data_view_deferred(buffer, byte_offset, byte_len)
+            }
+            .ok_or_else(|| cx.vm.type_error("Corrupt DataView"))?
         }
         WireNode::RegExp { pattern, flags } => {
             let ctor = own(cx.vm, cx.vm.realm.regexp_proto, "constructor");
@@ -429,7 +460,7 @@ fn materialize(cx: &mut JsContext, node: &mut WireNode, objs: &[Option<ObjId>], 
         WireNode::Error { kind, name, message, .. } => {
             let protos = cx.vm.realm.error_protos.clone();
             let proto = protos.iter().copied()
-                .find(|&p| own(cx.vm, p, "name").as_str_id().is_some_and(|s| **cx.vm.str_of(s) == **kind))
+                .find(|&p| own(cx.vm, p, "name").as_str_id().is_some_and(|s| cx.vm.str_of(s) == &**kind))
                 .unwrap_or(protos[0]);
             let o = cx.vm.new_error_with_proto(proto, name, message);
             let n = cx.vm.new_string(name);
@@ -451,13 +482,13 @@ fn materialize(cx: &mut JsContext, node: &mut WireNode, objs: &[Option<ObjId>], 
         }
         WireNode::Port(i) => return ports.get(*i).and_then(|p| p.as_obj()).ok_or_else(|| cx.vm.type_error("Corrupt port index")),
     };
-    Ok(cx.vm.alloc_object(Some(proto), kind))
+    Ok(obj)
 }
 
 fn view_buffer(cx: &mut JsContext, objs: &[Option<ObjId>], node: u32) -> JsResult<ObjId> {
     let obj = objs.get(node as usize).copied().flatten();
     match obj {
-        Some(b) if matches!(cx.vm.heap.obj(b).kind, ObjectKind::ArrayBuffer { .. }) => Ok(b),
+        Some(b) if cx.vm.object_class(b) == ObjectClass::ArrayBuffer => Ok(b),
         _ => Err(cx.vm.type_error("Corrupt view buffer")),
     }
 }

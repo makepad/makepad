@@ -7,10 +7,11 @@ use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue, ObjId};
 use makepad_web_types::GpuRenderPassCmd;
 
+use crate::adapter_device::record_device_error;
 use crate::encoders_queue::{collect_active_bindings, parse_dynamic_offsets};
 use crate::helpers::{accessor, arg, method, opt_label, opt_u32, to_u64_enforced, with_state};
 use crate::parse::parse_index_format;
-use crate::{HostClass, WebGpuHostState};
+use crate::{GpuErrorKind, HostClass, WebGpuHostState};
 
 pub(crate) struct RenderBundleEncoderState {
     pub device_id: u64,
@@ -138,15 +139,23 @@ fn rbe_set_bind_group(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -
     } else {
         Some(with_state(cx, |vm, s| s.receiver_id(vm, bg_v, HostClass::GpuBindGroup))?)
     };
-    with_state(cx, |_, s| {
-        if let Some(e) = s.render_bundle_encoders.get_mut(&id) {
-            if !e.ended && index < 4 {
-                e.bind_groups[index as usize] = bg_opt.map(|bg| (bg, dyn_offsets));
-                e.bindings_dirty = true;
-            }
+    let err = with_state(cx, |_, s| {
+        let check = bg_opt.and_then(|bg| s.bind_groups.get(&bg)).map(|b| b.check_dynamic_offsets(&dyn_offsets));
+        let Some(e) = s.render_bundle_encoders.get_mut(&id) else { return Ok(None) };
+        if let Some(Err(msg)) = check {
+            e.valid = false;
+            return Ok(Some((e.device_id, msg)));
         }
-        Ok(JsValue::UNDEFINED)
-    })
+        if !e.ended && index < 4 {
+            e.bind_groups[index as usize] = bg_opt.map(|bg| (bg, dyn_offsets));
+            e.bindings_dirty = true;
+        }
+        Ok(None)
+    })?;
+    if let Some((dev_id, msg)) = err {
+        record_device_error(cx, dev_id, GpuErrorKind::Validation, &msg)?;
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
 fn rbe_set_vertex_buffer(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {

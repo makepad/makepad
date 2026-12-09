@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Safe pure-Rust (`#![forbid(unsafe_code)]`) parallel CSS style resolution.
 //!
 //! Provides deterministic multi-threaded batch and DOM-tree style resolution using
@@ -6,7 +7,10 @@
 //! single-threaded resolution.
 
 use crate::bloom::AncestorBloom;
+use crate::container::ContainerScope;
 use crate::engine::StyleEngine;
+use crate::scoping::ShadowStyleCtx;
+use crate::scratch::{with_scratch, StyleScratch};
 use crate::parser::Declaration;
 use crate::selector::SelectorElement;
 use crate::style::{ComputedStyle, ViewportCtx};
@@ -51,7 +55,7 @@ fn unshare_parent(p: &ComputedStyle) -> ComputedStyle {
     let custom: crate::style::CustomProperties = copy
         .custom_properties
         .iter()
-        .map(|(k, v)| (k.clone(), Arc::new((**v).clone())))
+        .map(|(k, v)| (Arc::<str>::from(&**k), Arc::new((**v).clone())))
         .collect();
     copy.custom_properties = Arc::new(custom);
     copy
@@ -100,14 +104,12 @@ impl StyleEngine {
         let max_workers = available_workers();
         let n_chunks = workers_for_work(items.len(), max_workers).min(items.len());
         if items.len() < PARALLEL_STYLE_THRESHOLD || n_chunks <= 1 {
-            return items
-                .iter()
-                .map(|req| self.compute_style_req(req, vp))
-                .collect();
+            return with_scratch(|scratch| items.iter().map(|req| self.compute_style_req(req, req.parent, vp, scratch)).collect());
         }
         let chunk_size = items.len().div_ceil(n_chunks);
         let chunks: Vec<&[StyleRequest<'_, E>]> = items.chunks(chunk_size).collect();
-        let run_chunk = |chunk: &[StyleRequest<'_, E>]| -> Vec<ComputedStyle> {
+        // One scratch per chunk: its requests share the sibling positions it records.
+        let run_chunk = |chunk: &[StyleRequest<'_, E>]| -> Vec<ComputedStyle> { with_scratch(|scratch| {
             let mut cached_ptr: Option<*const ComputedStyle> = None;
             let mut cached_local: Option<ComputedStyle> = None;
             let mut out = Vec::with_capacity(chunk.len());
@@ -123,13 +125,10 @@ impl StyleEngine {
                         cached_local.as_ref()
                     }
                 };
-                out.push(match req.ancestor_bloom {
-                    Some(bloom) => self.compute_style_with_bloom(req.el, local_parent, req.inline, vp, bloom),
-                    None => self.compute_style(req.el, local_parent, req.inline, vp),
-                });
+                out.push(self.compute_style_req(req, local_parent, vp, scratch));
             }
             out
-        };
+        }) };
         let mut per_chunk: Vec<Vec<ComputedStyle>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunks.len().saturating_sub(1));
             for chunk in &chunks[..chunks.len() - 1] {
@@ -150,12 +149,13 @@ impl StyleEngine {
         out
     }
 
+    /// `req`'s style under `parent`, as `compute_style_with_bloom` (or `compute_style` without a
+    /// filter) gives it, with the caller's scratch.
     #[inline]
-    fn compute_style_req<E: SelectorElement>(&self, req: &StyleRequest<'_, E>, vp: ViewportCtx) -> ComputedStyle {
-        match req.ancestor_bloom {
-            Some(bloom) => self.compute_style_with_bloom(req.el, req.parent, req.inline, vp, bloom),
-            None => self.compute_style(req.el, req.parent, req.inline, vp),
-        }
+    fn compute_style_req<E: SelectorElement>(&self, req: &StyleRequest<'_, E>, parent: Option<&ComputedStyle>,
+        vp: ViewportCtx, scratch: &mut StyleScratch) -> ComputedStyle {
+        self.compute_style_scoped_cq_bloom_with_scratch(req.el, parent, req.inline, vp, None, ShadowStyleCtx::default(),
+            ContainerScope::EMPTY, req.ancestor_bloom.as_ref(), scratch)
     }
 
     /// Resolves an entire DOM forest sequentially in pre-order DFS, propagating
@@ -171,9 +171,7 @@ impl StyleEngine {
         F: Fn(E) -> Cow<'a, [Declaration]>,
     {
         let mut out = Vec::new();
-        for &root in roots {
-            self.resolve_subtree_seq(root, None, AncestorBloom::EMPTY, vp, &inline_of, &mut out);
-        }
+        self.resolve_subtrees_seq(roots, None, AncestorBloom::EMPTY, vp, &inline_of, &mut out);
         out
     }
 
@@ -202,9 +200,11 @@ impl StyleEngine {
         out
     }
 
-    fn resolve_subtree_seq<'a, E, F>(
+    /// Resolves the subtrees of `siblings` in order with one scratch, so all of them share the
+    /// sibling positions it records.
+    fn resolve_subtrees_seq<'a, E, F>(
         &self,
-        el: E,
+        siblings: &[E],
         parent: Option<&ComputedStyle>,
         ancestor_bloom: AncestorBloom,
         vp: ViewportCtx,
@@ -214,8 +214,32 @@ impl StyleEngine {
         E: SelectorElement,
         F: Fn(E) -> Cow<'a, [Declaration]>,
     {
+        with_scratch(|scratch| {
+            for &el in siblings {
+                self.resolve_subtree_in(el, parent, &ancestor_bloom, vp, inline_of, out, scratch);
+            }
+        });
+    }
+
+    /// One subtree in pre-order with the caller's scratch. Each element's style is
+    /// `compute_style_with_bloom`'s.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_subtree_in<'a, E, F>(
+        &self,
+        el: E,
+        parent: Option<&ComputedStyle>,
+        ancestor_bloom: &AncestorBloom,
+        vp: ViewportCtx,
+        inline_of: &F,
+        out: &mut Vec<(E, ComputedStyle)>,
+        scratch: &mut StyleScratch,
+    ) where
+        E: SelectorElement,
+        F: Fn(E) -> Cow<'a, [Declaration]>,
+    {
         let inline = inline_of(el);
-        let style = self.compute_style_with_bloom(el, parent, inline.as_ref(), vp, ancestor_bloom);
+        let style = self.compute_style_scoped_cq_bloom_with_scratch(el, parent, inline.as_ref(), vp, None,
+            ShadowStyleCtx::default(), ContainerScope::EMPTY, Some(ancestor_bloom), scratch);
         let idx = out.len();
         out.push((el, style));
         let mut child = el.first_element_child();
@@ -223,7 +247,7 @@ impl StyleEngine {
             let child_bloom = ancestor_bloom.with_element(el);
             let parent_style = out[idx].1.clone();
             while let Some(c) = child {
-                self.resolve_subtree_seq(c, Some(&parent_style), child_bloom, vp, inline_of, out);
+                self.resolve_subtree_in(c, Some(&parent_style), &child_bloom, vp, inline_of, out, scratch);
                 child = c.next_element_sibling();
             }
         }
@@ -244,7 +268,7 @@ impl StyleEngine {
         F: Fn(E) -> Cow<'a, [Declaration]> + Sync,
     {
         if thread_budget <= 1 {
-            self.resolve_subtree_seq(el, parent, ancestor_bloom, vp, inline_of, out);
+            self.resolve_subtrees_seq(std::slice::from_ref(&el), parent, ancestor_bloom, vp, inline_of, out);
             return;
         }
         let inline = inline_of(el);
@@ -280,9 +304,7 @@ impl StyleEngine {
         F: Fn(E) -> Cow<'a, [Declaration]> + Sync,
     {
         if thread_budget <= 1 || siblings.is_empty() {
-            for &el in siblings {
-                self.resolve_subtree_seq(el, parent, ancestor_bloom, vp, inline_of, out);
-            }
+            self.resolve_subtrees_seq(siblings, parent, ancestor_bloom, vp, inline_of, out);
             return;
         }
         if siblings.len() == 1 {
@@ -294,9 +316,7 @@ impl StyleEngine {
         let sample_cap = PARALLEL_STYLE_THRESHOLD.saturating_mul(thread_budget).max(PARALLEL_STYLE_THRESHOLD);
         let est_nodes = count_capped(siblings, sample_cap);
         if est_nodes < PARALLEL_STYLE_THRESHOLD {
-            for &el in siblings {
-                self.resolve_subtree_seq(el, parent, ancestor_bloom, vp, inline_of, out);
-            }
+            self.resolve_subtrees_seq(siblings, parent, ancestor_bloom, vp, inline_of, out);
             return;
         }
         let desired_workers = workers_for_work(est_nodes, thread_budget).max(2).min(thread_budget);
@@ -312,7 +332,8 @@ impl StyleEngine {
             let n_workers = n_workers.min(tasks.len());
             let cap_per_task = (est_nodes / tasks.len()).max(8);
             let mut per_worker: Vec<Vec<(usize, Vec<(E, ComputedStyle)>)>> = std::thread::scope(|scope| {
-                let run_worker = || {
+                // One scratch per worker: its tasks are runs of the same siblings.
+                let run_worker = || with_scratch(|scratch| {
                     let local_parent = parent.map(unshare_parent);
                     let p_ref = local_parent.as_ref();
                     let mut local = Vec::new();
@@ -323,12 +344,12 @@ impl StyleEngine {
                         }
                         let mut buf = Vec::with_capacity(cap_per_task);
                         for &el in tasks[t] {
-                            self.resolve_subtree_seq(el, p_ref, ancestor_bloom, vp, inline_of, &mut buf);
+                            self.resolve_subtree_in(el, p_ref, &ancestor_bloom, vp, inline_of, &mut buf, scratch);
                         }
                         local.push((t, buf));
                     }
                     local
-                };
+                });
                 let mut handles = Vec::with_capacity(n_workers.saturating_sub(1));
                 for _ in 0..n_workers - 1 {
                     handles.push(scope.spawn(run_worker));
@@ -362,7 +383,7 @@ impl StyleEngine {
                 if w >= heavy_min {
                     self.resolve_node_par(el, parent, ancestor_bloom, vp, inline_of, thread_budget, out);
                 } else {
-                    self.resolve_subtree_seq(el, parent, ancestor_bloom, vp, inline_of, out);
+                    self.resolve_subtrees_seq(std::slice::from_ref(&el), parent, ancestor_bloom, vp, inline_of, out);
                 }
             }
             return;

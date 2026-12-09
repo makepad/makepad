@@ -8,8 +8,8 @@ use crate::messaging_js::{define_interface, illegal};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::object::TypedArrayKind;
-use makepad_js::{JsContext, JsValue, ObjId, ObjectKind};
-use makepad_web_audio::{AudioError, AutomationRate, GraphCommand, NodeId, ParamEvent, ParamIndex};
+use makepad_js::{JsContext, JsValue, ObjId};
+use makepad_web_audio::{AudioError, AudioParamState, AutomationRate, GraphCommand, NodeId, ParamEvent, ParamIndex};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
@@ -60,7 +60,7 @@ pub(crate) fn new_param(vm: &mut Vm, h: &mut WebHost, ctx: u64, target: ParamTar
     a.params.insert(id, ParamRec { ctx, target, desc, value: desc.default, k_rate: desc.k_rate });
     let class_id = a.classes.expect("audio installed").param;
     let proto = h.protos["AudioParam"];
-    JsValue::from_obj(vm.alloc_object(Some(proto), ObjectKind::Host { class_id, data_id: id, internal: vec![] }))
+    JsValue::from_obj(vm.alloc_host_object(Some(proto), class_id, id, vec![]))
 }
 
 fn param_id(vm: &Vm, h: &WebHost, t: JsValue) -> Option<u64> {
@@ -89,13 +89,31 @@ fn schedule_cmd(t: ParamTarget, event: ParamEvent) -> GraphCommand {
     }
 }
 
+/// Runs `f` on the param's timeline when its context renders offline: that graph lives on this
+/// thread, so its checks (an event inside a `setValueCurveAtTime` interval is `NotSupportedError`)
+/// answer synchronously. `None` for a realtime or closed context, whose commands queue instead.
+fn offline_param<R>(h: &mut WebHost, id: u64, f: impl FnOnce(&mut AudioParamState, f64) -> R) -> Option<R> {
+    let (ctx, target) = { let p = &h.sub.audio.params[&id]; (p.ctx, p.target) };
+    let g = audio(h).ctxs.get_mut(&ctx).filter(|c| !c.closed())?.offline_graph()?;
+    let now = g.current_time();
+    let state = match target {
+        ParamTarget::Node(n, i) => g.node_mut(n)?.kind.param_mut(i)?,
+        ParamTarget::Listener(i) => g.listener.param_mut(i)?,
+    };
+    Some(f(state, now))
+}
+
 /// Sets a param's value as script's `param.value = v` does (also used by node options).
 pub(crate) fn set_param_value(vm: &mut Vm, h: &mut WebHost, param: JsValue, v: f64) -> JsResult<()> {
     let Some(id) = param_id(vm, h, param) else { return Ok(()) };
     let v = v as f32;
+    match offline_param(h, id, |p, _| p.try_set_value(v)) {
+        Some(res) => res.map_err(|e| audio_err(vm, h, e))?,
+        None => send(vm, h, id, |t| set_value_cmd(t, v))?,
+    }
     let p = audio(h).params.get_mut(&id).unwrap();
     p.value = v.clamp(p.desc.min, p.desc.max);
-    send(vm, h, id, |t| set_value_cmd(t, v))
+    Ok(())
 }
 
 /// The param's value: the offline graph's when it has one, else the last value script set.
@@ -110,13 +128,10 @@ fn value_of(h: &mut WebHost, id: u64) -> f32 {
     state.map_or(mirror, |s| s.value())
 }
 
-fn finite(cx: &mut JsContext, v: JsValue, what: &str) -> JsResult<f64> {
-    let n = cx.to_number(v)?;
-    if n.is_finite() { Ok(n) } else { Err(cx.vm.type_error(&format!("{what} must be finite"))) }
-}
+fn float(cx: &mut JsContext, v: JsValue, what: &str) -> JsResult<f32> { Ok(idl_num(cx, v, true, what)? as f32) }
 
 fn time_arg(cx: &mut JsContext, v: JsValue) -> JsResult<f64> {
-    let t = finite(cx, v, "time")?;
+    let t = idl_num(cx, v, false, "time")?;
     if t < 0.0 { return Err(cx.vm.range_error("time must not be negative")); }
     Ok(t)
 }
@@ -128,77 +143,156 @@ fn this_param(cx: &mut JsContext, t: JsValue) -> JsResult<u64> {
 fn schedule(cx: &mut JsContext, t: JsValue, event: ParamEvent) -> JsResult<JsValue> {
     let id = this_param(cx, t)?;
     with_host(cx, |vm, h| {
-        if let ParamEvent::SetValue { value, time } = &event {
-            let now = h.sub.audio.ctxs.get(&h.sub.audio.params[&id].ctx).map_or(0.0, |c| c.current_time());
-            if *time <= now { audio(h).params.get_mut(&id).unwrap().value = *value; }
+        let set_now = match &event {
+            ParamEvent::SetValue { value, time } => {
+                let now = h.sub.audio.ctxs.get(&h.sub.audio.params[&id].ctx).map_or(0.0, |c| c.current_time());
+                (*time <= now).then_some(*value)
+            }
+            _ => None,
+        };
+        match offline_param(h, id, |p, now| p.schedule_event(event.clone(), now)) {
+            Some(res) => res.map_err(|e| audio_err(vm, h, e))?,
+            None => send(vm, h, id, |tg| schedule_cmd(tg, event))?,
         }
-        send(vm, h, id, |tg| schedule_cmd(tg, event))?;
+        if let Some(v) = set_now { audio(h).params.get_mut(&id).unwrap().value = v; }
         Ok(t)
     })
 }
 
-/// A `sequence<float>` or any typed array as `f32`s.
-pub(crate) fn f32s(cx: &mut JsContext, v: JsValue) -> JsResult<Vec<f32>> {
-    if let Some(o) = v.as_obj() {
-        if let ObjectKind::TypedArray { kind, len, .. } = cx.vm.heap.obj(o).kind {
-            let bytes = cx.vm.as_bytes_view(v).unwrap_or(&[]);
+/// A `sequence<double>` / `sequence<float>` or any typed array as `f64`s, unchecked.
+pub(crate) fn f64s(cx: &mut JsContext, v: JsValue) -> JsResult<Vec<f64>> {
+    const MAX_SEQ_LEN: usize = 1 << 20;
+    let mark = cx.root_mark();
+    cx.root(v);
+    let res = (|| {
+        let Some(o) = v.as_obj() else { return Err(cx.vm.type_error("expected an array of numbers")); };
+        if let Some(makepad_js::TypedArrayInfo { kind, len, .. }) = cx.vm.typed_array_info(o) {
+            if matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64) {
+                return Err(cx.vm.type_error("Cannot convert a BigInt value to a number"));
+            }
             let size = kind.elem_size();
-            return Ok((0..len.min(bytes.len() / size)).map(|i| {
+            let byte_len = cx.vm.as_bytes_view(v).map_or(0, |b| b.len());
+            let count = len.min(byte_len / size);
+            cx.vm.check_alloc(count.saturating_mul(8))?;
+            let bytes = cx.vm.as_bytes_view(v).unwrap_or(&[]);
+            return Ok((0..count).map(|i| {
                 let b = &bytes[i * size..(i + 1) * size];
                 match kind {
-                    TypedArrayKind::Float32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                    TypedArrayKind::Float64 => f64::from_le_bytes(b.try_into().unwrap()) as f32,
-                    TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => b[0] as f32,
-                    TypedArrayKind::Int8 => b[0] as i8 as f32,
-                    TypedArrayKind::Int16 => i16::from_le_bytes([b[0], b[1]]) as f32,
-                    TypedArrayKind::Uint16 => u16::from_le_bytes([b[0], b[1]]) as f32,
-                    TypedArrayKind::Int32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
-                    TypedArrayKind::Uint32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
+                    TypedArrayKind::Float32 => f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                    TypedArrayKind::Float64 => f64::from_le_bytes(b.try_into().unwrap()),
+                    TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => f64::from(b[0]),
+                    TypedArrayKind::Int8 => f64::from(b[0] as i8),
+                    TypedArrayKind::Int16 => f64::from(i16::from_le_bytes([b[0], b[1]])),
+                    TypedArrayKind::Uint16 => f64::from(u16::from_le_bytes([b[0], b[1]])),
+                    TypedArrayKind::Int32 => f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                    TypedArrayKind::Uint32 => f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
                     _ => 0.0,
                 }
             }).collect());
         }
+        let iter_method = cx.get_v(v, makepad_js::Atom::SYM_ITERATOR)?;
+        if !iter_method.is_undefined() {
+            let mut out = Vec::new();
+            crate::web_apis::for_each_iterable(cx, v, |cx, item| {
+                if out.len() >= MAX_SEQ_LEN { return Err(cx.vm.range_error("sequence exceeds maximum length")); }
+                cx.vm.check_alloc(8)?;
+                out.push(cx.to_number(item)?);
+                Ok(())
+            })?;
+            return Ok(out);
+        }
         let len = cx.get_named(v, "length")?;
         let len = cx.to_number(len)?;
         if len.is_finite() && len >= 0.0 {
-            let mut out = Vec::with_capacity((len as usize).min(1 << 20));
-            for i in 0..len as usize {
+            let count = len as usize;
+            if count > MAX_SEQ_LEN { return Err(cx.vm.range_error("sequence exceeds maximum length")); }
+            cx.vm.check_alloc(count.saturating_mul(8))?;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                cx.vm.tick()?;
                 let e = cx.get_index(v, i)?;
-                out.push(cx.to_number(e)? as f32);
+                out.push(cx.to_number(e)?);
             }
             return Ok(out);
         }
-    }
-    Err(cx.vm.type_error("expected an array of numbers"))
+        Err(cx.vm.type_error("expected an array of numbers"))
+    })();
+    cx.root_reset(mark);
+    res
 }
 
-/// Writes `src` into the typed array `dst` (as many elements as both hold): `Float32Array`
-/// takes floats, `Uint8Array` takes bytes. Answers the elements written.
-pub(crate) fn write_typed(vm: &mut Vm, dst: JsValue, f: &[f32], b: &[u8]) -> usize {
+/// A `sequence<float>` or any typed array as `f32`s, unchecked.
+pub(crate) fn f32s(cx: &mut JsContext, v: JsValue) -> JsResult<Vec<f32>> {
+    Ok(f64s(cx, v)?.into_iter().map(|x| x as f32).collect())
+}
+
+/// WebIDL restricted `float` (`single`) or `double`: NaN, an infinity, or a value beyond `f32`
+/// for a `float`, is a `TypeError`.
+pub(crate) fn restricted(cx: &mut JsContext, n: f64, single: bool, what: &str) -> JsResult<f64> {
+    let ok = if single { (n as f32).is_finite() } else { n.is_finite() };
+    if ok { Ok(n) } else { Err(cx.vm.type_error(&format!("{what} is not a finite floating-point value"))) }
+}
+
+/// `v` as a WebIDL restricted `float` (`single`) or `double`.
+pub(crate) fn idl_num(cx: &mut JsContext, v: JsValue, single: bool, what: &str) -> JsResult<f64> {
+    let n = cx.to_number(v)?;
+    restricted(cx, n, single, what)
+}
+
+/// A restricted `sequence<float>` (`single`) or `sequence<double>`.
+pub(crate) fn idl_seq(cx: &mut JsContext, v: JsValue, single: bool, what: &str) -> JsResult<Vec<f64>> {
+    let vals = f64s(cx, v)?;
+    for &n in &vals { restricted(cx, n, single, what)?; }
+    Ok(vals)
+}
+
+/// A new `Float32Array` holding `v`.
+pub(crate) fn new_f32_array(vm: &mut Vm, v: &[f32]) -> JsValue {
+    let bytes: Vec<u8> = v.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let buffer = vm.new_array_buffer(bytes);
+    JsValue::from_obj(vm.alloc_typed_array(TypedArrayKind::Float32, buffer, 0, v.len()))
+}
+
+/// Writes `src` into the typed array `dst` at `elem_offset` (as many elements as both hold):
+/// `Float32Array` takes floats, `Uint8Array` takes bytes. Answers the elements written.
+pub(crate) fn write_typed_at(vm: &mut Vm, dst: JsValue, elem_offset: usize, f: &[f32], b: &[u8]) -> usize {
     let Some(o) = dst.as_obj() else { return 0 };
-    let ObjectKind::TypedArray { kind, buffer, byte_offset, len } = vm.heap.obj(o).kind else { return 0 };
-    let ObjectKind::ArrayBuffer { data, detached: false } = &mut vm.heap.obj_mut(buffer).kind else { return 0 };
+    let Some(makepad_js::TypedArrayInfo { kind, buffer, byte_offset, len }) = vm.typed_array_info(o) else { return 0 };
+    if elem_offset >= len { return 0; }
+    let Some(data) = vm.array_buffer_bytes_mut(buffer) else { return 0 };
+    let elem_size = match kind {
+        TypedArrayKind::Float32 => 4,
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => 1,
+        _ => return 0,
+    };
+    let Some(start) = byte_offset.checked_add(elem_offset.saturating_mul(elem_size)) else { return 0 };
+    let Some(avail) = data.len().checked_sub(start) else { return 0 };
     match kind {
         TypedArrayKind::Float32 => {
-            let n = len.min(f.len()).min(data.len().saturating_sub(byte_offset) / 4);
-            for (i, v) in f[..n].iter().enumerate() { data[byte_offset + i * 4..byte_offset + i * 4 + 4].copy_from_slice(&v.to_le_bytes()); }
+            let n = (len - elem_offset).min(f.len()).min(avail / 4);
+            let Some(slice) = data.get_mut(start..start + n * 4) else { return 0 };
+            for (chunk, v) in slice.chunks_exact_mut(4).zip(&f[..n]) { chunk.copy_from_slice(&v.to_le_bytes()); }
             n
         }
         TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => {
-            let n = len.min(b.len()).min(data.len().saturating_sub(byte_offset));
-            data[byte_offset..byte_offset + n].copy_from_slice(&b[..n]);
+            let n = (len - elem_offset).min(b.len()).min(avail);
+            let Some(slice) = data.get_mut(start..start + n) else { return 0 };
+            slice.copy_from_slice(&b[..n]);
             n
         }
         _ => 0,
     }
 }
 
+/// Writes `src` into the typed array `dst` (as many elements as both hold).
+pub(crate) fn write_typed(vm: &mut Vm, dst: JsValue, f: &[f32], b: &[u8]) -> usize {
+    write_typed_at(vm, dst, 0, f, b)
+}
+
 /// The `Float32Array` `v` as `(buffer, byte offset, length)`.
 pub(crate) fn f32_view(vm: &Vm, v: JsValue) -> Option<(ObjId, usize, usize)> {
-    match vm.heap.obj(v.as_obj()?).kind {
-        ObjectKind::TypedArray { kind: TypedArrayKind::Float32, buffer, byte_offset, len } => Some((buffer, byte_offset, len)),
-        _ => None,
-    }
+    let view = vm.typed_array_info(v.as_obj()?)?;
+    (view.kind == TypedArrayKind::Float32).then_some((view.buffer, view.byte_offset, view.len))
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
@@ -207,7 +301,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         let id = this_param(cx, t)?;
         with_host(cx, |_, h| Ok(JsValue::number(f64::from(value_of(h, id)))))
     }), Some(|cx, t, a| {
-        let v = finite(cx, arg(a, 0), "value")?;
+        let v = f64::from(float(cx, arg(a, 0), "value")?);
         this_param(cx, t)?;
         with_host(cx, |vm, h| set_param_value(vm, h, t, v).map(|_| JsValue::UNDEFINED))
     }));
@@ -228,46 +322,50 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         let rate = match &*cx.to_string(arg(a, 0))? { "a-rate" => AutomationRate::ARate, "k-rate" => AutomationRate::KRate, _ => return Ok(JsValue::UNDEFINED) };
         with_host(cx, |vm, h| {
             let p = audio(h).params.get_mut(&id).unwrap();
-            if p.desc.fixed && (rate == AutomationRate::KRate) != p.k_rate {
+            let target_k = rate == AutomationRate::KRate;
+            if p.desc.fixed && target_k != p.k_rate {
                 return Err(h.dom_exception(vm, "InvalidStateError", "this AudioParam's automationRate is fixed"));
             }
-            p.k_rate = rate == AutomationRate::KRate;
-            if let ParamTarget::Node(node, param) = p.target { send(vm, h, id, |_| GraphCommand::ParamSetRate { node, param, rate })?; }
+            send(vm, h, id, |tg| match tg {
+                ParamTarget::Node(node, param) => GraphCommand::ParamSetRate { node, param, rate },
+                ParamTarget::Listener(param) => GraphCommand::ListenerParamSetRate { param, rate },
+            })?;
+            audio(h).params.get_mut(&id).unwrap().k_rate = target_k;
             Ok(JsValue::UNDEFINED)
         })
     }));
     method(vm, proto, "setValueAtTime", 2, |cx, t, a| {
-        let value = finite(cx, arg(a, 0), "value")? as f32;
+        let value = float(cx, arg(a, 0), "value")?;
         let time = time_arg(cx, arg(a, 1))?;
         schedule(cx, t, ParamEvent::SetValue { value, time })
     });
     method(vm, proto, "linearRampToValueAtTime", 2, |cx, t, a| {
-        let value = finite(cx, arg(a, 0), "value")? as f32;
+        let value = float(cx, arg(a, 0), "value")?;
         let end_time = time_arg(cx, arg(a, 1))?;
         schedule(cx, t, ParamEvent::LinearRamp { value, end_time })
     });
     method(vm, proto, "exponentialRampToValueAtTime", 2, |cx, t, a| {
-        let value = finite(cx, arg(a, 0), "value")? as f32;
+        let value = float(cx, arg(a, 0), "value")?;
         let end_time = time_arg(cx, arg(a, 1))?;
         if value == 0.0 { return Err(cx.vm.range_error("exponentialRampToValueAtTime value must not be 0")); }
         schedule(cx, t, ParamEvent::ExponentialRamp { value, end_time })
     });
     method(vm, proto, "setTargetAtTime", 3, |cx, t, a| {
-        let target = finite(cx, arg(a, 0), "target")? as f32;
+        let target = float(cx, arg(a, 0), "target")?;
         let start_time = time_arg(cx, arg(a, 1))?;
-        let time_constant = finite(cx, arg(a, 2), "timeConstant")?;
+        let time_constant = idl_num(cx, arg(a, 2), false, "timeConstant")?;
         if time_constant < 0.0 { return Err(cx.vm.range_error("timeConstant must not be negative")); }
         schedule(cx, t, ParamEvent::SetTarget { target, start_time, time_constant })
     });
     method(vm, proto, "setValueCurveAtTime", 3, |cx, t, a| {
-        let values = f32s(cx, arg(a, 0))?;
+        let values = idl_seq(cx, arg(a, 0), true, "a curve value")?;
         let start_time = time_arg(cx, arg(a, 1))?;
-        let duration = finite(cx, arg(a, 2), "duration")?;
+        let duration = idl_num(cx, arg(a, 2), false, "duration")?;
         if duration <= 0.0 { return Err(cx.vm.range_error("duration must be positive")); }
-        if values.len() < 2 || values.iter().any(|v| !v.is_finite()) {
-            return with_host(cx, |vm, h| Err(audio_err(vm, h, AudioError::InvalidState("the curve needs at least 2 finite values".into()))));
+        if values.len() < 2 {
+            return with_host(cx, |vm, h| Err(audio_err(vm, h, AudioError::InvalidState("the curve needs at least 2 values".into()))));
         }
-        let values: Arc<[f32]> = values.into();
+        let values: Arc<[f32]> = values.into_iter().map(|v| v as f32).collect();
         schedule(cx, t, ParamEvent::SetValueCurve { values, start_time, duration })
     });
     method(vm, proto, "cancelScheduledValues", 1, |cx, t, a| {
@@ -292,4 +390,18 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
             Ok(t)
         })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_js::JsRuntime;
+
+    #[test]
+    fn write_typed_handles_shrunk_resizable_buffer_without_panic() {
+        let mut js = JsRuntime::new();
+        let v = js.eval("const b = new ArrayBuffer(32, { maxByteLength: 64 }); const v = new Uint8Array(b, 16, 8); b.resize(8); v", "test").unwrap();
+        let written = js.with_context(None, |cx| Ok(write_typed(cx.vm, v, &[], &[1, 2, 3, 4]))).unwrap();
+        assert_eq!(written, 0);
+    }
 }

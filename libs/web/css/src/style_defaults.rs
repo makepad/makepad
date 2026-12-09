@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Initial CSS values for the inherited and non-inherited style groups.
 use crate::layout_props::{AspectRatio, BackgroundClip, BorderCollapse, ObjectFit, ObjectPosition};
 use crate::style::*;
@@ -98,8 +99,10 @@ impl Default for BoxStyle {
             },
             padding: Edges::default(),
             border_width: EdgeSizes::ZERO,
+            border_width_computed: EdgeSizes::all(3.0),
             border_style: [BorderStyle::None; 4],
             border_color: [Color::BLACK; 4],
+            border_color_current: 0b1111,
             border_radius: Default::default(),
             inset: Edges::default(),
             z_index: None,
@@ -119,6 +122,7 @@ impl Default for BoxStyle {
             text_overflow: TextOverflow::Clip,
             isolation: Isolation::Auto,
             outline_width: 0.0,
+            outline_width_computed: 3.0,
             outline_style: BorderStyle::None,
             outline_auto: false,
             outline_color: Color::BLACK,
@@ -137,6 +141,8 @@ impl Default for BoxStyle {
             order: 0,
             row_gap: LengthPercentage::ZERO,
             column_gap: LengthPercentage::ZERO,
+            row_gap_normal: true,
+            column_gap_normal: true,
             vertical_align: VerticalAlign::Baseline,
             text_decoration_line: TextDecorationLine::default(),
             text_decoration_color: None,

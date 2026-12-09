@@ -290,6 +290,17 @@ fn push_complex(out: &mut String, selector: &ComplexSelector) {
             out.push_str(combinator_text(selector.compounds[i - 1].combinator));
         }
     }
+    if let Some(part) = &selector.part {
+        out.push_str("::part(");
+        for (i, name) in part.names.iter().enumerate() {
+            if i > 0 { out.push(' '); }
+            out.push_str(&crate::css_escape(name));
+        }
+        out.push(')');
+        for s in &part.state {
+            if let SimpleSelector::Pseudo(p) = s { push_pseudo(out, p); }
+        }
+    }
     if let Some(slotted) = &selector.slotted {
         out.push_str("::slotted(");
         push_compound(out, slotted);
@@ -386,9 +397,10 @@ pub(crate) fn media_text(list: &MediaQueryList) -> String {
 /// it maps to in horizontal left-to-right text.
 fn prepared_name(prepared: &Prepared) -> String {
     match prepared {
-        Prepared::Longhand(id, _) | Prepared::Color(id, _, _) => id.name().into(),
+        Prepared::Longhand(id, _) | Prepared::Color(id, ..) | Prepared::CssWide(id, _) | Prepared::Fast(id, _) => id.name().into(),
         Prepared::Logical(logical, _) => logical.resolve(Default::default()).name().into(),
-        Prepared::Custom(name, _) | Prepared::WithVar(name, _) => name.clone(),
+        Prepared::Custom(custom) => custom.name.clone(),
+        Prepared::WithVar(var) => var.name.clone(),
     }
 }
 
@@ -502,14 +514,14 @@ impl StyleEngine {
         let host = shadow.host_engine.map(|(e, _)| e);
         let slot = shadow.slotted_engine.map(|(e, _)| e);
         let sources = Sources {
-            doc: &self.rules, hints, inline: inline_block.as_ref(),
+            doc: &self.rules, pres_hints: &self.pres_hints, hints, inline: inline_block.as_ref(), parts: shadow.parts,
             host: host.map(|e| &e.rules), slot: slot.map(|e| &e.rules),
         };
         // Contexts 0 (user agent) and 4 (author) both index this engine's rules.
-        let context = |c: u8| if c == 4 { 0 } else { c };
+        let context = |c: usize| if c == 4 { 0 } else { c };
         let mut won: HashSet<String> = HashSet::new();
-        let mut lost: HashSet<(u8, u32, bool, usize)> = HashSet::new();
-        let mut order: Vec<(u8, u32)> = Vec::new();
+        let mut lost: HashSet<(usize, u32, bool, usize)> = HashSet::new();
+        let mut order: Vec<(usize, u32)> = Vec::new();
         for &(index, stage) in scratch.seq.iter().rev() {
             let key = (context(stage.context), stage.rule_id);
             if !won.insert(prepared_name(sources.declaration((index, stage)))) {
@@ -534,12 +546,17 @@ impl StyleEngine {
                 0 => (Some(self), &self.rules),
                 1 => (None, hints?),
                 2 => (host, &host?.rules),
-                _ => (slot, &slot?.rules),
+                3 => (slot, &slot?.rules),
+                crate::cascade_match::PRES_HINT_CONTEXT => (None, &self.pres_hints),
+                k => {
+                    let engine = shadow.parts.get(k.checked_sub(crate::cascade_match::PART_CONTEXT)?)?.engine;
+                    (Some(engine), &engine.rules)
+                }
             };
             let rule = set.rules.get(id as usize)?;
             let decl = |important: bool, (index, p): (usize, &Prepared)| MatchedDecl {
                 name: prepared_name(p),
-                value: serialize(trim(p.tokens())),
+                value: p.serialize_value(),
                 important,
                 overridden: lost.contains(&(ctx, id, important, index)),
             };

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSS Images 3 & 4 canonical specified & computed serialization for gradients
 //! (`linear-gradient`, `radial-gradient`, `conic-gradient` and their `repeating-`
 //! forms) and `cross-fade()`, plus `cross-fade()` parsing.
@@ -121,6 +122,20 @@ fn canonical_linear_to(sides: &[&[Token]]) -> Option<(String, bool)> {
     }
 }
 
+/// A color in a computed image, with whether it is a legacy color: resolved, or,
+/// with `keep_current`, as specified with its scheme branch picked when that
+/// keeps a `currentcolor`, so the element that reads the image resolves it.
+pub(crate) fn image_color(
+    tok: &[Token],
+    cc: ColorCtx,
+    current_origin: Option<ParsedColor>,
+    keep_current: bool,
+) -> Option<(String, bool)> {
+    let pc = parse_parsed_color_origin(tok, cc, current_origin)?;
+    let kept = keep_current.then(|| crate::props_ext::picked_current_color(tok, cc.dark_mode)).flatten();
+    Some((kept.unwrap_or_else(|| pc.serialize_computed()), pc.is_legacy))
+}
+
 fn serialize_gradient_impl(
     lname: &str,
     args: &[Token],
@@ -128,6 +143,7 @@ fn serialize_gradient_impl(
     cc: ColorCtx,
     current_origin: Option<ParsedColor>,
     computed: bool,
+    keep_current: bool,
 ) -> Option<String> {
     let kind = lname.strip_prefix("repeating-").unwrap_or(lname);
     if !matches!(kind, "linear-gradient" | "radial-gradient" | "conic-gradient") {
@@ -320,9 +336,9 @@ fn serialize_gradient_impl(
             return None;
         }
         let col_s = if computed {
-            let pc = parse_parsed_color_origin(col_tok, cc, current_origin)?;
-            all_legacy &= pc.is_legacy;
-            pc.serialize_computed()
+            let (color, legacy) = image_color(col_tok, cc, current_origin, keep_current)?;
+            all_legacy &= legacy;
+            color
         } else {
             all_legacy &= is_legacy_color_tokens(col_tok);
             serialize_specified_color(col_tok)?
@@ -356,6 +372,7 @@ pub(crate) fn serialize_gradient_specified(lname: &str, args: &[Token]) -> Optio
         ColorCtx { current: Color::BLACK, dark_mode: false },
         None,
         false,
+        false,
     )
 }
 
@@ -365,8 +382,9 @@ pub(crate) fn serialize_gradient_computed(
     ctx: &LengthCtx,
     cc: ColorCtx,
     current_origin: Option<ParsedColor>,
+    keep_current: bool,
 ) -> Option<String> {
-    serialize_gradient_impl(lname, args, ctx, cc, current_origin, true)
+    serialize_gradient_impl(lname, args, ctx, cc, current_origin, true, keep_current)
 }
 
 /// Parses a `cross-fade()` percentage: literal `<percentage [0,100]>` or pure-percentage math function.
@@ -466,8 +484,9 @@ pub(crate) fn serialize_cross_fade(
     cc: ColorCtx,
     current_origin: Option<ParsedColor>,
     computed: bool,
+    keep_current: bool,
 ) -> Option<String> {
-    serialize_cross_fade_depth(args, ctx, cc, current_origin, computed, 0)
+    serialize_cross_fade_depth(args, ctx, cc, current_origin, computed, keep_current, 0)
 }
 
 fn serialize_cross_fade_depth(
@@ -476,6 +495,7 @@ fn serialize_cross_fade_depth(
     cc: ColorCtx,
     current_origin: Option<ParsedColor>,
     computed: bool,
+    keep_current: bool,
     depth: usize,
 ) -> Option<String> {
     if depth >= MAX_CF_DEPTH {
@@ -501,7 +521,7 @@ fn serialize_cross_fade_depth(
             }
             _ => return None,
         };
-        let item_s = serialize_cf_item(item_tok, ctx, cc, current_origin, computed, depth + 1)?;
+        let item_s = serialize_cf_item(item_tok, ctx, cc, current_origin, computed, keep_current, depth + 1)?;
         out.push(match pct_s {
             Some(ps) => format!("{item_s} {ps}"),
             None => item_s,
@@ -516,6 +536,7 @@ fn serialize_cf_item(
     cc: ColorCtx,
     current_origin: Option<ParsedColor>,
     computed: bool,
+    keep_current: bool,
     depth: usize,
 ) -> Option<String> {
     if let Some(u) = url_value(tok) {
@@ -524,25 +545,29 @@ fn serialize_cf_item(
     if let Some((name, fargs)) = comp_function(tok) {
         let ln = name.to_ascii_lowercase();
         if ln == "cross-fade" {
-            return serialize_cross_fade_depth(fargs, ctx, cc, current_origin, computed, depth);
+            return serialize_cross_fade_depth(fargs, ctx, cc, current_origin, computed, keep_current, depth);
         }
         if ln.ends_with("-gradient") {
-            return serialize_gradient_impl(&ln, fargs, ctx, cc, current_origin, computed);
+            return serialize_gradient_impl(&ln, fargs, ctx, cc, current_origin, computed, keep_current);
         }
         if matches!(ln.as_str(), "image-set" | "-webkit-image-set") {
-            return crate::extra_props::serialize_image_set(fargs, ctx, cc, computed);
+            return crate::extra_props::serialize_image_set(fargs, ctx, cc, computed, keep_current);
         }
         if ln == "image" {
             return if computed {
-                crate::extra_props::serialize_image_fn_computed(fargs, ctx, cc)
+                crate::extra_props::serialize_image_fn_computed(fargs, ctx, cc, keep_current)
             } else {
                 crate::cssom_specified_fx::ser_image_list(tok)
             };
         }
     }
     if computed {
-        if let Some(pc) = parse_parsed_color_origin(tok, cc, current_origin) {
-            return Some(pc.serialize_computed());
+        if let Some((color, _)) = image_color(tok, cc, current_origin, keep_current) {
+            return Some(color);
+        }
+        // An image-valued `light-dark()` or `filter()` keeps `currentcolor` stops for the reader.
+        if comp_function(tok).is_some_and(|(n, _)| n.eq_ignore_ascii_case("light-dark") || n.eq_ignore_ascii_case("filter")) {
+            return crate::extra_props::serialize_image_layer_computed(tok, ctx, cc, false, keep_current);
         }
         let img = parse_image_inner(tok, ctx, cc, false, true)?;
         Some(crate::cssom_serialize::image(&img))

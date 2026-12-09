@@ -175,3 +175,18 @@ fn responsive_iframe_preserves_size_during_nav_and_clears_on_non_responsive() {
         assert_eq!(eval(&mut page, "f.offsetHeight"), "150", "plain document clears the old natural size");
     }
 }
+
+#[test]
+fn scoped_keyframe_rules_filter_declarations_and_follow_edits() {
+    let mut p = page(MockTransport::default(), "<style>@scope (:root){@keyframes k{to{opacity:.5;animation-name:no;color:red!important}}}</style>");
+    let js = "let k=document.styleSheets[0].cssRules[0].cssRules[0], list=k.cssRules, f=list[0], s=f.style;
+        let correct=k instanceof CSSKeyframesRule && f instanceof CSSKeyframeRule && k.name==='k' && f.keyText==='100%'
+            && s.opacity==='0.5' && !s.animationName && !s.color;
+        s.cssText='opacity:0.25;animation-duration:1s;animation-timing-function:linear';
+        s.setProperty('opacity','1','important'); s.setProperty('animation-name','no');
+        correct &&= s.opacity==='0.25' && !s.animationDuration && !s.animationName && s.animationTimingFunction==='linear';
+        k.appendRule('to { left: 2px }'); correct &&= list.length===2 && k.findRule('100%')===list[1];
+        k.deleteRule('to'); f.keyText='from,50%'; k.name='m';
+        correct && list.length===1 && k.name==='m' && k.findRule('0%, 50%')===f && k.findRule('to')===null";
+    assert_eq!(eval(&mut p, js), "true");
+}

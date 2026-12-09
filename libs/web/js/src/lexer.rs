@@ -59,6 +59,14 @@ impl<'a> Lexer<'a> {
         self.at_line_start = value;
     }
 
+    /// Resumes lexing at byte `pos` (a token start) on line `line`, past
+    /// the first token of the source.
+    pub(crate) fn seek(&mut self, pos: usize, line: u32) {
+        self.pos = pos;
+        self.line = line;
+        self.at_line_start = false;
+    }
+
     fn surrogate_at(&self, byte_pos: usize) -> Option<u16> {
         if self.surrogates.is_empty() {
             return None;

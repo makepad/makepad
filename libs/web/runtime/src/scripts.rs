@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 use crate::charset;
+use crate::page::StyleBlocked;
 use crate::modules_js::DeferItem;
 use crate::fetch_worker::{DecodedPayload,ResourceKind};
 use crate::js_host::{with_host,HostAction,WebHost};
 use crate::session::{Events,PageSession};
 use makepad_js::error::JsResult;
-use makepad_js::{ErrorKind,JsContext,JsException,JsValue,ObjectKind};
+use makepad_js::{ErrorKind,JsContext,JsException,JsValue};
 use makepad_web_dom::{Dom,HtmlParser,NodeId,ParseStep};
 use makepad_web_net::{RequestMode,Url};
 
@@ -105,7 +106,7 @@ impl ScriptOptions {
 pub(crate) fn script_connected(h: &mut WebHost, n: NodeId) {
     let dom = &h.page.dom;
     if !dom.element_data(n).is_some_and(|e| is_script_el(e) && !e.already_started && !e.parser_inserted)
-        || !h.is_in_active_doc(n) { return; }
+        || !h.is_in_active_doc(n) || !h.scripts_allowed(h.owner_document(n)) { return; }
     let src = script_src(h, n);
     if src.is_none() && child_text_content(&h.page.dom, n).is_empty() { return; }
     let options = ScriptOptions::new(h,n,false);
@@ -131,9 +132,7 @@ fn eval_nested(cx: &mut JsContext, source: &str, filename: &str) -> JsResult<()>
                 Ok(())
             });
             let vm = &mut *cx.vm;
-            let script = vm.alloc_object(Some(vm.realm.function_proto),ObjectKind::Closure {
-                func,upvalues:vec![],home_object:None,field_init:None,is_arrow:false,
-            });
+            let script = vm.alloc_script_closure(func);
             let global = JsValue::from_obj(vm.global);
             cx.call(JsValue::from_obj(script),global,&[])
         }
@@ -233,7 +232,7 @@ fn open_document_parser(vm: &mut makepad_js::vm::Vm, h: &mut WebHost, doc: NodeI
     }
     let mut p = HtmlParser::new(doc);
     p.set_max_nodes(Some(h.config.max_dom_nodes));
-    p.set_scripting(h.config.enable_js);
+    p.set_scripting(h.config.enable_js && h.scripts_allowed(doc));
     h.documents.open_parsers.insert(doc, p);
     h.dirty.hints = true;
     h.dirty.style = true;
@@ -255,7 +254,7 @@ fn drain_open_parser(cx: &mut JsContext, doc: NodeId) -> JsResult<()> {
             if let Some(f) = frame { crate::frames::parser_meta_checkpoint(h, f, step == ParseStep::Done); }
             crate::events_js::parser_handlers_for(h, doc);
             let ParseStep::ExecuteScript(n) = step else { return Ok(None); };
-            if !h.is_active_doc(doc) {
+            if !h.is_active_doc(doc) || !h.scripts_allowed(doc) {
                 h.page.dom.set_script_flags(n, true, true);
                 return Ok(Some((None, None)));
             }
@@ -564,7 +563,7 @@ impl PageSession {
 
     fn resume_parser(&mut self,events: &mut Events) {
         let doc = self.document;
-        while self.document == doc && self.host.page.parser_blocked_on.is_none() {
+        while self.document == doc && self.host.page.parser_blocked_on.is_none() && self.host.page.style_blocked.is_none() {
             let timed = self.host.sub.devtools.start();
             let page=&mut self.host.page;
             let Some(p)=page.parser.as_mut() else {return};
@@ -596,11 +595,21 @@ impl PageSession {
                             self.host.page.dom.set_script_flags(n, false, false);
                         } else {
                             self.host.page.dom.set_script_flags(n,true,true);
+                            self.host.page.parser_sheet_turn = true;
+                            self.host.reconcile_dom();
+                            self.host.page.parser_sheet_turn = false;
                             self.after_turn(events);
                             if self.document != doc { return; }
                             self.microtasks(events);
                             if self.document != doc { return; }
+                            if options.kind == ScriptKind::Classic && options.src.is_none() && self.script_blocking_sheet_pending() {
+                                self.host.page.style_blocked = Some(StyleBlocked::Inline(n));
+                                break;
+                            }
                             self.prepare_script(options,events);
+                            if self.host.page.blocking_script == Some(n) {
+                                self.host.page.parser_sheet_script = self.host.page.parser_blocked_on;
+                            }
                             if self.document != doc { return; }
                         }
                     }

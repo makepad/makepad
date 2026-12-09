@@ -9,13 +9,14 @@
 //! quanta (about 11 s of 48 kHz audio). A realtime context renders on the host's audio thread; one
 //! with no host output keeps its renderer here and only drains its commands, rendering nothing.
 
+use crate::audio_js::worklet::ProcessorFault;
 use crate::events_js::{dispatch, LiveEvent};
 use crate::fetch_js::Capability;
 use crate::js_host::{with_host, HostClass, WebHost};
 use crate::session::{Events, PageSession};
 use makepad_js::error::{JsException, JsResult};
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId, ObjectKind};
+use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId};
 use makepad_web_audio::{
     decode_audio_data, AnalyserState, AudioBufferData, AudioContextController, AudioContextState, AudioError,
     AudioGraph, AudioSampleRing, ChannelCountMode, ChannelInterpretation, EdgeTarget, GraphCommand, GraphEdge, GraphEvent,
@@ -56,6 +57,8 @@ pub(crate) struct Ctx {
     pub user_suspended: bool,
     pub resumes: Vec<Capability>,
     pub nodes: HashMap<NodeId, u64>,
+    /// The document whose script made it: its origin and base URL (a frame's, not the page's).
+    pub doc: DomNode,
 }
 
 /// Node-specific state mirrored on the JS side.
@@ -70,6 +73,9 @@ pub(crate) struct Mirror {
     pub iir: Option<Box<IirFilterState>>,
     pub analyser: Option<Box<AnalyserState>>,
     pub element: Option<DomNode>,
+    /// An `AudioBufferSourceNode` took a non-null buffer once: a later non-null one is refused
+    /// even after `.buffer = null`.
+    pub buffer_set: bool,
 }
 
 pub(crate) struct NodeRec {
@@ -82,7 +88,13 @@ pub(crate) struct NodeRec {
     pub params: Vec<u64>,
     pub started: bool,
     pub ended: bool,
+    /// Context time a started non-looping buffer source runs out, and a `stop(when)` time:
+    /// the page wakes then to take the `ended` event though nothing else is due.
+    pub ends_at: Option<f64>,
+    pub stop_at: Option<f64>,
     pub channels: (usize, ChannelCountMode, ChannelInterpretation),
+    pub io: (u8, u8),
+    pub worklet_instance: Option<u64>,
     pub m: Mirror,
 }
 
@@ -99,6 +111,14 @@ pub(crate) enum Note {
     Event(ObjId, &'static str),
     Settle(Capability, Result<(), (&'static str, String)>),
     Complete(u64, Capability, Option<AudioBufferData>),
+    /// A realtime context allowed to start runs: "running" and its `statechange` (W3C: a task
+    /// after the constructor), unless script suspended or closed it first.
+    Started(ObjId, u64),
+    /// An offline context finished rendering: its `statechange` to "closed", the task after
+    /// `complete` (which already reads "closed": the promise's continuation sees it).
+    Closed(ObjId, u64),
+    /// An `AudioWorkletNode`'s processor errored: `processorerror` at the node.
+    Fault(ObjId, ProcessorFault),
 }
 
 pub(crate) struct Decode { pub cap: Capability, pub ok: Option<ObjId>, pub err: Option<ObjId> }
@@ -118,6 +138,9 @@ pub(crate) struct WebAudioHost {
     pub streams: HashMap<u64, StreamRec>,
     pub tracks: HashMap<u64, TrackRec>,
     pub notes: VecDeque<Note>,
+    /// Processor faults the worklet realms report, and the (context, node) each instance plays in.
+    pub faults: Arc<std::sync::Mutex<Vec<ProcessorFault>>>,
+    pub worklet_nodes: HashMap<u64, (u64, NodeId)>,
     pub decodes: HashMap<u64, Decode>,
     decoder: Option<DecodeWorker>,
     pub gesture: bool,
@@ -140,10 +163,11 @@ impl MediaAudioTap for RingTap {
 
 pub(crate) fn audio(h: &mut WebHost) -> &mut WebAudioHost { &mut h.sub.audio }
 
-/// The JS exception for an engine error (`RangeError` or the matching `DOMException`).
+/// The JS exception for an engine error (`RangeError`, `TypeError`, or the matching `DOMException`).
 pub(crate) fn audio_err(vm: &mut Vm, h: &WebHost, e: AudioError) -> JsException {
     match &e {
         AudioError::Range(m) => vm.range_error(m),
+        AudioError::Type(m) => vm.type_error(m),
         _ => h.dom_exception(vm, e.dom_name(), &e.to_string()),
     }
 }
@@ -156,13 +180,16 @@ pub(crate) fn engine_policy(p: WebAudioPolicy) -> makepad_web_audio::WebAudioPol
     }
 }
 
-/// Whether this document may make audio: the policy, and under `PromptPerOrigin` its origin's grant.
-/// A refusal is noted for the host (`RuntimeEvent::WebAudioBlocked`).
-pub(crate) fn origin_allowed(h: &WebHost) -> bool {
+/// Whether the calling document (a frame's own, else the page) may make audio: the policy, and
+/// under `PromptPerOrigin` its origin's grant. A refusal is noted for the host with that origin
+/// (`RuntimeEvent::WebAudioBlocked`).
+pub(crate) fn origin_allowed(vm: &Vm, h: &mut WebHost) -> bool {
+    let doc = crate::frames_nav::caller_doc(vm, h).unwrap_or(h.page.doc);
+    let origin = h.document_origin(doc).to_string();
     let c = &h.config;
     let allowed = c.web_audio_policy == WebAudioPolicy::AllowAll
-        || c.web_audio_permissions.as_ref().is_some_and(|p| p.is_allowed(c.web_audio_policy, &h.page.origin.to_string()));
-    if !allowed { h.sub.audio_signals.note_blocked(); }
+        || c.web_audio_permissions.as_ref().is_some_and(|p| p.is_allowed(c.web_audio_policy, &origin));
+    if !allowed { h.sub.audio_signals.note_blocked(origin); }
     allowed
 }
 
@@ -172,7 +199,7 @@ pub(crate) fn new_token(vm: &mut Vm, h: &mut WebHost, owner: Owner) -> JsValue {
     let a = audio(h);
     a.tokens.insert(id, owner);
     let class_id = a.classes.expect("audio installed").token;
-    JsValue::from_obj(vm.alloc_object(None, ObjectKind::Host { class_id, data_id: id, internal: vec![] }))
+    JsValue::from_obj(vm.alloc_host_object(None, class_id, id, vec![]))
 }
 
 /// An `EventTarget` wrapper with prototype `proto`, slots `[token, extra]`.
@@ -188,7 +215,7 @@ pub(crate) fn new_target(vm: &mut Vm, h: &mut WebHost, proto: ObjId, owner: impl
 
 /// Sets a wrapper's `extra` slot (the node's buffer, curve, element or stream).
 pub(crate) fn set_extra(vm: &mut Vm, obj: ObjId, v: JsValue) {
-    if let ObjectKind::Host { internal, .. } = &mut vm.heap.obj_mut(obj).kind {
+    if let Some(internal) = vm.host_internal_mut(obj) {
         if internal.len() > 1 { internal[1] = v; }
     }
 }
@@ -305,6 +332,7 @@ fn apply_offline(g: &mut AudioGraph, cmd: GraphCommand) {
             if let Some(p) = node(g, n).and_then(|k| k.param_mut(param)) { let _ = p.set_automation_rate(rate); }
         }
         GraphCommand::ListenerParamSet { param, value } => { if let Some(p) = g.listener.param_mut(param) { p.set_value(value); } }
+        GraphCommand::ListenerParamSetRate { param, rate } => { if let Some(p) = g.listener.param_mut(param) { let _ = p.set_automation_rate(rate); } }
         GraphCommand::ListenerParamSchedule { param, event } => {
             if let Some(p) = g.listener.param_mut(param) { let _ = p.schedule_event(event, now); }
         }
@@ -361,6 +389,18 @@ fn apply_offline(g: &mut AudioGraph, cmd: GraphCommand) {
     }
 }
 
+fn mark_ctx_nodes(nodes: &HashMap<u64, NodeRec>, cid: u64, tr: &mut GcTracer<'_>) {
+    let mut fed = HashSet::new();
+    for n in nodes.values().filter(|n| n.ctx == cid) {
+        for e in &n.edges {
+            fed.insert(match e.target { EdgeTarget::NodeInput { node, .. } | EdgeTarget::Param { node, .. } => node });
+        }
+    }
+    for n in nodes.values() {
+        if n.ctx == cid && (!n.edges.is_empty() || (n.started && !n.ended) || fed.contains(&n.id)) { tr.mark_obj(n.obj); }
+    }
+}
+
 impl WebAudioHost {
     pub(crate) fn owns_class(&self, class: HostClassId) -> bool {
         self.classes.is_some_and(|c| [c.token, c.param, c.buffer, c.wave, c.listener].contains(&class))
@@ -384,18 +424,10 @@ impl WebAudioHost {
         }
         // A connected or playing node of a live context, and every node it feeds (an analyser
         // that only receives keeps metering after script drops it).
-        let mut fed = HashSet::new();
-        for n in self.nodes.values().filter(|n| live.contains(&n.ctx)) {
-            for e in &n.edges {
-                fed.insert((n.ctx, match e.target { EdgeTarget::NodeInput { node, .. } | EdgeTarget::Param { node, .. } => node }));
-            }
-        }
-        for n in self.nodes.values() {
-            if live.contains(&n.ctx) && (!n.edges.is_empty() || (n.started && !n.ended) || fed.contains(&(n.ctx, n.id))) { tr.mark_obj(n.obj); }
-        }
+        for cid in live { mark_ctx_nodes(&self.nodes, cid, tr); }
         for note in &self.notes {
             match note {
-                Note::Event(o, _) => tr.mark_obj(*o),
+                Note::Event(o, _) | Note::Started(o, _) | Note::Closed(o, _) | Note::Fault(o, _) => tr.mark_obj(*o),
                 Note::Settle(cap, _) | Note::Complete(_, cap, _) => cap.trace(tr),
             }
         }
@@ -406,9 +438,14 @@ impl WebAudioHost {
     }
 
     pub(crate) fn trace_object(&mut self, class: HostClassId, id: u64, tr: &mut GcTracer<'_>) {
-        if self.classes.is_some_and(|c| c.buffer == class) {
+        let Some(c) = self.classes else { return };
+        if c.buffer == class {
             for ch in self.bufs.get(&id).into_iter().flat_map(|b| &b.chans) {
                 if let Chan::Js(o) = ch { tr.mark_obj(*o); }
+            }
+        } else if c.token == class {
+            if let Some(&Owner::Ctx(cid)) = self.tokens.get(&id) {
+                mark_ctx_nodes(&self.nodes, cid, tr);
             }
         }
     }
@@ -427,9 +464,10 @@ impl WebAudioHost {
                 Some(Owner::Node(tid)) => if let Some(n) = self.nodes.remove(&tid) {
                     if let Some(ctx) = self.ctxs.get_mut(&n.ctx) {
                         ctx.nodes.remove(&n.id);
-                        if !ctx.closed() && n.id != NodeId::DESTINATION { ctx.remove_node(n.id); }
+                        if (!ctx.closed() || ctx.is_offline()) && n.id != NodeId::DESTINATION { ctx.remove_node(n.id); }
                     }
                     if let Some(el) = n.m.element { self.captured.remove(&el); }
+                    if let Some(inst) = n.worklet_instance { self.worklet_nodes.remove(&inst); }
                 },
                 Some(Owner::Stream(tid)) => { self.streams.remove(&tid); }
                 Some(Owner::Track(tid)) => { self.tracks.remove(&tid); }
@@ -446,8 +484,26 @@ impl WebAudioHost {
         *self = Self { classes, muted, ..Self::default() };
     }
 
+    /// How soon a playing source of a running realtime context is due to end, so its `ended`
+    /// event is taken on time while nothing else wakes the page; then every 10 ms until the
+    /// renderer reports it. O(nodes); `None` while no source can end.
+    pub(crate) fn next_wakeup(&self) -> Option<std::time::Duration> {
+        let mut soonest: Option<f64> = None;
+        for n in self.nodes.values().filter(|n| n.started && !n.ended) {
+            let natural = n.ends_at.filter(|_| !n.m.looping.0);
+            let Some(end) = natural.into_iter().chain(n.stop_at).reduce(f64::min) else { continue };
+            let Some(c) = self.ctxs.get(&n.ctx).filter(|c| c.state == AudioContextState::Running && !c.closed()) else { continue };
+            let Engine::Live { ctrl, .. } = &c.engine else { continue };
+            let left = (end - ctrl.current_time()).max(0.0);
+            soonest = Some(soonest.map_or(left, |s| s.min(left)));
+        }
+        // A finite JS time can lie past what a `Duration` holds: such a source stays dormant.
+        soonest.and_then(|s| std::time::Duration::try_from_secs_f64(s).ok()).map(|d| d.max(std::time::Duration::from_millis(10)))
+    }
+
     pub(crate) fn has_pending_work(&self) -> bool {
         !self.notes.is_empty()
+            || !self.faults.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             || self.decoder.as_ref().is_some_and(|d| d.ready.load(Ordering::Acquire) > 0)
             || self.ctxs.values().any(|c| match &c.engine {
                 Engine::Offline { eng, render, .. } => render.is_some() && eng.state() == AudioContextState::Running,
@@ -525,6 +581,7 @@ impl WebAudioHost {
     fn poll_engines(&mut self) {
         let mut ended = Vec::new();
         for (&cid, c) in self.ctxs.iter_mut() {
+            crate::audio_js::pump_offline(c);
             match &mut c.engine {
                 Engine::Live { ctrl, local, .. } => {
                     pump(local);
@@ -539,6 +596,8 @@ impl WebAudioHost {
                     for ev in eng.drain_events() {
                         if let GraphEvent::SourceEnded { node } = ev { ended.push((cid, node)); }
                     }
+                    // A processor that errored in these quanta reports before `complete`.
+                    take_faults(&self.faults, &self.worklet_nodes, &self.nodes, (cid, &c.nodes), &mut self.notes);
                     match step {
                         OfflineStepResult::InProgress => {}
                         OfflineStepResult::Suspended { frame } => {
@@ -549,21 +608,39 @@ impl WebAudioHost {
                             for (_, cap) in due { self.notes.push_back(Note::Settle(cap, Ok(()))); }
                         }
                         OfflineStepResult::Completed(buf) => {
-                            c.state = AudioContextState::Closed;
                             for (_, cap) in suspends.drain(..) { self.notes.push_back(Note::Settle(cap, Err(("InvalidStateError", "rendering finished".into())))); }
                             if let Some(cap) = render.take() { self.notes.push_back(Note::Complete(cid, cap, Some(buf))); }
-                            self.notes.push_back(Note::Event(c.obj, "statechange"));
+                            self.notes.push_back(Note::Closed(c.obj, cid));
                         }
                     }
                 }
             }
         }
+        for (&cid, c) in &self.ctxs { take_faults(&self.faults, &self.worklet_nodes, &self.nodes, (cid, &c.nodes), &mut self.notes); }
+        // What is left belongs to nodes already collected.
+        self.faults.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| self.worklet_nodes.contains_key(&f.instance));
         for (cid, node) in ended {
             let Some(&tid) = self.ctxs.get(&cid).and_then(|c| c.nodes.get(&node)) else { continue };
             if let Some(n) = self.nodes.get_mut(&tid) {
                 n.ended = true;
                 self.notes.push_back(Note::Event(n.obj, "ended"));
             }
+        }
+    }
+}
+
+/// Moves the faults of context `ctx`'s worklet nodes into `notes`, as `processorerror` events.
+fn take_faults(faults: &std::sync::Mutex<Vec<ProcessorFault>>, at: &HashMap<u64, (u64, NodeId)>, nodes: &HashMap<u64, NodeRec>,
+    (cid, ctx_nodes): (u64, &HashMap<NodeId, u64>), notes: &mut VecDeque<Note>) {
+    let mut list = faults.lock().unwrap_or_else(|e| e.into_inner());
+    let mut i = 0;
+    while i < list.len() {
+        match at.get(&list[i].instance) {
+            Some(&(c, node)) if c == cid => {
+                let fault = list.remove(i);
+                if let Some(n) = ctx_nodes.get(&node).and_then(|t| nodes.get(t)) { notes.push_back(Note::Fault(n.obj, fault)); }
+            }
+            _ => i += 1,
         }
     }
 }
@@ -586,19 +663,26 @@ impl PageSession {
         let a = &mut self.host.sub.audio;
         if a.classes.is_none() { return; }
         a.poll_engines();
-        let decoded = a.take_decoded();
-        if a.notes.is_empty() && decoded.is_empty() { return; }
-        let notes: Vec<Note> = a.notes.drain(..).collect();
-        self.set_fuel(self.config.turn_ops_budget);
-        let Some(js) = self.js.as_mut() else { return };
-        let res = js.with_context(Some(&mut self.host), |cx| {
-            for note in notes { deliver(cx, note)?; }
-            for (job, res) in decoded { deliver_decoded(cx, job, res)?; }
-            Ok(())
-        });
-        self.record_ops();
-        if let Err(e) = res { self.report_error(e); }
-        self.microtasks(events);
+        let mut decoded = a.take_decoded().into_iter();
+        // Each event, settlement and decode is its own task: a microtask checkpoint follows it,
+        // so a promise continuation sees the state the next task finds. Notes wait in the queue
+        // (where `mark_roots` keeps their targets) until their task; those the tasks queue run
+        // next turn.
+        enum Task { Note(Note), Decoded(u64, Result<AudioBufferData, AudioError>) }
+        let mut due = a.notes.len();
+        loop {
+            let note = if due > 0 { due -= 1; self.host.sub.audio.notes.pop_front() } else { None };
+            let Some(task) = note.map(Task::Note).or_else(|| decoded.next().map(|(job, res)| Task::Decoded(job, res))) else { break };
+            self.set_fuel(self.config.turn_ops_budget);
+            let Some(js) = self.js.as_mut() else { return };
+            let res = js.with_context(Some(&mut self.host), |cx| match task {
+                Task::Note(note) => deliver(cx, note),
+                Task::Decoded(job, res) => deliver_decoded(cx, job, res),
+            });
+            self.record_ops();
+            if let Err(e) = res { self.report_error(e); }
+            self.microtasks(events);
+        }
     }
 }
 
@@ -613,8 +697,49 @@ fn fire(cx: &mut JsContext, target: ObjId, kind: &str, class: &str, extra: Optio
 }
 
 fn deliver(cx: &mut JsContext, note: Note) -> JsResult<()> {
+    // The note left the rooted queue: its target stays rooted for the task.
+    let mark = cx.root_mark();
+    if let Note::Event(o, _) | Note::Started(o, _) | Note::Closed(o, _) | Note::Fault(o, _) = &note { cx.root(JsValue::from_obj(*o)); }
+    let r = deliver_note(cx, note);
+    cx.root_reset(mark);
+    r
+}
+
+fn deliver_note(cx: &mut JsContext, note: Note) -> JsResult<()> {
     match note {
         Note::Event(obj, kind) => fire(cx, obj, kind, "Event", None),
+        Note::Started(obj, id) | Note::Closed(obj, id) => {
+            let closing = matches!(note, Note::Closed(..));
+            let changed = with_host(cx, |_, h| Ok(audio(h).ctxs.get_mut(&id).is_some_and(|c| {
+                let to = if closing { AudioContextState::Closed } else { AudioContextState::Running };
+                let due = closing || (c.state == AudioContextState::Suspended && !c.user_suspended);
+                if due { c.state = to; }
+                due
+            })))?;
+            if changed { fire(cx, obj, "statechange", "Event", None) } else { Ok(()) }
+        }
+        Note::Fault(obj, f) => {
+            let ev = with_host(cx, |vm, h| {
+                let mut live = LiveEvent::new("processorerror", false, false, JsValue::UNDEFINED);
+                live.trusted = true;
+                let ev = h.new_event(vm, "ErrorEvent", live).1;
+                if let Some(o) = ev.as_obj() {
+                    vm.temp_roots.push(ev);
+                    let (message, filename) = (vm.new_string(&f.message), vm.new_string(&f.filename));
+                    crate::js_host::field(vm, o, "message", message);
+                    crate::js_host::field(vm, o, "filename", filename);
+                    crate::js_host::field(vm, o, "lineno", JsValue::number(f64::from(f.lineno)));
+                    crate::js_host::field(vm, o, "colno", JsValue::number(f64::from(f.colno)));
+                    vm.temp_roots.pop();
+                }
+                Ok(ev)
+            })?;
+            let mark = cx.root_mark();
+            cx.root(ev);
+            let r = dispatch(cx, JsValue::from_obj(obj), ev).map(|_| ());
+            cx.root_reset(mark);
+            r
+        }
         Note::Settle(cap, res) => {
             let mark = cx.root_mark();
             cap.root(cx);
@@ -629,7 +754,7 @@ fn deliver(cx: &mut JsContext, note: Note) -> JsResult<()> {
         Note::Complete(cid, cap, buf) => {
             let mark = cx.root_mark();
             cap.root(cx);
-            let obj = with_host(cx, |_, h| Ok(h.sub.audio.ctxs.get(&cid).map(|c| c.obj)))?;
+            let obj = with_host(cx, |_, h| Ok(h.sub.audio.ctxs.get_mut(&cid).map(|c| { c.state = AudioContextState::Closed; c.obj })))?;
             let buf = match buf { Some(b) => with_host(cx, |vm, h| Ok(crate::audio_js::new_buffer(vm, h, b)))?, None => JsValue::NULL };
             cx.root(buf);
             if let Some(o) = obj { fire(cx, o, "complete", "OfflineAudioCompletionEvent", Some(("renderedBuffer", buf)))?; }
@@ -656,6 +781,7 @@ fn deliver_decoded(cx: &mut JsContext, job: u64, res: Result<AudioBufferData, Au
     }))?;
     let (cb, arg) = match &value { Ok(v) => (d.ok, *v), Err(JsException::Thrown(e)) => (d.err, *e), Err(_) => (None, JsValue::UNDEFINED) };
     cx.root(arg);
+    if let Some(f) = cb { cx.root(JsValue::from_obj(f)); }
     let mut r = d.cap.settle(cx, value).map(|_| ());
     if let Some(f) = cb.filter(|_| r.is_ok()) {
         r = match cx.call(JsValue::from_obj(f), JsValue::UNDEFINED, &[arg]) {

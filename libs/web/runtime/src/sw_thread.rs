@@ -22,7 +22,7 @@ use crate::sw_registry::{RegShared, SwFetchInterceptRequest, SwFetchInterceptRes
 use crate::worker_wire::Mailbox;
 use crate::{RuntimeConfig, RuntimeEvent, WakeFn};
 use makepad_js::error::JsResult;
-use makepad_js::{GcTracer, JsContext, JsValue, ObjId, ObjectKind};
+use makepad_js::{GcTracer, JsContext, JsValue, ObjId};
 use makepad_web_net::{CredentialsMode, RedirectMode, RequestDestination, RequestMode, Url};
 use makepad_web_types::{FixedTextMeasurer, PageCommand, PageEvent, Size};
 use std::collections::HashMap;
@@ -156,7 +156,7 @@ fn resolved(cx: &mut JsContext, v: JsResult<JsValue>) -> JsResult<JsValue> {
 /// A `Client` object: `id`, `url`, `type`, `frameType` and `postMessage` (on its prototype).
 fn client_obj(cx: &mut JsContext, id: &str, url: &str) -> JsResult<JsValue> {
     with_host(cx, |vm, h| {
-        let o = vm.alloc_object(Some(h.protos["Client"]), ObjectKind::Ordinary);
+        let o = vm.alloc_ordinary(Some(h.protos["Client"]));
         for (k, v) in [("id", id), ("url", url), ("type", "window"), ("frameType", "top-level")] {
             let s = vm.new_string(v);
             field(vm, o, k, s);
@@ -221,13 +221,13 @@ fn install_scope(cx: &mut JsContext) -> JsResult<()> {
             resolved(cx, e)
         });
         let global = vm.global;
-        let clients = vm.alloc_object(Some(clients), ObjectKind::Ordinary);
+        let clients = vm.alloc_ordinary(Some(clients));
         field(vm, global, "clients", JsValue::from_obj(clients));
         method(vm, global, "skipWaiting", 0, |cx, _, _| {
             let r = me(cx).map(|(shared, ver, _)| { shared.skip_waiting(ver); JsValue::UNDEFINED });
             resolved(cx, r)
         });
-        let reg = vm.alloc_object(Some(vm.realm.object_proto), ObjectKind::Ordinary);
+        let reg = vm.alloc_ordinary(Some(vm.realm.object_proto));
         let scope = scope_of(h).map(|s| s.scope.to_string()).unwrap_or_default();
         let scope = vm.new_string(&scope);
         field(vm, reg, "scope", scope);
@@ -272,7 +272,7 @@ fn extend(cx: &mut JsContext, t: JsValue, value: JsValue, respond: bool) -> JsRe
     let handlers = with_host(cx, |vm, h| {
         let mut bound = |ok: bool| {
             let args = vec![JsValue::number(eid as f64), JsValue::from_bool(respond), JsValue::from_bool(ok)];
-            JsValue::from_obj(vm.alloc_object(Some(vm.realm.function_proto), ObjectKind::BoundFn { target: settle, bound_this: JsValue::UNDEFINED, bound_args: args }))
+            JsValue::from_obj(vm.alloc_bound_fn(Some(vm.realm.function_proto), settle, JsValue::UNDEFINED, args))
         };
         let (yes, no) = (bound(true), bound(false));
         if let Some(rec) = scope_of(h).and_then(|s| s.records.get_mut(&eid)) { rec.roots.extend([promise, yes, no]); }

@@ -703,6 +703,16 @@ fn compress_sides(mut values: Vec<String>) -> String {
 /// The typed clip stores horizontal corner radii and polygon vertices. Carry
 /// the second set of radii and polygon rounding through the computed CSS too.
 pub(crate) fn mix_shape_rounding(a: &str, b: &str, mixed: &str, p: f32) -> Option<String> {
+    shape_rounding(a, b, mixed, |x, y| x.mix(y, p), |x, y| positive(x, y, p))
+}
+
+/// [`mix_shape_rounding`] for additive composition: the corner radii of `a` and `b` add up.
+pub(crate) fn add_shape_rounding(a: &str, b: &str, composed: &str) -> Option<String> {
+    let add = |x: Coord, y: Coord| Coord { px: x.px + y.px, percent: x.percent + y.percent, percentage: x.percentage || y.percentage };
+    shape_rounding(a, b, composed, add, |x, y| (x + y).max(0.0))
+}
+
+fn shape_rounding(a: &str, b: &str, mixed: &str, coord: impl Fn(Coord, Coord) -> Coord, radius: impl Fn(f32, f32) -> f32) -> Option<String> {
     fn radii(css: &str) -> Option<[Coord; 4]> {
         let Some((_, round)) = css.strip_suffix(')')?.split_once(" round ") else {
             return Some([Coord::default(); 4]);
@@ -720,7 +730,7 @@ pub(crate) fn mix_shape_rounding(a: &str, b: &str, mixed: &str, p: f32) -> Optio
     if mixed.starts_with("inset(") {
         let a = radii(a)?;
         let b = radii(b)?;
-        let v = compress_sides(a.into_iter().zip(b).map(|(x, y)| x.mix(y, p).radius()).collect());
+        let v = compress_sides(a.into_iter().zip(b).map(|(x, y)| coord(x, y).radius()).collect());
         let css = mixed.strip_suffix(')')?;
         let (body, h) = css.split_once(" round ").unwrap_or((css, "0px"));
         return Some(if h == v { mixed.to_owned() } else { format!("{body} round {h} / {v})") });
@@ -731,7 +741,7 @@ pub(crate) fn mix_shape_rounding(a: &str, b: &str, mixed: &str, p: f32) -> Optio
         let Some(value) = head.strip_prefix("round ") else { return Some(0.0) };
         value.split_once(',')?.0.strip_suffix("px")?.parse().ok()
     }
-    let r = positive(polygon_radius(a)?, polygon_radius(b)?, p);
+    let r = radius(polygon_radius(a)?, polygon_radius(b)?);
     let args = mixed.strip_prefix("polygon(")?;
     let rule = if args.starts_with("evenodd, ") { "evenodd " } else { "" };
     Some(if r == 0.0 { mixed.to_owned() } else {

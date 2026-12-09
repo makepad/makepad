@@ -207,7 +207,7 @@ pub(super) fn optimize(state: &mut FnState) {
     }
     old_to_new[n] = new_ops.len() as u32;
 
-    // Pass 3: relocate all jump/handler targets, line_table, callee_names, and strict_ranges.
+    // Pass 3: relocate all jump/handler targets, line_table, callees, and strict_ranges.
     for op in &mut new_ops {
         *op = remap_op(*op, &old_to_new);
     }
@@ -228,7 +228,7 @@ pub(super) fn optimize(state: &mut FnState) {
     }
     state.line_table = new_lines;
 
-    for (pc, _) in &mut state.callee_names {
+    for (pc, _, _) in &mut state.callees {
         *pc = old_to_new[(*pc as usize).min(n)];
     }
 

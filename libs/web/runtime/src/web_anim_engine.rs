@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Web Animations engine query/control methods and JS keyframe/timing parsers.
 use crate::anim_extra::{parse_composite_str, CompositeOp};
 use crate::anim_runtime::{js_tracks, AnimKind, AnimSnapshot, AnimationEngine, JsKeyframe};
@@ -5,7 +6,7 @@ use crate::dom_adapter::DomElement;
 use crate::js_host::prop;
 use crate::tree_build::Styles;
 use makepad_js::error::JsResult;
-use makepad_js::{JsContext, JsValue, ObjId, ObjectKind, PropFlags};
+use makepad_js::{JsContext, JsValue, ObjId, PropFlags};
 use makepad_web_css::{
     parse_inline_style, parse_timing_function, tokenize, AnimationDirection, AnimationFillMode,
     AnimationIterationCount, AnimationPlayState, AnimationSpec, ComputedStyle, Declaration, StyleEngine,
@@ -20,6 +21,7 @@ pub(crate) fn refresh_currentcolor(style: &mut ComputedStyle, engine: &StyleEngi
     let Some(ext) = &style.box_style.ext else { return };
     if ext.deferred_colors.is_empty() { return; }
     let decls: Vec<_> = ext.deferred_colors.iter().map(|(prop, value)| Declaration {
+        raw: None,
         name: prop.name().to_owned(), value: value.to_vec(), important: false,
     }).collect();
     let mut base = style.clone();
@@ -48,7 +50,7 @@ pub(crate) fn recompute_animated_custom_vars(
     while let Some(node) = stack.pop() {
         let mut inline = dom.get_attr(node, "style").map(parse_inline_style).unwrap_or_default();
         if let Some(overrides) = changed.remove(&node) {
-            inline.extend(overrides.into_iter().map(|(name, value)| Declaration { name, value, important: false }));
+            inline.extend(overrides.into_iter().map(|(name, value)| Declaration { name, value, raw: None, important: false }));
         }
         let parent = dom.parent(node).and_then(|p| out.elements.get(&p));
         let fresh = engine.compute_style(DomElement::new(dom, node), parent, &inline, vp);
@@ -77,6 +79,7 @@ pub(crate) fn recompute_animated_line_height(
         };
         let mut inline = dom.get_attr(node, "style").map(parse_inline_style).unwrap_or_default();
         inline.push(Declaration {
+            raw: None,
             name: "line-height".into(),
             value: tokenize(&lh_val),
             important: false,
@@ -477,7 +480,7 @@ fn own_enum_string_keys(cx: &mut JsContext, obj: ObjId) -> JsResult<Vec<(String,
 }
 
 fn is_array_like(cx: &mut JsContext, v: JsValue) -> bool {
-    v.as_obj().is_some_and(|o| matches!(cx.vm.heap.obj(o).kind, ObjectKind::Array { .. }))
+    cx.vm.is_array(v)
 }
 
 fn array_len(cx: &mut JsContext, v: JsValue) -> JsResult<usize> {

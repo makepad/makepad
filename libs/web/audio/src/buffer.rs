@@ -58,6 +58,20 @@ pub fn sanitize_slice(samples: &mut [f32]) {
     }
 }
 
+/// Flush subnormal samples to zero in every active channel, keeping NaN and infinities:
+/// W3C lets those flow between nodes (an `AudioParam` flushes NaN itself), and the device
+/// output still goes through [`sanitize_sample`]. Normal floats pass untouched, so a node's
+/// output stays exact down to the smallest normal value.
+pub fn flush_denormals(bus: &mut AudioBus) {
+    for c in 0..bus.channels() {
+        for s in bus.channel_mut(c) {
+            if s.abs() < f32::MIN_POSITIVE {
+                *s = 0.0;
+            }
+        }
+    }
+}
+
 /// Sanitize every active channel in an [`AudioBus`] in place.
 #[inline]
 pub fn sanitize_quantum(bus: &mut AudioBus) {
@@ -141,6 +155,11 @@ impl AudioBus {
             }
         }
         self.active_channels = new_ch;
+    }
+
+    /// True when every active channel is all zeros.
+    pub fn is_silent(&self) -> bool {
+        self.storage[..self.active_channels].iter().all(|c| c.iter().all(|&s| s == 0.0))
     }
 
     #[inline]

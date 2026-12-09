@@ -121,6 +121,21 @@ pub(crate) fn orthogonal_width(ctx: &mut Ctx, node: &BoxNode<'_>, cb_h: Option<f
 pub(crate) fn layout_grid_item<'a>(
     ctx: &mut Ctx, node: &'a BoxNode<'a>, c: &Constraint, cb_inline: f32,
 ) -> Frag<'a> {
+    layout_grid_item_with_pass(ctx, node, c, cb_inline, crate::bfc::Pass::default())
+}
+
+/// [`layout_grid_item`] through the item's measure cache: a full layout records its
+/// measurement, and a `pass.measure_only` probe may be answered from it.
+pub(crate) fn layout_grid_item_with_pass<'a>(
+    ctx: &mut Ctx, node: &'a BoxNode<'a>, c: &Constraint, cb_inline: f32, pass: crate::bfc::Pass,
+) -> Frag<'a> {
+    use crate::measure_cache::{layout_cached, Entry};
+    layout_cached(ctx, node, c, Entry::GridItem, Some(cb_inline), pass, |ctx, pass| grid_item(ctx, node, c, cb_inline, pass))
+}
+
+fn grid_item<'a>(
+    ctx: &mut Ctx, node: &'a BoxNode<'a>, c: &Constraint, cb_inline: f32, pass: crate::bfc::Pass,
+) -> Frag<'a> {
     let edges = box_edges(&node.style, cb_inline);
     let bs = &node.style.box_style;
     let mut c = *c;
@@ -147,8 +162,7 @@ pub(crate) fn layout_grid_item<'a>(
             c.forced_height = Some(clamp(h, lo, hi) + pb[1]);
         }
     }
-    crate::bfc::layout_box_in_bfc(ctx, node, &c, &mut Default::default(), Point::ZERO,
-        edges, false, false, Default::default())
+    crate::bfc::layout_box_with_pass(ctx, node, &c, edges, pass)
 }
 
 /// Lays out an item in a `cb_w` × `cb_h` grid area.

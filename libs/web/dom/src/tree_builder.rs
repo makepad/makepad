@@ -252,6 +252,8 @@ impl HtmlParser {
         parser.feed(html);
         parser.set_eof();
         while parser.step(&mut dom) != ParseStep::Done {}
+        // A new document has no styles to invalidate (merged `<html>`/`<body>` attributes).
+        dom.clear_element_snapshots_unobserved();
         (dom, doc)
     }
 
@@ -288,6 +290,7 @@ impl HtmlParser {
         allow_dsd: bool,
     ) -> Option<NodeId> {
         if html.is_empty() { return Some(dom.create_fragment()); }
+        let dirty_snap = dom.snapshot_dirty();
         let start = dom.node_count();
         let holder = dom.create_document();
         let context = dom.create_element(context_ns, context_tag);
@@ -343,6 +346,7 @@ impl HtmlParser {
         dom.free_subtree(holder);
         dom.free_subtree(context);
         if let Some(body) = parser.detached_body { dom.free_subtree(body); }
+        dom.restore_dirty(dirty_snap);
         fragment
     }
 

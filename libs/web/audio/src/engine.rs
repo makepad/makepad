@@ -86,6 +86,10 @@ pub enum GraphCommand {
         param: u8,
         cancel_time: f64,
     },
+    ListenerParamSetRate {
+        param: u8,
+        rate: AutomationRate,
+    },
     SourceStart {
         node: NodeId,
         when: f64,
@@ -226,8 +230,8 @@ impl AudioContextController {
             )));
         }
         let (cmd_tx, cmd_rx) = spsc_channel(4096);
-        let (evt_tx, evt_rx) = spsc_channel(1024);
-        let (retired_tx, retired_rx) = spsc_channel(1024);
+        let (evt_tx, evt_rx) = spsc_channel(limits.max_nodes_per_context.max(1024) * 2);
+        let (retired_tx, retired_rx) = spsc_channel(limits.max_nodes_per_context.max(1024) * 2);
         let telemetry = Arc::new(ContextTelemetry::new(
             sample_rate,
             AudioContextState::Suspended,
@@ -529,6 +533,11 @@ impl RealtimeAudioRenderer {
             GraphCommand::ListenerParamSet { param, value } => {
                 if let Some(p) = self.graph.listener.param_mut(param) {
                     p.set_value(value);
+                }
+            }
+            GraphCommand::ListenerParamSetRate { param, rate } => {
+                if let Some(p) = self.graph.listener.param_mut(param) {
+                    let _ = p.set_automation_rate(rate);
                 }
             }
             GraphCommand::ListenerParamSchedule { param, event } => {

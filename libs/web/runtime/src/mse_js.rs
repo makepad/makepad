@@ -13,7 +13,7 @@ use crate::mse_engine::{
 };
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, JsContext, JsValue, NativeCallback, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, JsContext, JsValue, NativeCallback, ObjId, PropFlags};
 
 pub(crate) fn constructor(name: &str) -> Option<NativeCallback> {
     match name {
@@ -613,14 +613,8 @@ fn alloc_sblist(vm: &mut Vm, h: &mut WebHost, ms_id: u64, active_only: bool) -> 
     h.media_playback.sb_lists.insert(list_id, (ms_id, active_only));
     let target = h.alloc_with_proto(vm, HostClass::EventTargetObj, h.protos["SourceBufferList"], list_id, Vec::new());
     vm.temp_roots.push(target);
-    vm.has_proxies = true;
     let handler = h.media_playback.sblist_handler.unwrap();
-    let proxy = vm.alloc_object(None, ObjectKind::Proxy {
-        target: target.as_obj(),
-        handler: Some(handler),
-        callable: false,
-        constructable: false,
-    });
+    let proxy = vm.alloc_proxy(target.as_obj(), Some(handler), false, false);
     vm.temp_roots.pop();
     proxy
 }
@@ -636,7 +630,7 @@ fn sblist_items(h: &WebHost, list_id: u64) -> Vec<ObjId> {
 }
 
 fn build_sblist_handler(vm: &mut Vm) -> ObjId {
-    let handler = vm.alloc_object(None, ObjectKind::Ordinary);
+    let handler = vm.alloc_ordinary(None);
     method(vm, handler, "get", 3, |cx, _, a| {
         let target = a[0].as_obj().unwrap();
         let key = cx.to_property_key(a[1])?;

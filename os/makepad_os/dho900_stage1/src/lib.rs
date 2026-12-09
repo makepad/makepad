@@ -14,6 +14,7 @@ use makepad_os_core::{
     },
 };
 use makepad_os_rk3399_soc::{
+    cru_grf::{hiword, Grf, PinFunc, CRU_BASE, CRU_CLKGATE_CON0, CRU_CLKSEL_CON0},
     mmio::MmioSpace,
     uart::{Uart, LSR, LSR_DR, RBR_THR_DLL, UART0_BASE},
 };
@@ -25,6 +26,16 @@ pub const STAGE2_MAX_BYTES: u64 = 48 * 1024 * 1024;
 pub const TRUSTZONE_BASE: u64 = 0x0840_0000;
 pub const TRUSTZONE_END: u64 = 0x0A20_0000;
 pub const MMIO_START: u64 = 0xF800_0000;
+
+/// Supply UART0 from xin24m and route RX/TX to the front panel before polling for Default.
+pub fn configure_uart0_panel<M: MmioSpace>(io: &M) {
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 9 * 4, hiword(0x0007, 0));
+    io.write32(CRU_BASE + CRU_CLKGATE_CON0 + 22 * 4, hiword(0x0001, 0));
+    io.write32(CRU_BASE + CRU_CLKSEL_CON0 + 33 * 4, hiword(0x0300, 0x0200));
+    let grf = Grf::new(io);
+    let _ = grf.set_iomux(2, 16, PinFunc(1));
+    let _ = grf.set_iomux(2, 17, PinFunc(1));
+}
 
 pub fn stage1_rx_range(pa: u64, len: u64) -> Option<(u64, u64)> {
     let end = pa.checked_add(len)?.checked_next_multiple_of(BLOCK_2M)?;
@@ -419,6 +430,24 @@ mod tests {
     use dho900_input::frontpanel::frame;
     use makepad_os_rk3399_soc::mmio::{MockDevice, MockMmio, MockRegs};
     use std::collections::VecDeque;
+
+    #[test]
+    fn stage1_configure_uart0_panel_sets_clocks_24m_and_gpio2c_iomux() {
+        use makepad_os_rk3399_soc::cru_grf::{GRF_BASE, GRF_GPIO2A_IOMUX};
+        let m = MockMmio::new();
+        let g9 = CRU_BASE + CRU_CLKGATE_CON0 + 9 * 4;
+        let g22 = CRU_BASE + CRU_CLKGATE_CON0 + 22 * 4;
+        let cs33 = CRU_BASE + CRU_CLKSEL_CON0 + 33 * 4;
+        let gpio2c = GRF_BASE + GRF_GPIO2A_IOMUX + 8;
+        for (reg, seed) in [(g9, 0xffff), (g22, 0xffff), (cs33, 0), (gpio2c, 0xff00)] {
+            m.hiword_range(reg, 4);
+            m.set(reg, seed);
+        }
+        configure_uart0_panel(&m);
+        assert_eq!((m.get(g9), m.get(g22)), (0xfff8, 0xfffe));
+        assert_eq!(m.get(cs33), 0x0200);
+        assert_eq!(m.get(gpio2c), 0xff05);
+    }
 
     fn node(tree: &mut Vec<u8>, name: &str) {
         emit_word(tree, 1).unwrap();

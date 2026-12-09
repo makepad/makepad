@@ -1,14 +1,15 @@
+#![forbid(unsafe_code)]
 //! `block-ellipsis` placement on clamped lines (CSS Overflow 4 §5.2): soft-wrap
 //! displacement, trailing whitespace trimming, line re-alignment, and pulling an
 //! ellipsis-only line back beside floats.
-#![forbid(unsafe_code)]
 
+use crate::bidi_line::PARA_RTL_BIT;
 use super::{ellipsize, item_left, item_right, resolve_text_overflow_edges};
 use crate::bfc::Ctx;
 use crate::inline_segs::font_info;
 use crate::line_break::{break_class_opts, grapheme_indices, is_other_space_separator};
 use crate::paintable::{Frag, FragItem, FragLine, FragText};
-use makepad_web_css::{ComputedStyle, Direction, Overflow, TextAlign, TextOverflow, WhiteSpace, WordBreak};
+use makepad_web_css::{ComputedStyle, Direction, TextAlign, WhiteSpace, WordBreak};
 use makepad_web_types::Rect;
 use std::sync::Arc;
 
@@ -20,8 +21,7 @@ enum LineAlign {
     Justify,
 }
 
-fn line_align(style: &ComputedStyle) -> LineAlign {
-    let ltr = style.inherited.direction == Direction::Ltr;
+fn line_align(style: &ComputedStyle, ltr: bool) -> LineAlign {
     match style.inherited.text_align {
         TextAlign::Left => LineAlign::Left,
         TextAlign::Right => LineAlign::Right,
@@ -75,8 +75,7 @@ fn block_wrap_offsets<'a>(text: &'a str, style: &'a ComputedStyle) -> impl Itera
     let ws = style.inherited.white_space;
     let wb = style.inherited.word_break;
     let mode = crate::text_hang::property(style, makepad_web_css::PropId::LineBreak);
-    // The DOM language does not reach layout yet, so the CJK-only rules stay off.
-    let opportunities: Vec<usize> = crate::line_break::break_opportunities_for_lang(text, mode, wb, None).collect();
+    let opportunities: Vec<usize> = crate::line_break::break_opportunities_for_lang(text, mode, wb, style.inherited.lang()).collect();
     let mut previous_space = false;
     grapheme_indices(text).filter_map(move |(start, unit)| {
         let ch = unit.chars().next().unwrap();
@@ -104,6 +103,12 @@ fn is_trimmable_ws(ch: char, ws: WhiteSpace) -> bool {
     } else {
         false
     }
+}
+
+/// An intact run keeps its laid-out advance, which can include a tab stop.
+fn prefix_width(ctx: &mut Ctx, t: &FragText, text: &str, prefix: &str) -> f32 {
+    if prefix.len() == text.len() { t.rect.width }
+    else { ctx.measurer.measure_width(ctx.fonts.get(t.font_id), prefix) }
 }
 
 fn trim_trailing_collapsible(
@@ -137,6 +142,46 @@ fn trim_trailing_collapsible(
     trimmed_any
 }
 
+/// Remove terminal whitespace in source order. The start of a reversed run
+/// is its logical end. Close the gaps in visual order before aligning the line.
+fn trim_logical_end(ctx: &mut Ctx, items: &mut Vec<FragItem>, children: &mut [Frag<'_>], style: &ComputedStyle) -> bool {
+    let mut order: Vec<_> = items.iter().enumerate().filter_map(|(i, it)| match it {
+        FragItem::Text(t) => Some((t.logical_idx & !PARA_RTL_BIT, i)),
+        FragItem::Atomic { .. } => Some((i as u32, i)),
+        _ => None,
+    }).collect();
+    order.sort_unstable();
+    let mut removed = vec![0.0; items.len()];
+    let mut trimmed = false;
+    for (_, i) in order.into_iter().rev() {
+        let FragItem::Text(t) = &mut items[i] else { break };
+        let ws = ws_of(t.owner, children, style);
+        let space = |c| is_trimmable_ws(c, ws);
+        let keep = if t.rtl_visual { t.text.trim_start_matches(space) } else { t.text.trim_end_matches(space) };
+        let len = keep.len();
+        if len == t.text.len() { break; }
+        trimmed = true;
+        let width = ctx.measurer.measure_width(ctx.fonts.get(t.font_id), keep);
+        removed[i] = t.rect.width - width;
+        t.rect.width = width;
+        if t.rtl_visual { t.text.drain(..t.text.len() - len); } else { t.text.truncate(len); }
+        if len != 0 { break; }
+    }
+    if trimmed {
+        let mut dx = 0.0;
+        for (i, it) in items.iter_mut().enumerate() {
+            match it {
+                FragItem::Text(t) => t.rect.x -= dx,
+                FragItem::InlineBox { rect, .. } => rect.x -= dx,
+                FragItem::Atomic { child } => children[*child].pos.x -= dx,
+            }
+            dx += removed[i];
+        }
+        items.retain(|it| !matches!(it, FragItem::Text(t) if t.text.is_empty()));
+    }
+    trimmed
+}
+
 fn clamp_inline_boxes(items: &mut Vec<FragItem>, children: &mut [Frag<'_>], end_x: f32, cut_right: bool) {
     // Drop inline box fragments that sit entirely at/after `end_x` with no kept items after them.
     while matches!(items.last(), Some(FragItem::InlineBox { rect, .. }) if rect.x >= end_x - 0.01) {
@@ -159,13 +204,24 @@ fn clamp_inline_boxes(items: &mut Vec<FragItem>, children: &mut [Frag<'_>], end_
 /// Places a `block-ellipsis` on a clamped line per CSS Overflow 4 §5.2:
 /// displaces content at soft wrap opportunities (or the entire line if none fits),
 /// trims trailing collapsible whitespace, and re-applies line alignment.
-pub(crate) fn block_ellipsize(
+pub(crate) fn block_ellipsize(ctx: &mut Ctx, style: &ComputedStyle, line: &mut FragLine, children: &mut [Frag<'_>],
+    dropped_lines: &[FragLine], preceding: &[FragLine], ellipsis: &str) {
+    block_ellipsize_tabbed(ctx, style, line, children, dropped_lines, preceding, ellipsis, None);
+}
+
+/// [`block_ellipsize`] on a line whose item `last_tab` is the last run ending in a tab stop. As in
+/// the line breaker (`text_justify`), justification expands only the separators after it (CSS
+/// Text 3 §7.3), so the tab keeps its stop and its run its width.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn block_ellipsize_tabbed(
     ctx: &mut Ctx,
     style: &ComputedStyle,
     line: &mut FragLine,
     children: &mut [Frag<'_>],
     dropped_lines: &[FragLine],
+    preceding: &[FragLine],
     ellipsis: &str,
+    last_tab: Option<usize>,
 ) {
     // Inline boxes continuing onto truncated lines have no closing right border.
     for dl in dropped_lines {
@@ -178,9 +234,22 @@ pub(crate) fn block_ellipsize(
         }
     }
 
-    let ltr = style.inherited.direction == Direction::Ltr;
+    let pre_overflowed = line.items.iter().any(|it| matches!(it, FragItem::Text(t) if t.logical_idx == u32::MAX));
+    if pre_overflowed {
+        line.items.retain(|it| !matches!(it, FragItem::Text(t) if t.logical_idx == u32::MAX));
+    }
+    let block_ltr = style.inherited.direction == Direction::Ltr;
+    let ltr = if crate::bidi::unicode_bidi(style) == "plaintext" {
+        std::iter::once(&*line).chain(dropped_lines).chain(preceding.iter().rev())
+            .flat_map(|l| &l.items)
+            .find_map(|it| match it {
+                FragItem::Text(t) if t.logical_idx != u32::MAX => Some(t.logical_idx & PARA_RTL_BIT == 0),
+                _ => None,
+            })
+            .unwrap_or(block_ltr)
+    } else { block_ltr };
     let collapsed_ellipsis = crate::text_transform::collapse_ellipsis_string(ellipsis);
-    let reordered_ellipsis = crate::bidi::reorder_string(&collapsed_ellipsis, if ltr { 0 } else { 1 });
+    let reordered_ellipsis = crate::bidi::reorder_string(&collapsed_ellipsis, u8::from(!ltr));
     let ellipsis = reordered_ellipsis.as_str();
     let font = font_info(ctx, style);
     let ew = ctx.measurer.measure_width(&font.font, ellipsis);
@@ -190,16 +259,9 @@ pub(crate) fn block_ellipsize(
     let hang_width = tail.filter(|&ch| hang.accepts(ch, false, true, true))
         .map_or(0.0, |ch| ctx.measurer.measure_width(&font.font, ch.encode_utf8(&mut [0; 4])));
 
-    // If `text-overflow: ellipsis` already replaced overflowing text on this line,
-    // pop its synthetic ellipsis and remember that the original line overflowed.
-    let mut pre_overflowed = false;
-    if matches!(line.items.last(), Some(FragItem::Text(t)) if t.logical_idx == u32::MAX)
-    {
-        line.items.pop();
-        pre_overflowed = true;
-    }
-
-    let align = line_align(style);
+    let align = line_align(style, ltr);
+    // Justification stretches no separator up to the last tab, whose run keeps the tab's advance.
+    let first = last_tab.map_or(0, |t| t + 1);
     if matches!(align, LineAlign::Right | LineAlign::Center) {
         if let Some(min_x) = line.items.iter().map(|it| item_left(it, children)).reduce(f32::min) {
             let shift = (min_x - line.rect.x).max(0.0);
@@ -208,11 +270,11 @@ pub(crate) fn block_ellipsize(
     } else if align == LineAlign::Justify {
         // Undo prior justification stretch before measuring where the ellipsis fits.
         let mut dx = 0.0f32;
-        for item in &mut line.items {
+        for (idx, item) in line.items.iter_mut().enumerate() {
             match item {
                 FragItem::Text(t) => {
                     t.rect.x += dx;
-                    if t.text.ends_with(' ') {
+                    if idx >= first && t.text.ends_with(' ') {
                         let nat = ctx.measurer.measure_width(ctx.fonts.get(t.font_id), &t.text);
                         if t.rect.width > nat + 0.01 {
                             dx -= t.rect.width - nat;
@@ -226,7 +288,9 @@ pub(crate) fn block_ellipsize(
         }
     }
 
-    let trimmed = trim_trailing_collapsible(ctx, &mut line.items, children, style);
+    let bidi = !ltr || line.items.iter().any(|it| matches!(it, FragItem::Text(t) if t.rtl_visual));
+    let trimmed = if bidi { trim_logical_end(ctx, &mut line.items, children, style) }
+        else { trim_trailing_collapsible(ctx, &mut line.items, children, style) };
     let mut content_end = line.rect.x;
     if trimmed {
         for item in &line.items {
@@ -241,10 +305,9 @@ pub(crate) fn block_ellipsize(
     }
 
     let limit = (line.rect.x + line.avail - ew + hang_width).max(line.rect.x);
-    let has_rtl_visual = line.items.iter().any(|it| matches!(it, FragItem::Text(t) if t.rtl_visual));
     let end_x = if content_end <= limit + 0.01 && !pre_overflowed {
         content_end
-    } else if has_rtl_visual && (content_end > limit + 0.01 || pre_overflowed) {
+    } else if bidi {
         // Bidi-reversed line: displace logical tail so visually-left RTL tail is dropped,
         // keeping the logical prefix that fits in `line.avail - ew + hang_width`.
         let budget = (line.avail - ew + hang_width).max(0.0);
@@ -258,7 +321,7 @@ pub(crate) fn block_ellipsize(
             })
             .collect();
         order.sort_by_key(|&i| match &line.items[i] {
-            FragItem::Text(t) => t.logical_idx,
+            FragItem::Text(t) => t.logical_idx & !PARA_RTL_BIT,
             _ => i as u32,
         });
         let mut used = 0.0f32;
@@ -275,7 +338,7 @@ pub(crate) fn block_ellipsize(
                     };
                     let trimmed = logical.trim_end_matches(|c| is_trimmable_ws(c, ws));
                     let w_full = t.rect.width;
-                    let w_trim = ctx.measurer.measure_width(ctx.fonts.get(t.font_id), trimmed);
+                    let w_trim = prefix_width(ctx, t, &logical, trimmed);
                     if used + w_full <= budget + 0.01 {
                         used += w_full;
                         kept_set[idx] = true;
@@ -295,7 +358,7 @@ pub(crate) fn block_ellipsize(
                         for b in block_wrap_offsets(&logical, owner_style(t.owner, children, style)) {
                             if b > 0 {
                                 let prefix = logical[..b].trim_end_matches(|c| is_trimmable_ws(c, ws));
-                                let w = ctx.measurer.measure_width(ctx.fonts.get(t.font_id), prefix);
+                                let w = prefix_width(ctx, t, &logical, prefix);
                                 if used + w <= budget + 0.01 {
                                     cut = b;
                                 }
@@ -303,7 +366,7 @@ pub(crate) fn block_ellipsize(
                         }
                         if cut > 0 {
                             let sub = logical[..cut].trim_end_matches(|c| is_trimmable_ws(c, ws));
-                            let w = ctx.measurer.measure_width(ctx.fonts.get(t.font_id), sub);
+                            let w = prefix_width(ctx, t, &logical, sub);
                             t.text = if t.rtl_visual {
                                 crate::bidi::reverse_and_mirror_rtl(sub)
                             } else {
@@ -340,6 +403,7 @@ pub(crate) fn block_ellipsize(
             idx += 1;
             keep
         });
+        trim_logical_end(ctx, &mut line.items, children, style);
         let mut pen = line.rect.x;
         for it in &mut line.items {
             match it {
@@ -374,9 +438,9 @@ pub(crate) fn block_ellipsize(
                                 }
                             } else {
                                 let prefix = t.text[..b].trim_end_matches(|c| is_trimmable_ws(c, ws));
-                                let w = ctx.measurer.measure_width(ctx.fonts.get(t.font_id), prefix);
+                                let w = prefix_width(ctx, t, &t.text, prefix);
                                 if t.rect.x + w <= limit + 0.01 {
-                                    best = Some((i + 1, Some((b, None)), t.rect.x + w));
+                                    best = Some((i + 1, Some((prefix.len(), None)), t.rect.x + w));
                                 }
                             }
                         }
@@ -396,7 +460,7 @@ pub(crate) fn block_ellipsize(
                         }
                         if t.text.ends_with(is_wrap_ws) || owner.inherited.word_break == WordBreak::BreakAll {
                             let trimmed = t.text.trim_end_matches(|c| is_trimmable_ws(c, ws));
-                            let w = ctx.measurer.measure_width(ctx.fonts.get(t.font_id), trimmed);
+                            let w = prefix_width(ctx, t, &t.text, trimmed);
                             if t.rect.x + w <= limit + 0.01 {
                                 best = Some((i + 1, Some((trimmed.len(), None)), t.rect.x + w));
                             }
@@ -421,7 +485,7 @@ pub(crate) fn block_ellipsize(
                 FragItem::InlineBox { .. } => {}
             }
         }
-        if let Some((keep, cut_bytes, _)) = best {
+        if let Some((keep, cut_bytes, right)) = best {
             line.items.truncate(keep);
             if let Some((b, hch)) = cut_bytes {
                 if let Some(FragItem::Text(t)) = line.items.last_mut() {
@@ -432,7 +496,7 @@ pub(crate) fn block_ellipsize(
                     if t.text.is_empty() {
                         line.items.pop();
                     } else {
-                        t.rect.width = ctx.measurer.measure_width(ctx.fonts.get(t.font_id), &t.text);
+                        t.rect.width = right - t.rect.x;
                     }
                 }
             }
@@ -520,11 +584,10 @@ pub(crate) fn block_ellipsize(
 
     // CSS Overflow 4 §5.2: if the clamped line (including the block ellipsis) still
     // overflows and `text-overflow: ellipsis` applies, apply inline ellipsizing on top.
-    if style.box_style.text_overflow == TextOverflow::Ellipsis
-        && style.box_style.overflow_x != Overflow::Visible
+    if super::clips_inline_axis(style)
         && total_w > line.avail + 0.01
     {
-        let edges = resolve_text_overflow_edges(style);
+        let edges = resolve_text_overflow_edges(style, ltr);
         let edge = if ltr { edges.1 } else { edges.0 };
         let Some(to_str) = edge.marker(!ltr) else { return };
         if ltr {
@@ -535,6 +598,7 @@ pub(crate) fn block_ellipsize(
                 (line.rect.x, line.avail),
                 &font,
                 style.inherited.color,
+                style,
                 children,
                 &to_str,
                 !ltr,
@@ -550,6 +614,7 @@ pub(crate) fn block_ellipsize(
                 (line.rect.x, line.avail),
                 &font,
                 style.inherited.color,
+                style,
                 children,
                 &to_str,
                 !ltr,
@@ -563,21 +628,22 @@ pub(crate) fn block_ellipsize(
         LineAlign::Right if free > 0.0 => shift_line_items(&mut line.items, children, free),
         LineAlign::Center if free > 0.0 => shift_line_items(&mut line.items, children, free / 2.0),
         LineAlign::Justify if free > 0.0 => {
-            let gaps = line
-                .items
-                .iter()
-                .take(line.items.len().saturating_sub(1))
-                .filter(|it| matches!(it, FragItem::Text(t) if t.text.ends_with(' ')))
-                .count();
+            let gap = |idx: usize, it: &FragItem, boxes: &[Frag<'_>]| {
+                idx >= first && matches!(it, FragItem::Text(t) if t.text.ends_with(' ')
+                    && crate::text_hang::property(owner_style(t.owner, boxes, style), makepad_web_css::PropId::TextJustify) != Some("none"))
+            };
+            let gaps = line.items.iter().enumerate().take(line.items.len().saturating_sub(1))
+                .filter(|&(idx, it)| gap(idx, it, children)).count();
             if gaps > 0 {
                 let extra = free / gaps as f32;
                 let mut dx = 0.0f32;
                 let last = line.items.len() - 1;
                 for (idx, item) in line.items.iter_mut().enumerate() {
+                    let widen = idx < last && gap(idx, item, children);
                     match item {
                         FragItem::Text(t) => {
                             t.rect.x += dx;
-                            if idx < last && t.text.ends_with(' ') {
+                            if widen {
                                 t.rect.width += extra;
                                 dx += extra;
                             }

@@ -176,6 +176,7 @@ fn tracks(
         if let Some(resolved) = crate::cssom_runtime::resolve_tree_counting_decls(dom, node, &decls) {
             decls = resolved;
         }
+        crate::anim_custom_interp::resolve_keyframe_revert(dom, node, engine, parent, vp, &mut decls);
         let timing = keyframe_timing_function(&decls, base);
         let composite = keyframe_composite(&decls);
         let kf_custom = apply_kf_custom_props(dom, node, base, &decls);
@@ -682,6 +683,7 @@ impl AnimationEngine {
         // Cascade custom properties first, so that re-cascading a descendant
         // cannot overwrite its independent transition or additive effect.
         let mut changed_custom = HashMap::new();
+        let mut anim_custom: HashMap<NodeId, Vec<String>> = HashMap::new();
         let css = self.animations.iter().filter(|a| !a.canceled && !a.custom_tracks.is_empty())
             .map(|a| (a.node, a.target, &a.custom_tracks, &a.spec, a.composite, a.elapsed(now), a.duration()));
         let js = self.js_animations.iter().filter(|a| !a.custom_tracks.is_empty()).filter_map(|a| {
@@ -694,22 +696,33 @@ impl AnimationEngine {
             let Some(style) = target.styles_mut(out).get_mut(&node) else { continue };
             let overrides = sample_custom_tracks(spec, tracks, position.value, position.before_flag, composite, style);
             if target == AnimTarget::Element && !overrides.is_empty() {
+                anim_custom.entry(node).or_insert_with(Vec::new).extend(overrides.iter().map(|o| o.0.clone()));
                 changed_custom.entry(node).or_insert_with(Vec::new).extend(overrides);
             }
         }
         sample_custom_transitions(&mut self.custom_transitions, now, out, &mut changed_custom);
-        if changed_custom.values().flatten().any(|(_, _, tainted)| *tainted) {
-            recompute_animated_custom_vars_tainted(dom, out, engine, vp, changed_custom, &mut self.animated_nodes);
+        if !anim_custom.is_empty() || changed_custom.values().flatten().any(|(_, _, tainted)| *tainted) {
+            recompute_animated_custom_vars_tainted(dom, out, engine, vp, changed_custom, &anim_custom, &mut self.animated_nodes);
         } else if !changed_custom.is_empty() {
+            // Only transitions changed custom properties: nothing is animation-tainted.
             let plain = changed_custom.into_iter()
                 .map(|(node, list)| (node, list.into_iter().map(|(name, value, _)| (name, value)).collect()))
                 .collect();
             recompute_animated_custom_vars(dom, out, engine, vp, plain, &mut self.animated_nodes);
         }
         for a in &mut self.animations {
-            let Some(o) = a.target.styles_mut(out).get_mut(&a.node) else { continue };
             let was_fin = a.finished;
-            let applied = a.sample(now, o, &mut self.pending_events);
+            let applied = match a.target.styles_mut(out).get_mut(&a.node) {
+                Some(o) => a.sample(now, o, &mut self.pending_events),
+                None => {
+                    // Unrendered (`display: none`) or detached targets still advance completion
+                    // so `has_active()` settles once the animation's duration elapses.
+                    if !a.canceled && a.paused_at.is_none() && a.playback_rate > 0.0 && a.elapsed(now) >= a.duration() {
+                        a.finished = true;
+                    }
+                    false
+                }
+            };
             if applied {
                 changed = true;
                 self.animated_nodes.insert(a.node);
@@ -760,8 +773,23 @@ impl AnimationEngine {
             }
         });
         for a in &mut self.js_animations {
-            let Some(o) = out.elements.get_mut(&a.node) else { continue };
-            let (applied, just_finished) = a.sample(now, o);
+            let (applied, just_finished) = match out.elements.get_mut(&a.node) {
+                Some(o) => a.sample(now, o),
+                None => {
+                    let was_fin = a.finished;
+                    if let Some(ct) = a.current_time(now) {
+                        let end = a.end_time();
+                        if a.playback_rate > 0.0 && ct >= end && !a.paused {
+                            a.hold_time = Some(end);
+                            a.finished = true;
+                        } else if a.playback_rate < 0.0 && ct <= 0.0 && !a.paused {
+                            a.hold_time = Some(0.0);
+                            a.finished = true;
+                        }
+                    }
+                    (false, a.finished && !was_fin)
+                }
+            };
             if just_finished { self.newly_finished.push(a.id); }
             if applied {
                 changed = true;

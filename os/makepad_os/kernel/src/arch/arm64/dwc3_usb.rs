@@ -3,10 +3,10 @@
 //! top. The front USB-A socket is on the host controller at `fe900000`; the OTG controller at
 //! `fe800000` is brought up as a host too when the device tree puts it in host mode.
 //!
-//! `init` runs once Ethernet serves (`ota_safe::start_usb_after_net`) and only with the bootarg
-//! `mkp_usb=1`, until a live readback confirms the USB3 clock gates and power domain. It starts one kernel thread
-//! per controller, pinned off core 0 (the maintenance responder's); the thread readies clocks,
-//! `PD_USB3`, bus idle and reset (`usb3_prepare_and_reachable`, failing closed without one access
+//! Boot probes the front port for the store and the later Ethernet-start path launches any
+//! remaining host. The bootarg `mkp_usb=0` disables both. Each controller has one kernel thread
+//! pinned off core 0 (the maintenance responder's); the thread readies clocks,
+//! `PD_USB3`, bus idle and reset (`usb3_prepare`, failing closed without one access
 //! to the controller), then does the bring-up (core reset, xHCI start, about 250 ms of waits)
 //! and pumps the controller. The controllers' interrupts are not routed: the thread looks
 //! at the event ring every `IDLE_NS`, and every `POLL_NS` while a class device has work
@@ -21,21 +21,26 @@
 
 use super::dho900_hw::{push_input_event, KernelClock, KernelMmio};
 use super::{mm_heap, mmu, sched_arm64, timer};
-use alloc::boxed::Box;
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use makepad_os_core::abi::VirtioInputEvent;
-use makepad_os_core::drv::{DmaAlloc, DmaMem};
+use makepad_os_core::abi::{UsbBlkDeviceInfo, UsbDeviceSummary, VirtioInputEvent, USB_BOUND_MSC};
+use makepad_os_core::drv::{DmaAlloc, DmaMem, Mmio};
 use makepad_os_core::dtb::DtbView;
 use makepad_os_core::hal::HalError;
+use makepad_os_rk3399_soc::{cru_grf::{CRU_BASE, CRU_CLKGATE_CON0, CRU_SOFTRST_CON0, GRF_BASE, PMU_BASE}, mmio::MmioSpace, pmu::{self, Usb3PhyMode}};
 use makepad_os_usb_class::{ControllerCaps, KernelUsbHost, Platform, POLL_NS};
-use rk3399_net_usb::dwc3_xhci::{Dwc3, USB3_HOST_BASE, USB3_OTG_BASE};
+use rk3399_net_usb::dwc3_xhci::{Dwc3, HostInitOptions, UsbError, USB3_HOST_BASE, USB3_OTG_BASE};
 
 /// The longest sleep between two looks at a controller's event ring (keyboard latency).
 const IDLE_NS: u64 = 4_000_000;
 /// What a pump may hand the input ring at once; the ring drops its oldest when full.
 const INPUT_ROOM: usize = 256;
-/// The bootarg that lets the controllers be brought up at all.
-const USB_BOOTARG: &str = "mkp_usb=1";
+const PENDING: u32 = 0;
+const CONNECTED: u32 = 1;
+const NO_DEVICE: u32 = 2;
+const FAILED: u32 = 3;
+static FRONT_PROBE_STATE: AtomicU32 = AtomicU32::new(PENDING);
+static LAUNCHED: AtomicU32 = AtomicU32::new(0);
 
 /// The controllers, by bit: 0 the host controller, 1 the OTG controller.
 const BASES: [(u64, &str); 2] = [(USB3_HOST_BASE, "fe900000"), (USB3_OTG_BASE, "fe800000")];
@@ -58,6 +63,13 @@ impl Platform for Arm64UsbPlatform {
         timer::monotonic_ns()
     }
     fn wait(word: &AtomicU32, seen: u32, timeout_ns: Option<u64>) {
+        if sched_arm64::thread_current() == 0 {
+            let deadline = timer::monotonic_ns().saturating_add(timeout_ns.unwrap_or(100_000).min(100_000));
+            while word.load(Ordering::Acquire) == seen && timer::monotonic_ns() < deadline {
+                core::hint::spin_loop();
+            }
+            return;
+        }
         let timeout = timeout_ns.map_or(-1, |ns| i64::try_from(ns).unwrap_or(i64::MAX));
         sched_arm64::futex_wait(word.as_ptr(), seen, timeout);
     }
@@ -159,34 +171,128 @@ impl DmaAlloc for UsbDma {
     }
 }
 
-/// Starts a thread, off core 0, for each DWC3 controller the device tree enables as a host,
-/// when the bootargs carry `mkp_usb=1`.
-pub fn init(dtb: &DtbView) {
-    if !dtb.chosen_bootargs().is_some_and(|a| a.split_ascii_whitespace().any(|t| t == USB_BOOTARG)) {
-        kprintln!("[usb] deferred (pass {} after verifying live CRU gates)", USB_BOOTARG);
-        return;
+fn has_arg(dtb: &DtbView, token: &str) -> bool {
+    dtb.chosen_bootargs().is_some_and(|args| args.split_ascii_whitespace().any(|arg| arg == token))
+}
+
+fn usb_disabled(dtb: &DtbView) -> bool { has_arg(dtb, "mkp_usb=0") }
+
+/// Read only PMU, CRU, GRF and device-tree state, even when controller probing is disabled.
+pub fn log_usb_diag(dtb: &DtbView) {
+    let io = super::rk3399_boot::soc_mmio();
+    kprintln!("[usb] PMU PWRDN_ST={:#x} BUS_IDLE_ST={:#x} BUS_IDLE_ACK={:#x}",
+        io.read32(PMU_BASE + pmu::PMU_PWRDN_ST), io.read32(PMU_BASE + pmu::PMU_BUS_IDLE_ST), io.read32(PMU_BASE + pmu::PMU_BUS_IDLE_ACK));
+    for n in [6, 12, 13, 30] {
+        kprintln!("[usb] CRU CLKGATE_CON{}={:#x}", n, io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * n));
     }
-    let Some(core) = sched_arm64::off_boot_core() else {
-        kprintln!("[usb] no OS core besides core 0: not started");
-        return;
+    for n in [9, 16, 18, 20] {
+        kprintln!("[usb] CRU SOFTRST_CON{}={:#x}", n, io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 4 * n));
+    }
+    for n in 0..4 {
+        kprintln!("[usb] GRF USB20_PHY1_CON{}={:#x}", n, io.read32(GRF_BASE + pmu::GRF_USB20_PHY1_CON0 + 4 * n));
+    }
+    kprintln!("[usb] GRF USB3OTG1_CON0={:#x} USB3OTG1_CON1={:#x} USB3PHY1_CON0={:#x} USB3PHY1_STATUS1={:#x} tcphy1_pipe_ready={}",
+        io.read32(GRF_BASE + 0x2440), io.read32(GRF_BASE + pmu::GRF_USB3OTG1_CON1),
+        io.read32(GRF_BASE + pmu::GRF_USB3PHY1_CON0), io.read32(GRF_BASE + pmu::GRF_USB3PHY1_STATUS1), pmu::tcphy1_pipe_ready(&io));
+    if let Some(node) = dtb.top_level("vcc5v0-host-regulator") {
+        kprintln!("[usb] vcc5v0-host-regulator enabled={} fixed={} always-on={} boot-on={} gpio={}",
+            node.is_enabled(), node.is_compatible("regulator-fixed"), node.prop("regulator-always-on").is_some(),
+            node.prop("regulator-boot-on").is_some(), node.prop("gpio").is_some());
+    } else { kprintln!("[usb] vcc5v0-host-regulator absent"); }
+    if let Some(node) = host_node(dtb, "fe900000") {
+        kprintln!("[usb] usb@fe900000 enabled={} reg={:?} dr_mode={:?} maximum-speed={:?} dis_u2_susphy={}",
+            node.is_enabled(), node.reg(0), node.prop("dr_mode").and_then(|p| p.as_str()),
+            node.prop("maximum-speed").and_then(|p| p.as_str()), node.prop("snps,dis_u2_susphy_quirk").is_some());
+    } else { kprintln!("[usb] usb@fe900000 absent"); }
+}
+
+fn log_usb3_state(tag: &str, bit: usize, mode: Option<Usb3PhyMode>) {
+    let mode_str = match mode {
+        Some(Usb3PhyMode::SuperSpeed) => "superspeed",
+        Some(Usb3PhyMode::Usb2Fallback) => "usb2",
+        None => "unknown",
     };
-    for (bit, &(base, unit)) in BASES.iter().enumerate() {
-        let node = dtb
-            .find_node(|n| n.unit_addr == unit && n.is_compatible("snps,dwc3"))
-            .or_else(|| dtb.find_node(|n| n.unit_addr == unit && n.is_compatible("rockchip,rk3399-dwc3")));
-        let Some(node) = node else { continue };
-        if !node.is_enabled() {
-            continue;
-        }
-        // The host controller is a host whatever it says; the OTG one only when told so.
-        let mode = node.prop("dr_mode").and_then(|p| p.as_str());
-        if base == USB3_OTG_BASE && mode != Some("host") {
-            continue;
-        }
-        if sched_arm64::spawn_kernel_thread(run, bit as *mut u8, Some(core)).is_none() {
-            kprintln!("[usb] no thread for the controller at {:#x}", base);
-        }
+    let io = super::rk3399_boot::soc_mmio();
+    let gate = |n: u64| io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 4 * n);
+    let reset = |n: u64| io.read32(CRU_BASE + CRU_SOFTRST_CON0 + 4 * n);
+    let grf = |reg| io.read32(GRF_BASE + reg);
+    kprintln!("[usb] host{} {} ({}): pwrdn={:#x} idle={:#x} g6={:#x} g12={:#x} g30={:#x} r9={:#x} r18={:#x} r20={:#x} u2={:#x} u3phy={:#x} u3otg={:#x} pipe={:#x}",
+        bit, tag, mode_str, io.read32(PMU_BASE + pmu::PMU_PWRDN_ST), pmu::bus_idle(&io),
+        gate(6), gate(12), gate(30), reset(9), reset(18), reset(20), grf(pmu::GRF_USB20_PHY1_CON0),
+        grf(pmu::GRF_USB3PHY1_CON0), grf(pmu::GRF_USB3OTG1_CON1), grf(pmu::GRF_USB3PHY1_STATUS1));
+}
+
+fn host_node<'a>(dtb: &DtbView<'a>, unit: &str) -> Option<makepad_os_core::dtb::DtbNode<'a>> {
+    dtb.find_node(|n| n.unit_addr == unit && n.is_compatible("snps,dwc3"))
+        .or_else(|| dtb.find_node(|n| n.unit_addr == unit && n.is_compatible("rockchip,rk3399-dwc3")))
+}
+
+fn launch(dtb: &DtbView, bit: usize) -> bool {
+    let (base, unit) = BASES[bit];
+    let Some(node) = host_node(dtb, unit) else { return false };
+    if !node.is_enabled() || (base == USB3_OTG_BASE && node.prop("dr_mode").and_then(|p| p.as_str()) != Some("host")) {
+        return false;
     }
+    let Some(core) = sched_arm64::off_boot_core() else { return false };
+    if LAUNCHED.fetch_or(1 << bit, Ordering::AcqRel) & (1 << bit) == 0
+        && sched_arm64::spawn_kernel_thread(run, bit as *mut u8, Some(core)).is_none() {
+        LAUNCHED.fetch_and(!(1 << bit), Ordering::Release);
+        kprintln!("[usb] no thread for the controller at {:#x}", base);
+        return false;
+    }
+    true
+}
+
+pub fn start_front_host_and_wait_msc(dtb: &DtbView, budget_ms: u64) -> Vec<UsbBlkDeviceInfo> {
+    if launch_front_host(dtb) { wait_front_msc(budget_ms) } else { Vec::new() }
+}
+
+pub fn launch_front_host(dtb: &DtbView) -> bool {
+    if has_arg(dtb, "mkp_usb_diag=1") { log_usb_diag(dtb); }
+    if usb_disabled(dtb) {
+        kprintln!("[usb] disabled by mkp_usb=0");
+        return false;
+    }
+    launch(dtb, 0)
+}
+
+pub fn wait_front_msc(budget_ms: u64) -> Vec<UsbBlkDeviceInfo> {
+    use makepad_os_usb_class::registry::{blk_list, device_list};
+    let deadline = timer::monotonic_ns().saturating_add(budget_ms.saturating_mul(1_000_000));
+    let mut blocks = Vec::new();
+    let mut devices = Vec::new();
+    let found = loop {
+        match FRONT_PROBE_STATE.load(Ordering::Acquire) {
+            FAILED | NO_DEVICE => break Vec::new(),
+            CONNECTED => {
+                let n = blk_list::<Arm64UsbPlatform>(&mut blocks);
+                if n > blocks.len() { blocks.resize(n, UsbBlkDeviceInfo::default()); }
+                let m = device_list::<Arm64UsbPlatform>(&mut devices);
+                if m > devices.len() { devices.resize(m, UsbDeviceSummary::default()); }
+                if n > 0 {
+                    let count = blk_list::<Arm64UsbPlatform>(&mut blocks);
+                    let summaries = device_list::<Arm64UsbPlatform>(&mut devices);
+                    if count <= blocks.len() && summaries <= devices.len() {
+                        blocks.truncate(count);
+                        blocks.retain(|b| devices[..summaries].iter().any(|d|
+                            d.dev_id == b.dev_id && d.controller == 0 && d.bound & USB_BOUND_MSC != 0));
+                        if !blocks.is_empty() { break blocks; }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if timer::monotonic_ns() >= deadline { break Vec::new(); }
+        timer::delay_us(5_000);
+    };
+    super::boot_prof::mark(super::boot_prof::Mark::UsbWaitDone);
+    found
+}
+
+/// Start the remaining enabled hosts after the network comes up.
+pub fn init(dtb: &DtbView) {
+    if usb_disabled(dtb) { return; }
+    for bit in 0..BASES.len() { launch(dtb, bit); }
 }
 
 /// Halts and resets every controller that was started, by its registers: for a kexec, with
@@ -194,37 +300,81 @@ pub fn init(dtb: &DtbView) {
 pub fn quiesce() -> bool {
     STOP.store(true, Ordering::Release);
     let started = STARTED.load(Ordering::Acquire);
+    let io = super::rk3399_boot::soc_mmio();
     BASES
         .iter()
         .enumerate()
         .filter(|&(bit, _)| started & (1 << bit) != 0)
-        .fold(true, |ok, (_, &(base, _))| Dwc3::<KernelMmio>::quiesce_mmio(&KernelMmio::new(base), &KernelClock) && ok)
+        .fold(true, |ok, (bit, &(base, _))| {
+            // A parked worker may have left OTG1 in reset during the USB2 fallback pulse.
+            (pmu::usb3_reachable(&io, bit)
+                && Dwc3::<KernelMmio>::quiesce_mmio(&KernelMmio::new(base), &KernelClock)) && ok
+        })
 }
 
 /// Runs the controller on its pinned worker thread.
 extern "C" fn run(arg: *mut u8) {
     let bit = arg as usize;
     let Some(&(base, _)) = BASES.get(bit) else { return };
-    if !super::rk3399_boot::usb3_prepare_and_reachable(bit) {
-        kprintln!("[usb] PD_USB3 unreachable for the controller at {:#x}: left untouched", base);
+    let fail = || { if bit == 0 { FRONT_PROBE_STATE.store(FAILED, Ordering::Release); } };
+    let Some(mode) = super::rk3399_boot::usb3_prepare(bit) else {
+        fail();
+        log_usb3_state("unreachable", bit, None);
         return;
+    };
+    if bit == 0 {
+        log_usb3_state("ready", bit, Some(mode));
     }
     STARTED.fetch_or(1 << bit, Ordering::AcqRel);
     if STOP.load(Ordering::Acquire) {
         return;
     }
     let mut dwc = Dwc3::new(KernelMmio::new(base));
-    let info = match dwc.init_host(&KernelClock) {
+    let opts = HostInitOptions { keep_u3_susphy: mode == Usb3PhyMode::Usb2Fallback };
+    let mut result = dwc.init_host_with(&KernelClock, opts);
+    if let Err(e @ (UsbError::HaltTimeout | UsbError::ResetTimeout)) = result {
+        if bit == 0 && mode == Usb3PhyMode::SuperSpeed {
+            kprintln!("[usb] host0 superspeed init {:?}; falling back to usb2", e);
+            if STOP.load(Ordering::Acquire) { return; }
+            if pmu::usb3_force_usb2_fallback(&super::rk3399_boot::soc_mmio(), 0) {
+                if STOP.load(Ordering::Acquire) { return; }
+                result = dwc.init_host_with(&KernelClock, HostInitOptions { keep_u3_susphy: true });
+            }
+        }
+    }
+    let info = match result {
         Ok(info) => info,
         Err(e) => {
+            fail();
             kprintln!("[usb] DWC3 at {:#x} did not come up as a host: {:?}", base, e);
             return;
         }
     };
+    if bit == 0 {
+        use rk3399_net_usb::dwc3_xhci::g;
+        kprintln!("[usb] GSNPSID={:#x} GCTL={:#x} GUSB2PHYCFG={:#x} GUSB3PIPECTL={:#x}",
+            info.snpsid, dwc.m.r32(g::GCTL), dwc.m.r32(g::GUSB2PHYCFG), dwc.m.r32(g::GUSB3PIPECTL));
+        let deadline = timer::monotonic_ns().saturating_add(100_000_000);
+        loop {
+            let mut connected = false;
+            for port in 0..info.max_ports {
+                connected |= dwc.m.r32(dwc.portsc_reg(port)) & makepad_os_core::xhci::PORT_CCS != 0;
+            }
+            if connected || timer::monotonic_ns() >= deadline {
+                for port in 0..info.max_ports {
+                    kprintln!("[usb] port {} PORTSC={:#x}", port + 1, dwc.m.r32(dwc.portsc_reg(port)));
+                }
+                FRONT_PROBE_STATE.store(if connected { CONNECTED } else { NO_DEVICE }, Ordering::Release);
+                break;
+            }
+            timer::delay_us(5_000);
+        }
+    }
     let mut dma = UsbDma;
     let mut ctl = match dwc.into_xhci(&mut dma, &KernelClock) {
         Ok(ctl) => Box::new(ctl),
         Err(e) => {
+            fail();
             {
                 kprintln!("[usb] xHCI at {:#x} did not start: {:?}", base, e);
             }

@@ -359,8 +359,8 @@ fn primitive(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResul
     let Some(o) = this.as_obj() else {
         return Err(cx.vm.type_error("Expected an object"));
     };
-    let hint = arg(args, 0).as_str_id().map(|id| cx.vm.str_of(id).clone());
-    let hint = match hint.as_deref() {
+    let hint = arg(args, 0).as_str_id().map(|id| cx.vm.str_of(id));
+    let hint = match hint {
         Some("default" | "string") => Hint::String,
         Some("number") => Hint::Number,
         _ => return Err(cx.vm.type_error("Invalid primitive hint")),

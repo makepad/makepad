@@ -82,6 +82,10 @@ impl BringupPolicy {
 }
 
 pub const WDT_RESET_CHANNELS: [u32; 3] = [0x10, 0, 0x20];
+pub const WDT_CLOCK_HZ: u32 = 24_000_000;
+pub const WDT_RECOVERY_SECS: u32 = 30;
+pub const WDT_RECOVERY_CHANNEL: u32 = WDT_RESET_CHANNELS[0];
+pub const WDT_RECOVERY_MAX_SECS: u32 = 170;
 
 /// One six-write group per reset attempt, with a settling delay between groups.
 pub fn wdt_reset_writes(bite_ticks: u32) -> impl Iterator<Item = [(u32, u32); 6]> {
@@ -90,6 +94,13 @@ pub fn wdt_reset_writes(bite_ticks: u32) -> impl Iterator<Item = [(u32, u32); 6]
         .into_iter().flatten().map(|(base, bite)| {
             [(base + 12, 0), (base, 0), (base + 4, bite), (base + 8, bite), (base + 12, 4), (base, 0)]
         })
+}
+
+/// Six-write sequence arming WD1 (`0x10..0x1c`, 24 MHz) for a bounded recovery reset.
+pub fn wdt_recovery_writes(secs: u32) -> [(u32, u32); 6] {
+    let bite = secs.clamp(1, WDT_RECOVERY_MAX_SECS).saturating_mul(WDT_CLOCK_HZ);
+    let base = WDT_RECOVERY_CHANNEL;
+    [(base + 12, 0), (base, 0), (base + 4, bite), (base + 8, bite), (base + 12, 4), (base, 0)]
 }
 
 #[cfg(test)]
@@ -224,5 +235,13 @@ mod tests {
             }
             assert_eq!(steps.next(), None);
         }
+    }
+
+    #[test]
+    fn m3_wdt_recovery_writes_arm_wd1_with_clamped_24mhz_ticks() {
+        let expect = |bite| [(0x1c, 0), (0x10, 0), (0x14, bite), (0x18, bite), (0x1c, 4), (0x10, 0)];
+        assert_eq!(wdt_recovery_writes(WDT_RECOVERY_SECS), expect(30 * WDT_CLOCK_HZ));
+        assert_eq!(wdt_recovery_writes(0), expect(WDT_CLOCK_HZ));
+        assert_eq!(wdt_recovery_writes(999), expect(WDT_RECOVERY_MAX_SECS * WDT_CLOCK_HZ));
     }
 }

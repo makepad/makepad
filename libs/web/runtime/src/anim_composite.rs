@@ -1,5 +1,5 @@
-//! Web Animations / CSS Animations `composite: add | accumulate` value composition.
 #![forbid(unsafe_code)]
+//! Web Animations / CSS Animations `composite: add | accumulate` value composition.
 
 use crate::anim_extra::CompositeOp;
 use crate::anim_interp::{filter_lacuna, lcm_len, to_calc};
@@ -250,6 +250,47 @@ fn compose_grid_tracks(a: &[TrackEntry], b: &[TrackEntry]) -> Vec<TrackEntry> {
 }
 
 /// Composes `kf` onto `underlying` for `prop` using `op` (`Add` or `Accumulate`).
+/// Additive (and accumulative) `clip-path`: two basic shapes of one kind in one reference
+/// box add their lengths, positions and corner radii (CSS Shapes 1 §4.1, "Interpolating
+/// basic shapes", whose addition follows the interpolation's pairing); any other pair
+/// leaves the keyframe's shape, as `replace` would.
+fn compose_clip_path(u: &ComputedStyle, k: &ComputedStyle, out: &mut ComputedStyle) {
+    use crate::anim_interp::{add_shape_rounding, shape_box};
+    use makepad_web_css::{BackgroundPosition, ClipPath as C, Edges, ShapeRadius as R};
+    let ext = |s: &ComputedStyle| s.box_style.ext.as_ref().and_then(|e| e.extra(P::ClipPath)).map(str::to_owned);
+    let (text_u, text_k) = (ext(u), ext(k));
+    let ((su, box_u), (sk, box_k)) = (shape_box(text_u.as_deref()), shape_box(text_k.as_deref()));
+    if box_u != box_k { return; }
+    let pos = |x: &BackgroundPosition, y: &BackgroundPosition| BackgroundPosition { x: add_lp(&x.x, &y.x, false), y: add_lp(&x.y, &y.y, false) };
+    out.box_style.clip_path = match (&u.box_style.clip_path, &k.box_style.clip_path) {
+        (C::Inset { edges: e1, radii: r1 }, C::Inset { edges: e2, radii: r2 }) => C::Inset {
+            edges: Edges { top: add_lp(&e1.top, &e2.top, false), right: add_lp(&e1.right, &e2.right, false),
+                bottom: add_lp(&e1.bottom, &e2.bottom, false), left: add_lp(&e1.left, &e2.left, false) },
+            radii: std::array::from_fn(|i| add_lp(&r1[i], &r2[i], true)),
+        },
+        (C::Circle { r: R::Length(r1), at: a1 }, C::Circle { r: R::Length(r2), at: a2 }) =>
+            C::Circle { r: R::Length(add_lp(r1, r2, true)), at: pos(a1, a2) },
+        (C::Ellipse { rx: R::Length(x1), ry: R::Length(y1), at: a1 }, C::Ellipse { rx: R::Length(x2), ry: R::Length(y2), at: a2 }) =>
+            C::Ellipse { rx: R::Length(add_lp(x1, x2, true)), ry: R::Length(add_lp(y1, y2, true)), at: pos(a1, a2) },
+        (C::Polygon { even_odd: e1, points: p1 }, C::Polygon { even_odd: e2, points: p2 }) if e1 == e2 && p1.len() == p2.len() =>
+            C::Polygon { even_odd: *e1, points: p1.iter().zip(p2).map(|((x1, y1), (x2, y2))| (add_lp(x1, x2, false), add_lp(y1, y2, false))).collect() },
+        _ => return,
+    };
+    // The keyframe's stored text no longer describes the shape: serialize the sum, then add
+    // the radii only the text carries (elliptical inset corners, a polygon's `round`).
+    if let Some(e) = &mut out.box_style.ext { e.set_extra(P::ClipPath, None); }
+    let rounded = [su, sk].into_iter().flatten().any(|s| s.contains(" / ") || s.contains("round ") && s.starts_with("polygon("));
+    if box_k == "border-box" && !rounded { return; }
+    let serialize = |s: &ComputedStyle| makepad_web_css::serialize_computed_property(s, None, None, Default::default(), "clip-path");
+    let mut css = serialize(out);
+    if rounded {
+        let (a, b) = (su.map_or_else(|| serialize(u), str::to_owned), sk.map_or_else(|| serialize(k), str::to_owned));
+        if let Some(sum) = add_shape_rounding(&a, &b, &css) { css = sum; }
+    }
+    let text = if box_k == "border-box" { css } else { format!("{css} {box_k}") };
+    out.box_style.ext.get_or_insert_with(Default::default).set_extra(P::ClipPath, Some(text));
+}
+
 pub(crate) fn compose_property(
     prop: P,
     underlying: &ComputedStyle,
@@ -272,7 +313,7 @@ pub(crate) fn compose_property(
             if let Some(ext) = inh.ext.as_mut() { Arc::make_mut(ext).color_css = None; }
         }
         P::FontSize => Arc::make_mut(&mut out.inherited).font_size = (ui.font_size + ki.font_size).max(0.0),
-        P::FontWeight => Arc::make_mut(&mut out.inherited).font_weight = ui.font_weight.saturating_add(ki.font_weight).clamp(1, 1000),
+        P::FontWeight => Arc::make_mut(&mut out.inherited).set_computed_font_weight((ui.computed_font_weight() + ki.computed_font_weight()).clamp(1., 1000.)),
         P::LineHeight => {
             Arc::make_mut(&mut out.inherited).line_height = match (ui.line_height, ki.line_height) {
                 (LineHeight::Px(x), LineHeight::Px(y)) => LineHeight::Px((x + y).max(0.0)),
@@ -340,7 +381,16 @@ pub(crate) fn compose_property(
                 _ => kb.z_index,
             };
         }
-        P::Transform => out.box_style.transform = compose_transforms(&ub.transform, &kb.transform, op),
+        P::ClipPath => compose_clip_path(underlying, kf, &mut out),
+        P::Transform => {
+            out.box_style.transform = compose_transforms(&ub.transform, &kb.transform, op);
+            if op != CompositeOp::Accumulate {
+                let text = crate::anim_transform3d::concat_slot_text(ub, kb);
+                if text.is_some() || out.box_style.ext.is_some() {
+                    out.box_style.ext.get_or_insert_with(Default::default).set_extra(P::Transform, text);
+                }
+            }
+        }
         P::Translate => {
             let zero = (LengthPercentage::ZERO, LengthPercentage::ZERO, 0.0);
             out.box_style.translate = if ub.translate.is_none() && kb.translate.is_none() {

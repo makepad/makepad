@@ -11,9 +11,10 @@
 //! mastering off: [`ApplePcie::attach_dma`] binds the endpoint's requester id to a DART stream
 //! (`PORT_RID2SID`, written and read back) and only then lets it master the bus.
 //!
-//! Costs: a pre-trained port costs a handful of register accesses and no waiting; a cold port at
-//! most 50 ms (APPCLK) + 110 ms (PERST#) + 200 ms (link) + 100 ms (T_RRS); an empty one
-//! 310 ms plus the APPCLK wait. Enumeration is a few dozen config accesses per function.
+//! Pre-trained ports skip training waits. Cold training allows 50 ms for APPCLK, 110 ms for
+//! Gen3 PERST#, and 200 ms for link-up. Gen4 allows 50 ms for LINKSTS_BUSY to clear and
+//! uses the firmware's refclk-to-PERST and PERST-to-config intervals.
+#![forbid(unsafe_code)]
 
 use alloc::vec::Vec;
 use apple_dart::mmio::poll;
@@ -28,6 +29,7 @@ use makepad_os_core::pci::{
 
 use crate::dma::{ApplePciDmaAlloc, DartDomain, IovaPool};
 use crate::ecam::{AppleEcam, OutboundAllocator, PcieRange};
+use crate::gen4::{self, RcGen, Tunable32};
 use crate::regs::{core_rc, pcie_cap, port, MAX_MSI_VECTORS, MAX_PORTS, MSI_DOORBELL_BUS_ADDR, MSI_GUARD_END, MSI_GUARD_START, PCI_CLASS_SERIAL, PCI_PROG_IF_XHCI, PCI_SUBCLASS_USB};
 
 pub const RC_READY_TIMEOUT_NS: u64 = 50_000_000;
@@ -38,7 +40,7 @@ pub const PERST_SETTLE_NS: u64 = 10_000_000;
 pub const LINK_UP_TIMEOUT_NS: u64 = 200_000_000;
 /// Before the first config request after link up (PCIe base spec, request retry status).
 pub const T_RRS_NS: u64 = 100_000_000;
-const POLL_STEP_NS: u64 = 100_000;
+pub(crate) const POLL_STEP_NS: u64 = 100_000;
 /// Bridges deeper than this are left closed: real topologies stop at 3, and it bounds the scan's
 /// recursion on a kernel stack.
 const MAX_BRIDGE_DEPTH: u32 = 16;
@@ -78,6 +80,34 @@ pub trait PciePlatform {
     fn power_on_port(&mut self, _port: u8) -> Result<(), HalError> {
         Ok(())
     }
+    fn init_gen4_phy(&mut self) -> Result<(), HalError> {
+        Ok(())
+    }
+    fn port_config_tunables(&self, _port: u8) -> &[Tunable32] { &[] }
+    fn appclk_auto_dis(&self, _port: u8) -> bool { false }
+    fn discard_lane_read(&self, _port: u8) {}
+    fn rc_tunables(&self, _port: u8) -> &[Tunable32] { &[] }
+    fn rc_gen3_shadow_tunables(&self, _port: u8) -> &[Tunable32] { &[] }
+    fn rc_gen4_shadow_tunables(&self, _port: u8) -> &[Tunable32] { &[] }
+    fn expected_link_width(&self, _port: u8) -> u8 { 1 }
+    fn enable_intr2axi(&mut self, _port: u8) {}
+    fn clkreq_wait_ns(&self, _port: u8) -> u64 { 0 }
+    fn t_refclk_to_perst_ns(&self, _port: u8) -> u64 { 100_000 }
+    fn perst_to_config_ns(&self, _port: u8) -> u64 { 100_000_000 }
+    fn on_linksts_busy_cleared(&mut self, _port: u8, _polls: u32, _linksts: u32, _root_id: u32, _exp_cap: u8) {}
+    fn on_link_timeout(&mut self, _port: u8, _linksts: u32, _ltssmctl: u32, _intstat: u32, _appclk: u32, _status: u32, _perst_reg: u32, _rp_lnksts: u16, _rp_lnkctl2: u16) {}
+    fn on_port_ready(&mut self, _port: u8) {}
+    fn enable_port_refclk(&mut self, _port: u8) -> Result<(), HalError> {
+        Ok(())
+    }
+    fn disable_port_refclk(&mut self, _port: u8) {}
+    /// The port could not be put into reset or its application clock did not stop.
+    fn on_quiesce_failed(&mut self, _port: u8) {}
+    fn wait_clkreq(&mut self, _port: u8) -> Result<(), HalError> {
+        Ok(())
+    }
+    fn max_link_speed(&self, _port: u8) -> u8 { 0 }
+    fn apply_rp_tunables(&mut self, _port: u8, _cfg: &impl ConfigAccess) {}
     fn set_perst_gpio(&mut self, _port: u8, _asserted: bool) -> Result<(), HalError> {
         Ok(())
     }
@@ -88,6 +118,7 @@ pub trait PciePlatform {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PcieConfig {
+    pub gen: RcGen,
     pub segment: u16,
     pub bus_start: u8,
     pub bus_end: u8,
@@ -100,7 +131,7 @@ pub struct PcieConfig {
 
 impl Default for PcieConfig {
     fn default() -> Self {
-        Self { segment: 0, bus_start: 0, bus_end: 0xFF, ecam_len: 256 << 20, msi_aic_die: 0, msi_aic_base: 0, msi_count: MAX_MSI_VECTORS as u16, msi_doorbell: MSI_DOORBELL_BUS_ADDR }
+        Self { gen: RcGen::Gen3, segment: 0, bus_start: 0, bus_end: 0xFF, ecam_len: 256 << 20, msi_aic_die: 0, msi_aic_base: 0, msi_count: MAX_MSI_VECTORS as u16, msi_doorbell: MSI_DOORBELL_BUS_ADDR }
     }
 }
 
@@ -108,6 +139,7 @@ struct Port<M: Mmio> {
     index: u8,
     mmio: M,
     state: PortState,
+    quiesced: bool,
     /// The requester id this driver put in each `RID2SID` slot.
     slots: [Option<u16>; port::RID2SID_MAX_ENTRIES],
 }
@@ -129,6 +161,9 @@ impl BusSet {
     }
     fn contains(&self, bus: u8) -> bool {
         self.0[usize::from(bus >> 6)] & 1 << (bus & 63) != 0
+    }
+    fn remove(&mut self, bus: u8) {
+        self.0[usize::from(bus >> 6)] &= !(1 << (bus & 63));
     }
 }
 
@@ -158,27 +193,34 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
         if !msi_ok || ports.len() > MAX_PORTS || cfg.bus_start >= cfg.bus_end || ports.iter().any(|(i, _)| *i >= 32) {
             return Err(HalError::InvalidArg);
         }
-        let mut ports: Vec<Port<M>> = ports.into_iter().map(|(index, mmio)| Port { index, mmio, state: PortState::Disabled, slots: [None; port::RID2SID_MAX_ENTRIES] }).collect();
+        let mut ports: Vec<Port<M>> = ports.into_iter().map(|(index, mmio)| Port { index, mmio, state: PortState::Disabled, quiesced: false, slots: [None; port::RID2SID_MAX_ENTRIES] }).collect();
         ports.sort_by_key(|p| p.index);
         if ports.windows(2).any(|w| w[0].index == w[1].index) {
             return Err(HalError::InvalidArg);
         }
         platform.power_on_rc()?;
-        if rc.r32(core_rc::STAT) & core_rc::STAT_READY == 0 {
+        if cfg.gen == RcGen::Gen4 {
+            gen4::init_gen4_rc(&rc, platform, &clock)?;
+        } else if rc.r32(core_rc::STAT) & core_rc::STAT_READY == 0 {
             rc.w32(core_rc::CTL, rc.r32(core_rc::CTL) | core_rc::CTL_RUN);
             poll(&clock, RC_READY_TIMEOUT_NS, POLL_STEP_NS, || rc.r32(core_rc::STAT) & core_rc::STAT_READY != 0)?;
         }
         let mut pcie = Self { cfg, ecam, rc, ports, clock, alloc: OutboundAllocator::new(ranges), endpoints: Vec::new(), bindings: Vec::new(), msi_bitmap: 0, live: BusSet::default(), p2p: BusSet::default() };
-        for i in 0..pcie.ports.len() {
-            pcie.ports[i].state = pcie.bring_up_port(i, platform);
+        for p in &mut pcie.ports {
+            p.state = match cfg.gen {
+                RcGen::Gen3 => Self::bring_up_gen3_port(&cfg, p, platform, &pcie.clock),
+                RcGen::Gen4 => gen4::bring_up_gen4_port(&cfg, &pcie.ecam, &p.mmio, p.index, platform, &pcie.clock),
+            };
+            if cfg.gen == RcGen::Gen4 && !matches!(p.state, PortState::LinkUp { .. }) {
+                p.quiesced = true;
+            }
         }
         pcie.enumerate(platform);
         Ok(pcie)
     }
 
     /// One port's power, clocks, PERST# and link training; then its MSI capture.
-    fn bring_up_port(&self, i: usize, platform: &mut impl PciePlatform) -> PortState {
-        let p = &self.ports[i];
+    fn bring_up_gen3_port(cfg: &PcieConfig, p: &Port<M>, platform: &mut impl PciePlatform, clock: &C) -> PortState {
         let (r, idx) = (&p.mmio, p.index);
         if platform.power_on_port(idx).is_err() {
             return PortState::Disabled;
@@ -204,7 +246,7 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
         } else {
             // Auto clock gating stays off while the link trains, so it cannot stall the LTSSM.
             set(port::APPCLK, port::APPCLK_EN | port::APPCLK_CGDIS);
-            if poll(&self.clock, APPCLK_READY_TIMEOUT_NS, POLL_STEP_NS, || r.r32(port::STATUS) & port::STATUS_READY != 0).is_err() {
+            if poll(clock, APPCLK_READY_TIMEOUT_NS, POLL_STEP_NS, || r.r32(port::STATUS) & port::STATUS_READY != 0).is_err() {
                 clear(port::APPCLK, port::APPCLK_EN | port::APPCLK_CGDIS);
                 return PortState::Disabled;
             }
@@ -214,37 +256,24 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
                 clocks_off();
                 return PortState::Disabled;
             }
-            self.clock.wait(T_PVPERL_NS);
+            clock.wait(T_PVPERL_NS);
             r.w32(port::PERST, port::PERST_OFF);
             if platform.set_perst_gpio(idx, false).is_err() {
                 clocks_off();
                 return PortState::Disabled;
             }
-            self.clock.wait(PERST_SETTLE_NS);
+            clock.wait(PERST_SETTLE_NS);
             set(port::LTSSMCTL, port::LTSSMCTL_START);
-            if poll(&self.clock, LINK_UP_TIMEOUT_NS, POLL_STEP_NS, || r.r32(port::LINKSTS) & port::LINKSTS_UP != 0).is_err() {
+            if poll(clock, LINK_UP_TIMEOUT_NS, POLL_STEP_NS, || r.r32(port::LINKSTS) & port::LINKSTS_UP != 0).is_err() {
                 clear(port::REFCLK, port::REFCLK_EN | port::REFCLK_CGDIS);
                 clear(port::APPCLK, port::APPCLK_CGDIS);
                 return PortState::NoLink;
             }
-            self.clock.wait(T_RRS_NS);
+            clock.wait(T_RRS_NS);
             clear(port::APPCLK, port::APPCLK_CGDIS);
             clear(port::REFCLK, port::REFCLK_CGDIS);
         }
-        // Link-up and training events of either path: written back to clear.
-        r.w32(port::INTSTAT, u32::MAX);
-        if self.cfg.msi_count > 0 {
-            r.w32(port::MSIADDR, self.cfg.msi_doorbell as u32);
-            r.w32(port::MSIBASE, 0);
-            r.w32(port::MSICFG, port::MSICFG_EN | (self.cfg.msi_count.trailing_zeros() << port::MSICFG_L2MSINUM_SHIFT));
-        }
-        // Stale entries from iBoot would steer a requester to a stream this driver does not own.
-        for slot in 0..port::RID2SID_MAX_ENTRIES {
-            if r.r32(port::rid2sid_reg(slot)) & port::RID2SID_VALID != 0 {
-                r.w32(port::rid2sid_reg(slot), 0);
-            }
-        }
-        PortState::LinkUp { secondary_bus: 0, subordinate_bus: 0, pre_trained }
+        finish_link_up(cfg, r, pre_trained)
     }
 
     fn enumerate(&mut self, platform: &impl PciePlatform) {
@@ -267,7 +296,8 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
     pub fn config(&self, addr: PciAddr) -> AppleEcam<'_, M> {
         let c = &self.cfg;
         let open = if addr.bus == c.bus_start {
-            addr.func == 0 && self.ports.iter().any(|p| p.index == addr.dev && p.state != PortState::Disabled)
+            let state = self.port_state(addr.dev);
+            addr.func == 0 && state != PortState::Disabled && !(c.gen == RcGen::Gen4 && state == PortState::NoLink)
         } else {
             self.live.contains(addr.bus) && (addr.dev == 0 || !self.p2p.contains(addr.bus))
         };
@@ -310,13 +340,41 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
     /// programs `PORT_RID2SID` (`rid -> sid`), enables DART stream `sid`, then sets
     /// `PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER`. The returned allocator owns a fresh IOVA pool
     /// for `sid`, so every attached function needs a stream id of its own.
-    pub fn attach_dma<D: DartDomain, P: DmaAlloc>(&mut self, ep_idx: usize, mut dart: D, phys: P, sid: u16) -> Result<ApplePciDmaAlloc<D, P>, HalError> {
+    pub fn attach_dma<D: DartDomain, P: DmaAlloc>(&mut self, ep_idx: usize, dart: D, phys: P, sid: u16) -> Result<ApplePciDmaAlloc<D, P>, HalError> {
+        self.attach_dma_with_window(ep_idx, dart, phys, sid, None)
+    }
+
+    /// As [`Self::attach_dma`], with an optional firmware IOVA aperture clipped to the DART's address width.
+    pub fn attach_dma_with_window<D: DartDomain, P: DmaAlloc>(
+        &mut self, ep_idx: usize, mut dart: D, phys: P, sid: u16, iova_window: Option<(u64, u64)>,
+    ) -> Result<ApplePciDmaAlloc<D, P>, HalError> {
         let ep = *self.endpoints.get(ep_idx).ok_or(HalError::InvalidArg)?;
         // Stream 0 is the default of every requester without an entry: never hand it out.
-        if sid == 0 || sid > 0xFF || sid >= dart.num_sids() {
+        let max_sid = match self.cfg.gen {
+            RcGen::Gen3 => 0xff,
+            RcGen::Gen4 => port::GEN4_RID2SID_SID_MASK as u16,
+        };
+        if sid == 0 || sid > max_sid || sid >= dart.num_sids() {
             return Err(HalError::InvalidArg);
         }
         let pos = self.port_pos(ep.port_index).ok_or(HalError::InvalidArg)?;
+        if self.ports[pos].state == PortState::Disabled {
+            return Err(HalError::Io);
+        }
+        let va_bits = dart.va_bits();
+        let pool = match iova_window {
+            Some((base, size)) => {
+                let size = match 1u64.checked_shl(u32::from(va_bits)) {
+                    Some(top) => size.min(top.saturating_sub(base)),
+                    None => size,
+                };
+                if size == 0 {
+                    return Err(HalError::InvalidArg);
+                }
+                IovaPool::with_window(base, size)
+            }
+            None => IovaPool::new(va_bits),
+        };
         {
             let cfg = self.config(ep.desc.addr);
             if let Some(saved) = begin_power_on(&cfg, ep.pm_cap) {
@@ -334,7 +392,6 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
         self.bindings[ep_idx].slot = Some(slot);
         let cfg = self.config(ep.desc.addr);
         cfg.write16(PCI_COMMAND, cfg.read16(PCI_COMMAND) | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER);
-        let pool = IovaPool::new(dart.va_bits());
         Ok(ApplePciDmaAlloc::new(dart, phys, sid, pool))
     }
 
@@ -345,12 +402,16 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
         let r = &p.mmio;
         let slot = match p.slots.iter().position(|s| *s == Some(rid)) {
             Some(s) => s,
-            None => (0..port::RID2SID_MAX_ENTRIES).find(|&s| p.slots[s].is_none() && r.r32(port::rid2sid_reg(s)) & port::RID2SID_VALID == 0).ok_or(HalError::OutOfMemory)?,
+            None => (0..self.cfg.gen.rid2sid_slots()).find(|&s| p.slots[s].is_none() && r.r32(self.cfg.gen.rid2sid_reg(s)) & port::RID2SID_VALID == 0).ok_or(HalError::OutOfMemory)?,
         };
-        let entry = port::rid2sid_entry(rid, sid);
-        r.w32(port::rid2sid_reg(slot), entry);
-        if r.r32(port::rid2sid_reg(slot)) != entry {
-            r.w32(port::rid2sid_reg(slot), 0);
+        let reg = self.cfg.gen.rid2sid_reg(slot);
+        let entry = match self.cfg.gen {
+            RcGen::Gen3 => port::rid2sid_entry(rid, sid),
+            RcGen::Gen4 => port::gen4_rid2sid_entry(rid, sid),
+        };
+        r.w32(reg, entry);
+        if r.r32(reg) != entry {
+            r.w32(reg, 0);
             p.slots[slot] = None;
             return Err(HalError::Io);
         }
@@ -360,7 +421,7 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
 
     fn clear_rid2sid(&mut self, pos: usize, slot: usize) {
         let p = &mut self.ports[pos];
-        p.mmio.w32(port::rid2sid_reg(slot), 0);
+        p.mmio.w32(self.cfg.gen.rid2sid_reg(slot), 0);
         p.slots[slot] = None;
     }
 
@@ -374,6 +435,9 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
     /// address. MSI and MSI-X are never on together: enabling one switches the other off first.
     pub fn enable_msi(&mut self, ep_idx: usize, msix_bar: Option<&impl Mmio>) -> Result<(u16, u32), HalError> {
         let ep = *self.endpoints.get(ep_idx).ok_or(HalError::InvalidArg)?;
+        if self.port_state(ep.port_index) == PortState::Disabled {
+            return Err(HalError::Io);
+        }
         if self.cfg.msi_count == 0 {
             return Err(HalError::Unsupported);
         }
@@ -442,7 +506,7 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
     pub fn detach_endpoint(&mut self, ep_idx: usize) {
         let Some(ep) = self.endpoints.get(ep_idx).copied() else { return };
         let binding = core::mem::take(&mut self.bindings[ep_idx]);
-        {
+        if self.port_state(ep.port_index) != PortState::Disabled {
             let cfg = self.config(ep.desc.addr);
             cfg.write16(PCI_COMMAND, cfg.read16(PCI_COMMAND) & !PCI_CMD_BUS_MASTER);
             if ep.desc.msi_cap != 0 {
@@ -455,12 +519,63 @@ impl<M: Mmio, C: Clock> ApplePcie<M, C> {
             }
         }
         if let (Some(slot), Some(pos)) = (binding.slot, self.port_pos(ep.port_index)) {
-            self.clear_rid2sid(pos, slot);
+            if !self.ports[pos].quiesced {
+                self.clear_rid2sid(pos, slot);
+            }
         }
         if let Some(v) = binding.msi {
             self.msi_bitmap &= !(1 << v);
         }
     }
+
+    /// Stops link training, revokes stream mappings and powers down the port for handoff.
+    pub fn quiesce_port(&mut self, port_idx: u8, platform: &mut impl PciePlatform) {
+        let Some(p) = self.ports.iter_mut().find(|p| p.index == port_idx) else { return };
+        if p.state == PortState::Disabled || p.quiesced {
+            p.state = PortState::Disabled;
+            p.quiesced = true;
+            return;
+        }
+        match self.cfg.gen {
+            RcGen::Gen4 => gen4::quiesce_gen4_port(&p.mmio, p.index, platform, &self.clock),
+            RcGen::Gen3 => {
+                let r = &p.mmio;
+                r.w32(port::LTSSMCTL, 0);
+                for slot in 0..port::RID2SID_MAX_ENTRIES {
+                    r.w32(port::rid2sid_reg(slot), 0);
+                }
+                r.w32(port::PERST, 0);
+                let _ = platform.set_perst_gpio(p.index, true);
+                r.w32(port::REFCLK, r.r32(port::REFCLK) & !(port::REFCLK_EN | port::REFCLK_CGDIS));
+                r.w32(port::APPCLK, r.r32(port::APPCLK) & !(port::APPCLK_EN | port::APPCLK_CGDIS));
+            }
+        }
+        if let PortState::LinkUp { secondary_bus, subordinate_bus, .. } = p.state {
+            for bus in secondary_bus..=subordinate_bus {
+                self.live.remove(bus);
+            }
+        }
+        p.slots = [None; port::RID2SID_MAX_ENTRIES];
+        p.state = PortState::Disabled;
+        p.quiesced = true;
+    }
+}
+
+pub(crate) fn finish_link_up(cfg: &PcieConfig, r: &impl Mmio, pre_trained: bool) -> PortState {
+    r.w32(port::INTSTAT, u32::MAX);
+    if cfg.msi_count > 0 {
+        r.w32(port::MSIADDR, cfg.msi_doorbell as u32);
+        r.w32(port::MSIBASE, 0);
+        r.w32(port::MSICFG, port::MSICFG_EN | (cfg.msi_count.trailing_zeros() << port::MSICFG_L2MSINUM_SHIFT));
+    }
+    // Stale entries from iBoot would steer a requester to a stream this driver does not own.
+    for slot in 0..cfg.gen.rid2sid_slots() {
+        let reg = cfg.gen.rid2sid_reg(slot);
+        if r.r32(reg) & port::RID2SID_VALID != 0 {
+            r.w32(reg, 0);
+        }
+    }
+    PortState::LinkUp { secondary_bus: 0, subordinate_bus: 0, pre_trained }
 }
 
 /// The enumeration walk, holding the parts of `ApplePcie` it changes.

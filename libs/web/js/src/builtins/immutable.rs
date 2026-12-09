@@ -36,10 +36,10 @@ impl Vm {
         let len = bytes.len();
         self.check_alloc(len.saturating_add(2 * crate::gc::OBJECT_BYTES))?;
         self.heap.note_alloc(len);
-        let buffer = self.alloc_object(Some(self.realm.buffer_proto), ObjectKind::ArrayBuffer { data: bytes, detached: false });
+        let buffer = self.alloc_object(Some(self.realm.buffer_proto), ObjectKind::new_array_buffer(bytes));
         self.heap.make_immutable(buffer);
         let (kind, proto) = (crate::builtins::typed_array::KINDS[1], self.realm.typed_protos[1]);
-        Ok(JsValue::from_obj(self.alloc_object(Some(proto), ObjectKind::TypedArray { kind, buffer, byte_offset: 0, len })))
+        Ok(JsValue::from_obj(self.alloc_object(Some(proto), ObjectKind::new_typed_array(kind, buffer, 0, len))))
     }
 
     /// Whether `o` is a typed array or a DataView on an immutable buffer.
@@ -92,7 +92,7 @@ fn slice_to_immutable(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult
 
 fn immutable(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     match t.as_obj() {
-        Some(b) if !cx.vm.heap.is_shared(b) && matches!(cx.vm.heap.obj(b).kind, ObjectKind::ArrayBuffer { .. }) => {
+        Some(b) if !cx.vm.heap.is_shared(b) && matches!(cx.vm.heap.obj(b).kind, ObjectKind::ArrayBuffer(_)) => {
             Ok(JsValue::from_bool(cx.vm.heap.is_immutable(b)))
         }
         _ => Err(cx.vm.type_error("Expected an ArrayBuffer")),

@@ -138,23 +138,19 @@ fn rp_set_bind_group(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) ->
         Some(with_state(cx, |vm, s| s.receiver_id(vm, bg_v, HostClass::GpuBindGroup))?)
     };
     let (dev_id, err) = with_state(cx, |_, s| {
-        let dyn_expected = bg_opt.and_then(|id| s.bind_groups.get(&id)).map(|b| (b.valid, b.dynamic_offset_count));
+        let check = bg_opt.map(|id| s.bind_groups.get(&id).map(|b| b.check_dynamic_offsets(&dyn_offsets)));
         let Some(pass) = s.render_passes.get_mut(&pid) else { return Ok((0, None)); };
         let dev_id = pass.device_id;
         if pass.ended { return Ok((dev_id, Some("RenderPassEncoder already ended".to_string()))); }
         if index >= 4 { pass.valid = false; return Ok((dev_id, Some(format!("Bind group index {index} >= 4")))); }
-        match (bg_opt, dyn_expected) {
+        match (bg_opt, check) {
             (None, _) => { pass.bind_groups[index as usize] = None; pass.bindings_dirty = true; Ok((dev_id, None)) }
-            (Some(bg_id), Some((true, expected))) if expected == dyn_offsets.len() => {
+            (Some(bg_id), Some(Some(Ok(())))) => {
                 pass.bind_groups[index as usize] = Some((bg_id, dyn_offsets));
                 pass.bindings_dirty = true;
                 Ok((dev_id, None))
             }
-            (Some(_), Some((false, _))) => { pass.valid = false; Ok((dev_id, Some("Invalid GPUBindGroup".into()))) }
-            (Some(_), Some((true, expected))) => {
-                pass.valid = false;
-                Ok((dev_id, Some(format!("Expected {expected} dynamic offsets, got {}", dyn_offsets.len()))))
-            }
+            (Some(_), Some(Some(Err(msg)))) => { pass.valid = false; Ok((dev_id, Some(msg))) }
             _ => { pass.valid = false; Ok((dev_id, Some("Unknown GPUBindGroup".into()))) }
         }
     })?;
@@ -473,17 +469,21 @@ fn cp_set_bind_group(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) ->
         Some(with_state(cx, |vm, s| s.receiver_id(vm, bg_v, HostClass::GpuBindGroup))?)
     };
     let (dev_id, err) = with_state(cx, |_, s| {
-        let dyn_expected = bg_opt.and_then(|id| s.bind_groups.get(&id)).map(|b| (b.valid, b.dynamic_offset_count));
+        let check = bg_opt.map(|id| s.bind_groups.get(&id).map(|b| b.check_dynamic_offsets(&dyn_offsets)));
         let Some(pass) = s.compute_passes.get_mut(&pid) else { return Ok((0, None)); };
         let dev_id = pass.device_id;
         if pass.ended { return Ok((dev_id, Some("ComputePassEncoder already ended".to_string()))); }
         if index >= 4 { pass.valid = false; return Ok((dev_id, Some(format!("Bind group index {index} >= 4")))); }
-        match (bg_opt, dyn_expected) {
+        match (bg_opt, check) {
             (None, _) => { pass.bind_groups[index as usize] = None; pass.bindings_dirty = true; Ok((dev_id, None)) }
-            (Some(bg_id), Some((true, expected))) if expected == dyn_offsets.len() => {
+            (Some(bg_id), Some(Some(Ok(())))) => {
                 pass.bind_groups[index as usize] = Some((bg_id, dyn_offsets));
                 pass.bindings_dirty = true;
                 Ok((dev_id, None))
+            }
+            (Some(_), Some(Some(Err(msg)))) => {
+                pass.valid = false;
+                Ok((dev_id, Some(format!("Invalid compute GPUBindGroup or dynamicOffsets: {msg}"))))
             }
             _ => { pass.valid = false; Ok((dev_id, Some("Invalid compute GPUBindGroup or dynamicOffsets".into()))) }
         }

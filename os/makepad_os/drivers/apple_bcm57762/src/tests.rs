@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::{regs::*, *};
 use makepad_os_core::{
     drv::{Clock, DmaAlloc, DmaMem, Mmio},
@@ -56,12 +58,15 @@ struct Dma {
 }
 impl DmaAlloc for Dma {
     type Buf = Buffer;
-    fn alloc(&mut self, len: usize, _: bool) -> Result<Buffer, HalError> {
+    fn alloc(&mut self, len: usize, below_4g: bool) -> Result<Buffer, HalError> {
         self.calls += 1;
         if self.fail == Some(self.calls) {
             return Err(HalError::OutOfMemory);
         }
         let addr = self.next + if self.misalign == Some(self.calls) { 256 } else { 0 };
+        if below_4g && addr + len as u64 > 1 << 32 {
+            return Err(HalError::OutOfMemory);
+        }
         self.next += len.next_multiple_of(16384) as u64;
         // Exercise the driver's explicit clearing of a recycled status block.
         let fill = if len == 32 { 0xa5 } else { 0 };
@@ -95,6 +100,9 @@ struct Chip {
     boot_ack_write_count: Cell<usize>,
     clock: Ticks,
     bar_ready_ns: Cell<u64>,
+    mdio_ready_ns: Cell<u64>,
+    mdio_transfer_ns: Cell<u64>,
+    mdio_busy_until_ns: Cell<u64>,
     grant: Cell<bool>,
     nv_complete: Cell<bool>,
     nvram: Cell<[u32; 2]>,
@@ -120,6 +128,9 @@ fn rig() -> (Chip, Dma, Ticks) {
         boot_ack_write_count: Cell::new(0),
         clock: clock.clone(),
         bar_ready_ns: Cell::new(0),
+        mdio_ready_ns: Cell::new(0),
+        mdio_transfer_ns: Cell::new(0),
+        mdio_busy_until_ns: Cell::new(0),
         grant: Cell::new(true),
         nv_complete: Cell::new(true),
         nvram: Cell::new([0; 2]),
@@ -132,6 +143,7 @@ fn rig() -> (Chip, Dma, Ticks) {
         loopback: Cell::new(true),
         bad_next: Cell::new(false),
     };
+    chip.put(PCI_VID_DID, EXPECTED_VID_DID);
     (chip, Dma { bus, next: 0x1_8000_0000, calls: 0, frees: 0, fail: None, misalign: None }, clock)
 }
 
@@ -152,12 +164,14 @@ impl Chip {
     fn mdio(&self, value: u32) {
         assert_eq!((value >> 21) & 31, 1, "integrated PHY address");
         assert_ne!(value & (1 << 29), 0);
+        self.mdio_busy_until_ns.set(self.clock.now_ns() + self.mdio_transfer_ns.get());
         let reg = ((value >> 16) & 31) as usize;
         match (value >> 26) & 3 {
             1 => {
                 self.phy.borrow_mut()[reg] = value as u16;
                 self.put(0x44c, 0);
             }
+            2 if self.clock.now_ns() < self.mdio_ready_ns.get() => self.put(0x44c, (value & !MI_BUSY) | MI_READ_FAILED),
             2 => self.put(0x44c, u32::from(self.phy.borrow()[reg])),
             op => panic!("unexpected MDIO operation {op}"),
         }
@@ -188,7 +202,11 @@ impl Chip {
 
         assert_eq!(self.r32(0x2458), (512 << 16) | (1522 << 2));
         assert_eq!(self.r32(0x2448), 2);
-        assert_eq!(self.r32(0x2010), 0x09);
+        assert_eq!(self.r32(0x2010), 0x0181);
+        assert_eq!(self.r32(0x4800), 0x03fe);
+        assert_ne!(self.r32(0x4900) & 4, 0);
+        assert_eq!(self.r32(0x45c), 0x102);
+        assert_ne!(self.r32(0x68) & 2, 0, "PCI interrupts masked while polling");
         assert_eq!(self.r32(0x0500), 0x08);
         assert_eq!(self.r32(0x2c18), 25);
         assert_eq!(self.r32(0x2d00), 32);
@@ -228,6 +246,7 @@ impl Mmio for Chip {
     fn r32(&self, off: u32) -> u32 {
         assert!(self.clock.now_ns() >= self.bar_ready_ns.get(), "BAR0 read during core reset at {off:#x}");
         if off == 0x8b50 {
+            assert_eq!(self.r32(MEMARB_MODE), ENABLE, "SRAM arbiter enabled before reading bootcode");
             let count = self.boot_reads.get();
             self.boot_reads.set(count + 1);
             if self.boot.get() && count == 2 {
@@ -236,6 +255,9 @@ impl Mmio for Chip {
             }
         }
         let value = self.regs.borrow()[off as usize / 4];
+        if off == MAC_MI_COM && self.clock.now_ns() < self.mdio_busy_until_ns.get() {
+            return value | MI_BUSY;
+        }
         if off == 0x204 {
             self.flushed_irq.set(value);
         }
@@ -253,6 +275,7 @@ impl Mmio for Chip {
         self.put(off, v);
         match off {
             0x6804 if v & 1 != 0 => {
+                self.put(off, v | 0xfe); // inherited timer prescaler
                 self.boot_reads.set(0);
                 self.bar_ready_ns.set(self.clock.now_ns() + 1_000_000);
             }
@@ -289,15 +312,16 @@ impl Mmio for Chip {
 #[test]
 fn grc_reset_bootcode_handshake_and_phy_power_kept() {
     let (chip, mut dma, clock) = rig();
+    chip.put(0x4900, 0x80);
     let mut nic = driver_probe(&chip, &mut dma, &clock, Some(FACTORY)).unwrap();
     let writes = chip.writes.borrow();
     assert_eq!(writes[0], (0x68, 0x2ba), "mask PCI interrupts and enable tagged status and SRAM word swap");
     let i = writes.iter().position(|&w| w == (0x8b50, 0x4b65_7654)).unwrap();
     assert_eq!(writes[i - 2..i], [(0x6894, 0), (0x7c, 0)]);
-    assert_eq!(writes[i + 1], (0x6804, 0x2400_0001), "reset retains PHY power and the PCIe BARs");
+    assert_eq!(writes[i + 1..i + 3], [(0x6804, 0x2000_0000), (0x6804, 0x2400_0001)], "protect PCIe before resetting the core");
     assert_eq!(chip.r32(0x8b50), 0xb49a_89ab);
     let ack = chip.boot_ack_write_count.get();
-    assert_eq!(writes[i + 2..ack], [(0x68, 0x2ba), (0x7c, 0)]);
+    assert_eq!(writes[i + 3..ack], [(0x68, 0x2ba), (0x7c, 0), (0x4000, 2)]);
     assert_eq!(writes[ack..ack + 3], [(0x68, 0x2ba), (0x4000, 2), (0x6800, 0x0093_0034)]);
     assert!(clock.now_ns() >= 1_200_000, "reset delay and at least two handshake waits");
     assert_eq!(chip.r32(0x6804), 0x2400_0082, "set the timer prescaler without issuing a second reset");
@@ -321,12 +345,16 @@ fn grc_reset_bootcode_handshake_and_phy_power_kept() {
     }
     let doorbell = writes.iter().position(|&w| w == (0x26c, 511)).unwrap();
     assert!(enable_dma < doorbell);
-    assert_eq!(writes[enable_dma + 1], (0x4800, 0x0002_0002));
+    let bufmgr = writes.iter().position(|&w| w == (0x4400, 2)).unwrap();
+    assert_eq!(writes[bufmgr - 3..bufmgr], [(0x4410, 0), (0x4414, 0x2a), (0x4418, 0xa0)]);
+    assert_eq!(writes[enable_dma + 1..enable_dma + 3], [(0x4900, 0x84), (0x4800, 0x03fe)]);
+    assert_eq!(chip.r32(0x45c), 0x102);
+    assert!(writes.iter().filter(|w| w.0 == 0x68).all(|w| w.1 == 0x2ba));
     for engine in enabled {
-        assert!(writes[enable_dma + 2..doorbell].contains(&(engine, 2)), "enable engine {engine:#x} before posting RX");
+        assert!(writes[enable_dma + 3..doorbell].contains(&(engine, 2)), "enable engine {engine:#x} before posting RX");
     }
     drop(writes);
-    nic.stop(&clock);
+    assert_eq!(nic.stop(&clock), Ok(()));
     for reg in [0x468, 0x45c, 0x3c00, 0x4800, 0x4c00, 0x4400, 0x6000, 0x6800] {
         assert_eq!(chip.r32(reg), 0, "engine {reg:#x} halted");
     }
@@ -334,11 +362,22 @@ fn grc_reset_bootcode_handshake_and_phy_power_kept() {
     assert!(!nic.send(&[1]));
     let (stuck, mut dma, clock) = rig();
     stuck.boot.set(false);
-    assert_eq!(Bcm57762::start(&stuck, &mut dma, &clock, Some(FACTORY)).err(), Some(HalError::Io));
-    assert_eq!(clock.now_ns(), 201_000_000, "1 ms reset delay followed by the 200 ms bootcode timeout");
-    assert!(stuck.writes.borrow().iter().all(|&(reg, _)| reg != 0x6800 && reg != 0x4000));
-    assert_eq!(stuck.r32(0x6800), 0);
-    assert_eq!(dma.calls, 0);
+    let mut nic = Bcm57762::start(&stuck, &mut dma, &clock, Some(FACTORY)).unwrap();
+    assert_eq!(clock.now_ns(), 51_080_000, "1 ms reset, 50 ms advisory bootcode wait and 80 us MDIO settle");
+    assert!(nic.send(&[1]));
+    stuck.put(PCI_VID_DID, u32::MAX);
+    assert_eq!(nic.stop(&clock), Err(HalError::Io));
+    assert!(!nic.send(&[1]));
+    assert_eq!(nic.link(), NetLink::default());
+
+    for id in [u32::MAX, 0, 0x1683_14e4] {
+        let (dead, mut dma, clock) = rig();
+        dead.put(PCI_VID_DID, id);
+        assert_eq!(Bcm57762::start(&dead, &mut dma, &clock, Some(FACTORY)).err(), Some(HalError::Io));
+        assert_eq!(clock.now_ns(), 1_000_000);
+        assert_eq!(dead.boot_reads.get(), 0, "dead BAR detected before polling SRAM");
+        assert_eq!(dma.calls, 0);
+    }
 }
 
 #[test]
@@ -366,7 +405,9 @@ fn mac_resolution_adt_then_regs_then_nvram() {
                 assert_eq!(chip.r32(0x414 + i * 8), u32::from_be_bytes([c, d, e, f]));
                 assert_eq!(chip.r32(0x470 + i * 4), u32::MAX);
             }
-            assert_eq!(chip.r32(0x440), 1522);
+            let seed = [a, b, c, d, e, f].into_iter().map(u32::from).sum::<u32>() & 0x3ff;
+            assert_eq!(chip.r32(0x438), seed);
+            assert_eq!(chip.r32(0x43c), 1522);
         } else {
             assert!(dma.bus.borrow().is_empty());
         }
@@ -385,7 +426,8 @@ fn mac_resolution_adt_then_regs_then_nvram() {
 #[test]
 fn phy_autoneg_and_mac_mode_gmii_mii_sync() {
     let (chip, mut dma, clock) = rig();
-    let mut nic = Bcm57762::start(&chip, &mut dma, &clock, Some(FACTORY)).unwrap();
+    chip.mdio_transfer_ns.set(2_000_000);
+    let mut nic = Bcm57762::start(&chip, &mut dma, &clock, Some(FACTORY)).expect("PHY startup with 2 ms MDIO transactions");
     assert_eq!(nic.link(), NetLink::default());
     assert_eq!(chip.phy.borrow()[4] & 0x1e1, 0x1e1);
     assert_ne!(chip.phy.borrow()[9] & 0x200, 0);
@@ -403,6 +445,41 @@ fn phy_autoneg_and_mac_mode_gmii_mii_sync() {
     stuck.put(0x44c, 1 << 29);
     assert_eq!(Bcm57762::start(&stuck, &mut dma, &clock, Some(FACTORY)).err(), Some(HalError::Io));
     assert_eq!(dma.calls, 0, "a stuck MDIO port leaves DMA stopped");
+}
+
+#[test]
+fn warm_restart_waits_for_mdio_then_transfers_a_frame() {
+    let (chip, mut dma, clock) = rig();
+    let mut nic = Bcm57762::start(&chip, &mut dma, &clock, Some(FACTORY)).unwrap();
+    let cold_start_ns = clock.now_ns();
+    nic.stop(&clock).unwrap();
+    drop(nic);
+
+    let ready_ns = clock.now_ns() + cold_start_ns + 20_000_000;
+    chip.mdio_ready_ns.set(ready_ns);
+    let mut nic = Bcm57762::start(&chip, &mut dma, &clock, Some(FACTORY)).unwrap();
+    assert_eq!(clock.now_ns(), ready_ns, "resume as soon as the PHY answers");
+    let frame = [0x5a; 64];
+    let mut received = [0; 64];
+    assert!(nic.send(&frame));
+    assert_eq!(nic.recv(&mut received), Some(frame.len()));
+    assert_eq!(received, frame);
+}
+
+#[test]
+fn phy_mdio_timeouts_precede_dma_allocation() {
+    for (command, timeout_ns, probes) in [(0, 100_000_000, 101), (MI_BUSY, phy::MDIO_BUSY_TIMEOUT_NS, 0)] {
+        let (chip, mut dma, clock) = rig();
+        chip.mdio_ready_ns.set(u64::MAX);
+        chip.put(MAC_MI_COM, command);
+        assert_eq!(Bcm57762::start(&chip, &mut dma, &clock, Some(FACTORY)).err(), Some(HalError::Io));
+        assert_eq!(dma.calls, 0);
+        assert_eq!(clock.now_ns(), 1_280_000 + timeout_ns, "1 ms reset, 200 us bootcode and 80 us MDIO setup");
+        let writes = chip.writes.borrow();
+        let commands = writes.iter().filter(|w| w.0 == MAC_MI_COM).map(|w| w.1);
+        let read_bmsr = MI_BUSY | MI_READ | (1 << 21) | (1 << 16);
+        assert!(commands.eq(std::iter::repeat(read_bmsr).take(probes)), "only probe BMSR until the PHY answers");
+    }
 }
 
 #[test]
@@ -458,11 +535,89 @@ fn mock_mmio_loopback_arp_icmp_and_ring_wrap() {
     assert_eq!(nic.recv(&mut wire), Some(100));
     assert_eq!(&wire[..100], &[2; 100]);
     assert_eq!(chip.r32(0x204), u32::from(chip.tag.get()) << 24);
+
+    assert_eq!(chip.r32(MAC_RX_MTU_SIZE), 1522);
+    let n = net::build_udp(&mut frame, &peer, &local, 0, &[0x5a; net::UDP_MAX_PAYLOAD]).unwrap();
+    assert_eq!(n, 1514);
+    assert!(nic.send(&frame[..n]));
+    assert_eq!(nic.recv(&mut wire), Some(n));
+    assert_eq!(wire, frame);
+
     chip.loopback.set(false);
     for _ in 0..511 {
         assert!(nic.send(&[0x11]));
     }
     assert!(!nic.tx_idle() && !nic.send(&[0x22]), "never overwrite an outstanding TX descriptor");
+}
+
+#[test]
+fn tagged_ack_leaves_dma_status_read_only_and_rx_filters_wire_errors() {
+    let (chip, mut dma, clock) = rig();
+    let mut nic = Bcm57762::start(&chip, &mut dma, &clock, Some(FACTORY)).unwrap();
+    let (status, _) = chip.region(chip.address(HOSTCC_STATUS_ADDR));
+    let (returns, _) = chip.region(chip.address(SRAM_RX_RET_RCB));
+    let frame = [0x5a; 64];
+    let mut received = [0; 64];
+    for (flags, expected) in [(1 << 20, Some(64)), (1 << 16, None), (1 << 19, None)] {
+        let slot = usize::from(chip.ret.get());
+        assert!(nic.send(&frame));
+        returns.w32(slot * 32 + 20, flags);
+        // The outstanding immutable borrow traps even an unchanged write to the DMA block.
+        let read_only = status.bytes.borrow();
+        assert_eq!(nic.recv(&mut received), expected);
+        if expected.is_some() {
+            assert_eq!(received, frame);
+        }
+        assert_eq!(chip.flushed_irq.get(), u32::from(chip.tag.get()) << 24);
+        let writes = chip.writes.borrow().len();
+        nic.ack_irq();
+        assert_eq!(chip.writes.borrow().len(), writes, "same tag acknowledged once despite UPDATED");
+        assert_eq!(read_only[0], STATUS_UPDATED as u8);
+    }
+    assert_eq!(nic.rx_bad(), 2);
+}
+
+#[test]
+fn m3_bcm57762_64bit_dma_descriptors_preserve_1tib_upper_bits() {
+    const BASE: u64 = 0x100_0010_0000;
+    let (chip, mut dma, clock) = rig();
+    dma.next = BASE;
+    let mut nic = Bcm57762::start(&chip, &mut dma, &clock, Some(FACTORY)).unwrap();
+    assert_eq!(nic.mac(), FACTORY);
+
+    // The mock assigns increasing bus addresses. Compare device-visible words with the
+    // allocator's record of the six live regions, including the packet buffer slabs.
+    let allocated: Vec<_> = dma.bus.borrow().keys().copied().collect();
+    let [status, tx_ring, rx_std_ring, rx_ret_ring, tx_bufs, rx_bufs] = allocated[..] else {
+        panic!("expected six live DMA regions");
+    };
+    for (reg, expected) in [(HOSTCC_STATUS_ADDR, status), (STD_RCB, rx_std_ring),
+                            (SRAM_TX_RCB, tx_ring), (SRAM_RX_RET_RCB, rx_ret_ring)] {
+        assert_eq!(chip.r32(reg), 0x100, "high word at {reg:#x}");
+        assert_eq!(chip.address(reg), expected, "full bus address at {reg:#x}");
+    }
+
+    let (rx, _) = chip.region(rx_std_ring);
+    let posted = chip.r32(MAILBOX_RCV_STD_PROD_IDX) as u16;
+    assert_eq!(usize::from(posted), RING_LEN - 1);
+    for slot in 0..posted {
+        let bd = RxBd::get(&rx, slot);
+        let bus = u64::from(bd.addr_hi) << 32 | u64::from(bd.addr_lo);
+        assert_eq!(bd.addr_hi, 0x100, "RX slot {slot}");
+        assert!((BASE..0x100_8000_0000).contains(&bus), "RX slot {slot}");
+        assert_eq!(bus, rx_bufs + u64::from(slot) * BUF_LEN as u64, "RX slot {slot}");
+    }
+
+    let frame = [0x5a; 64];
+    assert!(nic.send(&frame));
+    let (tx, _) = chip.region(tx_ring);
+    assert_eq!(tx.r32(0), 0x100, "TX descriptor high word");
+    assert_eq!(u64::from(tx.r32(0)) << 32 | u64::from(tx.r32(4)), tx_bufs);
+    let mut received = [0; 64];
+    assert_eq!(nic.recv(&mut received), Some(frame.len()));
+    assert_eq!(received, frame);
+    let recycled = RxBd::get(&rx, posted);
+    assert_eq!(u64::from(recycled.addr_hi) << 32 | u64::from(recycled.addr_lo), rx_bufs);
 }
 
 #[test]

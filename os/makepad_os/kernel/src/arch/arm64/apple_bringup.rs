@@ -4,10 +4,12 @@
 //! and a stage that fails leaves no DMA running.
 //!
 //! Restart order ([`Bringup::quiesce_io`], then the USB-C console, then
-//! [`Bringup::quiesce_store`]): Ethernet, the xHCI controllers, (console), the store and ANS2
-//! with its SART entry, then the secondaries parked.
+//! [`Bringup::quiesce_store`]): Ethernet, the xHCI controllers, PCIe ports, (console), the store
+//! and ANS2 with its SART entry, then the secondaries parked.
+use super::super::apple_kexec::{Prepared, SmpKexecHandoff};
 use super::apple_aic::AppleAic;
 pub use super::apple_m0_contract::BringupPolicy;
+use super::apple_net_ota::NetOtaContext;
 use super::apple_nvme_hw::AnsStore;
 use super::apple_pcie_hw::PcieHw;
 use super::apple_smp::Smp;
@@ -15,6 +17,16 @@ use super::apple_usb_host::AppleUsbHost;
 use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write;
 use makepad_os_core::dtb::DtbView;
+
+pub const fn stage2_policy(chip: u16) -> BringupPolicy {
+    if chip == 0x8132 {
+        // M4 (t8132): live AscV6 read-only SMC telemetry (M2.2) + PCIe/BCM57762 (M3.1).
+        // Secondary CPU release stays gated off until AppleT8132PMGR reset-release is confirmed.
+        BringupPolicy { smc: true, smp: false, pcie: true, usb_host: false, ans_nvme: false }
+    } else {
+        BringupPolicy::for_chip(chip)
+    }
+}
 
 #[derive(Default)]
 pub struct Bringup {
@@ -31,7 +43,15 @@ pub struct Bringup {
 impl Bringup {
     /// Runs every stage. `smp` was prepared before the AIC (its IPI targets); `aic` pings the
     /// secondaries once they are up.
-    pub fn probe(dtb: &DtbView, chip: u16, policy: BringupPolicy, aic: Option<&AppleAic>, smp: Option<Smp>, log: &mut dyn Write) -> Self {
+    pub fn probe(
+        dtb: &DtbView,
+        chip: u16,
+        policy: BringupPolicy,
+        ota_ctx: NetOtaContext,
+        aic: Option<&AppleAic>,
+        smp: Option<Smp>,
+        log: &mut dyn Write,
+    ) -> Self {
         let mut hw = Self { smp_disabled: !policy.smp, ..Default::default() };
         if !policy.smc && !policy.smp && !policy.pcie && !policy.usb_host && !policy.ans_nvme {
             let _ = writeln!(log, "[bringup] t{chip:04x} M0 safe mode: skipping SMC/SMP/PCIe/USB-host/ANS2");
@@ -41,7 +61,7 @@ impl Bringup {
             if let Some(s) = &mut hw.smp { s.start(aic, log); }
         }
         if policy.pcie {
-            match PcieHw::probe(dtb, chip, log) {
+            match PcieHw::probe(dtb, chip, ota_ctx, log) {
                 Ok(pcie) => hw.pcie = Some(pcie),
                 Err(e) => {
                     let _ = writeln!(log, "[pcie] offline: {e}");
@@ -66,6 +86,22 @@ impl Bringup {
             }
         } else { hw.ans_state = String::from("ANS2 disabled (M0 safe mode)"); }
         hw
+    }
+
+    pub fn has_net(&self) -> bool { self.pcie.as_ref().is_some_and(PcieHw::has_net) }
+    pub fn has_net_control(&self) -> bool { self.pcie.as_ref().is_some_and(PcieHw::has_net_control) }
+    pub fn take_net_kexec(&mut self) -> Option<Prepared> { self.pcie.as_mut().and_then(PcieHw::take_kexec) }
+    pub fn take_net_reboot(&mut self) -> bool { self.pcie.as_mut().is_some_and(PcieHw::take_reboot) }
+    pub fn configure_net_kexec(&mut self, safe: bool, handoff: Option<SmpKexecHandoff>) {
+        if let Some(p) = self.pcie.as_mut() {
+            p.configure_smp_kexec(safe, handoff);
+        }
+    }
+
+    pub fn poll_net(&mut self, log: &mut dyn Write) {
+        if let Some(p) = self.pcie.as_mut() {
+            p.poll_net(log);
+        }
     }
 
     /// One tick of every polled device; `second` once a second (DART faults, link state).
@@ -117,23 +153,39 @@ impl Bringup {
         [pcie, hosts, ans, smp]
     }
 
-    /// Ethernet first, then every xHCI (PCIe and USB-C): no DMA from them afterwards.
+    /// Ethernet first, then every xHCI (PCIe and USB-C), then PCIe ports: no DMA afterwards.
     pub fn quiesce_io(&mut self) {
         if let Some(p) = self.pcie.as_mut() {
             p.quiesce_net();
             p.quiesce_usb();
+            p.quiesce_ports();
         }
         for h in self.hosts.drain(..) {
             h.stop();
         }
     }
 
+    pub fn smp_kexec_safe(&self) -> bool { self.smp.as_ref().is_none_or(Smp::kexec_safe) }
+    pub fn smp_kexec_handoff(&self) -> Option<SmpKexecHandoff> { self.smp.as_ref().and_then(Smp::kexec_handoff) }
+
+    fn shutdown_store(&mut self, log: &mut dyn Write) -> Result<(), &'static str> {
+        if let Some(Err(e)) = self.ans.take().map(AnsStore::shutdown) {
+            let _ = writeln!(log, "[ans] {e}");
+            return Err("ANS shutdown failed");
+        }
+        Ok(())
+    }
+
+    pub fn quiesce_store_for_kexec(&mut self, aic: Option<&AppleAic>, log: &mut dyn Write) -> Result<(), &'static str> {
+        self.shutdown_store(log)?;
+        if let Some(s) = &self.smp { s.park_for_kexec(aic)?; }
+        Ok(())
+    }
+
     /// The store flushed and ANS2 shut down (its SART entry removed), then the secondaries
     /// parked.
     pub fn quiesce_store(&mut self, aic: Option<&AppleAic>, log: &mut dyn Write) {
-        if let Some(Err(e)) = self.ans.take().map(AnsStore::shutdown) {
-            let _ = writeln!(log, "[ans] {e}");
-        }
+        let _ = self.shutdown_store(log);
         if let Some(s) = &self.smp {
             s.park(aic);
         }

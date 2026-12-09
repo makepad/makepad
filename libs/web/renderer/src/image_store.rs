@@ -9,7 +9,20 @@
 //! painter's SVG meshes) is keyed by `(handle, generation)` and never draws a replaced picture.
 //! Generations are unique in the process: two stores swapped through one surface (two pages)
 //! never look alike to such a cache, whatever handles they use.
+//!
+//! Decoded `<img>` pictures on the GPU are held to a byte budget: those kept with their encoded
+//! bytes are evicted least recently used first and decode again when drawn; the others stay until
+//! they are removed, replaced or cleared (`image_lru.rs`).
 #![forbid(unsafe_code)]
+
+#[path = "image_lru.rs"]
+mod lru;
+#[cfg(test)]
+#[path = "image_store_tests.rs"]
+mod lru_tests;
+
+pub use lru::{decode_image_bounded, ImageMemoryStats, DEFAULT_COMPRESSED_BUDGET_BYTES, DEFAULT_IMAGE_BUDGET_BYTES};
+use lru::{ImageEntry, ImageLru};
 
 use crate::svg_tier::{classify_svg_tier, SvgRenderTier};
 use crate::text_measurer::{choose_families, family_name};
@@ -87,6 +100,13 @@ fn check_rgba(width: usize, height: usize, len: usize) -> Result<(), String> {
         return Err(format!("{len} bytes of RGBA for {width}x{height} pixels"));
     }
     Ok(())
+}
+
+/// Uploads `width * height` RGBA pixels (not premultiplied) as a new texture.
+fn upload_image(cx: &mut Cx, width: u32, height: u32, rgba: &[u8]) -> Result<Texture, String> {
+    check_rgba(width as usize, height as usize, rgba.len())?;
+    let buffer = ImageBuffer::new(rgba, width as usize, height as usize).map_err(|err| err.to_string())?;
+    Ok(buffer.into_new_texture(cx))
 }
 
 /// A bitmap on the GPU.
@@ -250,7 +270,9 @@ pub struct WebResourceStore {
     fonts: Vec<WebFontEntry>,
     fonts_generation: u64,
     clear_gen: u64,
-    images: HashMap<ImageHandle, WebTexture>,
+    images: HashMap<ImageHandle, ImageEntry>,
+    /// The image budgets (their defaults, not zero) and what `images` holds against them.
+    lru: ImageLru,
     canvases: HashMap<CanvasHandle, WebTexture>,
     gpu_canvases: HashMap<CanvasHandle, GpuCanvasFrames>,
     videos: HashMap<VideoHandle, WebVideoFrame>,
@@ -334,21 +356,20 @@ impl WebResourceStore {
     }
 
     pub(crate) fn matching_names(&self, names: &[String], spec: &FontSpec) -> Vec<FontId> {
-        self.matching_faces(names, spec, |face| face.id)
+        self.matching_faces(names, spec, |_, face| face.id)
     }
 
-    /// [`Self::matching_names`], with a variable-weight face instanced at the weight and
-    /// optical size `spec` asks for.
-    pub(crate) fn matching_names_with_cx(&self, cx: &mut Cx, names: &[String], spec: &FontSpec) -> Vec<FontId> {
+    /// Resolved faces and their CSS family slots. Tied subsets share a slot.
+    pub(crate) fn matching_names_with_cx(&self, cx: &mut Cx, names: &[String], spec: &FontSpec) -> Vec<(usize, FontId)> {
         let opsz_display = spec.size_px.is_finite() && spec.size_px >= 20.0;
-        self.matching_faces(names, spec, |face| face.resolve_id(cx, spec.weight, opsz_display))
+        self.matching_faces(names, spec, |slot, face| (slot, face.resolve_id(cx, spec.weight, opsz_display)))
     }
 
-    /// The best-ranked faces of each family in `names`, latest first, as `id_of` names them.
-    fn matching_faces(&self, names: &[String], spec: &FontSpec, mut id_of: impl FnMut(&WebFontEntry) -> FontId) -> Vec<FontId> {
+    /// The best-ranked faces of each family in `names`, latest first.
+    fn matching_faces<T>(&self, names: &[String], spec: &FontSpec, mut resolve: impl FnMut(usize, &WebFontEntry) -> T) -> Vec<T> {
         let mut matched = Vec::new();
         if self.has_fonts() {
-            for name in names {
+            for (slot, name) in names.iter().enumerate() {
                 let trimmed = family_name(name);
                 let lowered = (!trimmed.is_ascii()).then(|| trimmed.to_lowercase());
                 let start = matched.len();
@@ -363,7 +384,7 @@ impl WebResourceStore {
                         best = Some(rank);
                     }
                     if best == Some(rank) {
-                        matched.push(id_of(face));
+                        matched.push(resolve(slot, face));
                     }
                 }
             }
@@ -377,15 +398,16 @@ impl WebResourceStore {
     }
 
     /// Decodes `bytes` and uploads the picture as the texture of `id`, replacing an earlier one.
-    /// Returns its size in pixels. On an error the earlier picture, if any, stays.
+    /// Returns its size in pixels. On an error the earlier picture, if any, stays. The bytes are
+    /// kept (up to 2 MiB) so the picture decodes again after its texture is evicted.
     pub fn put_encoded_image(&mut self, cx: &mut Cx, id: ImageHandle, bytes: &[u8]) -> Result<(u32, u32), String> {
-        let image = decode_image(bytes)?;
-        self.put_image_rgba(cx, id, image.width, image.height, &image.rgba)?;
-        Ok((image.width, image.height))
+        self.put_encoded_image_bounded(cx, id, bytes, 0)
     }
 
     /// Uploads pixels decoded elsewhere (`width * height` RGBA, not premultiplied) as the
-    /// texture of `id`, replacing an earlier one. On an error the earlier picture stays.
+    /// texture of `id`, replacing an earlier one. On an error the earlier picture stays. With no
+    /// encoded bytes to decode again, the picture is never evicted: it stays on the GPU until it
+    /// is removed, replaced or cleared.
     pub fn put_image_rgba(
         &mut self,
         cx: &mut Cx,
@@ -394,11 +416,8 @@ impl WebResourceStore {
         height: u32,
         rgba: &[u8],
     ) -> Result<(), String> {
-        check_rgba(width as usize, height as usize, rgba.len())?;
-        let buffer = ImageBuffer::new(rgba, width as usize, height as usize).map_err(|err| err.to_string())?;
-        let texture = buffer.into_new_texture(cx);
-        let generation = self.next_generation();
-        self.images.insert(id, WebTexture { texture, width, height, generation, flip_y: false });
+        let texture = upload_image(cx, width, height, rgba)?;
+        self.store_image(id, texture, width, height, None, 0);
         Ok(())
     }
 
@@ -615,7 +634,7 @@ impl WebResourceStore {
     }
 
     pub fn remove_image(&mut self, id: ImageHandle) {
-        self.images.remove(&id);
+        self.forget_image(id);
     }
 
     pub fn remove_canvas(&mut self, id: CanvasHandle) {
@@ -630,25 +649,33 @@ impl WebResourceStore {
     /// Drops every picture, as when a page is closed or navigated away from.
     pub fn clear(&mut self) {
         self.images.clear();
+        self.lru.released_all();
         self.canvases.clear();
         self.gpu_canvases.clear();
         self.videos.clear();
         self.svgs.clear();
     }
 
+    /// The texture of `id` if it is on the GPU, marked as just used. An evicted picture gives
+    /// `None` here; [`Self::ensure_image`] decodes it again.
     pub fn image(&self, id: ImageHandle) -> Option<&WebTexture> {
-        let found = self.images.get(&id);
+        let found = self.images.get(&id).and_then(|entry| {
+            let texture = entry.texture()?;
+            self.lru.touch(entry);
+            Some(texture)
+        });
         let mut lookups = self.image_lookups.get();
         lookups[usize::from(found.is_none())] += 1;
         self.image_lookups.set(lookups);
         found
     }
 
-    /// Decoded-image lookups since creation: a hit drew a stored picture, a miss asked for one
-    /// the store does not hold (not arrived, failed, or removed). `entries` is the pictures held.
+    /// Decoded-image lookups since creation (or the last [`Self::shed_background_memory`]): a
+    /// hit drew a stored picture, a miss asked for one the store does not hold on the GPU (not
+    /// arrived, failed, removed or evicted). `entries` is the pictures on the GPU.
     pub fn image_cache_counter(&self) -> crate::perf_stats::CacheHitCounter {
         let [hits, misses] = self.image_lookups.get();
-        crate::perf_stats::CacheHitCounter { hits, misses, entries: self.images.len() as u32 }
+        crate::perf_stats::CacheHitCounter { hits, misses, entries: self.lru.resident_textures as u32 }
     }
 
     /// The `@font-face` faces the store holds.

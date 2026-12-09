@@ -89,6 +89,7 @@ pub struct DynamicsCompressorState {
     delay_r: Box<[f32]>,
     delay_pos: usize,
     env_gr_db: f64,
+    stereo_tail: usize,
 }
 
 impl DynamicsCompressorState {
@@ -108,6 +109,7 @@ impl DynamicsCompressorState {
             delay_r: vec![0.0f32; predelay].into_boxed_slice(),
             delay_pos: 0,
             env_gr_db: 0.0,
+            stereo_tail: 0,
         }
     }
 
@@ -159,13 +161,28 @@ impl DynamicsCompressorState {
             0.0
         };
 
-        let ch = input.channels().min(2);
-        out.set_active_channels(ch);
         let dlen = self.delay_l.len();
+        let in_ch = input.channels().min(2);
+        let ch = if in_ch >= 2 {
+            self.stereo_tail = dlen;
+            2
+        } else if self.stereo_tail > 0 {
+            self.stereo_tail = self.stereo_tail.saturating_sub(RENDER_QUANTUM_FRAMES);
+            2
+        } else {
+            1
+        };
+        out.set_active_channels(ch);
 
         for i in 0..RENDER_QUANTUM_FRAMES {
             let in_l = input.channel(0)[i];
-            let in_r = if ch >= 2 { input.channel(1)[i] } else { in_l };
+            let in_r = if in_ch >= 2 {
+                input.channel(1)[i]
+            } else if ch >= 2 {
+                0.0
+            } else {
+                in_l
+            };
             let peak = (in_l.abs().max(in_r.abs()) as f64).max(1e-12);
             let x_db = 20.0 * peak.log10();
 
@@ -211,6 +228,13 @@ impl DynamicsCompressorState {
 
         let red = (self.env_gr_db as f32).min(0.0);
         self.reduction_bits.store(red.to_bits(), Ordering::Release);
+    }
+
+    pub fn has_pending_tail(&self) -> bool {
+        self.stereo_tail > 0
+            || self.env_gr_db < -1e-6
+            || self.delay_l.iter().any(|&v| v != 0.0)
+            || self.delay_r.iter().any(|&v| v != 0.0)
     }
 }
 
@@ -346,6 +370,18 @@ impl WaveShaperState {
         Ok(std::mem::replace(&mut self.curve, curve))
     }
 
+    pub fn has_dc_output(&self) -> bool {
+        self.curve.as_ref().is_some_and(|c| shape_sample(c, 0.0) != 0.0)
+    }
+
+    pub fn tail_frames(&self) -> u64 {
+        if self.oversample == OverSampleType::None {
+            0
+        } else {
+            RENDER_QUANTUM_FRAMES as u64
+        }
+    }
+
     pub fn process(&mut self, input: &AudioBus, out: &mut AudioBus) {
         let ch = input.channels().min(out.max_channels());
         out.set_active_channels(ch);
@@ -419,7 +455,7 @@ impl WaveShaperState {
 /// W3C §1.30 `WaveShaperNode` curve lookup with linear interpolation.
 #[inline]
 fn shape_sample(curve: &[f32], x: f32) -> f32 {
-    let x = sanitize_sample(x);
+    let x = if x.is_nan() { 0.0 } else { x };
     let n = curve.len();
     let v = ((n - 1) as f32) * 0.5 * (x + 1.0);
     if v <= 0.0 {

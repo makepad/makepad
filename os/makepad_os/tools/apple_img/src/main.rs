@@ -7,6 +7,7 @@
 mod brcm_fw;
 mod install_script;
 mod installer;
+mod net_host;
 mod usb_host;
 
 use makepad_os_core::apple_adt::{AdtView, synthesize_apple_fdt, MAX_FDT_SIZE};
@@ -17,7 +18,7 @@ use makepad_os_core::arm64::ImageHeader;
 use makepad_os_core::dtb::DtbView;
 use makepad_os_core::elf::{ParsedElf64, EM_AARCH64};
 use makepad_os_core::kernel_verify::{verify_arm64_kernel_image, KEXEC_MAX_BYTES};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -254,6 +255,10 @@ const USAGE: &str = "usage: apple-img matrix | inspect <dtb> | pack <Image> <dtb
        | stage1 [--raw|--macho] <in.elf> <out> | elf-to-image <in.elf> <out.Image>
        | inspect-adt <adt> | adt-to-fdt <adt> <out.dtb>
        | ping <dev> | reboot <dev> | tty <dev> | pull-adt <dev> <out.adt> | hotload <dev> <Image_or_gz> [dtb]
+       | net-ping [--iface <ifname>] [--ota-key <64-hex>] <ipv4[:port]>
+       | net-reboot [--iface <ifname>] [--ota-key <64-hex>] <ipv4[:port]>
+       | net-hotload [--iface <ifname>] [--ota-key <64-hex>] <ipv4[:port]> <Image_or_gz> [dtb]
+         Ethernet OTA uses UDP port 9000 by default (MKP_OTA_KEY or --ota-key signs Reboot/KernelKexec). On macOS, --iface selects the outgoing interface.
        | status
        | prepare --stage1 <makepad-stage1.bin> [--macho <makepad-stage1.macho>] [--volume <name>]
                  [--target-volume /Volumes/<name>] [--out-dir <dir>] [--dry-run]
@@ -306,6 +311,34 @@ fn run(args: &[OsString], out: &mut impl Write) -> Result<()> {
         [cmd, dev, dest] if cmd == "pull-adt" => usb_host::pull_adt(Path::new(dev), Path::new(dest)),
         [cmd, dev, image, rest @ ..] if cmd == "hotload" && rest.len() <= 1 =>
             usb_host::hotload(Path::new(dev), Path::new(image), rest.first().map(Path::new), out),
+        [cmd, rest @ ..] if matches!(cmd.to_str(), Some("net-ping" | "net-reboot" | "net-hotload")) => {
+            let mut iface: Option<&OsStr> = None;
+            let mut key_arg: Option<&OsStr> = None;
+            let mut args = rest;
+            loop {
+                match args {
+                    [flag, val, tail @ ..] if flag == "--iface" && iface.is_none() => {
+                        iface = Some(val.as_os_str());
+                        args = tail;
+                    }
+                    [flag, val, tail @ ..] if flag == "--ota-key" && key_arg.is_none() => {
+                        key_arg = Some(val.as_os_str());
+                        args = tail;
+                    }
+                    _ => break,
+                }
+            }
+            let ota_key = net_host::resolve_ota_key(key_arg)?;
+            let [target, files @ ..] = args else { return Err(USAGE.into()) };
+            let target = net_host::parse_target(target)?;
+            match (cmd.to_str(), files) {
+                (Some("net-ping"), []) => net_host::net_ping(target, iface, ota_key.as_ref(), out),
+                (Some("net-reboot"), []) => net_host::net_reboot(target, iface, ota_key.as_ref(), out),
+                (Some("net-hotload"), [image, dtb @ ..]) if dtb.len() <= 1 =>
+                    net_host::net_hotload(target, iface, ota_key.as_ref(), Path::new(image), dtb.first().map(Path::new), out),
+                _ => Err(USAGE.into()),
+            }
+        }
         [cmd] if cmd == "status" => installer::status(out),
         [cmd, rest @ ..] if cmd == "prepare" => installer::prepare(rest, out),
         [cmd, rest @ ..] if cmd == "install" => installer::install(rest, out),

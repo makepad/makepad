@@ -4,7 +4,7 @@ use super::{arg, constant, constructor, getter, methods, relative_index, resizab
 use crate::atom::Atom;
 use crate::bigint::JsBigInt;
 use crate::error::JsResult;
-use crate::object::{ObjectKind, PropFlags, SlotValue};
+use crate::object::{ObjectKind, PropFlags, SlotValue, TypedArrayInfo};
 use crate::value::{f64_to_int32, number_to_string, string_to_number, JsValue, ObjId};
 use crate::vm::{JsContext, NativeCallback, Vm};
 
@@ -111,55 +111,42 @@ impl Vm {
     /// Moves owned bytes into an attached buffer with the realm's prototype.
     pub fn new_array_buffer(&mut self, data: Vec<u8>) -> ObjId {
         self.heap.note_alloc(data.len());
-        self.alloc_object(Some(self.realm.buffer_proto), ObjectKind::ArrayBuffer { data, detached: false })
+        self.alloc_object(Some(self.realm.buffer_proto), ObjectKind::new_array_buffer(data))
     }
 
     pub fn new_uint8_array(&mut self, data: Vec<u8>) -> ObjId {
         let len = data.len();
         let buffer = self.new_array_buffer(data);
-        self.alloc_object(Some(self.realm.typed_protos[Uint8 as usize]), ObjectKind::TypedArray {
-            kind: Uint8, buffer, byte_offset: 0, len,
-        })
+        self.alloc_object(Some(self.realm.typed_protos[Uint8 as usize]), ObjectKind::new_typed_array(Uint8, buffer, 0, len))
     }
 
     /// The byte range of an attached ArrayBuffer, TypedArray, or DataView.
     pub fn as_bytes_view(&self, v: JsValue) -> Option<&[u8]> {
-        let (buffer, offset, length) = match &self.heap.obj(v.as_obj()?).kind {
-            ObjectKind::ArrayBuffer { data, detached: false } => return Some(data),
-            ObjectKind::TypedArray { kind, buffer, byte_offset, len } =>
-                (*buffer, *byte_offset, len.checked_mul(kind.elem_size())?),
-            ObjectKind::DataView { buffer, byte_offset, byte_len } => (*buffer, *byte_offset, *byte_len),
-            _ => return None,
+        let kind = &self.heap.obj(v.as_obj()?).kind;
+        let (buffer, offset, length) = if let Some(view) = kind.typed_array() {
+            (view.buffer, view.byte_offset, view.len.checked_mul(view.kind.elem_size())?)
+        } else if let Some(view) = kind.data_view() {
+            (view.buffer, view.byte_offset, view.byte_len)
+        } else {
+            return kind.attached_bytes().map(Vec::as_slice);
         };
-        match &self.heap.obj(buffer).kind {
-            ObjectKind::ArrayBuffer { data, detached: false } => data.get(offset..offset.checked_add(length)?),
-            _ => None,
-        }
+        self.heap.obj(buffer).kind.attached_bytes()?.get(offset..offset.checked_add(length)?)
     }
 
     pub(crate) fn buffer_len(&self, b: ObjId) -> Option<usize> {
         if let Some(block) = self.heap.shared_block(b) {
             return Some(block.byte_len());
         }
-        match &self.heap.obj(b).kind {
-            ObjectKind::ArrayBuffer { data, detached: false } => Some(data.len()),
-            _ => None,
-        }
+        self.heap.obj(b).kind.attached_bytes().map(Vec::len)
     }
     pub(super) fn bytes(&self, b: ObjId) -> &[u8] {
-        match &self.heap.obj(b).kind {
-            ObjectKind::ArrayBuffer { data, .. } => data,
-            _ => unreachable!(),
-        }
+        &self.heap.obj(b).kind.buffer().expect("a buffer").data
     }
     pub(super) fn bytes_mut(&mut self, b: ObjId) -> &mut [u8] {
-        match &mut self.heap.obj_mut(b).kind {
-            ObjectKind::ArrayBuffer { data, .. } => data,
-            _ => unreachable!(),
-        }
+        &mut self.heap.obj_mut(b).kind.buffer_mut().expect("a buffer").data
     }
     pub(crate) fn typed_index(&self, o: ObjId, key: Atom) -> Option<Option<usize>> {
-        let ObjectKind::TypedArray { len, buffer, .. } = self.heap.obj(o).kind else { return None };
+        let TypedArrayInfo { len, buffer, .. } = self.heap.obj(o).kind.typed_array()?;
         Some(self.numeric_key(key)?.filter(|i| *i < len && self.buffer_len(buffer).is_some()))
     }
     /// `CanonicalNumericIndexString`: `None` for a key that is no number,
@@ -183,7 +170,7 @@ impl Vm {
         })
     }
     fn typed_element(&self, o: ObjId, i: usize) -> Option<(TypedArrayKind, ObjId, std::ops::Range<usize>)> {
-        let ObjectKind::TypedArray { kind, buffer, byte_offset, len } = self.heap.obj(o).kind else { return None };
+        let TypedArrayInfo { kind, buffer, byte_offset, len } = self.heap.obj(o).kind.typed_array()?;
         let eff_len = self.typed_effective_len(o, kind, buffer, byte_offset, len);
         if i >= eff_len { return None; }
         let start = byte_offset.checked_add(i.checked_mul(kind.elem_size())?)?;
@@ -196,7 +183,7 @@ impl Vm {
         if let Some(block) = self.heap.shared_block(buffer) {
             return Some((kind, block.load_elem(range.start, kind, cfg!(target_endian = "little"))?));
         }
-        let ObjectKind::ArrayBuffer { data, detached: false } = &self.heap.obj(buffer).kind else { return None };
+        let data = self.heap.obj(buffer).kind.attached_bytes()?;
         Some((kind, kind.load(data.get(range)?, cfg!(target_endian = "little"))))
     }
     /// Writes element `i` when the buffer is attached and `i` is in range.
@@ -207,7 +194,7 @@ impl Vm {
             block.store_elem(range.start, kind, bits, cfg!(target_endian = "little"));
             return;
         }
-        let ObjectKind::ArrayBuffer { data, detached: false } = &mut self.heap.obj_mut(buffer).kind else { return };
+        let Some(data) = self.heap.obj_mut(buffer).kind.attached_bytes_mut() else { return };
         if let Some(bytes) = data.get_mut(range) {
             kind.store(bits, bytes, cfg!(target_endian = "little"));
         }
@@ -250,12 +237,12 @@ impl Vm {
         self.check_alloc(n.saturating_add(crate::gc::OBJECT_BYTES))?;
         let data = vec![0; n];
         self.heap.note_alloc(n);
-        Ok(self.alloc_object(Some(proto), ObjectKind::ArrayBuffer { data, detached: false }))
+        Ok(self.alloc_object(Some(proto), ObjectKind::new_array_buffer(data)))
     }
     fn new_typed(&mut self, kind: TypedArrayKind, proto: ObjId, len: usize) -> JsResult<ObjId> {
         let bytes = len.saturating_mul(kind.elem_size());
         let buffer = self.allocate_buffer(self.realm.buffer_proto, bytes)?;
-        Ok(self.alloc_object(Some(proto), ObjectKind::TypedArray { kind, buffer, byte_offset: 0, len }))
+        Ok(self.alloc_object(Some(proto), ObjectKind::new_typed_array(kind, buffer, 0, len)))
     }
 }
 
@@ -296,7 +283,7 @@ pub(super) fn index(cx: &mut JsContext, v: JsValue) -> JsResult<usize> {
     if !(0. ..=9_007_199_254_740_991.).contains(&n) {
         return Err(cx.vm.range_error("Invalid byte length or offset"));
     }
-    Ok(n as usize)
+    usize::try_from(n as u64).map_err(|_| cx.vm.range_error("Invalid byte length or offset"))
 }
 /// The length of typed array `o` at an iterator's step, a TypeError when
 /// it is detached or out of bounds; `None` for any other object.
@@ -342,7 +329,7 @@ fn writable(cx: &mut JsContext, t: JsValue) -> JsResult<(ObjId, TypedArrayKind, 
 /// longer reaches has no elements.
 fn attached(cx: &mut JsContext, t: JsValue) -> JsResult<(ObjId, TypedArrayKind, ObjId, usize, usize)> {
     if let Some(o) = t.as_obj() {
-        if let ObjectKind::TypedArray { kind, buffer, byte_offset, len } = cx.vm.heap.obj(o).kind {
+        if let Some(TypedArrayInfo { kind, buffer, byte_offset, len }) = cx.vm.heap.obj(o).kind.typed_array() {
             if cx.vm.buffer_len(buffer).is_some() {
                 return Ok((o, kind, buffer, byte_offset, len));
             }
@@ -362,7 +349,7 @@ fn typed_ctor<const K: usize>(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> 
     };
     let p = proto(cx, cx.vm.realm.typed_protos[K])?;
     {
-        if matches!(cx.vm.heap.obj(id).kind, ObjectKind::ArrayBuffer { .. }) {
+        if matches!(cx.vm.heap.obj(id).kind, ObjectKind::ArrayBuffer(_)) {
             let byte_offset = index(cx, arg(a, 1))?;
 
             if byte_offset % kind.elem_size() != 0 {
@@ -400,11 +387,15 @@ fn typed_ctor<const K: usize>(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> 
     }
 }
 pub(super) fn properties<const N: usize, const VIEW: bool>(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    let (o, b, start, len, width) = match t.as_obj().map(|o| (o, &cx.vm.heap.obj(o).kind)) {
-        Some((o, ObjectKind::TypedArray { kind, buffer, byte_offset, len })) if !VIEW => (o, *buffer, *byte_offset, *len, kind.elem_size()),
-        Some((o, ObjectKind::DataView { buffer, byte_offset, byte_len })) if VIEW => (o, *buffer, *byte_offset, *byte_len, 1),
-        _ => return Err(cx.vm.type_error(if VIEW { "Expected a DataView" } else { "Expected a typed array" })),
-    };
+    let parts = t.as_obj().and_then(|o| {
+        let kind = &cx.vm.heap.obj(o).kind;
+        if VIEW {
+            kind.data_view().map(|v| (o, v.buffer, v.byte_offset, v.byte_len, 1))
+        } else {
+            kind.typed_array().map(|v| (o, v.buffer, v.byte_offset, v.len, v.kind.elem_size()))
+        }
+    });
+    let (o, b, start, len, width) = parts.ok_or_else(|| cx.vm.type_error(if VIEW { "Expected a DataView" } else { "Expected a typed array" }))?;
     // A detached or out-of-bounds TypedArray or DataView reads as empty, at
     // offset 0 (ECMA-262 get {TypedArray,DataView}.prototype.{byteLength,byteOffset}).
     if N != 0 && (cx.vm.buffer_len(b).is_none() || (len == 0 && cx.vm.heap.out_of_bounds(b, o))) {
@@ -421,9 +412,9 @@ pub(super) fn properties<const N: usize, const VIEW: bool>(cx: &mut JsContext, t
 fn subarray<const COPY: bool>(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     // `subarray` takes a detached or out-of-bounds array as an empty one:
     // the view it then asks for is in range or an error by itself.
-    let (o, kind, buffer, base, len) = match t.as_obj().map(|o| (o, &cx.vm.heap.obj(o).kind)) {
-        Some((o, ObjectKind::TypedArray { kind, buffer, byte_offset, .. })) if !COPY && cx.vm.buffer_len(*buffer).is_none() => {
-            (o, *kind, *buffer, *byte_offset, 0)
+    let (o, kind, buffer, base, len) = match t.as_obj().and_then(|o| cx.vm.heap.obj(o).kind.typed_array().map(|v| (o, v))) {
+        Some((o, v)) if !COPY && cx.vm.buffer_len(v.buffer).is_none() => {
+            (o, v.kind, v.buffer, v.byte_offset, 0)
         }
         _ if COPY => typed(cx, t)?,
         _ => attached(cx, t)?,
@@ -637,7 +628,7 @@ fn with(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let bits = element_bits(cx, kind, arg(a, 1))?;
     // The conversions ran script, which may have detached or shrunk the buffer.
     let now = match cx.vm.heap.obj(o).kind {
-        ObjectKind::TypedArray { len, .. } if cx.vm.buffer_len(buffer).is_some() => len,
+        ObjectKind::TypedArray { len, .. } if cx.vm.buffer_len(buffer).is_some() => len as usize,
         _ => 0,
     };
     if !(0. ..now as f64).contains(&at) {

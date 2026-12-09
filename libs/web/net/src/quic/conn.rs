@@ -47,6 +47,10 @@ pub struct Connection {
     close_frame: Option<(usize, Frame)>,
 }
 impl Connection {
+    pub fn take_session_tickets(&mut self) -> Vec<makepad_os_net::tls13::TlsSessionTicket> {
+        std::mem::take(&mut self.tls.received_tickets)
+    }
+
     pub fn client(cfg: TlsClientConfig, params: TransportParams) -> Result<Self> {
         let mut odcid = vec![0; 8];
         let mut scid = vec![0; 8];
@@ -742,6 +746,56 @@ impl Connection {
 mod tests {
     use super::*;
     use makepad_os_net::crypto::{build_p256_x509_cert, p256_key_from_secret, sha256};
+
+    #[test]
+    fn quic_tls_psk_resumption_round_trip() -> Result<()> {
+        let key = p256_key_from_secret(&[7; 32]).unwrap();
+        let cert = build_p256_x509_cert(&key, "localhost", None);
+        let client_cfg = TlsClientConfig::pinned(Some("localhost".into()), sha256(&cert));
+        let server_cfg = TlsServerConfig { key_x963: key, cert_der: cert };
+        let (mut client_ticket, mut server_ticket) = (None, None);
+        for resumed in [false, true] {
+            let mut cfg = client_cfg.clone();
+            cfg.resumption_ticket = client_ticket.take();
+            let mut client = Connection::client(cfg, TransportParams::browser())?;
+            let initial = client.transmit(0)?.unwrap();
+            let mut server = Connection::accept(&initial, server_cfg.clone(), TransportParams::browser())?;
+            server.tls.force_suite = Some(super::super::crypto::Suite::Aes256);
+            server.tls.server_ticket = server_ticket.take();
+            if resumed { server.tls.prefer_group = Some(23); }
+            server.receive(0, &initial)?;
+            let mut now = 1;
+            let mut transfer = |client: &mut Connection, server: &mut Connection| -> Result<()> {
+                assert!(now < 3000, "QUIC handshake or stream stalled");
+                while let Some(packet) = server.transmit(now)? { client.receive(now, &packet)?; }
+                while let Some(packet) = client.transmit(now)? { server.receive(now, &packet)?; }
+                now += 1;
+                Ok(())
+            };
+            while !client.connected() || !server.connected() { transfer(&mut client, &mut server)?; }
+            assert_eq!((client.tls.resumed, server.tls.resumed), (resumed, resumed));
+            if !resumed {
+                server_ticket = Some(server.tls.issue_test_ticket()?);
+                server.sync_tls();
+                while client_ticket.is_none() {
+                    transfer(&mut client, &mut server)?;
+                    client_ticket = client.take_session_tickets().pop();
+                }
+                let ticket = client_ticket.as_ref().unwrap();
+                assert_eq!(ticket.alpn.as_deref(), Some(b"h3".as_slice()));
+                assert_eq!(ticket.psk, server_ticket.as_ref().unwrap().psk);
+            } else {
+                let id = client.open_stream(false)?;
+                client.send_stream(id, b"ping", true)?;
+                while !server.events.iter().any(|e| matches!(e, Event::Stream { .. })) { transfer(&mut client, &mut server)?; }
+                assert!(server.events.contains(&Event::Stream { id, data: b"ping".to_vec(), fin: true }));
+                server.send_stream(id, b"pong", true)?;
+                while !client.events.iter().any(|e| matches!(e, Event::Stream { .. })) { transfer(&mut client, &mut server)?; }
+                assert!(client.events.contains(&Event::Stream { id, data: b"pong".to_vec(), fin: true }));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn long_retry_token_leaves_room_for_both_client_hellos() -> Result<()> {

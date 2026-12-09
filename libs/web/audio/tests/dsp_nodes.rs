@@ -328,6 +328,29 @@ fn iir_filter_stability_and_frequency_response() {
     for i in 0..512 {
         assert_near(y_iir[i], y_bq[i], 1e-4, "IIR vs Biquad waveform");
     }
+
+    // Feedback is normalised by a[0]: a = [2, 1.8] is a = [1, 0.9] at half the gain, exact down to
+    // the smallest normal float (only subnormals flush between nodes; 0.9^n gets there by n = 830).
+    let impulse_response = |feedback: Vec<f64>| {
+        let mut off = OfflineRenderEngine::new(1, 1024, sr, limits).unwrap();
+        let src = off.graph_mut().add_node(NodeSpec::ConstantSource).unwrap();
+        if let NodeKind::ConstantSource(c) = &mut off.graph_mut().node_mut(src).unwrap().kind {
+            c.start(0.0).unwrap();
+            c.stop(1.0 / sr as f64).unwrap();
+        }
+        let filt = off.graph_mut().add_node(NodeSpec::IirFilter { feedforward: vec![1.0], feedback }).unwrap();
+        connect(off.graph_mut(), src, 0, filt, 0);
+        connect(off.graph_mut(), filt, 0, NodeId::DESTINATION, 0);
+        off.render_to_completion().unwrap().channel_data(0).unwrap().to_vec()
+    };
+    let (unit, scaled) = (impulse_response(vec![1.0, 0.9]), impulse_response(vec![2.0, 1.8]));
+    assert_eq!(unit[0], 1.0, "impulse through the unit-gain IIR");
+    let normal_tail = (0..1024).filter(|&i| unit[i].abs() >= f32::MIN_POSITIVE * 2.0).count();
+    assert!(normal_tail > 820, "the impulse response reaches the smallest normal floats ({normal_tail} samples)");
+    for i in 0..1024 {
+        let expected = if (unit[i] * 0.5).abs() < f32::MIN_POSITIVE { 0.0 } else { unit[i] * 0.5 };
+        assert_eq!(scaled[i], expected, "normalised IIR sample {i}");
+    }
 }
 
 #[test]
@@ -433,6 +456,49 @@ fn stereo_panner_and_3d_panner_equalpower_distance_cone() {
     let hrtf_cfg = PannerConfig { panning_model: PanningModel::Hrtf, ..inv_cfg };
     let (lh, rh) = render_panner(hrtf_cfg, [10.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
     assert!(rh > 0.08 && lh.abs() < 1e-3, "HRTF right pan: L={lh}, R={rh}");
+}
+
+#[test]
+fn hrtf_panner_response_depends_on_elevation() {
+    // Sources straight ahead, above or below the listener (azimuth 0, rolloff 0): only the
+    // HRTF's elevation cue (the pinna echoes) can tell them apart.
+    let sr = 44_100.0f32;
+    let render = |pos: [f32; 3]| -> (Vec<f32>, Vec<f32>) {
+        let mut off = OfflineRenderEngine::new(2, 1024, sr, AudioLimits::default()).unwrap();
+        let osc = off.graph_mut().add_node(NodeSpec::Oscillator).unwrap();
+        let pn = off.graph_mut().add_node(NodeSpec::Panner).unwrap();
+        if let NodeKind::Oscillator(o) = &mut off.graph_mut().node_mut(osc).unwrap().kind {
+            o.start(0.0).unwrap();
+        }
+        if let NodeKind::Panner(p) = &mut off.graph_mut().node_mut(pn).unwrap().kind {
+            let cfg = PannerConfig {
+                panning_model: PanningModel::Hrtf,
+                rolloff_factor: 0.0,
+                ..PannerConfig::default()
+            };
+            p.set_config(cfg).unwrap();
+            p.position_x.set_value(pos[0]);
+            p.position_y.set_value(pos[1]);
+            p.position_z.set_value(pos[2]);
+        }
+        connect(off.graph_mut(), osc, 0, pn, 0);
+        connect(off.graph_mut(), pn, 0, NodeId::DESTINATION, 0);
+        let buf = off.render_to_completion().unwrap();
+        (buf.channel_data(0).unwrap().to_vec(), buf.channel_data(1).unwrap().to_vec())
+    };
+    let rel_diff = |a: &[f32], b: &[f32]| {
+        let peak = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.1, "HRTF output must not be silent (peak {peak})");
+        a.iter().zip(b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs())) / peak
+    };
+    let (up_l, up_r) = render([0.0, 1.0, -1.0]);
+    let (down_l, _) = render([0.0, -1.0, -1.0]);
+    let (over_l, _) = render([0.0, std::f32::consts::SQRT_2, 0.0]);
+    assert_eq!(up_l, up_r, "a source at azimuth 0 reaches both ears alike");
+    let d = rel_diff(&up_l, &down_l);
+    assert!(d >= 0.01, "elevation +45 vs -45 must differ, relative max diff {d}");
+    let d = rel_diff(&over_l, &down_l);
+    assert!(d >= 0.01, "elevation +90 vs -45 must differ, relative max diff {d}");
 }
 
 #[test]
@@ -702,4 +768,34 @@ fn media_element_source_cors_taint_silences_output() {
     enabled.store(false, Ordering::Release);
     g2.render_quantum_stereo(&mut out_l, &mut out_r);
     assert_eq!(out_l[0], 0.0, "disabled MediaStream track outputs silence");
+}
+
+#[test]
+fn stereo_tails_and_multichannel_delay_preserved_when_input_narrows() {
+    use makepad_web_audio::{AudioBus, DelayNodeState};
+    let sr = 48_000.0f32;
+
+    // Right-only stereo impulse at end of quantum 0 into BiquadFilter, followed by mono silence:
+    // right channel tail must drain across quantum 1.
+    let mut biquad = BiquadFilterState::new(sr, 64);
+    biquad.filter_type = BiquadFilterType::Lowpass;
+    biquad.frequency.set_value(1000.0);
+    let mut in_stereo = AudioBus::new_max(2);
+    in_stereo.channel_mut(1)[127] = 1.0;
+    let mut out = AudioBus::new_max(2);
+    biquad.process(0, sr, &in_stereo, None, None, None, None, &mut out, &mut drop);
+    assert_eq!(out.channels(), 2);
+    let in_mono = AudioBus::new_max(1);
+    biquad.process(128, sr, &in_mono, None, None, None, None, &mut out, &mut drop);
+    assert_eq!(out.channels(), 2, "BiquadFilter must keep stereo tail width when input narrows");
+    assert!(out.channel(1).iter().any(|&v| v.abs() > 1e-4), "right channel tail must continue");
+
+    // 6-channel DelayNode at 10s / 48kHz preserves all 6 channels.
+    let mut delay = DelayNodeState::new(10.0, 10.0, sr, 64).unwrap();
+    let mut in_6ch = AudioBus::new(6, 6);
+    in_6ch.channel_mut(5).fill(0.75);
+    let mut out_6ch = AudioBus::new(6, 6);
+    delay.process(0, sr, &in_6ch, None, &mut out_6ch, &mut drop);
+    assert_eq!(out_6ch.channels(), 6);
+    assert_near(out_6ch.channel(5)[0], 0.75, 1e-6, "6th delay channel preserved");
 }

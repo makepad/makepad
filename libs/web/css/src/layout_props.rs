@@ -1,5 +1,5 @@
-//! Computed CSS grid, table and affine transform values.
 #![forbid(unsafe_code)]
+//! Computed CSS grid, table and affine transform values.
 
 use crate::shorthand::{ident_in, kw, set_inh, single, Builder};
 use crate::style::{Display, PropId};
@@ -12,8 +12,10 @@ pub(crate) use crate::grid_tracks::{
 };
 use crate::grid_tracks::{auto_flow, template_ext, track_sizes};
 
-/// Maximum number of tracks per axis, including implicit tracks.
-pub const MAX_GRID_TRACKS: usize = 10_000;
+/// Largest positive or negative grid line number accepted in a placement.
+pub const MAX_GRID_LINE: i32 = 10_000;
+/// Track storage accommodates implicit lines on both sides of the explicit grid.
+pub const MAX_GRID_TRACKS: usize = 2 * MAX_GRID_LINE as usize;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrackBreadth {
@@ -428,18 +430,16 @@ impl Builder<'_> {
             }
             P::TableLayout => assign!(table_layout, kw(v, &[("auto", TableLayout::Auto), ("fixed", TableLayout::Fixed)])),
             P::GridTemplateColumns | P::GridTemplateRows => {
-                if let Some(sub) = crate::grid_shorthand::parse_subgrid_template(v) {
-                    if id == P::GridTemplateColumns {
+                let axis = usize::from(id == P::GridTemplateRows);
+                if let Some(list) = crate::grid_shorthand::parse_subgrid_line_list(v) {
+                    if axis == 0 {
                         self.bx.grid_template_columns.clear();
-                        let ext = self.bx.ext.get_or_insert_with(Default::default);
-                        ext.grid_col_repeat_names = None;
-                        ext.set_extra(id, Some(sub));
+                        self.bx.ext.get_or_insert_with(Default::default).grid_col_repeat_names = None;
                     } else {
                         self.bx.grid_template_rows.clear();
-                        let ext = self.bx.ext.get_or_insert_with(Default::default);
-                        ext.grid_row_repeat_names = None;
-                        ext.set_extra(id, Some(sub));
+                        self.bx.ext.get_or_insert_with(Default::default).grid_row_repeat_names = None;
                     }
+                    crate::grid_shorthand::set_subgrid(&mut self.bx, axis, Some(list));
                     return true;
                 }
                 let Some((entries, rnames)) = template_ext(v, ctx) else { return false };
@@ -447,18 +447,15 @@ impl Builder<'_> {
                 if id == P::GridTemplateColumns {
                     self.bx.grid_template_columns = entries;
                     if opt.is_some() || self.bx.ext.is_some() {
-                        let ext = self.bx.ext.get_or_insert_with(Default::default);
-                        ext.grid_col_repeat_names = opt;
-                        ext.set_extra(id, None);
+                        self.bx.ext.get_or_insert_with(Default::default).grid_col_repeat_names = opt;
                     }
                 } else {
                     self.bx.grid_template_rows = entries;
                     if opt.is_some() || self.bx.ext.is_some() {
-                        let ext = self.bx.ext.get_or_insert_with(Default::default);
-                        ext.grid_row_repeat_names = opt;
-                        ext.set_extra(id, None);
+                        self.bx.ext.get_or_insert_with(Default::default).grid_row_repeat_names = opt;
                     }
                 }
+                crate::grid_shorthand::set_subgrid(&mut self.bx, axis, None);
             }
             P::GridAutoColumns => assign!(grid_auto_columns, track_sizes(v, ctx, false)),
             P::GridAutoRows => assign!(grid_auto_rows, track_sizes(v, ctx, false)),

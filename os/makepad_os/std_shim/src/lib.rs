@@ -21,7 +21,8 @@
 extern crate alloc;
 
 mod fs_store;
-pub use fs_store::vault_fs;
+mod fs_store_lazy;
+pub use fs_store::{ensure_git_mount, git_mount_has_std, source_overlay_gen, with_source_fence, end_boot_io_prof, format_boot_io_prof, set_boot_io_main, vault_fs};
 pub(crate) mod sync;
 pub(crate) use sync::SignalMutex as Lock;
 // The allocator's engine builds for host tests too; only its C entry points are resident.
@@ -41,6 +42,8 @@ fn env_tz() -> Option<makepad_os_core::wall_clock::PosixTz> {
 #[cfg(test)]
 pub(crate) use fs_store::{__errno_location, net_sock, pal, pthread, set_errno, syscall, Console,
     EEXIST, EFAULT, EINVAL, ENODEV, ENOENT, ENOSPC, ENOTSOCK};
+#[cfg(test)]
+pub(crate) const EOPNOTSUPP: i32 = 95;
 
 // The host test harness uses its own libc and thread pointer. Only the resident
 // image exports malloc, pthread, exit and the other kernel-backed C entry points.
@@ -130,6 +133,10 @@ static PAL: AtomicPtr<KernelPalTable> = AtomicPtr::new(core::ptr::null_mut());
 #[inline]
 pub(crate) fn pal() -> &'static KernelPalTable {
     unsafe { &*PAL.load(Ordering::Relaxed) }
+}
+
+pub(crate) fn installed_page_size() -> usize {
+    unsafe { PAL.load(Ordering::Acquire).as_ref() }.map_or(0, |p| p.page_size as usize)
 }
 
 /// A value several threads reach that the code around it keeps consistent itself.
@@ -458,7 +465,7 @@ pub unsafe fn init(table: *const KernelPalTable) {
     if (*table).version != KERNEL_PAL_VERSION {
         // A kernel of another build: the entries both versions have keep their places, so it
         // can be told and asked to end the image; none of the others is called.
-        let line = b"[shim] makepad-jit requires kernel PAL v7\n";
+        let line = b"[shim] makepad-jit requires kernel PAL v14\n";
         ((*table).console_write)(line.as_ptr(), line.len());
         ((*table).kernel_exit)(1);
     }

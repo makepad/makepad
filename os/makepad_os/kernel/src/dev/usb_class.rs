@@ -46,6 +46,9 @@ mod tests;
 #[path = "../arch/arm64/apple_m0_contract.rs"]
 mod apple_m0_contract;
 #[cfg(test)]
+#[path = "../arch/arm64/usb_store.rs"]
+mod usb_store;
+#[cfg(test)]
 #[path = "../arch/arm64/apple_mmu.rs"]
 mod apple_mmu;
 #[cfg(test)]

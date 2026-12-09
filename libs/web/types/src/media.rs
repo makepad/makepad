@@ -499,14 +499,16 @@ impl fmt::Debug for AudioOutputHandle {
     }
 }
 
-/// Opt-in policy for WebAudio (`AudioContext`, `OfflineAudioContext`); off by default.
+/// Opt-in policy for WebAudio (`AudioContext`, `OfflineAudioContext`); off by default (a host
+/// turns `WebAudioPermissionStore::default_allow` on to let every real site in).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WebAudioPolicy {
     /// Not exposed: `AudioContext` and `OfflineAudioContext` are absent.
     #[default]
     Disabled,
-    /// Exposed, but a site gets audio only after the person allows its origin; until then
-    /// construction throws `NotAllowedError` and no output slot is taken.
+    /// Exposed, but a site gets audio only when its origin is allowed (a grant, or the store's
+    /// `default_allow` for a site not revoked); otherwise construction throws `NotAllowedError`
+    /// and no output slot is taken.
     PromptPerOrigin,
     /// Every origin (testing flags and test harnesses only).
     AllowAll,
@@ -523,10 +525,15 @@ pub enum AudioAutoplayPolicy {
 }
 
 /// Per-origin WebAudio grants shared by the tabs of a profile. Keys are serialized origins; an
-/// opaque origin (`"null"`) is never allowed under `PromptPerOrigin`.
+/// opaque origin (`"null"`) is never allowed under `PromptPerOrigin`. `default_allow` (off until
+/// the host turns it on) lets every non-opaque origin in without a grant; a revoked origin stays
+/// out until it is allowed again. Every site thread reads the same store, so a change applies to
+/// the next check on any of them.
 #[derive(Default, Debug)]
 pub struct WebAudioPermissionStore {
+    default_allow: std::sync::atomic::AtomicBool,
     allowed: RwLock<BTreeSet<String>>,
+    denied: RwLock<BTreeSet<String>>,
 }
 
 impl WebAudioPermissionStore {
@@ -534,22 +541,31 @@ impl WebAudioPermissionStore {
         Self::default()
     }
 
+    pub fn set_default_allow(&self, allow: bool) { self.default_allow.store(allow, std::sync::atomic::Ordering::Relaxed); }
+
+    pub fn default_allow(&self) -> bool { self.default_allow.load(std::sync::atomic::Ordering::Relaxed) }
+
     pub fn is_allowed(&self, policy: WebAudioPolicy, origin: &str) -> bool {
         match policy {
             WebAudioPolicy::Disabled => false,
             WebAudioPolicy::AllowAll => true,
             WebAudioPolicy::PromptPerOrigin => {
-                !origin.is_empty() && origin != "null" && self.allowed.read().unwrap_or_else(|e| e.into_inner()).contains(origin)
+                if origin.is_empty() || origin == "null" || self.denied.read().unwrap_or_else(|e| e.into_inner()).contains(origin) {
+                    return false;
+                }
+                self.default_allow() || self.allowed.read().unwrap_or_else(|e| e.into_inner()).contains(origin)
             }
         }
     }
 
     pub fn allow_origin(&self, origin: String) {
+        self.denied.write().unwrap_or_else(|e| e.into_inner()).remove(&origin);
         self.allowed.write().unwrap_or_else(|e| e.into_inner()).insert(origin);
     }
 
     pub fn revoke_origin(&self, origin: &str) {
         self.allowed.write().unwrap_or_else(|e| e.into_inner()).remove(origin);
+        self.denied.write().unwrap_or_else(|e| e.into_inner()).insert(origin.to_owned());
     }
 
     pub fn snapshot_allowed(&self) -> Vec<String> {
@@ -593,6 +609,29 @@ mod tests {
         assert_eq!(hdr.primaries, VideoColorPrimaries::Bt2020);
         assert_eq!(hdr.transfer, VideoColorTransfer::Pq);
         assert_eq!(hdr.range, VideoColorRange::Full);
+    }
+
+    #[test]
+    fn web_audio_default_allow_enables_non_opaque_and_honors_revoke() {
+        use WebAudioPolicy::*;
+        let store = WebAudioPermissionStore::new();
+        let site = "https://a.test";
+        assert!(!store.default_allow(), "a new store starts with every site needing a grant");
+        assert!(!store.is_allowed(Disabled, site) && store.is_allowed(AllowAll, site) && store.is_allowed(AllowAll, "null"));
+        assert!(!store.is_allowed(PromptPerOrigin, site), "default off: no grant, no audio");
+        store.set_default_allow(true);
+        assert!(store.default_allow() && store.is_allowed(PromptPerOrigin, site), "default on: every real origin");
+        assert!(!store.is_allowed(PromptPerOrigin, "") && !store.is_allowed(PromptPerOrigin, "null"), "never an opaque origin");
+        assert!(!store.is_allowed(Disabled, site), "the default never overrides Disabled");
+        store.revoke_origin(site);
+        assert!(!store.is_allowed(PromptPerOrigin, site), "a revoke wins over the default");
+        assert!(store.is_allowed(PromptPerOrigin, "https://b.test"), "and only for its own origin");
+        store.allow_origin(site.to_string());
+        assert!(store.is_allowed(PromptPerOrigin, site), "allowing again clears the revoke");
+        store.set_default_allow(false);
+        assert!(store.is_allowed(PromptPerOrigin, site) && !store.is_allowed(PromptPerOrigin, "https://b.test"),
+            "with the default off only the granted origin keeps audio");
+        assert_eq!(store.snapshot_allowed(), vec![site.to_string()]);
     }
 
     #[test]

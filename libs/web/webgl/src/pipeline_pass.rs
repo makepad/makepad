@@ -4,7 +4,7 @@ use makepad_web_types::{
     GpuBufferDesc, GpuBufferId, GpuBufferUsage, GpuColorAttachment, GpuCommand,
     GpuDepthStencilAttachment, GpuIndexFormat, GpuLoadOp, GpuPrimitiveTopology, GpuRenderPassCmd,
     GpuRenderPipelineId, GpuRenderTarget, GpuResourceBinding, GpuStoreOp, GpuTextureFormat,
-    GpuTextureId, GpuTextureViewDimension,
+    GpuShaderVarType as T, GpuTextureId, GpuTextureViewDimension,
 };
 
 use crate::constants as gl;
@@ -290,10 +290,10 @@ impl WebGlContext {
         prog_id: u64,
         is_2d_fbo: bool,
         target_height: u32,
-    ) -> (Vec<GpuResourceBinding>, Vec<GpuTextureId>) {
+    ) -> Result<(Vec<GpuResourceBinding>, Vec<GpuTextureId>), u32> {
         let mut bindings = Vec::new();
         let mut sampled_textures = Vec::new();
-        let Some(prog) = self.programs.get(&prog_id) else { return (bindings, sampled_textures); };
+        let Some(prog) = self.programs.get(&prog_id) else { return Ok((bindings, sampled_textures)); };
 
         if !prog.default_uniform_data.is_empty() {
             let mut udata = prog.default_uniform_data.clone();
@@ -318,22 +318,37 @@ impl WebGlContext {
             bindings.push(GpuResourceBinding::InlineUniforms { slot: 0, bytes: udata });
         }
 
+        // WebGL 2: a buffer range bound for an active uniform block must hold at least its
+        // UNIFORM_BLOCK_DATA_SIZE, else the draw generates INVALID_OPERATION. (A block with no
+        // buffer bound is still drawn with its slot unbound.)
         for block in &prog.reflection.uniform_blocks {
             let bp = prog.ubo_bindings.get(&block.index).copied().unwrap_or(0) as usize;
-            if let Some(slot) = self.indexed_uniform_buffers.get(bp) {
-                if let Some(gpu_buf) = slot.buffer.and_then(|id| self.buffers.get(&id)).and_then(|b| b.gpu_id) {
-                    bindings.push(GpuResourceBinding::UniformBuffer {
-                        group: 0, binding: block.ubo_slot, buffer: gpu_buf, offset: slot.offset, size: slot.size,
-                    });
-                }
-            }
+            let Some(slot) = self.indexed_uniform_buffers.get(bp) else { continue };
+            let Some(buf) = slot.buffer.and_then(|id| self.buffers.get(&id)) else { continue };
+            let Some(gpu_buf) = buf.gpu_id else { continue };
+            let bound = slot.size.unwrap_or_else(|| buf.size.saturating_sub(slot.offset));
+            if bound < u64::from(block.byte_size) { return Err(gl::INVALID_OPERATION); }
+            bindings.push(GpuResourceBinding::UniformBuffer {
+                group: 0, binding: block.ubo_slot, buffer: gpu_buf, offset: slot.offset, size: slot.size,
+            });
         }
 
         for (&sampler_slot, &tex_unit) in &prog.sampler_units {
             let idx = tex_unit as usize;
             if idx >= MAX_TEXTURE_UNITS { continue; }
             let u = &self.texture_units[idx];
-            if let Some(tex) = u.tex_2d.or(u.tex_cube).or(u.tex_3d).or(u.tex_2d_array).and_then(|id| self.textures.get(&id)) {
+            // The unit's texture of the target the sampler's reflected type reads.
+            let var_type = prog.reflection.uniforms.iter().find(|r| {
+                r.sampler_slot.is_some_and(|base| sampler_slot >= base && sampler_slot - base < r.size.max(1))
+            }).map(|r| r.var_type);
+            let picked = match var_type {
+                Some(T::SamplerCube | T::SamplerCubeShadow) => u.tex_cube,
+                Some(T::Sampler3d | T::ISampler3d | T::USampler3d) => u.tex_3d,
+                Some(T::Sampler2dArray | T::Sampler2dArrayShadow | T::ISampler2dArray | T::USampler2dArray) => u.tex_2d_array,
+                Some(_) => u.tex_2d,
+                None => u.tex_2d.or(u.tex_cube).or(u.tex_3d).or(u.tex_2d_array),
+            };
+            if let Some(tex) = picked.and_then(|id| self.textures.get(&id)) {
                 if let Some(gpu_tex) = tex.gpu_id {
                     let dim = match tex.target {
                         Some(gl::TEXTURE_CUBE_MAP) => GpuTextureViewDimension::Cube,
@@ -354,7 +369,7 @@ impl WebGlContext {
                 }
             }
         }
-        (bindings, sampled_textures)
+        Ok((bindings, sampled_textures))
     }
 
     fn upload_emulated_indices(&mut self, indices_u32: &[u32]) -> Result<(GpuBufferId, u64, u64), u32> {
@@ -400,7 +415,7 @@ impl WebGlContext {
         let topology = map_topology(mode).ok_or(gl::INVALID_ENUM)?;
         let strip_fmt = matches!(topology, GpuPrimitiveTopology::LineStrip | GpuPrimitiveTopology::TriangleStrip)
             .then_some(index_fmt).flatten();
-        let (bindings, sampled) = self.build_draw_bindings(prog_id, info.is_2d_fbo, info.target_height);
+        let (bindings, sampled) = self.build_draw_bindings(prog_id, info.is_2d_fbo, info.target_height)?;
 
         let must_flush = self.pending_pass.as_ref().is_some_and(|p| {
             p.fbo_id != self.draw_framebuffer || sampled.iter().any(|st| p.attached_textures.contains(st))

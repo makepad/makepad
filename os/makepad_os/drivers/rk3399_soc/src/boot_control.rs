@@ -211,6 +211,17 @@ fn read_sector<M: MmioSpace>(mmc: &mut DwMmc<M>, lba: u64) -> SocResult<[u8; SEC
     Ok(sec)
 }
 
+/// Stage-2 may change boot control only with a Makepad selector and a valid on-card strike record.
+pub fn stage1_installed<M: MmioSpace>(mmc: &mut DwMmc<M>, table: &ParmTable) -> SocResult<bool> {
+    let (misc, boot, _) = verify_dho900_for_boot_control(table)?;
+    if read_sector(mmc, boot)?[..4] != MKPB_MAGIC {
+        return Ok(false);
+    }
+    let a = read_sector(mmc, misc + StrikeSlot::A.rel_sector())?;
+    let b = read_sector(mmc, misc + StrikeSlot::B.rel_sector())?;
+    Ok(BootStrikeRecord::decode_sector(&a).is_some() || BootStrikeRecord::decode_sector(&b).is_some())
+}
+
 fn read_slots<M: MmioSpace>(mmc: &mut DwMmc<M>, misc: u64) -> SocResult<(BootStrikeRecord, StrikeSlot)> {
     let a = read_sector(mmc, misc + StrikeSlot::A.rel_sector())?;
     let b = read_sector(mmc, misc + StrikeSlot::B.rel_sector())?;
@@ -259,6 +270,20 @@ pub fn begin_boot_attempt<M: MmioSpace>(
     Ok(StrikeOutcome::Proceed { strikes: next.strikes, max_strikes: next.max_strikes, safe_mode, seq: next.seq })
 }
 
+/// Request the factory Stage-2 on the next boot. Preserve all strike and lifetime counters.
+pub fn arm_safe_mode_next<M: MmioSpace>(mmc: &mut DwMmc<M>, table: &ParmTable, utc_secs: u64) -> SocResult<u64> {
+    if !stage1_installed(mmc, table)? {
+        return Err(SocError::NoDevice);
+    }
+    let (misc, _, _) = verify_dho900_for_boot_control(table)?;
+    let (mut next, slot) = read_slots(mmc, misc)?;
+    next.flags |= STRIKE_FLAG_SAFE_MODE_NEXT;
+    next.seq = next.next_seq()?;
+    next.last_utc_secs = utc_secs;
+    write_sector_verified(mmc, misc + slot.rel_sector(), &next.encode_sector())?;
+    Ok(next.seq)
+}
+
 /// Called once Stage-2 has reached the stability deadline.
 pub fn commit_boot_stable<M: MmioSpace>(
     mmc: &mut DwMmc<M>,
@@ -299,8 +324,11 @@ pub fn revert_to_stock_android<M: MmioSpace>(
     utc_secs: u64,
 ) -> SocResult<RevertReport> {
     let (misc, boot, backup) = verify_dho900_for_boot_control(table)?;
-    let backup_sec = read_sector(mmc, backup)?;
     let boot_sec = read_sector(mmc, boot)?;
+    if boot_sec[..4] == KRNL_MAGIC {
+        return Err(SocError::NoDevice);
+    }
+    let backup_sec = read_sector(mmc, backup)?;
     let backup_valid = stock_header_valid(&backup_sec);
     let used_backup_sector_copy = backup_valid && boot_sec[4..] != backup_sec[4..];
     let target = if used_backup_sector_copy {
@@ -441,6 +469,24 @@ mod tests {
     }
 
     #[test]
+    fn arm_safe_mode_next_applies_once_on_first_strike() {
+        let m = stock_card();
+        let mut host = stock_host(&m);
+        let table = host.read_parm_table().unwrap();
+        assert_eq!(arm_safe_mode_next(&mut host, &table, 0), Err(SocError::NoDevice));
+        assert_no_write_commands(&m);
+        stock_boot(&m);
+        assert_eq!(activate_makepad_boot(&mut host, &table, 3, 1), Ok(1));
+        let seq = arm_safe_mode_next(&mut host, &table, 7).unwrap();
+        let (r, _) = read_active_strike_record(&mut host, &table).unwrap();
+        assert_eq!((r.seq, r.strikes, r.last_utc_secs), (seq, 0, 7));
+        assert_ne!(r.flags & STRIKE_FLAG_SAFE_MODE_NEXT, 0);
+        assert!(matches!(begin_boot_attempt(&mut host, &table, 8),
+            Ok(StrikeOutcome::Proceed { strikes: 1, safe_mode: true, .. })));
+        assert_eq!(read_active_strike_record(&mut host, &table).unwrap().0.flags & STRIKE_FLAG_SAFE_MODE_NEXT, 0);
+    }
+
+    #[test]
     fn commit_stable_resets_strikes_and_ping_pongs_ab_slots() {
         let m = stock_card();
         let mut host = stock_host(&m);
@@ -495,6 +541,34 @@ mod tests {
     }
 
     #[test]
+    fn stock_card_with_mismatched_backup_refuses_revert_and_safe_mode_with_zero_writes() {
+        let m = stock_card();
+        let mut boot = stock_boot(&m);
+        boot[511] ^= 1;
+        let mut host = stock_host(&m);
+        let table = host.read_parm_table().unwrap();
+        for valid_record in [false, true] {
+            m.dev.borrow_mut().write_bytes(BOOT_LBA, &boot);
+            if valid_record {
+                let record = BootStrikeRecord::initial(3).encode_sector();
+                m.dev.borrow_mut().write_bytes(MISC_LBA + StrikeSlot::B.rel_sector(), &record);
+            }
+            let before = m.dev.borrow().sectors.clone();
+            m.clear_writes();
+            assert_eq!(stage1_installed(&mut host, &table), Ok(false));
+            assert_eq!(revert_to_stock_android(&mut host, &table, BootReason::UserRequestedRevert, 1), Err(SocError::NoDevice));
+            assert_eq!(arm_safe_mode_next(&mut host, &table, 1), Err(SocError::NoDevice));
+            assert_no_write_commands(&m);
+            assert_eq!(m.dev.borrow().sectors, before);
+
+            // With the selector switched, only a valid record (including B alone) counts.
+            m.dev.borrow_mut().write_bytes(BOOT_LBA, &make_boot_sector_with_magic(&boot, MKPB_MAGIC));
+            assert_eq!(stage1_installed(&mut host, &table), Ok(valid_record));
+            assert_no_write_commands(&m);
+        }
+    }
+
+    #[test]
     fn revert_recovers_torn_boot_sector_from_backup_without_touching_backup() {
         let m = stock_card();
         let stock = stock_boot(&m);
@@ -514,12 +588,20 @@ mod tests {
         let slot = MISC_LBA + StrikeSlot::A.rel_sector();
         expected.insert(slot, m.dev.borrow().sector(slot));
         assert_eq!(m.dev.borrow().sectors, expected);
+        m.clear_writes();
+        assert_eq!(
+            revert_to_stock_android(&mut host, &table, BootReason::UserRequestedRevert, 3),
+            Err(SocError::NoDevice)
+        );
+        assert_no_write_commands(&m);
         // Without a usable backup, repair only a recognizable Makepad selector.
+        m.dev.borrow_mut().write_bytes(BOOT_LBA, &[0xAA; SECTOR]);
         m.dev.borrow_mut().write_bytes(BACKUP_LBA, &[0; SECTOR]);
         assert_eq!(
             revert_to_stock_android(&mut host, &table, BootReason::UserRequestedRevert, 3),
             Err(SocError::Corrupt)
         );
+        assert_no_write_commands(&m);
         m.dev.borrow_mut().write_bytes(BOOT_LBA, &torn);
         let report = revert_to_stock_android(&mut host, &table, BootReason::UserRequestedRevert, 3).unwrap();
         assert!(!report.used_backup_sector_copy);

@@ -4,10 +4,11 @@
 use super::{
     axis_scrolls, box_edges, clamp, content_size, effective_ratio, intrinsic_content_widths,
     intrinsic_flex_with_cb, intrinsic_flex_with_height, min_max, natural_ratio, natural_size,
-    ratio_box, ratio_h, ratio_w, replaced_used_size, resolve_width_value, width_limits,
+    ratio_box, ratio_h, ratio_w, resolve_width_value, width_limits,
 };
 use crate::bfc::Ctx;
 use crate::box_tree::{BoxKind, BoxNode, Replaced};
+use crate::measure_cache::{intrinsic_cached, IntrinsicKind};
 use makepad_web_css::{BoxStyle, ContainIntrinsicAxis, LengthOrAuto};
 
 /// CSS Sizing 3 §5.1. A text control's explicit max-content size measures
@@ -102,7 +103,15 @@ pub(crate) fn contained_width(b: &BoxNode<'_>) -> Option<f32> {
 /// Intrinsic content widths of `b` when `b`'s own content box has a definite
 /// height `own_h`, allowing descendants with percentage heights and aspect
 /// ratios (or replaced elements) to transfer that height to the inline axis.
+/// Cached per height on the box; replaced boxes and tables are cheap or cached already.
 pub(crate) fn intrinsic_content_widths_with_own_h(ctx: &mut Ctx, b: &BoxNode<'_>, own_h: f32) -> (f32, f32) {
+    if matches!(b.kind, BoxKind::Replaced(_) | BoxKind::Table) {
+        return widths_with_own_h(ctx, b, own_h);
+    }
+    intrinsic_cached(ctx, b, IntrinsicKind::OwnH, [Some(own_h), None, None, None, None], |ctx| widths_with_own_h(ctx, b, own_h))
+}
+
+fn widths_with_own_h(ctx: &mut Ctx, b: &BoxNode<'_>, own_h: f32) -> (f32, f32) {
     let bs = &b.style.box_style;
     if let Some(w) = contained_width(b).filter(|_| !matches!(b.kind, BoxKind::Replaced(_))) {
         return (w, w);
@@ -161,7 +170,12 @@ fn replaced_intrinsic_widths_percent(
     ctx: &mut Ctx, b: &BoxNode<'_>, r: &Replaced, cb_height: Option<f32>, e: super::BoxEdges,
 ) -> (f32, f32) {
     let cb = [None, cb_height];
-    let used = super::replaced_size_with_edges(ctx, b, r, cb, cb, e, [None; 2], false).width;
+    let avail = if r.natural.is_some_and(|n| n.width.is_none() && n.height.is_none()) {
+        [None; 2]
+    } else {
+        cb
+    };
+    let used = super::replaced_size_with_edges(ctx, b, r, cb, avail, e, [None; 2], false).width;
     let pb = e.pb_width();
     let min = cyclic_min_width(b, pb, used);
     (min, used)
@@ -197,14 +211,31 @@ pub(crate) fn outer_intrinsic_widths_with_height(
 }
 
 /// For an orthogonal container the basis of percentage edges can be definite
-/// even while measuring its content-dependent physical width.
+/// even while measuring its content-dependent physical width. Cached per arguments
+/// on the box, except the plain query and replaced boxes, which are cheap.
 pub(crate) fn outer_intrinsic_widths_in(
+    ctx: &mut Ctx, b: &BoxNode<'_>, cb_h: Option<f32>, forced_own_h: Option<f32>, inline_basis: f32,
+) -> (f32, f32) {
+    if matches!(b.kind, BoxKind::Replaced(_)) || (!calc_size(&b.style.box_style)
+        && inline_basis == 0.0 && cb_h.is_none() && forced_own_h.is_none()) {
+        return outer_widths_in(ctx, b, cb_h, forced_own_h, inline_basis);
+    }
+    intrinsic_cached(ctx, b, IntrinsicKind::OuterIn, [cb_h, forced_own_h, Some(inline_basis), None, None],
+        |ctx| outer_widths_in(ctx, b, cb_h, forced_own_h, inline_basis))
+}
+
+fn calc_size(bs: &BoxStyle) -> bool {
+    use makepad_web_css::PropId as P;
+    [P::Width, P::Height, P::MinWidth, P::MaxWidth].into_iter().any(|id|
+        bs.ext.as_deref().and_then(|e| e.extra(id)).is_some_and(|css| css.starts_with("calc-size(")))
+}
+
+fn outer_widths_in(
     ctx: &mut Ctx, b: &BoxNode<'_>, cb_h: Option<f32>, forced_own_h: Option<f32>, inline_basis: f32,
 ) -> (f32, f32) {
     use makepad_web_css::PropId as P;
     let bs = &b.style.box_style;
-    if [P::Width, P::Height, P::MinWidth, P::MaxWidth].into_iter().any(|id|
-        bs.ext.as_deref().and_then(|e| e.extra(id)).is_some_and(|css| css.starts_with("calc-size("))) {
+    if calc_size(bs) {
         let edges = box_edges(&b.style, inline_basis);
         let pb = edges.pb_width();
         let margins = edges.margin.horizontal();
@@ -255,7 +286,7 @@ pub(crate) fn outer_intrinsic_widths_in(
             } else if let Some(ratio) = effective_ratio(&bs.aspect_ratio, nr) {
                 ratio_w(h, ratio, pb_w, pb_h, ratio_box(bs))
             } else {
-                replaced_used_size(ctx, b, None, cb_h).width
+                super::replaced_size_with_edges(ctx, b, r, [None, cb_h], [None; 2], e, [None; 2], false).width
             };
             (cyclic_min_width(b, pb_w, w), w)
         } else {
@@ -314,7 +345,8 @@ pub(crate) fn outer_intrinsic_widths_in(
                 } else if matches!(b.kind, BoxKind::Grid) {
                     crate::grid::intrinsic_grid_with_cb(ctx, b, None, cb_h)
                 } else if matches!(b.kind, BoxKind::Flex) {
-                    intrinsic_flex_with_cb(ctx, b, None, cb_h)
+                    intrinsic_cached(ctx, b, IntrinsicKind::FlexCb, [None, cb_h, None, None, None],
+                        |ctx| intrinsic_flex_with_cb(ctx, b, None, cb_h))
                 } else {
                     intrinsic_content_widths(ctx, b)
                 }

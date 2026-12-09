@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::{phy, regs::*, wait_until, NetDevice, NetLink, BUF_LEN, CRC_LEN, RING_LEN, RX_MAX_FRAME};
 use core::{
     mem::size_of,
@@ -26,30 +28,34 @@ fn reset(mmio: &impl Mmio, clock: &impl Clock) -> Result<(), HalError> {
     mmio.w32(GRC_FASTBOOT_PC, 0);
     mmio.w32(MEM_WIN_BASE_ADDR, 0);
     mmio.w32(SRAM_BOOTCODE, T3_MAGIC_NUMBER);
+    mmio.w32(GRC_MISC_CFG, DISABLE_GRC_RESET_ON_PCIE);
     mmio.w32(GRC_MISC_CFG, CORECLK_RESET | GPHY_KEEP_POWER_DURING_RESET | DISABLE_GRC_RESET_ON_PCIE);
     // BAR0 accesses can abort while the core clocks are resetting.
     crate::settle(clock, 1_000_000);
+    if mmio.r32(PCI_VID_DID) != EXPECTED_VID_DID {
+        return Err(HalError::Io);
+    }
     mmio.w32(MISC_HOST_CTRL, HOST_CTRL | MASK_PCI_INT);
     mmio.w32(MEM_WIN_BASE_ADDR, 0);
-    wait_until(clock, 200_000_000, 100_000, || mmio.r32(SRAM_BOOTCODE) == !T3_MAGIC_NUMBER)?;
+    mmio.w32(MEMARB_MODE, ENABLE);
+    // A part without NVRAM may never publish the bootcode acknowledgement.
+    let _ = wait_until(clock, 50_000_000, 100_000, || mmio.r32(SRAM_BOOTCODE) == !T3_MAGIC_NUMBER);
     mmio.w32(MISC_HOST_CTRL, HOST_CTRL | MASK_PCI_INT);
     mmio.w32(MEMARB_MODE, ENABLE);
     mmio.w32(GRC_MODE, GRC_MODE_VALUE);
     let cfg = mmio.r32(GRC_MISC_CFG);
-    if cfg & GRC_TIMER_PRESCALER_MASK == 0 {
-        mmio.w32(GRC_MISC_CFG, (cfg & !CORECLK_RESET) | GRC_TIMER_PRESCALER_66MHZ);
-    }
+    mmio.w32(GRC_MISC_CFG, (cfg & !(CORECLK_RESET | GRC_TIMER_PRESCALER_MASK)) | GRC_TIMER_PRESCALER_66MHZ);
     Ok(())
 }
 
 /// Register-only quiesce. The reset invalidates all programmed DMA addresses.
 pub fn halt(mmio: &impl Mmio, clock: &impl Clock) -> Result<(), HalError> {
-    let result = reset(mmio, clock);
+    reset(mmio, clock)?;
     mmio.w32(GRC_MODE, 0);
     mmio.w32(MSGINT_MODE, 0);
     mmio.w32(MISC_HOST_CTRL, HOST_CTRL | MASK_PCI_INT);
     mmio.r32(MISC_HOST_CTRL);
-    result
+    Ok(())
 }
 
 fn valid(mac: &[u8; 6]) -> bool {
@@ -234,6 +240,9 @@ impl<M: Mmio, B: DmaMem> Bcm57762<M, B> {
     }
 
     fn configure(&mut self) {
+        self.mmio.w32(BUFMGR_MBUF_LOW_WATER, 0);
+        self.mmio.w32(BUFMGR_DMA_LOW_WATER, 0x2a);
+        self.mmio.w32(BUFMGR_HIGH_WATER, 0xa0);
         self.mmio.w32(BUFMGR_MODE, ENABLE);
         self.mmio.w32(FTQ_RESET, u32::MAX);
         self.mmio.w32(FTQ_RESET, 0);
@@ -247,7 +256,7 @@ impl<M: Mmio, B: DmaMem> Bcm57762<M, B> {
         }
         self.mmio.w32(MAC_RCV_RULE_CFG, RCV_RULE_CFG_DEFAULT_CLASS);
         self.mmio.w32(MAC_LOW_WMARK_MAX_RX_FRAME, 1);
-        self.mmio.w32(MAC_RSS_MODE, 0);
+        self.mmio.w32(MAC_RSS_INDIR_0, 0);
         self.mmio.w32(RCVLPC_CONFIG, RCVLPC_CONFIG_1LIST);
         rcb(&self.mmio, JUMBO_RCB, 0, RCB_DISABLED, 0);
         rcb(&self.mmio, STD_RCB, self.rx_std_ring.bus(), STD_RCB_LENGTH, 0x6000);
@@ -277,17 +286,18 @@ impl<M: Mmio, B: DmaMem> Bcm57762<M, B> {
         }
         fence(Ordering::Release);
         self.mmio.w32(WDMAC_MODE, ENABLE | (1 << 29)); // publish status before interrupt
-        self.mmio.w32(RDMAC_MODE, ENABLE | RDMAC_MODE_FIFO_SIZE_128);
+        self.mmio.w32(RDMAC_LSO_CRPTEN_CTRL, self.mmio.r32(RDMAC_LSO_CRPTEN_CTRL) | RDMAC_LSO_CRPTEN_CTRL_FIFO_FIX);
+        self.mmio.w32(RDMAC_MODE, RDMAC_MODE_VALUE);
         for engine in BD_ENGINES {
             self.mmio.w32(engine, ENABLE);
         }
         self.mmio.w32(MAILBOX_RCV_STD_PROD_IDX, u32::from(self.rx_std_prod));
         self.mmio.w32(MAC_MODE, MAC_DMA);
         phy::sync_mac(&self.mmio, self.link);
-        self.mmio.w32(MAC_TX_MODE, ENABLE);
+        self.mmio.w32(MAC_TX_MODE, ENABLE | MAC_TX_MODE_MBUF_LOCKUP_FIX);
         self.mmio.w32(MAC_RX_MODE, ENABLE);
         self.mmio.w32(MSGINT_MODE, ENABLE);
-        self.mmio.w32(MISC_HOST_CTRL, HOST_CTRL);
+        self.mmio.w32(MISC_HOST_CTRL, HOST_CTRL | MASK_PCI_INT);
         self.mmio.w32(MAILBOX_INTERRUPT_0, 0);
     }
 
@@ -303,9 +313,9 @@ impl<M: Mmio, B: DmaMem> Bcm57762<M, B> {
     }
 
     fn ack(&mut self, status: StatusSnapshot) {
-        if self.rx_ret_cons == status.rx_ret_prod && (self.last_tag != status.tag || status.status & STATUS_UPDATED != 0) {
+        if self.rx_ret_cons == status.rx_ret_prod && self.last_tag != status.tag {
             self.last_tag = status.tag;
-            self.status_blk.w32(0, status.status & !STATUS_UPDATED);
+            // The NIC owns the status cache line. A CPU writeback could erase a newer DMA update.
             fence(Ordering::Release);
             self.mmio.w32(MAILBOX_INTERRUPT_0, u32::from(status.tag) << 24);
             let _ = self.mmio.r32(MAILBOX_INTERRUPT_0);
@@ -318,10 +328,10 @@ impl<M: Mmio, B: DmaMem> Bcm57762<M, B> {
         }
     }
 
-    pub fn stop(&mut self, clock: &impl Clock) {
-        let _ = halt(&self.mmio, clock);
+    pub fn stop(&mut self, clock: &impl Clock) -> Result<(), HalError> {
         self.running = false;
         self.link = NetLink::default();
+        halt(&self.mmio, clock)
     }
 
     fn refresh_tx(&mut self) {

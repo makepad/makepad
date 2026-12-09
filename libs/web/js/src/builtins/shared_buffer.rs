@@ -1,7 +1,7 @@
 //! `SharedArrayBuffer` (ECMA-262 §25.2) including growable shared buffers
 //! and pure-Rust thread-safe backing blocks for multi-agent `Atomics`.
 //!
-//! Shared buffers reuse `ObjectKind::ArrayBuffer` (with an empty inline `Vec`)
+//! Shared buffers reuse `ObjectKind::ArrayBuffer` (with an empty byte vector)
 //! and store their `Arc<SharedBlock>` in `GcHeap::shared`. A shared buffer is
 //! never detached and cannot shrink.
 
@@ -356,11 +356,11 @@ impl GcHeap {
 
 impl Vm {
     /// Creates a `SharedArrayBuffer` in the current realm backed by `block`.
-    pub(crate) fn wrap_shared_buffer(&mut self, block: Arc<SharedBlock>) -> ObjId {
+    pub fn wrap_shared_buffer(&mut self, block: Arc<SharedBlock>) -> ObjId {
         let len = block.byte_len();
         let max = block.max_byte_length();
         self.heap.note_alloc(len);
-        let b = self.alloc_object(Some(self.realm.shared_buffer_proto), ObjectKind::ArrayBuffer { data: Vec::new(), detached: false });
+        let b = self.alloc_object(Some(self.realm.shared_buffer_proto), ObjectKind::new_array_buffer(Vec::new()));
         self.heap.set_shared_block(b, block);
         if let Some(max) = max {
             self.heap.make_resizable(b, max);
@@ -440,7 +440,7 @@ fn shared_buffer_ctor(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult
     cx.vm.check_alloc(n.saturating_add(crate::gc::OBJECT_BYTES))?;
     let block = SharedBlock::new(n, max);
     cx.vm.heap.note_alloc(n);
-    let b = cx.vm.alloc_object(Some(p), ObjectKind::ArrayBuffer { data: Vec::new(), detached: false });
+    let b = cx.vm.alloc_object(Some(p), ObjectKind::new_array_buffer(Vec::new()));
     cx.vm.heap.set_shared_block(b, block);
     if let Some(max) = max {
         cx.vm.heap.make_resizable(b, max);

@@ -5,13 +5,18 @@
 //! O(N/256) index validation, generation-cached VAO repacking, per-origin VRAM & context
 //! quotas, 3-slot zero-copy canvas swapchain export, and IPC wire framing.
 
+pub mod bind_layout;
+pub mod bind_state;
 pub mod buffer;
+pub mod compute_pass;
 pub mod hal_session;
 pub mod ipc_stub;
 pub mod pipeline;
+pub mod probe;
 pub mod quota;
 pub mod swapchain;
 pub mod texture;
+pub mod texture_copy;
 pub mod vertex_repack;
 
 use std::collections::HashMap;
@@ -28,28 +33,33 @@ use makepad_web_types::{
     GpuComputePipelineId, GpuDepthStencilAttachment, GpuDevice, GpuDeviceEvent, GpuDeviceId,
     GpuError, GpuLimits, GpuRenderPassCmd, GpuRenderPipelineDesc, GpuRenderPipelineId,
     GpuServiceStats, GpuShaderId, GpuSurfaceId, GpuTexDataLayout, GpuTextureCopyEndpoint,
-    GpuTextureCopyOp, GpuTextureDesc, GpuTextureId, GpuTextureWriteDst, ReadbackTarget,
+    GpuTextureCopyOp, GpuTextureDesc, GpuTextureDimension, GpuTextureId, GpuTextureWriteDst, ReadbackTarget,
     SanitizedAdapterInfo, Web3dApi, WebGlProgramCompileReq, WebGlProgramReflection,
     WgslModuleReflection,
 };
 
 pub use hal_session::HalBackendMode;
 pub use pipeline::{PrecompiledComputeShader, PrecompiledRenderShader};
+pub use probe::{ComputePassProbe, RenderPassProbe};
 pub use quota::QuotaTracker;
 pub use vertex_repack::{RepackOutput, VaoRepackCache};
 
+use bind_state::ViewCharge;
 use buffer::{map_buffer_kind, BufferEntry};
+use compute_pass::{prepare_compute_pass, run_compute_segments};
 use hal_session::{HalHost, HalSession};
 use pipeline::{
-    build_hal_compute_pipeline, build_hal_render_pipeline, hal_dialect_to_shader_target,
-    vertex_layout_signature, ComputePipelineEntry, RenderPipelineEntry, ShaderEntry,
+    build_hal_compute_pipeline, build_hal_render_pipeline, check_workgroup_limits, hal_dialect_to_shader_target,
+    vertex_layout_signature, ComputePipelineEntry, RenderPipelineEntry, ShaderEntry, WgslShader,
 };
+use probe::{with_probes, SharedProbes};
 use swapchain::CanvasSwapchain;
 use texture::{
     build_render_pass_desc, copy_texture_to_texture, ensure_texture_subresource_initialized,
-    estimate_texture_bytes, map_texture_format, map_texture_usage, max_mip_levels, mip_extent,
-    unpack_texture_slice, TextureEntry,
+    estimate_texture_bytes, map_texture_format, map_texture_usage, mip_extent, unpack_texture_slice,
+    validate_texture_size, TextureEntry,
 };
+use texture_copy::{check_readback, readback_subresource};
 
 /// Default HAL shader dialect selected for the current host target.
 pub const fn default_shader_dialect() -> ShaderTargetDialect {
@@ -86,6 +96,7 @@ pub struct HalGpuBackend {
     quota: QuotaTracker,
     limits: GpuLimits,
     shader_limits: ShaderCompileLimits,
+    probes: SharedProbes,
 }
 
 impl Default for HalGpuBackend {
@@ -113,7 +124,18 @@ impl HalGpuBackend {
             quota: QuotaTracker::new(),
             limits,
             shader_limits: ShaderCompileLimits::DEFAULT,
+            probes: SharedProbes::default(),
         }
+    }
+
+    /// What the most recent render pass of this backend's devices bound.
+    pub fn last_render_pass(&self) -> Option<RenderPassProbe> {
+        with_probes(&self.probes, |p| p.render.clone())
+    }
+
+    /// What the most recent compute pass of this backend's devices bound.
+    pub fn last_compute_pass(&self) -> Option<ComputePassProbe> {
+        with_probes(&self.probes, |p| p.compute.clone())
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -159,6 +181,7 @@ impl HalGpuBackend {
             texture_vram_bytes: 0,
             draws_this_submit: 0,
             dispatches_this_submit: 0,
+            probes: self.probes.clone(),
         })
     }
 }
@@ -209,6 +232,7 @@ pub struct HalGpuDevice {
     texture_vram_bytes: u64,
     draws_this_submit: u32,
     dispatches_this_submit: u32,
+    probes: SharedProbes,
 }
 
 impl HalGpuDevice {
@@ -228,6 +252,24 @@ impl HalGpuDevice {
 
     pub fn vao_cache(&self) -> &VaoRepackCache {
         &self.vao_cache
+    }
+
+    /// What this backend's most recent render pass bound (see [`RenderPassProbe`]).
+    pub fn last_render_pass(&self) -> Option<RenderPassProbe> {
+        with_probes(&self.probes, |p| p.render.clone())
+    }
+
+    /// What this backend's most recent compute pass bound (see [`ComputePassProbe`]).
+    pub fn last_compute_pass(&self) -> Option<ComputePassProbe> {
+        with_probes(&self.probes, |p| p.compute.clone())
+    }
+
+    /// Reads `len` bytes at `offset` of a HAL buffer of this device (a buffer, or a view a
+    /// pass bound, as a probe names it).
+    pub fn read_hal_buffer(&mut self, id: HalId, offset: u64, len: u64) -> Result<Vec<u8>, GpuError> {
+        self.sync_lost()?;
+        self.session.flush();
+        self.session.read_buffer(id, offset, len)
     }
 
     pub fn register_precompiled_render_shader(
@@ -296,8 +338,11 @@ impl HalGpuDevice {
             color_attachments,
             depth_stencil_attachment,
         )?;
+        let charge = self.view_charge();
         let prepared = self.session.prepare_render_pass_draws(
             self.limits,
+            charge,
+            desc.pass.samples,
             &mut self.draws_this_submit,
             &self.render_pipelines,
             &mut self.buffers,
@@ -305,31 +350,54 @@ impl HalGpuDevice {
             &mut self.vao_cache,
             commands,
         )?;
+        let mut probe = RenderPassProbe {
+            samples: desc.pass.samples,
+            color: desc.pass.color[..color_attachments.len()].to_vec(),
+            resolved: desc.resolved.clone(),
+            msaa_store_copies: desc.msaa_copies.len() as u32,
+            ..Default::default()
+        };
+        probe.record_last_draw(&prepared);
+        with_probes(&self.probes, |p| p.render = Some(probe));
         self.session
             .submit_render_pass_frame(desc.pass, desc.primary_target, prepared)?;
-        for (tid, mip, layer) in desc.tex_to_mark {
-            if let Some(t) = self.textures.get_mut(&tid) {
-                t.mark_initialized(mip, layer);
-            }
+        for (src, dst, params) in desc.msaa_copies {
+            self.session.copy_texture(src, dst, params);
         }
-        for sid in desc.canvases_used {
+        for (tid, mip, layer, aspects) in desc.tex_to_mark {
+            if let Some(t) = self.textures.get_mut(&tid) { t.mark_aspects(mip, layer, aspects, true); }
+        }
+        for (tid, mip, layer, aspects) in desc.tex_to_discard {
+            if let Some(t) = self.textures.get_mut(&tid) { t.mark_aspects(mip, layer, aspects, false); }
+        }
+        for (sid, stored) in desc.canvases_used {
             if let Some(sw) = self.surfaces.get_mut(&sid) {
-                sw.needs_clear = false;
+                sw.needs_clear = !stored;
             }
         }
         Ok(())
     }
 
+    /// The quota this device's view buffers are charged to.
+    fn view_charge(&self) -> ViewCharge {
+        ViewCharge { quota: self.quota.clone(), origin: self.origin.clone(), limits: self.limits }
+    }
+
     fn execute_compute_pass(&mut self, commands: &[GpuComputePassCmd]) -> Result<(), GpuError> {
-        let dispatches = self.session.prepare_compute_pass_dispatches(
+        let charge = self.view_charge();
+        let segments = prepare_compute_pass(
+            &mut self.session,
             self.limits,
+            charge,
             &mut self.dispatches_this_submit,
             &self.compute_pipelines,
-            &self.buffers,
+            &mut self.buffers,
             &mut self.textures,
             commands,
         )?;
-        self.session.submit_compute_pass_frame(dispatches)
+        let probe = ComputePassProbe::of(&segments);
+        with_probes(&self.probes, |p| p.compute = Some(probe));
+        run_compute_segments(&mut self.session, segments)
     }
 }
 
@@ -344,7 +412,8 @@ impl Drop for HalGpuDevice {
         }
         let freed_vram = self.buffer_vram_bytes
             .saturating_add(self.texture_vram_bytes)
-            .saturating_add(self.surface_vram_bytes);
+            .saturating_add(self.surface_vram_bytes)
+            .saturating_add(self.buffers.values().map(|b| b.view_bytes).sum());
         let pipes = (self.render_pipelines.len() + self.compute_pipelines.len()) as u32;
         self.quota.unregister_device(
             &self.origin, self.id, freed_vram,
@@ -435,18 +504,15 @@ impl GpuDevice for HalGpuDevice {
                 sw.readback_rgba8(&mut self.session, rect)
             }
             ReadbackTarget::Texture { id, mip_level, array_layer } => {
+                let t = self.textures.get(&id).ok_or_else(|| GpuError::Validation("unknown texture".into()))?;
+                check_readback(t, mip_level, array_layer, rect)?;
                 ensure_texture_subresource_initialized(
                     &mut self.textures, &mut self.session, id, mip_level, array_layer,
                 )?;
-                let (hal_id, hal_format, w, h) = {
-                    let t = self.textures.get(&id)
-                        .ok_or_else(|| GpuError::Validation("unknown texture".into()))?;
-                    (t.hal_id, t.hal_format, t.desc.width, t.desc.height)
-                };
-                if rect[2] == 0 || rect[3] == 0 || rect[0] + rect[2] > w || rect[1] + rect[3] > h {
-                    return Err(GpuError::Validation("readback rect out of bounds".into()));
-                }
-                let (status, bytes) = self.session.readback_texture(hal_id, rect)?;
+                let t = self.textures.get(&id)
+                    .ok_or_else(|| GpuError::Validation("unknown texture".into()))?;
+                let hal_format = t.hal_format;
+                let (status, bytes) = readback_subresource(&mut self.session, t, mip_level, array_layer, rect)?;
                 if status == readback::NO_RASTER {
                     let bpp = hal_fmt::texel_bytes(hal_format) as usize;
                     return Ok(vec![0u8; rect[2] as usize * rect[3] as usize * bpp]);
@@ -507,7 +573,7 @@ impl GpuDevice for HalGpuDevice {
             if offset.checked_add(len).is_none_or(|end| end > e.size) {
                 return Err(GpuError::Validation("read_buffer out of bounds".into()));
             }
-            (e.hal_id, !e.usage.contains(GpuBufferUsage::STORAGE) && e.cpu_shadow.is_some())
+            (e.hal_id, !e.usage.contains(GpuBufferUsage::STORAGE) && e.cpu_shadow.is_some() && e.shadow_valid)
         };
         if len == 0 { return Ok(Vec::new()); }
         if use_shadow {
@@ -525,7 +591,9 @@ impl GpuDevice for HalGpuDevice {
             if src_off.checked_add(len).is_none_or(|end| end > s.size) {
                 return Err(GpuError::Validation("copy_buffer source out of bounds".into()));
             }
-            let slice = s.cpu_shadow.as_ref().map(|sh| sh[src_off as usize..(src_off + len) as usize].to_vec());
+            // A storage buffer's shadow is stale once a shader wrote it (as in `read_buffer`).
+            let current = s.shadow_valid && !s.usage.contains(GpuBufferUsage::STORAGE);
+            let slice = s.cpu_shadow.as_ref().filter(|_| current).map(|sh| sh[src_off as usize..(src_off + len) as usize].to_vec());
             (s.hal_id, slice)
         };
         let dst_hal = {
@@ -534,7 +602,11 @@ impl GpuDevice for HalGpuDevice {
             if dst_off.checked_add(len).is_none_or(|end| end > d.size) {
                 return Err(GpuError::Validation("copy_buffer destination out of bounds".into()));
             }
-            if let Some(bytes) = src_bytes { d.write_shadow(dst_off, &bytes); } else { d.generation += 1; }
+            // Without the source's bytes on the CPU, the GPU copy is the only current data.
+            match src_bytes {
+                Some(bytes) => d.write_shadow(dst_off, &bytes),
+                None => { d.shadow_valid = len == 0 && d.shadow_valid; d.generation += 1; }
+            }
             d.hal_id
         };
         self.session.copy_buffer(src_hal, dst_hal, src_off, dst_off, len);
@@ -561,24 +633,17 @@ impl GpuDevice for HalGpuDevice {
             let charge = e.size.max(4);
             self.session.destroy_buffer(e.hal_id);
             if let Some((widened, _)) = e.widened_u16_hal { self.session.destroy_buffer(widened); }
+            for (view, _) in e.views.into_values() { self.session.destroy_buffer(view); }
             self.quota.release_buffer(&self.origin, charge);
+            self.quota.release_vram_only(&self.origin, e.view_bytes);
             self.buffer_vram_bytes = self.buffer_vram_bytes.saturating_sub(charge);
         }
     }
 
     fn create_texture(&mut self, desc: GpuTextureDesc) -> Result<GpuTextureId, GpuError> {
         self.sync_lost()?;
-        if desc.width == 0 || desc.height == 0 || desc.depth_or_array_layers == 0
-            || desc.width > self.limits.max_texture_dim_2d
-            || desc.height > self.limits.max_texture_dim_2d
-            || desc.depth_or_array_layers > self.limits.max_texture_array_layers
-        {
-            return Err(GpuError::Validation("texture dimensions exceed device limits".into()));
-        }
+        validate_texture_size(&desc, &self.limits)?;
         let mips = desc.mip_level_count.max(1);
-        if mips > max_mip_levels(desc.width, desc.height) {
-            return Err(GpuError::Validation("mip_level_count exceeds texture dimensions".into()));
-        }
         let hal_format = map_texture_format(desc.format)?;
         let bytes = estimate_texture_bytes(hal_format, &desc);
         self.quota.reserve_texture(&self.origin, bytes, self.limits)?;
@@ -593,10 +658,11 @@ impl GpuDevice for HalGpuDevice {
 
     fn write_texture(&mut self, dst: GpuTextureWriteDst, data: &[u8], layout: GpuTexDataLayout) -> Result<(), GpuError> {
         self.sync_lost()?;
-        let (hal_id, hal_format, bw, bh, mips, layers) = {
+        let (hal_id, hal_format, bw, bh, mips, layers, volume) = {
             let e = self.textures.get(&dst.texture)
                 .ok_or_else(|| GpuError::Validation("unknown texture id".into()))?;
-            (e.hal_id, e.hal_format, e.desc.width, e.desc.height, e.desc.mip_level_count.max(1), e.desc.depth_or_array_layers.max(1))
+            let volume = e.desc.dimension == GpuTextureDimension::D3;
+            (e.hal_id, e.hal_format, e.desc.width, e.desc.height, e.desc.mip_level_count.max(1), e.desc.depth_or_array_layers.max(1), volume)
         };
         if dst.mip_level >= mips {
             return Err(GpuError::Validation("write_texture mip_level out of bounds".into()));
@@ -617,8 +683,8 @@ impl GpuDevice for HalGpuDevice {
                 )?;
             }
             let unpacked = unpack_texture_slice(data, &layout, hal_format, d)?;
-            self.session.update_texture(
-                hal_id, dst.mip_level as u16, [dst.origin[0], dst.origin[1], layout.width, layout.height], layer, &unpacked,
+            self.session.update_subresource(
+                hal_id, volume, dst.mip_level, [dst.origin[0], dst.origin[1], layout.width, layout.height], layer, &unpacked,
             );
             if full {
                 if let Some(e) = self.textures.get_mut(&dst.texture) { e.mark_initialized(dst.mip_level, layer); }
@@ -630,7 +696,17 @@ impl GpuDevice for HalGpuDevice {
     fn copy_texture(&mut self, op: GpuTextureCopyOp) -> Result<(), GpuError> {
         self.sync_lost()?;
         let [ew, eh, ed] = op.extent;
-        if ew == 0 || eh == 0 { return Ok(()); }
+        if let (
+            GpuTextureCopyEndpoint::Texture { texture, mip_level, origin, aspect },
+            GpuTextureCopyEndpoint::Buffer { buffer, offset, bytes_per_row, rows_per_image },
+        ) = (op.src, op.dst)
+        {
+            return self.copy_texture_to_buffer(
+                texture, mip_level, origin, aspect, buffer, offset, bytes_per_row, rows_per_image, op.extent,
+            );
+        }
+        // A zero-sized copy is a no-op.
+        if ew == 0 || eh == 0 || ed == 0 { return Ok(()); }
         match (op.src, op.dst) {
             (
                 GpuTextureCopyEndpoint::Texture { texture: st, mip_level: sm, origin: so, .. },
@@ -647,34 +723,31 @@ impl GpuDevice for HalGpuDevice {
                     &bytes,
                     GpuTexDataLayout {
                         offset, bytes_per_row, rows_per_image,
-                        width: ew, height: eh, depth_or_array_layers: ed.max(1),
+                        width: ew, height: eh, depth_or_array_layers: ed,
                         flip_y: false, premultiply_alpha: false,
                     },
                 )
             }
             (
-                GpuTextureCopyEndpoint::Texture { texture, mip_level, origin, .. },
-                GpuTextureCopyEndpoint::Buffer { buffer, offset, .. },
-            ) => {
-                let px = self.readback_texture(
-                    ReadbackTarget::Texture { id: texture, mip_level, array_layer: origin[2] },
-                    [origin[0], origin[1], ew, eh],
-                )?;
-                self.write_buffer(buffer, offset, &px)
-            }
-            (
                 GpuTextureCopyEndpoint::Canvas(sid),
                 GpuTextureCopyEndpoint::Texture { texture, mip_level, origin, .. },
             ) => {
-                let src_hal = self.surfaces.get(&sid)
-                    .ok_or_else(|| GpuError::Validation("unknown canvas".into()))?.active_color_tex();
-                let dst_hal = self.textures.get(&texture)
-                    .ok_or_else(|| GpuError::Validation("unknown dst texture".into()))?.hal_id;
-                self.session.copy_texture(src_hal, dst_hal, TextureCopyParams {
-                    src_mip: 0, src_layer: 0, src_origin: [0; 3],
-                    dst_mip: mip_level, dst_layer: origin[2], dst_origin: [origin[0], origin[1], 0],
-                    extent: [ew, eh, 1],
-                });
+                let sw = self.surfaces.get(&sid).ok_or_else(|| GpuError::Validation("unknown canvas".into()))?;
+                let (src_hal, cleared) = (sw.active_color_tex(), sw.needs_clear);
+                let dst = self.textures.get(&texture)
+                    .ok_or_else(|| GpuError::Validation("unknown dst texture".into()))?;
+                let (dst_hal, dst_format) = (dst.hal_id, dst.hal_format);
+                if cleared {
+                    // The canvas reads as cleared (new, presented, or its pass discarded it).
+                    let zeros = texture::zero_subresource_bytes(dst_format, ew, eh)?;
+                    self.session.update_texture(dst_hal, mip_level as u16, [origin[0], origin[1], ew, eh], origin[2], &zeros);
+                } else {
+                    self.session.copy_texture(src_hal, dst_hal, TextureCopyParams {
+                        src_mip: 0, src_layer: 0, src_origin: [0; 3],
+                        dst_mip: mip_level, dst_layer: origin[2], dst_origin: [origin[0], origin[1], 0],
+                        extent: [ew, eh, 1],
+                    });
+                }
                 if let Some(t) = self.textures.get_mut(&texture) { t.mark_initialized(mip_level, origin[2]); }
                 Ok(())
             }
@@ -718,7 +791,7 @@ impl GpuDevice for HalGpuDevice {
         let compiled = compile_wgsl_module(source, None, &[], hal_dialect_to_shader_target(self.session.info().dialect), &self.shader_limits)?;
         let refl = compiled.reflection.clone();
         let id = GpuShaderId(self.alloc_id());
-        self.shaders.insert(id, ShaderEntry::Wgsl(compiled));
+        self.shaders.insert(id, ShaderEntry::Wgsl(WgslShader { module: compiled, source: source.to_string() }));
         Ok((id, refl))
     }
 
@@ -729,9 +802,19 @@ impl GpuDevice for HalGpuDevice {
     fn create_render_pipeline(&mut self, desc: GpuRenderPipelineDesc) -> Result<GpuRenderPipelineId, GpuError> {
         self.sync_lost()?;
         self.quota.reserve_pipeline(&self.origin, self.limits)?;
+        let fragment = match desc.fragment_shader.filter(|f| *f != desc.shader) {
+            Some(fid) => match self.shaders.get(&fid) {
+                Some(f) => Some(f),
+                None => {
+                    self.quota.release_pipeline(&self.origin);
+                    return Err(GpuError::Validation("unknown fragment shader id".into()));
+                }
+            },
+            None => None,
+        };
         let built = match self.shaders.get(&desc.shader)
             .ok_or_else(|| GpuError::Validation("unknown shader id".into()))
-            .and_then(|s| build_hal_render_pipeline(s, &desc, self.session.info().dialect))
+            .and_then(|s| build_hal_render_pipeline(s, fragment, &desc, self.session.info().dialect, &self.shader_limits))
         {
             Ok(b) => b,
             Err(e) => { self.quota.release_pipeline(&self.origin); return Err(e); }
@@ -749,6 +832,7 @@ impl GpuDevice for HalGpuDevice {
             texture_slots: built.texture_slots,
             storage_slots: built.storage_slots,
             custom_ubo_count: built.custom_ubo_count,
+            layout: built.layout,
         });
         Ok(id)
     }
@@ -765,7 +849,8 @@ impl GpuDevice for HalGpuDevice {
         self.quota.reserve_pipeline(&self.origin, self.limits)?;
         let built = match self.shaders.get(&desc.shader)
             .ok_or_else(|| GpuError::Validation("unknown compute shader id".into()))
-            .and_then(|s| build_hal_compute_pipeline(s, &desc, self.session.info().dialect))
+            .and_then(|s| build_hal_compute_pipeline(s, &desc, self.session.info().dialect, &self.shader_limits))
+            .and_then(|b| check_workgroup_limits(b.compute_desc.workgroup, &self.limits).map(|()| b))
         {
             Ok(b) => b,
             Err(e) => { self.quota.release_pipeline(&self.origin); return Err(e); }
@@ -778,6 +863,7 @@ impl GpuDevice for HalGpuDevice {
         self.compute_pipelines.insert(id, ComputePipelineEntry {
             hal_id, desc, compute_desc: built.compute_desc,
             buffer_count: built.buffer_count, texture_count: built.texture_count, sampled_count: built.sampled_count,
+            layout: built.layout,
         });
         Ok(id)
     }

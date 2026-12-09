@@ -10,17 +10,21 @@ use makepad_hal::types::{
     Range, RenderStateDesc, SampledImageBinding, StorageBinding, StorageImageBinding,
 };
 use makepad_web_gpu_shader::{
-    CompiledShaderBlob, CompiledWebGlProgram, CompiledWgslModule, ShaderTargetDialect,
+    CompiledWebGlProgram, CompiledWgslModule, ShaderCompileLimits, ShaderTargetDialect,
 };
 use makepad_web_types::{
     GpuAddressMode, GpuBlendFactor, GpuBlendOperation, GpuCompareFunction, GpuComputePipelineDesc,
-    GpuCullMode, GpuError, GpuFilterMode, GpuFrontFace, GpuPrimitiveTopology,
+    GpuCullMode, GpuError, GpuFilterMode, GpuFrontFace, GpuLimits, GpuPrimitiveTopology,
     GpuRenderPipelineDesc, GpuSamplerDesc, GpuStencilFaceState, GpuStencilOperation,
     GpuVertexBufferLayout, GpuVertexStepMode,
 };
 
+use crate::bind_layout::{
+    webgl_program_binds, wgsl_compute_program, wgsl_render_binds, with_storage, ComputeBindLayout,
+    ProgramBinds, RenderBindLayout,
+};
 use crate::texture::map_texture_format;
-use crate::vertex_repack::{unpacked_word_count, words_to_le_bytes};
+use crate::vertex_repack::unpacked_word_count;
 
 /// Precompiled render shader payload for direct HAL execution (tests & internal utility passes).
 #[derive(Clone, Debug)]
@@ -47,10 +51,18 @@ pub struct PrecompiledComputeShader {
     pub samplers: Vec<ComputeSamplerDesc>,
 }
 
+/// A WGSL module as `HalGpuDevice` keeps it: compiled whole at creation (its reflection and
+/// errors), and its source, from which each pipeline links its own stages with their entry
+/// points and overrides.
+pub struct WgslShader {
+    pub module: CompiledWgslModule,
+    pub source: String,
+}
+
 /// Compiled shader held inside `HalGpuDevice`.
 pub enum ShaderEntry {
     WebGl(CompiledWebGlProgram),
-    Wgsl(CompiledWgslModule),
+    Wgsl(WgslShader),
     PrecompiledRender(PrecompiledRenderShader),
     PrecompiledCompute(PrecompiledComputeShader),
 }
@@ -66,6 +78,8 @@ pub struct RenderPipelineEntry {
     pub texture_slots: u32,
     pub storage_slots: u32,
     pub custom_ubo_count: u32,
+    /// Where draws bind each resource; `None` for precompiled shaders (bound in order).
+    pub layout: Option<RenderBindLayout>,
 }
 
 /// Live compute pipeline metadata held inside `HalGpuDevice`.
@@ -76,6 +90,8 @@ pub struct ComputePipelineEntry {
     pub buffer_count: usize,
     pub texture_count: usize,
     pub sampled_count: usize,
+    /// Where dispatches bind each resource; `None` for precompiled kernels (bound in order).
+    pub layout: Option<ComputeBindLayout>,
 }
 
 pub fn hal_dialect_to_shader_target(hal_d: u32) -> ShaderTargetDialect {
@@ -311,6 +327,35 @@ pub fn unpacked_layout_metrics(layouts: &[GpuVertexBufferLayout]) -> (u32, u32, 
     (vert_words, inst_words, hal_layout)
 }
 
+/// MSL `#define`s placing each attribute of `layouts` in the streams `vertex_repack` builds:
+/// per-vertex and per-instance attributes each packed in location order, `unpacked_word_count`
+/// words apiece (see `emit::metal_vertex_fetch_defaults` in `makepad-web-gpu-shader`).
+pub fn msl_vertex_fetch_defines(layouts: &[GpuVertexBufferLayout]) -> String {
+    use std::fmt::Write;
+    let (mut vert, mut inst) = (Vec::new(), Vec::new());
+    for l in layouts {
+        for a in &l.attributes {
+            let w = unpacked_word_count(a.format);
+            match l.step_mode {
+                GpuVertexStepMode::Vertex => vert.push((a.shader_location, w)),
+                GpuVertexStepMode::Instance { .. } => inst.push((a.shader_location, w)),
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut strides = [0u32; 2];
+    for (stream, attrs) in [&mut vert, &mut inst].into_iter().enumerate() {
+        attrs.sort_unstable();
+        for &(loc, w) in attrs.iter() {
+            let off = strides[stream];
+            writeln!(out, "#define _MP_VA{loc}_I {stream}\n#define _MP_VA{loc}_O {off}\n#define _MP_VA{loc}_N {w}").ok();
+            strides[stream] += w;
+        }
+    }
+    writeln!(out, "#define _MP_VSTRIDE {}\n#define _MP_ISTRIDE {}", strides[0], strides[1].max(1)).ok();
+    out
+}
+
 pub struct BuiltRenderPipeline {
     pub dialect: u32,
     pub blob: Vec<u8>,
@@ -320,12 +365,17 @@ pub struct BuiltRenderPipeline {
     pub texture_slots: u32,
     pub storage_slots: u32,
     pub custom_ubo_count: u32,
+    pub layout: Option<RenderBindLayout>,
 }
 
+/// Builds a render pipeline from its vertex shader entry and, for WebGPU pipelines whose
+/// fragment stage is a separate module, the fragment one.
 pub fn build_hal_render_pipeline(
     shader: &ShaderEntry,
+    fragment: Option<&ShaderEntry>,
     desc: &GpuRenderPipelineDesc,
     target_dialect: u32,
+    limits: &ShaderCompileLimits,
 ) -> Result<BuiltRenderPipeline, GpuError> {
     if desc.color_targets.len() > 4 {
         return Err(GpuError::Validation(
@@ -339,20 +389,27 @@ pub fn build_hal_render_pipeline(
         color_formats[i] = map_texture_format(t.format)?;
         outputs |= 1 << i;
     }
-    if outputs == 0 {
+    // A WGSL pipeline without a fragment stage writes no colour: a zero output mask lets the
+    // HAL leave its (empty) fragment function out.
+    let vertex_only = matches!(shader, ShaderEntry::Wgsl(_)) && desc.fragment_entry.is_none();
+    if outputs == 0 && !vertex_only {
         outputs = 1;
     }
-
-    match shader {
-        ShaderEntry::PrecompiledRender(pre) => {
-            let (vb_w, inst_w, _) = unpacked_layout_metrics(&desc.vertex_buffers);
+    let (vb_w, inst_w, vlayout) = unpacked_layout_metrics(&desc.vertex_buffers);
+    let pdesc = PipelineDesc {
+        outputs,
+        color_formats,
+        instance_stride: inst_w,
+        blend: pipeline_blend::RAW,
+        ..Default::default()
+    };
+    let target = hal_dialect_to_shader_target(target_dialect);
+    let program = match (shader, fragment) {
+        (ShaderEntry::PrecompiledRender(pre), None) => {
             let pdesc = PipelineDesc {
-                outputs,
-                color_formats,
                 instance_stride: pre.instance_stride_words.max(inst_w),
                 storage_push_size: pre.storage_push_size,
-                blend: pipeline_blend::RAW,
-                ..Default::default()
+                ..pdesc
             };
             let blob = CmdWriter::pipeline_blob_with_state(
                 pdesc,
@@ -362,111 +419,76 @@ pub fn build_hal_render_pipeline(
                 &render_state,
             );
             let custom_ubos = pre.bindings.len().saturating_sub(pipeline_binding::BUFFERS) as u32;
-            Ok(BuiltRenderPipeline {
+            return Ok(BuiltRenderPipeline {
                 dialect: pre.dialect,
-                blob,
+                blob: with_storage(blob, &pre.storage),
                 render_state,
                 vertex_stride_words: vb_w,
                 instance_stride_words: pre.instance_stride_words.max(inst_w),
                 texture_slots: pre.texture_count,
                 storage_slots: pre.storage.len() as u32,
                 custom_ubo_count: custom_ubos,
-            })
+                layout: None,
+            });
         }
-        ShaderEntry::WebGl(prog) => {
-            let (vb_w, inst_w, vlayout) = unpacked_layout_metrics(&desc.vertex_buffers);
-            let code = match &prog.blob {
-                CompiledShaderBlob::Text(s) => s.as_bytes().to_vec(),
-                CompiledShaderBlob::SpirV(w) => words_to_le_bytes(w),
-            };
-            let tex_slots = prog
-                .reflection
-                .uniforms
-                .iter()
-                .filter_map(|u| u.sampler_slot)
-                .map(|s| s + 1)
-                .max()
-                .unwrap_or(0);
-            let ubo_count = prog.reflection.uniform_blocks.len().min(8);
-            let mut bindings = vec![
-                pipeline_binding::NONE,
-                pipeline_binding::NONE,
-                pipeline_binding::NONE,
-                pipeline_binding::NONE,
-                pipeline_binding::NONE,
-                tex_slots,
-            ];
-            for i in 0..ubo_count {
-                bindings.push(2 + i as u32);
-            }
-            let pdesc = PipelineDesc {
-                outputs,
-                color_formats,
-                instance_stride: inst_w,
-                blend: pipeline_blend::RAW,
-                ..Default::default()
-            };
-            let blob = CmdWriter::pipeline_blob_with_state(
-                pdesc,
-                &code,
-                &bindings,
-                &vlayout,
-                &render_state,
-            );
-            Ok(BuiltRenderPipeline {
-                dialect: target_dialect,
-                blob,
-                render_state,
-                vertex_stride_words: vb_w,
-                instance_stride_words: inst_w,
-                texture_slots: tex_slots,
-                storage_slots: 0,
-                custom_ubo_count: ubo_count as u32,
-            })
+        (ShaderEntry::WebGl(prog), None) => webgl_program_binds(prog, target)?,
+        (ShaderEntry::Wgsl(vs), None) => wgsl_render_binds(&vs.source, None, desc, target, limits)?,
+        (ShaderEntry::Wgsl(vs), Some(ShaderEntry::Wgsl(fs))) => {
+            wgsl_render_binds(&vs.source, Some(&fs.source), desc, target, limits)?
         }
-        ShaderEntry::Wgsl(module) => {
-            let (vb_w, inst_w, vlayout) = unpacked_layout_metrics(&desc.vertex_buffers);
-            let code = match &module.blob {
-                CompiledShaderBlob::Text(s) => s.as_bytes().to_vec(),
-                CompiledShaderBlob::SpirV(w) => words_to_le_bytes(w),
-            };
-            let bindings = vec![
-                pipeline_binding::NONE,
-                pipeline_binding::NONE,
-                pipeline_binding::NONE,
-                pipeline_binding::NONE,
-                pipeline_binding::NONE,
-                0,
-            ];
-            let pdesc = PipelineDesc {
-                outputs,
-                color_formats,
-                instance_stride: inst_w,
-                blend: pipeline_blend::RAW,
-                ..Default::default()
-            };
-            let blob = CmdWriter::pipeline_blob_with_state(
-                pdesc,
-                &code,
-                &bindings,
-                &vlayout,
-                &render_state,
-            );
-            Ok(BuiltRenderPipeline {
-                dialect: target_dialect,
-                blob,
-                render_state,
-                vertex_stride_words: vb_w,
-                instance_stride_words: inst_w,
-                texture_slots: 0,
-                storage_slots: 0,
-                custom_ubo_count: 0,
-            })
+        (ShaderEntry::PrecompiledCompute(_), _) => {
+            return Err(GpuError::Validation(
+                "cannot create render pipeline from compute-only shader".into(),
+            ))
         }
-        ShaderEntry::PrecompiledCompute(_) => Err(GpuError::Validation(
-            "cannot create render pipeline from compute-only shader".into(),
-        )),
+        (_, Some(_)) => {
+            return Err(GpuError::Validation(
+                "a separate fragment module must be a WGSL module of a WGSL pipeline".into(),
+            ))
+        }
+    };
+    let ProgramBinds { mut code, bindings, storage, layout } = program;
+    if target_dialect == hal_dialect::MSL {
+        // The emitted MSL fetches vertex inputs from the repacked streams this layout makes.
+        let mut src = msl_vertex_fetch_defines(&desc.vertex_buffers).into_bytes();
+        src.append(&mut code);
+        code = src;
     }
+    let blob = CmdWriter::pipeline_blob_with_state(pdesc, &code, &bindings, &vlayout, &render_state);
+    Ok(BuiltRenderPipeline {
+        dialect: target_dialect,
+        blob: with_storage(blob, &storage),
+        render_state,
+        vertex_stride_words: vb_w,
+        instance_stride_words: inst_w,
+        texture_slots: layout.textures.len() as u32,
+        storage_slots: storage.len() as u32,
+        custom_ubo_count: layout.ubos.len() as u32,
+        layout: Some(layout),
+    })
+}
+
+/// WebGPU `createComputePipeline` validation of the entry point's `@workgroup_size` (after
+/// overrides): each dimension within `maxComputeWorkgroupSizeX/Y/Z` and the invocation count
+/// within `maxComputeInvocationsPerWorkgroup`.
+pub fn check_workgroup_limits(wg: [u32; 3], limits: &GpuLimits) -> Result<(), GpuError> {
+    let max = limits.max_compute_workgroup_size;
+    for (axis, (&n, &m)) in ["x", "y", "z"].iter().zip(wg.iter().zip(max.iter())) {
+        if n > m {
+            return Err(GpuError::Validation(format!(
+                "workgroup size {axis} = {n} exceeds maxComputeWorkgroupSize{} ({m})",
+                axis.to_ascii_uppercase()
+            )));
+        }
+    }
+    let invocations = u64::from(wg[0]) * u64::from(wg[1]) * u64::from(wg[2]);
+    if invocations > u64::from(limits.max_compute_invocations) {
+        return Err(GpuError::Validation(format!(
+            "workgroup size {wg:?} has {invocations} invocations, over maxComputeInvocationsPerWorkgroup ({})",
+            limits.max_compute_invocations
+        )));
+    }
+    Ok(())
 }
 
 pub struct BuiltComputePipeline {
@@ -476,12 +498,14 @@ pub struct BuiltComputePipeline {
     pub buffer_count: usize,
     pub texture_count: usize,
     pub sampled_count: usize,
+    pub layout: Option<ComputeBindLayout>,
 }
 
 pub fn build_hal_compute_pipeline(
     shader: &ShaderEntry,
-    _desc: &GpuComputePipelineDesc,
+    desc: &GpuComputePipelineDesc,
     target_dialect: u32,
+    limits: &ShaderCompileLimits,
 ) -> Result<BuiltComputePipeline, GpuError> {
     match shader {
         ShaderEntry::PrecompiledCompute(pre) => {
@@ -501,39 +525,20 @@ pub fn build_hal_compute_pipeline(
                 buffer_count: pre.buffers.len(),
                 texture_count: pre.textures.len(),
                 sampled_count: pre.sampled.len(),
+                layout: None,
             })
         }
         ShaderEntry::Wgsl(module) => {
-            let code = match &module.blob {
-                CompiledShaderBlob::Text(s) => s.as_bytes().to_vec(),
-                CompiledShaderBlob::SpirV(w) => words_to_le_bytes(w),
-            };
-            let wg = module
-                .reflection
-                .entry_points
-                .first()
-                .map(|ep| ep.workgroup_size)
-                .unwrap_or([1, 1, 1]);
-            let compute_desc = ComputeDesc {
-                workgroup: [wg[0].max(1), wg[1].max(1), wg[2].max(1)],
-                param_binding: u32::MAX,
-                group_count_offset: u32::MAX,
-                ..Default::default()
-            };
-            let blob = CmdWriter::compute_pipeline_blob(
-                PipelineDesc::default(),
-                &code,
-                compute_desc,
-                &[],
-                &[],
-            );
+            let target = hal_dialect_to_shader_target(target_dialect);
+            let prog = wgsl_compute_program(&module.source, desc, target, limits)?;
             Ok(BuiltComputePipeline {
                 dialect: target_dialect,
-                blob,
-                compute_desc,
-                buffer_count: 0,
-                texture_count: 0,
-                sampled_count: 0,
+                blob: prog.blob,
+                compute_desc: prog.compute_desc,
+                buffer_count: prog.layout.buffers.len(),
+                texture_count: prog.layout.storage_textures.len(),
+                sampled_count: prog.layout.sampled.len(),
+                layout: Some(prog.layout),
             })
         }
         ShaderEntry::WebGl(_) | ShaderEntry::PrecompiledRender(_) => Err(GpuError::Validation(
@@ -546,6 +551,8 @@ pub fn build_hal_compute_pipeline(
 pub struct PreparedDraw {
     pub draw: Draw,
     pub ext: Option<DrawExt>,
+    /// `(first, count)`: the instances drawn from a base instance (`Draw::inst_ranges`).
+    pub inst_range: Option<[u32; 2]>,
     pub ubufs_extra: [HalId; 4],
     pub textures: Vec<HalId>,
     pub storage: Vec<HalId>,

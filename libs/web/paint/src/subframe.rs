@@ -1,18 +1,20 @@
+#![forbid(unsafe_code)]
 //! Child browsing contexts (`<iframe>`) painted in place.
 //!
 //! A laid-out child document hangs off its parent's [`PaintableTree::subframes`],
 //! keyed by the `<iframe>` box. It is emitted at the iframe's own `Op::Content`
-//! slot, so every parent effect around that slot (clips, transforms, opacity,
-//! filters, z-ordered overlays painted later) applies to the child document in
-//! both rasterizers without either knowing about frames.
+//! slot. The list builder receives the cross-origin spans of the spliced content
+//! so it can close enclosing SVG filters while retaining iframe transforms and clips.
 //!
 //! Cost: one display-list build of the child tree per parent rebuild, O(child boxes).
 
 use crate::background::{content_radii_of, radii};
+use crate::frame_isolation::isolate_cross_origin_mapped;
 use crate::painter::{build_display_list_at_depth, root_wraps_canvas, visible};
 use crate::painter_box::own_overflow_clip_is;
 use makepad_web_layout::{PaintNode, PaintableTree};
 use makepad_web_types::{BorderRadii, DisplayItem, Rect, ScrollId, Size};
+use std::ops::Range;
 
 /// Deepest nesting of child documents painted; deeper frames are left blank.
 pub(crate) const MAX_SUBFRAME_PAINT_DEPTH: u8 = 8;
@@ -30,7 +32,8 @@ fn namespaced(frame_id: u64, id: ScrollId) -> ScrollId {
 /// The canvas stays transparent unless the child's root or body has a background colour of
 /// its own (CSS Backgrounds 3 §2.11.2): a top-level list carries that colour as its clear
 /// `background`, which a frame never uses, so it is filled here under the child's items.
-pub(crate) fn emit_subframe(parent_node: &PaintNode, child_tree: &PaintableTree, depth: u8, out: &mut Vec<DisplayItem>) {
+fn emit_subframe(parent_node: &PaintNode, child_tree: &PaintableTree, depth: u8,
+    out: &mut Vec<DisplayItem>, isolate: &mut Vec<Range<usize>>) {
     let cb = parent_node.content_box;
     if depth >= MAX_SUBFRAME_PAINT_DEPTH || !(cb.width > 0.0 && cb.height > 0.0) || child_tree.nodes.is_empty() {
         return;
@@ -38,6 +41,9 @@ pub(crate) fn emit_subframe(parent_node: &PaintNode, child_tree: &PaintableTree,
     if !visible(&parent_node.style) {
         return;
     }
+    let mut child_isolate = Vec::new();
+    let list = build_display_list_at_depth(child_tree, Size::new(cb.width, cb.height), depth + 1, &mut child_isolate);
+    let (items, remapped) = isolate_cross_origin_mapped(list.items, &child_isolate);
     let content_radii = content_radii_of(radii(&parent_node.style, parent_node.border_box), parent_node.border_box, cb);
     // The iframe's own `overflow: clip` at its content box is already open around this slot.
     let clip = !own_overflow_clip_is(parent_node, cb, content_radii);
@@ -45,19 +51,25 @@ pub(crate) fn emit_subframe(parent_node: &PaintNode, child_tree: &PaintableTree,
         out.push(DisplayItem::PushClip { rect: cb, radii: content_radii });
     }
     out.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, cb.x, cb.y]));
-    let list = build_display_list_at_depth(child_tree, Size::new(cb.width, cb.height), depth + 1);
+    let splice_start = out.len();
     let bg = child_tree.canvas_background;
     let wrapped = child_tree.nodes.first().is_some_and(root_wraps_canvas);
     if child_tree.canvas_background_node.is_some() && !wrapped && bg.a > 0 {
         out.push(DisplayItem::FillRect { rect: Rect::new(0.0, 0.0, cb.width, cb.height), color: bg, radii: BorderRadii::ZERO });
     }
     let frame_id = parent_node.id.map_or(0, |id| u64::from(id.0) + 1);
-    out.reserve(list.items.len() + 2);
-    for item in list.items {
+    let items_base = out.len();
+    out.reserve(items.len() + 2);
+    for item in items {
         out.push(match item {
             DisplayItem::PushScroll { id, offset } => DisplayItem::PushScroll { id: namespaced(frame_id, id), offset },
             other => other,
         });
+    }
+    if child_tree.cross_origin_to_parent {
+        isolate.push(splice_start..out.len());
+    } else {
+        isolate.extend(remapped.into_iter().map(|r| items_base + r.start..items_base + r.end));
     }
     out.push(DisplayItem::PopTransform);
     if clip {
@@ -66,13 +78,14 @@ pub(crate) fn emit_subframe(parent_node: &PaintNode, child_tree: &PaintableTree,
 }
 
 /// Paints the child document of box `index`, when it is an `<iframe>` with one laid out.
-pub(crate) fn emit_node_subframe(tree: &PaintableTree, index: usize, depth: u8, out: &mut Vec<DisplayItem>) {
+pub(crate) fn emit_node_subframe_mapped(tree: &PaintableTree, index: usize, depth: u8,
+    out: &mut Vec<DisplayItem>, isolate: &mut Vec<Range<usize>>) {
     if tree.subframes.is_empty() {
         return;
     }
     let n = &tree.nodes[index];
     if let Some(child) = n.id.and_then(|id| tree.subframes.get(&id)) {
-        emit_subframe(n, child, depth, out);
+        emit_subframe(n, child, depth, out, isolate);
     }
 }
 
@@ -121,6 +134,75 @@ mod tests {
         tree.subframes.insert(LayoutNodeId(2), child_doc(Color::TRANSPARENT));
         let fb = rasterize_display_list(&build_display_list(&tree, tree.viewport), &Default::default());
         assert_eq!(fb.pixel(30, 30), Color::WHITE, "a child without a background shows its parent through");
+    }
+
+    #[test]
+    fn nested_frame_isolation_preserves_same_origin_canvas() {
+        let size = Size::new(40., 30.);
+        let green = Color::rgb(10, 200, 30);
+        let red = Color::rgb(255, 0, 0);
+        let frame = || {
+            let mut f = block(2, 40., 30., Color::TRANSPARENT, vec![]);
+            if let LayoutInputNode::Element { tag, intrinsic_size, .. } = &mut f {
+                *tag = "iframe".into();
+                *intrinsic_size = Some(size);
+            }
+            f
+        };
+        let positioned = |id, position| {
+            let mut item = block(id, 2., 2., Color::BLACK, vec![]);
+            if let LayoutInputNode::Element { style, .. } = &mut item {
+                style.box_style.position = position;
+                style.box_style.inset.top = LengthOrAuto::px(0.);
+            }
+            item
+        };
+        use makepad_web_css::Position;
+        let mut root = block(1, 40., 30., Color::WHITE, vec![positioned(3, Position::Fixed), positioned(4, Position::Sticky), frame()]);
+        if let LayoutInputNode::Element { style, .. } = &mut root {
+            style.box_style.ext.get_or_insert_with(Default::default).filter_css = Some("url(#f)".into());
+        }
+        let mut parent = compute_layout(&root, size, &mut FixedTextMeasurer);
+        let mut middle = compute_layout(&block(1, 40., 30., green, vec![frame()]), size, &mut FixedTextMeasurer);
+        let mut leaf = child_doc(Color::TRANSPARENT);
+        Arc::make_mut(&mut leaf).cross_origin_to_parent = true;
+        middle.subframes.insert(LayoutNodeId(2), leaf);
+        parent.subframes.insert(LayoutNodeId(2), Arc::new(middle));
+        for cross in [false, true] {
+            Arc::make_mut(parent.subframes.get_mut(&LayoutNodeId(2)).unwrap()).cross_origin_to_parent = cross;
+            let check = |list: makepad_web_types::DisplayList, path: &str| {
+                let mut filtered = false;
+                let mut seen = (false, false);
+                for item in list.items {
+                    match item {
+                        DisplayItem::PushSvgFilter { .. } => filtered = true,
+                        DisplayItem::PopFilter => filtered = false,
+                        DisplayItem::FillRect { color, .. } if color == green => {
+                            assert_eq!(filtered, !cross, "{path}: middle canvas"); seen.0 = true;
+                        }
+                        DisplayItem::FillRect { color, .. } if color == red => {
+                            assert!(!filtered, "{path}: cross-origin grandchild"); seen.1 = true;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(seen, (true, true));
+            };
+            check(build_display_list(&parent, size), "full");
+            let index = crate::PaintIndex::build(&parent);
+            let window = crate::build_display_list_windowed(&parent, &index, size, Size::default());
+            assert!(window.fixed_transform_indices.is_empty() && window.sticky_transform_slots.is_empty());
+            assert!(window.has_clipped_fixed && window.has_nonroot_sticky_in_window && window.has_fixed_bg_in_window);
+            check(window.list, "windowed");
+        }
+        // The same cross-origin child in an ordinary scroll window preserves both patch slots.
+        if let LayoutInputNode::Element { style, .. } = &mut root { style.box_style.ext = None; }
+        let mut plain = compute_layout(&root, size, &mut FixedTextMeasurer);
+        plain.subframes = parent.subframes;
+        let index = crate::PaintIndex::build(&plain);
+        let window = crate::build_display_list_windowed(&plain, &index, size, Size::default());
+        assert_eq!((window.fixed_transform_indices.len(), window.sticky_transform_slots.len()), (1, 1));
+        assert!(window.can_shift_scroll(size, makepad_web_types::Point::ZERO));
     }
 
     /// An iframe that clips its own overflow to the same rounded content box the child document

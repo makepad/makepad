@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Wave 4 layout conformance tests: CSS Grid §11.5-11.7 track sizing & indefinite
 //! percentage rows, CSS2 tables/margins/floats/root positioning, Flexbox visibility:collapse
 //! & CSSWG #6794 aspect-ratio & table captions & order abspos painting, CSS Position inline
@@ -58,6 +59,7 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
             children: Vec::new(),
             table_span: TableSpan::ONE,
             intrinsic_size: Some(Size::new(*w, *h)),
+            natural: None,
             image: Some(ImageHandle(1)),
             svg: None,
             canvas: None,
@@ -72,6 +74,7 @@ fn build(engine: &StyleEngine, n: &N, parent: Option<&ComputedStyle>) -> LayoutI
             children: Vec::new(),
             table_span: TableSpan::ONE,
             intrinsic_size: Some(Size::new(300.0, 150.0)),
+            natural: None,
             image: None,
             svg: None,
             canvas: None,

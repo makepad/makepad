@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! HTML boxes that name SVG resources: `filter: url(#f)` (alone or in a chain with filter
 //! functions), `clip-path: url(#c)` and `mask: url(#m)` (Filter Effects 1 §5, CSS Masking 1
 //! §8.2 and §6.1).
@@ -14,7 +15,7 @@
 
 use super::software_svg::SvgPicture;
 use super::software_svg_filter_ops::union_bounds;
-use super::{intersect, pixel_bounds, scale, AhemTextMeasurer, Clip, Frame, Kind, Raster};
+use super::{intersect, pixel_bounds, scale, Clip, Frame, Kind, Raster};
 use crate::effects::{filter_bounds, filter_ops};
 use makepad_svg::filter::{parse_filter_list, SvgFilterStep};
 use makepad_svg::resolve::SvgBudget;
@@ -232,7 +233,7 @@ impl Raster<'_> {
 
     pub(super) fn finish_bridge(&mut self, frame: BridgeFrame) {
         let content = self.layers.pop().expect("svg reference layer");
-        let (mut budget, mut measurer, basis) = (SvgBudget::default(), AhemTextMeasurer, self.viewport_basis());
+        let (mut budget, mut measurer, basis) = (SvgBudget::default(), self.res.text_measurer(), self.viewport_basis());
         match frame {
             BridgeFrame::Filter { outer_clip, pic, steps, bbox, basis, color, source_tainted } => {
                 self.clip = outer_clip;

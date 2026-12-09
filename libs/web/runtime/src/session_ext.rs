@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The `PageSession` side of the per-lane platform API seam. Each lane implements its own
 //! `step_<field>` / `has_pending` / `next_wakeup` helpers in its own file and adds one forwarding
 //! line here, keeping `session.rs` untouched under its line budget.
@@ -16,6 +17,8 @@ use std::time::Duration;
 pub(crate) struct AudioSignals {
     /// A context constructor was refused for want of a grant (`audio_host::origin_allowed`).
     blocked: AtomicBool,
+    /// The origin of the document refused last (a frame's own), for the host's notice.
+    blocked_origin: Option<String>,
     blocked_sent: bool,
     web_audio_active: bool,
     playing: bool,
@@ -23,7 +26,10 @@ pub(crate) struct AudioSignals {
 
 impl AudioSignals {
     #[cfg(feature = "audio")]
-    pub(crate) fn note_blocked(&self) { self.blocked.store(true, Ordering::Relaxed); }
+    pub(crate) fn note_blocked(&mut self, origin: String) {
+        self.blocked.store(true, Ordering::Relaxed);
+        self.blocked_origin = Some(origin);
+    }
 }
 
 impl PageSession {
@@ -99,7 +105,8 @@ impl PageSession {
         let s = &mut self.host.sub.audio_signals;
         if blocked {
             s.blocked_sent = true;
-            events.push(RuntimeEvent::WebAudioBlocked { origin: origin.clone() });
+            let refused = s.blocked_origin.take().unwrap_or_else(|| origin.clone());
+            events.push(RuntimeEvent::WebAudioBlocked { origin: refused });
         }
         if active != s.web_audio_active {
             s.web_audio_active = active;
@@ -142,10 +149,14 @@ impl PageSession {
             .chain(self.host.sub.edit.next_wakeup())
             .chain(self.host.sub.sw_cache.next_wakeup())
             .chain(self.webaudio_has_pending_work().then_some(Duration::ZERO))
+            .chain(self.webaudio_next_wakeup())
             .chain(self.rtc_next_wakeup())
             .chain(self.host.sub.locks.has_pending_work().then_some(Duration::ZERO))
             .chain(self.host.sub.view_transitions.has_pending_work().then_some(Duration::ZERO))
             .chain(self.audio_signals_pending().then_some(Duration::ZERO))
+            // Load-blocking subresources still on the fetch worker: their completions are
+            // taken in a turn, so the page is not idle until they land (one frame apart).
+            .chain((self.outstanding > 0).then_some(Duration::from_millis(16)))
             .min()
     }
 
@@ -154,6 +165,13 @@ impl PageSession {
         return self.host.sub.audio.has_pending_work();
         #[cfg(not(feature = "audio"))]
         false
+    }
+
+    fn webaudio_next_wakeup(&self) -> Option<Duration> {
+        #[cfg(feature = "audio")]
+        return self.host.sub.audio.next_wakeup();
+        #[cfg(not(feature = "audio"))]
+        None
     }
 
     fn rtc_has_pending_work(&self) -> bool {
@@ -247,7 +265,7 @@ impl CorsSetting {
 }
 
 pub(crate) fn format_diag_exception(vm: &mut makepad_js::vm::Vm, h: &crate::js_host::WebHost, value: makepad_js::JsValue) -> String {
-    use makepad_js::{Atom, ObjId, ObjectKind, object::SlotValue, vm::Vm};
+    use makepad_js::{Atom, ObjId, ObjectClass, object::SlotValue, vm::Vm};
     use makepad_web_net::diag::sanitize_diag_text;
 
     fn string_slot(vm: &mut Vm, obj: ObjId, key: Atom) -> Option<String> {
@@ -255,7 +273,7 @@ pub(crate) fn format_diag_exception(vm: &mut makepad_js::vm::Vm, h: &crate::js_h
         Some(vm.str_of(v.as_str_id()?).to_string())
     }
 
-    let Some(obj) = value.as_obj().filter(|&o| matches!(vm.heap.obj(o).kind, ObjectKind::Error)) else {
+    let Some(obj) = value.as_obj().filter(|&o| vm.object_class(o) == ObjectClass::Error) else {
         let tag = if value.is_undefined() { "undefined" } else if value.is_null() { "null" } else if value.is_bool() { "boolean" }
             else if value.is_number() { "number" } else if value.is_bigint() { "bigint" } else if value.is_string() { "string" }
             else if value.is_symbol() { "symbol" } else { "object" };

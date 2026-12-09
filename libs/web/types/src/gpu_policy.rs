@@ -43,6 +43,7 @@ pub enum Web3dOriginDecision {
 #[derive(Default, Debug)]
 pub struct Web3dPermissionStore {
     webgl_default_allow: std::sync::atomic::AtomicBool,
+    webgpu_default_allow: std::sync::atomic::AtomicBool,
     allowed_origins: RwLock<BTreeSet<String>>,
     denied_origins: RwLock<BTreeSet<String>>,
 }
@@ -55,6 +56,10 @@ impl Web3dPermissionStore {
     pub fn set_webgl_default_allow(&self, allow: bool) { self.webgl_default_allow.store(allow, std::sync::atomic::Ordering::Relaxed); }
 
     pub fn webgl_default_allow(&self) -> bool { self.webgl_default_allow.load(std::sync::atomic::Ordering::Relaxed) }
+
+    pub fn set_webgpu_default_allow(&self, allow: bool) { self.webgpu_default_allow.store(allow, std::sync::atomic::Ordering::Relaxed); }
+
+    pub fn webgpu_default_allow(&self) -> bool { self.webgpu_default_allow.load(std::sync::atomic::Ordering::Relaxed) }
 
     pub fn is_allowed(
         &self,
@@ -79,6 +84,7 @@ impl Web3dPermissionStore {
                     return false;
                 }
                 if matches!(api, Web3dApi::WebGl1 | Web3dApi::WebGl2) && self.webgl_default_allow() { return true; }
+                if api == Web3dApi::WebGpu && self.webgpu_default_allow() { return true; }
                 let allowed = self.allowed_origins.read().unwrap_or_else(|e| e.into_inner());
                 allowed.contains(origin)
             }
@@ -186,9 +192,10 @@ pub struct GpuLimits {
 impl GpuLimits {
     pub const DEFAULT: Self = Self {
         max_vram_bytes_per_origin: 512 * 1024 * 1024,
-        max_buffer_size: 128 * 1024 * 1024,
-        max_texture_dim_2d: 4096,
-        max_texture_dim_3d: 512,
+        // WebGPU spec defaults (`maxBufferSize`, `maxTextureDimension1D/2D`, `maxTextureDimension3D`).
+        max_buffer_size: 256 * 1024 * 1024,
+        max_texture_dim_2d: 8192,
+        max_texture_dim_3d: 2048,
         max_texture_array_layers: 256,
         max_buffers_per_origin: 4096,
         max_textures_per_origin: 2048,
@@ -288,5 +295,13 @@ mod tests {
         assert_eq!(limits.max_contexts_per_origin, 4);
         assert_eq!(limits.max_color_attachments, 4);
         assert_eq!(limits.max_vram_bytes_per_origin, 512 * 1024 * 1024);
+        // The WebGPU spec defaults every adapter must at least offer.
+        assert_eq!(limits.max_buffer_size, 268_435_456, "maxBufferSize spec default");
+        assert_eq!(limits.max_texture_dim_2d, 8192, "maxTextureDimension1D/2D spec default");
+        assert_eq!(limits.max_texture_dim_3d, 2048, "maxTextureDimension3D spec default");
+        assert_eq!(limits.max_texture_array_layers, 256, "maxTextureArrayLayers spec default");
+        assert_eq!(limits.max_compute_workgroup_size, [256, 256, 64], "maxComputeWorkgroupSize spec defaults");
+        assert_eq!(limits.max_compute_invocations, 256, "maxComputeInvocationsPerWorkgroup spec default");
+        assert_eq!(limits.max_compute_workgroups_per_dim, 65_535, "maxComputeWorkgroupsPerDimension spec default");
     }
 }

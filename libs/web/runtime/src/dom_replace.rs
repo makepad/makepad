@@ -10,7 +10,7 @@ use makepad_web_dom::{NodeData, NodeId};
 fn clear_focus_in(h: &mut WebHost, subtree: NodeId) {
     if h.input.focus.is_some_and(|f| h.page.dom.contains(subtree, f)) {
         if let Some(old) = h.input.focus.take() {
-            h.page.dom.set_pseudo_state(old, makepad_web_dom::PseudoState::FOCUS, false);
+            crate::hover_fast::clear_focus_pseudo(h, old);
             h.dirty.style = true;
         }
     }
@@ -31,6 +31,7 @@ pub(crate) fn detach(h: &mut WebHost, node: NodeId) {
     }
     h.page.dom.detach_with_transient(node);
     h.detached_roots.insert(node);
+    crate::style_patch::prune_cached_styles(h, node, true, true);
 }
 
 fn finish_inserted(h: &mut WebHost, parent: NodeId, moved: &[NodeId], run_scripts: bool) {
@@ -82,7 +83,6 @@ fn finish_inserted(h: &mut WebHost, parent: NodeId, moved: &[NodeId], run_script
     if run_scripts {
         crate::scripts::script_connected(h, parent);
     }
-    h.dirty.hints = true;
 }
 
 /// Atomic `replace_child` (`Node.replaceChild`, `ChildNode.replaceWith`, `outerHTML`).
@@ -123,6 +123,7 @@ fn replace_impl(
     } else {
         vec![child]
     };
+    let moved_was_connected: Vec<bool> = moved.iter().map(|&n| h.is_in_active_doc(n)).collect();
     let queued = (h.custom_elements.reactions.len(), h.shadow.pending_slotchanges.len());
     for &n in moved.iter().rev() {
         if let Some(old_p) = h.page.dom.parent(n) {
@@ -156,6 +157,14 @@ fn replace_impl(
     }
     if old != child {
         h.detached_roots.insert(old);
+        crate::style_patch::prune_cached_styles(h, old, true, true);
+    }
+    if !h.is_in_active_doc(parent) {
+        for (&c, &was_connected) in moved.iter().zip(&moved_was_connected) {
+            if was_connected {
+                crate::style_patch::prune_cached_styles(h, c, true, true);
+            }
+        }
     }
     finish_inserted(h, parent, &moved, run_scripts);
     Ok(())
@@ -240,6 +249,7 @@ pub(crate) fn replace_all_nodes(
         }
         Some(node) => vec![node],
     };
+    let moved_was_connected: Vec<bool> = moved.iter().map(|&n| h.is_in_active_doc(n)).collect();
     let queued = (h.custom_elements.reactions.len(), h.shadow.pending_slotchanges.len());
     for &old in &existing {
         let owner = h.owner_document(old);
@@ -274,6 +284,14 @@ pub(crate) fn replace_all_nodes(
     for old in existing {
         if !moved.contains(&old) {
             h.detached_roots.insert(old);
+            crate::style_patch::prune_cached_styles(h, old, true, true);
+        }
+    }
+    if !h.is_in_active_doc(parent) {
+        for (&c, &was_connected) in moved.iter().zip(&moved_was_connected) {
+            if was_connected {
+                crate::style_patch::prune_cached_styles(h, c, true, true);
+            }
         }
     }
     finish_inserted(h, parent, &moved, run_scripts);

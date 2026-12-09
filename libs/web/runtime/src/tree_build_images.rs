@@ -276,7 +276,6 @@ pub(crate) fn css_image(pictures: &Pictures, source: &ImageSource, style: &Compu
 /// box at the start of the item (`inside`) or as its outside marker. `None` for `none`, a
 /// picture that failed, or one not yet asked for (the marker then falls back to
 /// `list-style-type`, CSS Lists 3 §3.2).
-#[cfg_attr(not(test), expect(dead_code, reason = "wired to the marker once the cascade computes `list-style-image`"))]
 pub(crate) fn materialize_list_style_image(pictures: &Pictures, css: &str, item: &ComputedStyle) -> Option<CssImage> {
     let mut layers = image_list_sources(css);
     if layers.len() != 1 {
@@ -286,6 +285,22 @@ pub(crate) fn materialize_list_style_image(pictures: &Pictures, css: &str, item:
 }
 
 impl Pictures {
+    /// The picture of an `outside` list item's `list-style-image` at its density, once it has
+    /// loaded; an `inside` one is an inline box of the item's contents instead.
+    pub(super) fn marker_picture(&self, item: &ComputedStyle) -> Option<BgPicture> {
+        let position = item.inherited.ext.as_deref().and_then(|e| e.extra(PropId::ListStylePosition));
+        if position == Some("inside") {
+            return None;
+        }
+        let css = super::carousel::list_style_image(item)?;
+        let (picture, natural) = match materialize_list_style_image(self, css, item)? {
+            CssImage::Raster(handle, size) => (PictureRef::Image(handle), size),
+            CssImage::Svg(handle, size) => (PictureRef::Svg(handle), size),
+            CssImage::Pending => return None,
+        };
+        Some(BgPicture { picture, natural })
+    }
+
     /// `image(a, b, color)` layers show their first source that loads; while one before it is
     /// still loading, nothing; when none loads, their colour as a solid image.
     pub(super) fn resolve_image_fallbacks(&self, bs: &mut makepad_web_css::BoxStyle, style: &ComputedStyle) {
@@ -372,8 +387,9 @@ fn document_refs(css: &str) -> Vec<(usize, usize, &str)> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(open) = lower[at..].find("url(").map(|i| i + at + 4) {
-        let Some(close) = lower[open..].find(')').map(|i| i + open) else { break };
-        at = close;
+        let Some(end) = crate::page::css_urls::call_end(css, open) else { break };
+        let close = end - 1;
+        at = end;
         let value = css[open..close].trim().trim_matches(|c| c == '"' || c == '\'').trim();
         let remote = value.split_once('#').is_some_and(|(doc, id)| !doc.trim().is_empty() && !id.is_empty());
         if remote && !value.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) && !value.starts_with(SVG_HANDLE_URL) {
@@ -516,6 +532,53 @@ mod tests {
         let letter = used.box_style.first_letter.expect("the block keeps its ::first-letter style");
         assert_eq!(letter.box_style.background_pictures, vec![Some(BgPicture { picture: PictureRef::Image(ImageHandle(4)), natural: Size::new(10.0, 6.0) })],
             "a ::first-letter background url() gets the decoded picture");
+    }
+
+    #[test]
+    fn list_style_image_image_set_populates_style_ext_marker_picture() {
+        use std::sync::Arc;
+        let (handle, natural) = (ImageHandle(3), Size::new(80.0, 40.0));
+        let pictures = pictures_with("m.png", ImageState::Raster { handle, size: natural });
+        let mut item = ComputedStyle::default();
+        item.box_style.display = makepad_web_css::Display::ListItem;
+        let mut ext = makepad_web_css::style_ext::InheritedExt::default();
+        ext.set_extra(PropId::ListStyleImage, Some(r#"image-set(url("m.png") 2x)"#.into()));
+        Arc::make_mut(&mut item.inherited).ext = Some(Arc::new(ext));
+        let marker = pictures.used_style(&item).box_style.ext.and_then(|e| e.marker_picture);
+        assert_eq!(marker, Some(BgPicture { picture: PictureRef::Image(handle), natural: Size::new(40.0, 20.0) }),
+            "an outside marker's picture, at its 2x density, for the marker painter");
+        // `::first-line` background layers resolve like the block's.
+        let mut line = ComputedStyle::default();
+        line.box_style.background_images = vec![BackgroundImage::Url("m.png".into())];
+        let mut block = ComputedStyle::default();
+        block.box_style.ext = Some(Box::new(makepad_web_css::style_ext::StyleExt { first_line: Some(Arc::new(line)), ..Default::default() }));
+        let line = pictures.used_style(&block).box_style.ext.and_then(|e| e.first_line).expect("the block keeps its ::first-line style");
+        assert_eq!(line.box_style.background_pictures, vec![Some(BgPicture { picture: PictureRef::Image(handle), natural })]);
+        // An inside marker's picture is an inline replaced box at the start of the item, in place of its text marker.
+        let mut page = crate::PageSession::new(Size::new(400., 300.), crate::RuntimeConfig { enable_js: false, ..Default::default() });
+        let html = "<style>body{margin:0}ul{margin:0;padding:0}li{list-style-position:inside;list-style-image:image-set(url(m.png) 2x)}\
+            #n::marker,#o::marker{content:none}#o{list-style-position:outside}</style><ul><li id=i>x</li><li id=n>y</li><li id=o>z</li></ul>";
+        page.handle_command(makepad_web_types::PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html.into() }, &mut makepad_web_types::FixedTextMeasurer);
+        let index = *page.host.page.pictures.background_urls.get("m.png").expect("the marker picture is requested");
+        page.host.page.pictures.states[index] = ImageState::Raster { handle, size: natural };
+        page.host.dirty.style = true;
+        page.host.ensure_layout_for_js();
+        let li = page.host.page.dom.get_element_by_id(page.host.page.doc, "i").expect("the item");
+        let tree = page.paint_tree();
+        let item = tree.find(super::super::layout_id(li)).expect("the item's box");
+        assert!(item.marker.is_none(), "the picture replaces the text marker");
+        assert!(item.style.box_style.ext.as_deref().and_then(|e| e.marker_picture.as_ref()).is_none(),
+            "an inside item has no outside marker picture to paint twice");
+        let mut images = tree.nodes.iter().filter(|n| n.intrinsic_size == Some(Size::new(40.0, 20.0)));
+        let image = images.next().expect("the marker picture's box");
+        assert_eq!((image.border_box.x, image.border_box.width, image.border_box.height), (0.0, 40.0, 20.0), "it starts the line at its density's size");
+        assert!(images.next().is_none(), "`::marker` with `content: none` shows no inside picture");
+        for id in ["n", "o"] {
+            let none = page.host.page.dom.get_element_by_id(page.host.page.doc, id).expect("a suppressed item");
+            let none = tree.find(super::super::layout_id(none)).expect("the suppressed item's box");
+            assert!(none.marker.is_none() && none.style.box_style.ext.as_deref().and_then(|e| e.marker_picture.as_ref()).is_none(),
+                "nor any marker or outside picture ({id})");
+        }
     }
 
     #[test]

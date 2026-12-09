@@ -279,4 +279,17 @@ impl GuestRam {
         }
         self.pages[..self.valid_pages].to_vec()
     }
+
+    pub(crate) fn from_snapshot_pages(base: u64, pages: &[PageSlot]) -> Result<Self, SoftVmError> {
+        let size = (pages.len() as u64).checked_mul(PAGE_SIZE).ok_or(SoftVmError::InvalidSnapshot("RAM extent"))?;
+        let mut ram = Self::new(base, size)?;
+        for (out, page) in ram.pages.iter_mut().zip(pages) {
+            *out = match page {
+                PageSlot::Zero => PageSlot::Zero,
+                PageSlot::Shared(p) => PageSlot::Shared(p.clone()),
+                PageSlot::Private(_) => return Err(SoftVmError::InvalidSnapshot("private snapshot page")),
+            };
+        }
+        Ok(ram)
+    }
 }

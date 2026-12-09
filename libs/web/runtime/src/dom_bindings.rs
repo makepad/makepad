@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! DOM tree interfaces, selector lookup and changes to the live arena.
 pub(crate) use crate::dom_replace::{detach, replace, replace_all_nodes};
 use crate::custom_elements_js::{inserted, mutated, removing, upgrade_new};
@@ -10,7 +11,6 @@ use makepad_web_dom::{Dom, HtmlParser, Namespace, NodeData, NodeId, MAX_TREE_DEP
 use makepad_web_dom::{DOCUMENT_POSITION_CONTAINED_BY as CONTAINED_BY, DOCUMENT_POSITION_CONTAINS as CONTAINS,
     DOCUMENT_POSITION_DISCONNECTED as DISCONNECTED, DOCUMENT_POSITION_FOLLOWING as FOLLOWING,
     DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC as SPECIFIC, DOCUMENT_POSITION_PRECEDING as PRECEDING};
-
 const NODE_CONSTANTS: [(&str, u16); 18] = [("ELEMENT_NODE",1),("ATTRIBUTE_NODE",2),("TEXT_NODE",3),("CDATA_SECTION_NODE",4),
     ("ENTITY_REFERENCE_NODE",5),("ENTITY_NODE",6),("PROCESSING_INSTRUCTION_NODE",7),("COMMENT_NODE",8),("DOCUMENT_NODE",9),
     ("DOCUMENT_TYPE_NODE",10),("DOCUMENT_FRAGMENT_NODE",11),("NOTATION_NODE",12),("DOCUMENT_POSITION_DISCONNECTED",DISCONNECTED),
@@ -196,7 +196,7 @@ pub(crate) fn install(vm: &mut Vm, host: &WebHost) {
         (host.protos["CharacterData"], &["before","after","replaceWith","remove"][..]),
         (host.protos["DocumentType"], &["before","after","replaceWith","remove"][..]),
     ] {
-        let unsc = vm.alloc_object(None, makepad_js::ObjectKind::Ordinary);
+        let unsc = vm.alloc_ordinary(None);
         for &k in names {
             let atom = vm.atoms.intern(k);
             vm.define_value(unsc, atom, JsValue::TRUE, PropFlags::DEFAULT);
@@ -235,7 +235,7 @@ pub(crate) fn install(vm: &mut Vm, host: &WebHost) {
     for p in [d,e,f] {
         method(vm,p,"querySelector",1,|cx,t,a| query(cx,t,a,"first"));
         method(vm,p,"querySelectorAll",1,|cx,t,a| query(cx,t,a,"all"));
-        method(vm,p,"moveBefore",2,move_before);
+        method(vm,p,"moveBefore",2,crate::dom_node_ops::move_before);
     }
     method(vm,e,"matches",1,|cx,t,a| query(cx,t,a,"matches"));
     method(vm,e,"webkitMatchesSelector",1,|cx,t,a| query(cx,t,a,"matches"));
@@ -385,7 +385,7 @@ pub(crate) fn maybe_reap_dom(cx: &mut JsContext, count: usize) -> JsResult<()> {
     })?;
     if over {
         cx.collect_garbage();
-        with_host(cx, |_, h| { h.reap_detached_dom_force(); Ok(()) })?;
+        with_host(cx, |_, h| { h.last_noop_reap = None; h.reap_detached_dom_force(); Ok(()) })?;
     }
     Ok(())
 }
@@ -540,7 +540,6 @@ fn set(cx: &mut JsContext, t: JsValue, args: &[JsValue], key: &str) -> JsResult<
             _ => unreachable!(),
         }
         if matches!(key,"textContent"|"scriptText"|"innerHTML"|"setHTMLUnsafe") { crate::scripts::script_connected(h,n); }
-        h.dirty.hints |= matches!(key,"innerHTML"|"outerHTML"|"setHTMLUnsafe");
         Ok(JsValue::UNDEFINED)
     })?;
     mutated(cx,value)
@@ -576,13 +575,67 @@ fn attach_declarative_shadows_in(h: &mut WebHost, root: NodeId) -> Vec<NodeId> {
     created
 }
 
+fn is_simple_css_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let first_ok = b[0].is_ascii_alphabetic()
+        || b[0] == b'_'
+        || (b[0] == b'-' && b.len() >= 2 && (b[1].is_ascii_alphabetic() || b[1] == b'_' || b[1] == b'-'));
+    first_ok && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+enum FastSimpleSelector<'a> {
+    Class(&'a str),
+    Id(&'a str),
+    Tag(&'a str),
+}
+
+fn fast_simple_selector(raw: &str) -> Option<FastSimpleSelector<'_>> {
+    // CSS Syntax §4.2 whitespace is strictly ASCII space/tab/LF/CR/FF (never U+00A0 NBSP).
+    let s = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
+    if let Some(cls) = s.strip_prefix('.') {
+        is_simple_css_ident(cls).then_some(FastSimpleSelector::Class(cls))
+    } else if let Some(id) = s.strip_prefix('#') {
+        is_simple_css_ident(id).then_some(FastSimpleSelector::Id(id))
+    } else if is_simple_css_ident(s) {
+        Some(FastSimpleSelector::Tag(s))
+    } else {
+        None
+    }
+}
+
 fn query(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
     if a.is_empty() { return Err(cx.vm.type_error("Missing selector argument")); }
     let query = cx.to_string(a[0])?;
     with_host(cx,|vm,h| {
         let n = h.node(vm,t,HostClass::Node)?;
         let dom = &h.page.dom;
-        let result = if op == "id" { dom.get_element_by_id(n,&query) } else {
+        let result = if op == "id" { dom.get_element_by_id(n,&query) } else if let Some(fast) = fast_simple_selector(&query) {
+            let doc = h.owner_document(n);
+            let xml_doc = h.documents.xml.contains(&doc);
+            let matches = |el: &NodeId| dom.element_data(*el).is_some_and(|e| match fast {
+                FastSimpleSelector::Class(c) => e.has_class(c),
+                FastSimpleSelector::Id(id) => e.id() == Some(id),
+                FastSimpleSelector::Tag(tag) => {
+                    if !xml_doc && h.element_namespace(*el, e.ns).0 == "http://www.w3.org/1999/xhtml" {
+                        e.tag.eq_ignore_ascii_case(tag)
+                    } else {
+                        e.tag == tag
+                    }
+                }
+            });
+            match op {
+                "closest" => std::iter::once(n).chain(dom.ancestors(n)).find(matches),
+                "matches" => return Ok(JsValue::from_bool(matches(&n))),
+                "all" => {
+                    let nodes = dom.descendants(n).filter(|&el| el != n && matches(&el)).collect();
+                    return Ok(crate::collections_js::wrap_node_list(vm, h, nodes));
+                }
+                _ => dom.descendants(n).find(|&el| el != n && matches(&el)),
+            }
+        } else {
             let selectors = crate::selector_query::parse_query_selector(&query)
                 .map_err(|_| h.dom_exception(vm,"SyntaxError","Invalid CSS selector"))?;
             let doc = h.owner_document(n);
@@ -603,7 +656,7 @@ fn query(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<Js
     })
 }
 
-fn mutate(cx: &mut JsContext, this: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
+pub(crate) fn mutate(cx: &mut JsContext, this: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
     let value = with_host(cx,|vm,h| {
         let parent = h.node(vm,this,HostClass::Node)?;
         if op == "remove" { detach(h,parent); return Ok(JsValue::UNDEFINED); }
@@ -684,15 +737,15 @@ pub(crate) fn insert(vm: &mut Vm, h: &mut WebHost, parent: NodeId, child: NodeId
             crate::ranges::removing(h,n);
         }
     }
-    let old_parents: Vec<(NodeId, Option<NodeId>)> = moved.iter().map(|&n| (n, h.page.dom.parent(n))).collect();
-    for &(n, old_p) in &old_parents {
+    let old_parents: Vec<(NodeId, Option<NodeId>, bool)> = moved.iter().map(|&n| (n, h.page.dom.parent(n), h.is_in_active_doc(n))).collect();
+    for &(n, old_p, _) in &old_parents {
         if let Some(old_p) = old_p {
             crate::html_controls::sync_select_before_move(h, Some(old_p), n);
             crate::shadow_js::signal_slot_if_empty(h, old_p);
             h.media.open_popovers.remove(&n);
             if h.input.focus.is_some_and(|f| h.page.dom.contains(n, f)) {
                 if let Some(old) = h.input.focus.take() {
-                    h.page.dom.set_pseudo_state(old, makepad_web_dom::PseudoState::FOCUS, false);
+                    crate::hover_fast::clear_focus_pseudo(h, old);
                     h.dirty.style = true;
                 }
             }
@@ -724,8 +777,12 @@ pub(crate) fn insert(vm: &mut Vm, h: &mut WebHost, parent: NodeId, child: NodeId
     if h.is_in_active_doc(parent) && h.page.dom.element_data(parent).is_some_and(|e| crate::scripts::is_script_el(e) && !e.parser_inserted && !e.already_started) {
         crate::scripts::script_connected(h, parent);
     }
-    for (c, old_p) in old_parents {
+    let parent_connected = h.is_in_active_doc(parent);
+    for (c, old_p, was_connected) in old_parents {
         h.detached_roots.remove(&c);
+        if !parent_connected && was_connected {
+            crate::style_patch::prune_cached_styles(h, c, true, true);
+        }
         crate::html_controls::sync_select_after_change(h, old_p, parent, c);
         inserted(h,c);
         if h.is_in_active_doc(c) {
@@ -758,95 +815,7 @@ pub(crate) fn insert(vm: &mut Vm, h: &mut WebHost, parent: NodeId, child: NodeId
         }
     }
     crate::scripts::script_connected(h,parent);
-    h.dirty.hints = true;
     Ok(())
-}
-
-/// WHATWG DOM §4.2.6 `ParentNode.prototype.moveBefore(node, child)`.
-fn move_before(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
-    if a.len() < 2 { return Err(cx.vm.type_error("moveBefore requires 2 arguments")); }
-    with_host(cx, |vm, h| {
-        let parent = h.node(vm, t, HostClass::Node)?;
-        let node = h.node(vm, a[0], HostClass::Node)?;
-        let child = if a[1].is_nullish() { None } else { Some(h.node(vm, a[1], HostClass::Node)?) };
-        let dom = &h.page.dom;
-        let invalid = |vm: &mut Vm| h.dom_exception(vm, "HierarchyRequestError", "Invalid moveBefore operation");
-        if h.attrs.nodes.contains_key(&parent) || h.attrs.nodes.contains_key(&node) { return Err(invalid(vm)); }
-        let p_node = dom.node(parent).ok_or_else(|| invalid(vm))?;
-        if !(p_node.is_document() || p_node.is_element() || p_node.is_fragment() || p_node.is_shadow_root()) {
-            return Err(invalid(vm));
-        }
-        let n_node = dom.node(node).ok_or_else(|| invalid(vm))?;
-        if !(n_node.is_element() || matches!(n_node.data, NodeData::Text(_) | NodeData::Comment(_))) {
-            return Err(invalid(vm));
-        }
-        if dom.composed_root(parent) != dom.composed_root(node) {
-            return Err(invalid(vm));
-        }
-        if dom.is_shadow_including_ancestor(node, parent) {
-            return Err(invalid(vm));
-        }
-        if child.is_some_and(|c| dom.parent(c) != Some(parent)) {
-            return Err(h.dom_exception(vm, "NotFoundError", "Reference child is not a child of parent"));
-        }
-        let old_self = (dom.parent(node) == Some(parent)).then_some(node);
-        validate_insert(vm, h, parent, node, child, old_self)?;
-        check_insert_depth(vm, &h.page.dom, parent, node, child)?;
-        let old_parent = h.page.dom.parent(node);
-        crate::html_controls::sync_select_before_move(h, old_parent, node);
-        if !h.ranges.is_empty() || !h.traversals.is_empty() {
-            crate::traversal::removing(h, node);
-            crate::ranges::removing(h, node);
-        }
-        crate::shadow_js::signal_for(h, node);
-        crate::shadow_js::signal_slots_in(h, node);
-        if let Some(op) = old_parent {
-            crate::shadow_js::signal_slot_if_empty(h, op);
-            h.page.dom.attach_transient_observers(node, op);
-            h.transient_mutations_pending = true;
-        }
-        if let Err(err) = h.page.dom.move_before(parent, node, child) {
-            return Err(h.dom_exception(vm, &err.to_string(), "Invalid moveBefore operation"));
-        }
-        crate::shadow_js::signal_slot_if_empty(h, parent);
-        crate::ranges::inserted(h, parent, node, 1);
-        crate::html_controls::sync_select_after_change(h, old_parent, parent, node);
-        crate::custom_elements_js::moved(h, node);
-        h.dirty.hints = true;
-        h.dirty.style = true;
-        h.dirty.layout = true;
-        Ok(JsValue::UNDEFINED)
-    })?;
-    mutated(cx, JsValue::UNDEFINED)
-}
-
-/// True when two nodes are equal as `Node.isEqualNode` compares them.
-fn equal_nodes(h: &WebHost, a: NodeId, b: NodeId) -> bool {
-    let dom = &h.page.dom;
-    let mut stack = vec![(a,b)];
-    while let Some((a,b)) = stack.pop() {
-        let (Some(x),Some(y)) = (dom.node(a),dom.node(b)) else { return false };
-        if h.attrs.nodes.get(&a).map(|v|(&v.name,h.attr_value(v))) != h.attrs.nodes.get(&b).map(|v|(&v.name,h.attr_value(v))){return false;}
-        if h.documents.cdata.contains(&a) != h.documents.cdata.contains(&b) || h.documents.instructions.get(&a) != h.documents.instructions.get(&b) { return false; }
-        let same = match (&x.data,&y.data) {
-            (NodeData::Element(p),NodeData::Element(q)) => {
-                let aa = h.attrs.snapshot(dom, a);
-                let bb = h.attrs.snapshot(dom, b);
-                h.element_namespace(a,p.ns) == h.element_namespace(b,q.ns) && p.tag == q.tag
-                    && aa.len() == bb.len()
-                    && aa.iter().all(|(ns, _, loc, _, val)| bb.iter().any(|(ns2, _, loc2, _, val2)| ns == ns2 && loc == loc2 && val == val2))
-            }
-            (NodeData::Text(p),NodeData::Text(q)) | (NodeData::Comment(p),NodeData::Comment(q)) => p == q,
-            (NodeData::Doctype(p),NodeData::Doctype(q)) => p.name == q.name && p.public_id == q.public_id && p.system_id == q.system_id,
-            (NodeData::Document {..},NodeData::Document {..}) | (NodeData::Fragment {..},NodeData::Fragment {..})
-                | (NodeData::ShadowRoot {..},NodeData::ShadowRoot {..}) => true,
-            _ => false,
-        };
-        let (ca,cb): (Vec<_>,Vec<_>) = (dom.children(a).collect(),dom.children(b).collect());
-        if !same || ca.len() != cb.len() { return false; }
-        stack.extend(ca.into_iter().zip(cb));
-    }
-    true
 }
 
 fn node_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<JsValue> {
@@ -869,7 +838,7 @@ fn node_op(cx: &mut JsContext, t: JsValue, a: &[JsValue], op: &str) -> JsResult<
             "getRootNode" => if flag { dom.composed_root(n) } else { dom.subtree_root(n) },
             "compareDocumentPosition" => return Ok(JsValue::from_i32(i32::from(dom.compare_document_position(n,other.unwrap())))),
             "isSameNode" => return Ok(JsValue::from_bool(other == Some(n))),
-            "isEqualNode" => return Ok(JsValue::from_bool(other.is_some_and(|o| equal_nodes(h,n,o)))),
+            "isEqualNode" => return Ok(JsValue::from_bool(other.is_some_and(|o| crate::dom_node_ops::equal_nodes(h,n,o)))),
             "normalize" => {
                 crate::ranges::normalize(h,n);
                 return Ok(JsValue::UNDEFINED);

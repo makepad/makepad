@@ -78,15 +78,18 @@ pub(crate) fn is_cj_lang(lang: Option<&str>) -> bool {
     let Some(lang) = lang else { return false };
     let mut tags = lang.split(['-', '_']);
     let primary = tags.next().unwrap_or("");
+    if primary.len() <= 1 { return false; }
+    if let Some(script) = tags.take_while(|t| t.len() != 1)
+        .find(|t| t.len() == 4 && t.bytes().all(|c| c.is_ascii_alphabetic())) {
+        return ["Hani", "Hans", "Hant", "Hrkt", "Hira", "Kana", "Jpan"].iter().any(|t| script.eq_ignore_ascii_case(t));
+    }
     primary.eq_ignore_ascii_case("ja") || primary.eq_ignore_ascii_case("zh")
-        || tags.any(|t| ["Hani", "Hans", "Hant", "Hrkt", "Hira", "Kana", "Jpan"].iter().any(|s| t.eq_ignore_ascii_case(s)))
 }
 
 /// CSS Text 3 §5.3: `loose` breaks around the East Asian `PR` / `PO` numerics only in
-/// Chinese and Japanese text. `None` is content whose language has not reached layout
-/// yet; it keeps the relaxation, as the CJ-only hyphens stay off for it.
+/// Chinese and Japanese text.
 fn loose_numerics(lang: Option<&str>) -> bool {
-    lang.is_none() || is_cj_lang(lang)
+    is_cj_lang(lang)
 }
 
 /// The `(no break before, no break after)` CSS Text 3 §5.3 gives `ch` under `mode` in
@@ -180,11 +183,11 @@ mod tests {
         assert!(tailored_flags('ッ', M::Auto, nb, None).is_none(), "auto keeps the UAX #14 class");
         // `loose` PR / PO: relaxed for Chinese and Japanese (and script subtags), UAX #14 elsewhere.
         assert!(is_cj_lang(Some("en-Hrkt")) && is_cj_lang(Some("und-hani")) && !is_cj_lang(Some("en")) && !is_cj_lang(Some("")));
-        for lang in [Some("ja"), Some("en-Hrkt"), None] {
+        for lang in [Some("ja"), Some("en-Hrkt")] {
             assert_eq!(tailored_flags('°', M::Loose, nb, lang), Some((false, false)), "{lang:?}: loose breaks before °");
             assert_eq!(tailored_flags('￥', M::Loose, nb, lang), Some((false, false)), "{lang:?}: loose breaks after ￥");
         }
-        for lang in [Some("en"), Some("de"), Some("")] {
+        for lang in [None, Some("en"), Some("de"), Some("")] {
             assert!(tailored_flags('°', M::Loose, nb, lang).is_none() && tailored_flags('€', M::Loose, nb, lang).is_none(),
                 "{lang:?}: loose keeps PO / PR");
             let po = |a, b| tailored_class(a, Some("loose"), lang, true).breaks_before(tailored_class(b, Some("loose"), lang, true));

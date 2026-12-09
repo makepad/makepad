@@ -2,6 +2,9 @@
 //! characters of a word. Spaces, soft hyphens and the break after `-` are the segmenter's own.
 #![forbid(unsafe_code)]
 
+#[path = "hyphenate_en.rs"]
+pub(crate) mod hyphenate_en;
+
 #[path = "line_break_cjk.rs"]
 mod cjk;
 
@@ -127,6 +130,18 @@ pub(crate) fn is_segment_break_removable(c: char) -> bool {
             | 0xFFE0..=0xFFE6
             | 0x20000..=0x3FFFF
     ) && u != 0x3000
+}
+
+/// Punctuation with ambiguous East Asian width beside a wide letter loses
+/// the intervening segment break in Chinese, Japanese and Yi writing.
+pub(crate) fn remove_segment_break(before: char, after: char, lang: Option<&str>) -> bool {
+    if is_cjk_seg_break_punct(before) || is_cjk_seg_break_punct(after)
+        || (is_segment_break_removable(before) && is_segment_break_removable(after)) { return true; }
+    let ambiguous = |c| matches!(c, '¡' | '¤' | '§' | '¨' | '°' | '±' | '´' | '¶' | '·' | '¿'
+        | '‐' | '–' | '—' | '―' | '‖' | '‘' | '’' | '“' | '”' | '†' | '‡' | '•' | '‥' | '…' | '‰' | '′' | '″')
+        || is_extended_pictographic(c);
+    (cjk::is_cj_lang(lang) || lang.is_some_and(|s| s.split('-').next().unwrap_or("").eq_ignore_ascii_case("ii")))
+        && ((is_segment_break_removable(before) && ambiguous(after)) || (is_segment_break_removable(after) && ambiguous(before)))
 }
 
 /// East Asian Wide/Fullwidth/Halfwidth punctuation (plus `U+3000`) around which a

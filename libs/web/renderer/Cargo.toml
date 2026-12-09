@@ -11,3 +11,5 @@ makepad-widgets = { path = "../../../widgets", default-features = false }
 makepad-image-decode = { path = "../../image_decode" }
 makepad-svg = { path = "../../svg" }
 makepad-web-paint = { path = "../paint" }
+rustybuzz = { version = "0.18.0", path = "../../rustybuzz" }
+ttf-parser = { version = "0.24.1", path = "../../ttf-parser", features = ["gvar-alloc"] }

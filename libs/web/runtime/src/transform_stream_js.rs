@@ -9,7 +9,7 @@ use crate::writable_stream_js as writable;
 use makepad_js::error::JsResult;
 use makepad_js::object::TypedArrayKind;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectKind};
+use makepad_js::{GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId};
 use std::collections::VecDeque;
 
 pub(crate) struct QueueStrategy {
@@ -62,9 +62,7 @@ pub(crate) fn chunk_size(cx: &mut JsContext, f: Option<ObjId>, chunk: JsValue) -
 
 pub(crate) fn bound(cx: &mut JsContext, cb: NativeCallback, args: &[JsValue]) -> JsValue {
     let target = cx.vm.new_native_fn("", 1, cb, false);
-    let obj = cx.vm.alloc_object(Some(cx.vm.realm.function_proto), ObjectKind::BoundFn {
-        target, bound_this: JsValue::UNDEFINED, bound_args: args.to_vec(),
-    });
+    let obj = cx.vm.alloc_bound_fn(Some(cx.vm.realm.function_proto), target, JsValue::UNDEFINED, args.to_vec());
     cx.root(JsValue::from_obj(obj))
 }
 
@@ -499,19 +497,19 @@ pub(crate) struct ByobRequest {
 }
 
 fn view_parts(vm: &Vm, v: JsValue) -> Option<(ObjId, usize, usize, Option<TypedArrayKind>)> {
-    match &vm.heap.obj(v.as_obj()?).kind {
-        ObjectKind::TypedArray { buffer, byte_offset, len, kind } => Some((*buffer, *byte_offset, len.checked_mul(kind.elem_size())?, Some(*kind))),
-        ObjectKind::DataView { buffer, byte_offset, byte_len } => Some((*buffer, *byte_offset, *byte_len, None)),
-        _ => None,
+    let obj = v.as_obj()?;
+    if let Some(view) = vm.typed_array_info(obj) {
+        Some((view.buffer, view.byte_offset, view.len.checked_mul(view.kind.elem_size())?, Some(view.kind)))
+    } else {
+        let view = vm.data_view_info(obj)?;
+        Some((view.buffer, view.byte_offset, view.byte_len, None))
     }
 }
 
 fn view(vm: &mut Vm, buffer: ObjId, offset: usize, bytes: usize, kind: Option<TypedArrayKind>) -> ObjId {
     match kind {
-        Some(kind) => vm.alloc_object(Some(vm.realm.typed_protos[kind as usize]), ObjectKind::TypedArray {
-            buffer, byte_offset: offset, len: bytes / kind.elem_size(), kind,
-        }),
-        None => vm.alloc_object(Some(vm.realm.data_view_proto), ObjectKind::DataView { buffer, byte_offset: offset, byte_len: bytes }),
+        Some(kind) => vm.alloc_typed_array(kind, buffer, offset, bytes / kind.elem_size()),
+        None => vm.alloc_data_view(buffer, offset, bytes),
     }
 }
 
@@ -546,7 +544,7 @@ impl ByobRequest {
         self.buffer = vm.new_array_buffer(bytes);
         self.view = view(vm, self.buffer, self.offset, self.capacity, kind);
         if let Some(obj) = self.exposed.take() {
-            if let ObjectKind::Host { internal, .. } = &mut vm.heap.obj_mut(obj).kind { internal.clear(); }
+            if let Some(internal) = vm.host_internal_mut(obj) { internal.clear(); }
         }
         Ok(())
     }
@@ -558,17 +556,17 @@ impl ByobRequest {
     }
 
     fn write(&mut self, vm: &mut Vm, bytes: &[u8]) {
-        let ObjectKind::ArrayBuffer { data, .. } = &mut vm.heap.obj_mut(self.buffer).kind else { unreachable!() };
+        let data = vm.array_buffer_bytes_mut(self.buffer).expect("owned BYOB buffer");
         let start = self.offset + self.filled;
         data[start..start + bytes.len()].copy_from_slice(bytes);
         self.filled += bytes.len();
     }
 
     fn finish(&self, vm: &mut Vm) -> JsValue {
-        match &mut vm.heap.obj_mut(self.view).kind {
-            ObjectKind::TypedArray { len, .. } => *len = self.filled / self.element,
-            ObjectKind::DataView { byte_len, .. } => *byte_len = self.filled,
-            _ => unreachable!(),
+        if vm.typed_array_info(self.view).is_some() {
+            assert!(vm.set_typed_array_len(self.view, self.filled / self.element));
+        } else {
+            assert!(vm.set_data_view_byte_len(self.view, self.filled));
         }
         readable::read_result(vm, JsValue::from_obj(self.view), self.filled == 0)
     }

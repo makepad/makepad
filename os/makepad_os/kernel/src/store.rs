@@ -6,15 +6,16 @@
 //! responder never takes it: the boot-slot record it commits lives in raw blocks 2 and 3,
 //! outside the store.
 
+use crate::arch::x86_64::KLock;
 use crate::dev::nvme::{self, PartitionBlk};
 use crate::dev::virtio_blk::{self, VirtioBlk};
 use crate::mm;
 use crate::sched::mutex::KMutex;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use makepad_os_core::abi::{BootInfo, PhysSpan};
 use makepad_os_core::hal::HalError;
-use makepad_os_core::store::{workspace_len, BlockDevice, Store, StoreSuperblock, STORE_BLOCK_SIZE, STORE_MIN_BLOCKS};
+use makepad_os_core::store::{workspace_len, BlockDevice, PinTable, Store, StoreSuperblock, STORE_BLOCK_SIZE, STORE_MIN_BLOCKS};
 
 /// A store image in RAM, reached through the direct map.
 #[derive(Clone, Copy)]
@@ -101,6 +102,24 @@ impl BlockDevice for StoreDev {
 
 static STORE: KMutex<Option<Store<'static, StoreDev>>, { makepad_os_core::lockdep::rank::KMUTEX_STORAGE }> = KMutex::new(None);
 
+static PINS: KLock<PinTable> = KLock::new(PinTable::new());
+static STORE_MOUNT_SEQ: AtomicU64 = AtomicU64::new(0);
+static STORE_SEQ: AtomicU64 = AtomicU64::new(1);
+static STORE_SOURCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn kv_stat(key: &[u8]) -> Result<(u64, u64), HalError> {
+    with(|s| s.snapshot_kv(key).map(|snap| (u64::from(snap.byte_len), snap.ident())))
+}
+
+pub fn pins() -> &'static KLock<PinTable> { &PINS }
+pub fn mount_seq() -> u64 { STORE_MOUNT_SEQ.load(Ordering::Acquire) }
+pub fn store_seq() -> u64 { STORE_SEQ.load(Ordering::Acquire) }
+pub fn store_source_seq() -> u64 { STORE_SOURCE_SEQ.load(Ordering::Acquire) }
+
+fn pin_oracle(start: u64, count: u64) -> Option<u64> {
+    PINS.lock().first_pinned(mount_seq(), start, count)
+}
+
 const BACKEND_NONE: u8 = 0;
 const BACKEND_VIRTIO: u8 = 1;
 const BACKEND_RAMDISK: u8 = 2;
@@ -177,8 +196,12 @@ fn open(make: fn(StoreDev, &'static mut [u8]) -> Result<Store<'static, StoreDev>
     let ptr = ws.as_mut_ptr();
     let len = ws.len();
     match make(dev, ws) {
-        Ok(store) => {
+        Ok(mut store) => {
+            STORE_MOUNT_SEQ.fetch_add(1, Ordering::AcqRel);
+            store.set_block_pins(Some(pin_oracle));
             *slot = Some(store);
+            STORE_SEQ.fetch_add(1, Ordering::Release);
+            STORE_SOURCE_SEQ.fetch_add(1, Ordering::Release);
             BACKEND.store(backend, Ordering::Release);
             Ok(())
         }
@@ -211,5 +234,16 @@ pub fn format() -> Result<(), HalError> {
 
 /// Runs `f` on the mounted store. `NotFound` when none is mounted.
 pub fn with<R>(f: impl FnOnce(&mut Store<'static, StoreDev>) -> Result<R, HalError>) -> Result<R, HalError> {
-    f(STORE.lock().as_mut().ok_or(HalError::NotFound)?)
+    let mut slot = STORE.lock();
+    let store = slot.as_mut().ok_or(HalError::NotFound)?;
+    let before = (store.superblock().generation, store.source_generation());
+    let result = f(store);
+    let after = (store.superblock().generation, store.source_generation());
+    if after.0 != before.0 {
+        STORE_SEQ.fetch_add(after.0.wrapping_sub(before.0), Ordering::Release);
+    }
+    if after.1 != before.1 {
+        STORE_SOURCE_SEQ.fetch_add(after.1.wrapping_sub(before.1), Ordering::Release);
+    }
+    result
 }

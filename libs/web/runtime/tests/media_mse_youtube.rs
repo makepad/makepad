@@ -850,8 +850,8 @@ fn youtube_player_platform_apis_smoke() {
     eval(&mut p, r#"
         window.res = {};
         res.timeOriginOk = performance.timeOrigin > 0;
-        performance.mark('start');
-        performance.mark('end', { startTime: performance.now() + 25 });
+        const startMark = performance.mark('start');
+        performance.mark('end', { startTime: startMark.startTime + 25 });
         const m = performance.measure('dur', 'start', 'end');
         res.measureDur = Math.round(m.duration);
         res.byName = performance.getEntriesByName('dur').length;

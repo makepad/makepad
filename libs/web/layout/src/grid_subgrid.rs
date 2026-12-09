@@ -53,6 +53,11 @@ pub(crate) fn template<'a>(node: &'a BoxNode<'_>, axis: usize) -> Option<&'a str
         .filter(|_| lanes::axis(s).is_none_or(|a| a == axis))
 }
 
+/// A subgrid on either axis: its layout reads its parent's tracks through the inherited binding.
+pub(crate) fn is_subgrid(node: &BoxNode<'_>) -> bool {
+    template(node, 0).is_some() || template(node, 1).is_some()
+}
+
 /// Auto margins on an inherited axis resolve to zero during both sizing and alignment.
 pub(crate) fn item_edges(g: &Grid<'_>, node: &BoxNode<'_>, inline_size: f32) -> crate::sizing::BoxEdges {
     let mut e = box_edges(&node.style, inline_size);
@@ -257,7 +262,7 @@ fn axes_for(
         let gap_value = if child_axis == 0 { &s.column_gap } else { &s.row_gap };
         let parent_gap = parent.gaps[i];
         let basis = positions[i].map(|p| (p.size(&span) - mbp[0] - mbp[1]).max(0.0));
-        let inherited_gap = *gap_value == makepad_web_css::LengthPercentage::ZERO;
+        let inherited_gap = projection.inherited_gap;
         let gap = if inherited_gap {
             parent_gap
         } else {
@@ -458,6 +463,22 @@ pub(crate) fn layout_item_for_axis<'a>(
         rows
     });
     (frag, rows)
+}
+
+/// [`layout_item`] for a caller that reads only the item's measurement (and its baselines
+/// when `needs_baselines`). The item must not be a subgrid: a subgrid's rows are its
+/// parent's, measured through [`layout_item`].
+pub(crate) fn measure_item<'a>(
+    ctx: &mut Ctx, parent: &Grid<'_>, node: &'a BoxNode<'a>, c: &Constraint, needs_baselines: bool,
+) -> Frag<'a> {
+    debug_assert!(!is_subgrid(node));
+    let cb_inline = if parent.vertical { c.cb_height.unwrap_or(0.0) } else { c.cb_width };
+    let mut c = *c;
+    if !matches!(node.kind, BoxKind::Grid) {
+        crate::grid_wm::fit_vertical_lines_in(ctx, node, &mut c, cb_inline);
+    }
+    let pass = crate::bfc::Pass { measure_only: true, needs_baselines, ..Default::default() };
+    crate::grid_wm::layout_grid_item_with_pass(ctx, node, &c, cb_inline, pass)
 }
 
 struct ColumnParticipant {

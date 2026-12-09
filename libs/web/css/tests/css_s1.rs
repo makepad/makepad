@@ -660,10 +660,10 @@ fn shadow_host_and_host_function_matching() {
     let outer = StyleEngine::new();
     let plain = shadow.compute_style(doc.el(host), None, &[], vp);
     assert_ne!(plain.inherited.color, RED, ":host never matches in the element's own tree");
-    let ctx = ShadowStyleCtx { host_engine: Some((&shadow, doc.el(host))), slotted_engine: None };
+    let ctx = ShadowStyleCtx { parts: &[], host_engine: Some((&shadow, doc.el(host))), slotted_engine: None };
     let scoped = outer.compute_style_scoped(doc.el(host), None, &[], vp, None, ctx);
     assert_eq!((scoped.inherited.color, scoped.box_style.background_color), (RED, BLUE));
-    let ctx = ShadowStyleCtx { host_engine: Some((&shadow, doc.el(item))), slotted_engine: None };
+    let ctx = ShadowStyleCtx { parts: &[], host_engine: Some((&shadow, doc.el(item))), slotted_engine: None };
     let not_host = outer.compute_style_scoped(doc.el(item), None, &[], vp, None, ctx);
     assert_ne!(not_host.inherited.color, LIME, "the hosted tree's other rules never reach the host");
 }
@@ -693,7 +693,7 @@ fn shadow_slotted_matching_and_specificity() {
     let outer = StyleEngine::new();
     let plain = outer.compute_style(doc.el(item), None, &[], vp);
     assert_ne!(plain.inherited.color, RED);
-    let ctx = || ShadowStyleCtx { host_engine: None, slotted_engine: Some((&shadow, doc.el(slot))) };
+    let ctx = || ShadowStyleCtx { parts: &[], host_engine: None, slotted_engine: Some((&shadow, doc.el(slot))) };
     let scoped = outer.compute_style_scoped(doc.el(item), None, &[], vp, None, ctx());
     assert_eq!(scoped.inherited.color, RED, "::slotted() rules reach the slotted element");
     let before = outer.compute_pseudo_style_scoped(doc.el(item), PseudoElement::Before, &scoped, vp, ctx());
@@ -708,7 +708,7 @@ fn css_scoping_l1_cascade_outer_vs_host_important() {
     // The element's own tree, the tree it hosts, the tree it is slotted into.
     let run = |el: usize, outer: &str, hosted: &str, slotting: &str, inline: &str| {
         let (outer, hosted, slotting) = (engine(outer), engine(hosted), engine(slotting));
-        let ctx = ShadowStyleCtx {
+        let ctx = ShadowStyleCtx { parts: &[],
             host_engine: Some((&hosted, doc.el(el))),
             slotted_engine: Some((&slotting, doc.el(slot))),
         };
@@ -788,14 +788,14 @@ fn pseudo_early_out_matches_full_cascade() {
     let outer = engine("");
     let inner = engine(":host::before { color:red } :host::marker { color:blue }
                         slot::slotted(.item)::marker { color:lime } :host::first-letter { color:red }");
-    let hosted = || ShadowStyleCtx { host_engine: Some((&inner, doc.el(host))), slotted_engine: None };
+    let hosted = || ShadowStyleCtx { parts: &[], host_engine: Some((&inner, doc.el(host))), slotted_engine: None };
     for (pseudo, expected) in [(Before, RED), (Marker, BLUE)] {
         let got = outer.compute_pseudo_style_scoped(doc.el(host), pseudo, &parent, vp, hosted()).unwrap();
         assert_eq!(got.inherited.color, expected, "host-only {pseudo:?}");
     }
     let first = outer.compute_style_scoped(doc.el(host), Some(&parent), &[], vp, None, hosted());
     assert_eq!(first.box_style.first_letter.unwrap().inherited.color, RED);
-    let slotted = ShadowStyleCtx { host_engine: None, slotted_engine: Some((&inner, doc.el(slot))) };
+    let slotted = ShadowStyleCtx { parts: &[], host_engine: None, slotted_engine: Some((&inner, doc.el(slot))) };
     let got = outer.compute_pseudo_style_scoped(doc.el(item), Marker, &parent, vp, slotted).unwrap();
     assert_eq!(got.inherited.color, LIME, "slot-only marker");
     let mut pseudos = engine("span::placeholder,span::selection,span::backdrop,span::first-line { color:red }");

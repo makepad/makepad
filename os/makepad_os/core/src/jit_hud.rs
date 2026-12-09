@@ -257,16 +257,25 @@ pub fn format_hud_label(frame: &HudFrame, out: &mut [u8; HUD_LABEL_CAP]) -> (usi
     let mut alert = None;
     let j = &frame.jit;
     let m = &frame.metrics;
+    let label = j.active_label();
+    let hydrating_bg = frame.phase == HudPhase::ActiveBg && label.starts_with("JIT ");
     if frame.phase == HudPhase::Stalled {
-        let _ = write!(line, "Compiling: {} fns", Count(j.display_fns() as u64));
+        let loading = label.starts_with("Loading ");
+        if loading {
+            let _ = line.write_str(label);
+        } else {
+            let _ = write!(line, "Compiling: {} fns", Count(j.display_fns() as u64));
+        }
         if j.ui_stall_ns >= 100_000_000 {
             let tenths = j.ui_stall_ns / 100_000_000;
             let _ = write!(line, " ({}.{}s)", tenths / 10, tenths % 10);
-        } else if !j.active_label().is_empty() {
-            let _ = write!(line, " {}", j.active_label());
+        } else if !loading && !label.is_empty() {
+            let _ = write!(line, " {}", label);
         }
     } else if frame.mode == HudMode::AutoHide {
-        if j.settle_active {
+        if hydrating_bg {
+            let _ = line.write_str(label);
+        } else if j.settle_active {
             let _ = line.write_str("Optimizing cache...");
         } else if j.o3_pending != 0 || j.o3_done != 0 || j.o3b_active != 0 {
             let _ = write!(line, "Optimizing: {} O3", Count(j.o3_done));
@@ -282,7 +291,8 @@ pub fn format_hud_label(frame: &HudFrame, out: &mut [u8; HUD_LABEL_CAP]) -> (usi
         }
         if m.acq_valid { let _ = write!(line, " ACQ {}", m.acq_hz); }
         let _ = line.write_str(" | ");
-        if !m.jit_enabled { let _ = line.write_str("STATIC"); }
+        if hydrating_bg { let _ = line.write_str(label); }
+        else if !m.jit_enabled { let _ = line.write_str("STATIC"); }
         else if j.o3b_eligible > 0 { let _ = write!(line, "O3B {}/{}", j.o3b_done, j.o3b_eligible); }
         else if j.o3_done > 0 || j.o3_pending > 0 {
             let _ = write!(line, "O3 {}", j.o3_done);
@@ -472,6 +482,55 @@ mod tests {
         assert_eq!(&buf[..n],b"97 FPS A53! | STATIC");
         let (a,b) = span.unwrap();
         assert_eq!(&buf[a..b], b"A53!");
+    }
+    #[test]
+    fn jit_hud_renders_hydration_bg_and_stalled_loading_spinner() {
+        let metrics = HudLiveMetrics {
+            fps: 69, ui_core_valid: true, ui_on_big: true, acq_valid: true, acq_hz: 64,
+            jit_enabled: true, ..Default::default()
+        };
+        let mut jit = JitHudInput { ahead_done: 450, ahead_pending: 550, ..Default::default() };
+        jit.set_label("JIT 45%");
+        let mut controller = HudController::new(HudMode::AutoHide);
+        let check_label = |frame: &HudFrame, expected: &[u8]| {
+            let mut buf = [0; HUD_LABEL_CAP];
+            let (len, _) = format_hud_label(frame, &mut buf);
+            assert_eq!(&buf[..len], expected);
+        };
+        controller.tick(0, &jit, &metrics);
+        let bg = controller.tick(BG_DEBOUNCE_NS, &jit, &metrics);
+        assert_eq!(bg.phase, HudPhase::ActiveBg);
+        check_label(&bg, b"JIT 45%");
+
+        controller.set_mode(HudMode::AlwaysLive);
+        let bg = controller.tick(BG_DEBOUNCE_NS, &jit, &metrics);
+        assert_eq!(bg.phase, HudPhase::ActiveBg);
+        check_label(&bg, b"69 FPS A72 ACQ 64 | JIT 45%");
+        let rect = HudRect::top_right(320, 80).unwrap();
+        let fmt = PixelFormat::Rgbx8888;
+        let mut pixels = [0; HUD_W as usize * HUD_H as usize];
+        let mut indicator = |frame: &HudFrame| {
+            render_pill(&mut pixels, None, rect, fmt, frame);
+            pixels[6 * rect.w as usize + 8]
+        };
+        assert_eq!(indicator(&bg), pack_pixel(fmt, AMBER));
+
+        jit.set_label("Loading JIT 64%");
+        jit.ui_waiting = true;
+        jit.ui_stall_ns = 50_000_000;
+        let early = controller.tick(BG_DEBOUNCE_NS + jit.ui_stall_ns, &jit, &metrics);
+        assert_eq!(early.phase, HudPhase::Stalled);
+        check_label(&early, b"Loading JIT 64%");
+        let coral = indicator(&early);
+        assert_eq!(coral, pack_pixel(fmt, CORAL));
+        jit.ui_stall_ns = 900_000_000;
+        let stalled = controller.tick(BG_DEBOUNCE_NS + jit.ui_stall_ns, &jit, &metrics);
+        assert_eq!(stalled.phase, HudPhase::Stalled);
+        check_label(&stalled, b"Loading JIT 64% (0.9s)");
+        assert_ne!(indicator(&stalled), coral, "the stalled spinner must pulse");
+
+        let ready = JitHudInput { installed_fns: 21_561, ..Default::default() };
+        check_label(&controller.tick(1_100_000_000, &ready, &metrics), b"69 FPS A72 ACQ 64 | JIT 21,561");
     }
     #[test]
     fn jit_hud_render_pill_bgra_rgba_parity_and_clean_restore() {

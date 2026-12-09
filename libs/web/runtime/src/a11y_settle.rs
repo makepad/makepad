@@ -32,7 +32,7 @@ impl PageSession {
                 || dirty.style
                 || dirty.layout_pending()
                 || dirty.paint
-                || dirty.layout_approx,
+                || dirty.has_layout_approx(),
             pending_observers: self.host.intersection_pending
                 || self.host.resize_pending
                 || !self.host.pending_reads.is_empty(),
@@ -277,6 +277,7 @@ impl PageSession {
             || self.host.dirty.layout_pending()
             || self.host.dirty.engine
             || self.host.dirty.hints
+            || self.host.page.generation != Some(self.host.page.dom.generation())
         {
             self.host.flush_layout(measurer);
         }

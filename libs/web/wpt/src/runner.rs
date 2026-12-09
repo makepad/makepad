@@ -15,8 +15,8 @@ use crate::{
 };
 use makepad_web_net::{Host, NetError, NetLimits, NetTransport, RawHttpRequest, RawHttpResponse};
 use makepad_web_paint::{
-    diff_framebuffers, encode_ppm, rasterize_display_list, render_diff_image, AhemTextMeasurer, PixelDiff, RgbaFramebuffer,
-    SoftwareResources,
+    diff_framebuffers, encode_ppm, rasterize_display_list, render_diff_image, PixelDiff, RgbaFramebuffer,
+    SoftwareResources, SoftwareTextMeasurer,
 };
 use makepad_web_runtime::{PageSession, ResourceOp, RuntimeConfig, RuntimeEvent};
 use makepad_web_types::{Color, DisplayList, PageCommand, PageEvent, Size};
@@ -333,6 +333,7 @@ struct Session {
     scripted: bool,
     origin: String,
     resources: SoftwareResources,
+    measurer: SoftwareTextMeasurer,
     console: Vec<String>,
     commands: Vec<String>,
     input: crate::testdriver::InputState,
@@ -347,6 +348,7 @@ impl Session {
             scripted: enable_js,
             origin: server.origin(),
             resources: SoftwareResources::default(),
+            measurer: SoftwareTextMeasurer::default(),
             console: Vec::new(),
             commands: Vec::new(),
             input: Default::default(),
@@ -354,7 +356,24 @@ impl Session {
         }
     }
 
-    fn take(&mut self, events: Vec<RuntimeEvent>) {
+    fn take(&mut self, mut events: Vec<RuntimeEvent>) {
+        const MAX_FONT_REFLOW_POLLS: usize = 16;
+        // A reflow poll can deliver another face. Lay out against each new font snapshot.
+        for _ in 0..MAX_FONT_REFLOW_POLLS {
+            if !self.take_events(events) { return; }
+            self.measurer.fonts = self.resources.fonts.clone();
+            self.page.invalidate_fonts();
+            events = self.page.poll(&mut self.measurer);
+        }
+        if self.take_events(events) {
+            self.measurer.fonts = self.resources.fonts.clone();
+            self.page.invalidate_fonts();
+            eprintln!("wpt: font changes continued after {MAX_FONT_REFLOW_POLLS} reflow polls, layout pending");
+        }
+    }
+
+    fn take_events(&mut self, events: Vec<RuntimeEvent>) -> bool {
+        let mut fonts_changed = false;
         for e in events {
             match e {
                 RuntimeEvent::Resource(op) => match op {
@@ -362,6 +381,17 @@ impl Session {
                         self.resources.images.clear();
                         self.resources.canvases.clear();
                         self.resources.svgs.clear();
+                        fonts_changed |= self.resources.fonts.clear();
+                    }
+                    ResourceOp::PutFont { handle, family, weight_min, weight_max, italic, unicode_ranges, sfnt_bytes } => {
+                        fonts_changed |= self.resources.fonts.put(handle.0, &family, weight_min, weight_max, italic, &unicode_ranges, &sfnt_bytes);
+                    }
+                    ResourceOp::RemoveFont { handle } => {
+                        fonts_changed |= self.resources.fonts.remove(handle.0);
+                    }
+                    ResourceOp::SetFontOrder { handles } => {
+                        let order: Vec<_> = handles.into_iter().map(|h| h.0).collect();
+                        fonts_changed |= self.resources.fonts.set_order(&order);
                     }
                     ResourceOp::PutImageRgba { handle, width, height, rgba } => {
                         self.resources.images.insert(handle, RgbaFramebuffer { width, height, rgba });
@@ -388,68 +418,69 @@ impl Session {
                 _ => {}
             }
         }
+        fonts_changed
     }
 
-    fn dispatch_input(&mut self, m: &mut AhemTextMeasurer) {
+    fn dispatch_input(&mut self) {
         for cmd in std::mem::take(&mut self.commands) {
             let Some((id, plan)) = self.input.decode(&cmd) else { continue };
             let reply = match plan {
                 Ok(ticks) => {
                     for tick in ticks {
                         for input in tick.events {
-                            let ev = self.page.handle_command(PageCommand::Input(input), m);
+                            let ev = self.page.handle_command(PageCommand::Input(input), &mut self.measurer);
                             self.take(ev);
                         }
-                        let ev = self.page.advance_time(tick.duration, true, m);
+                        let ev = self.page.advance_time(tick.duration, true, &mut self.measurer);
                         self.take(ev);
                     }
                     format!("window.__wptTdResolve({id})")
                 }
                 Err(reason) => format!("window.__wptTdReject({id}, '{reason}')"),
             };
-            self.eval(0, &reply, m);
+            self.eval(0, &reply);
         }
     }
 
     /// Loads `path`; false when it is still loading at `deadline`.
-    fn load(&mut self, path: &str, m: &mut AhemTextMeasurer, deadline: Instant) -> bool {
+    fn load(&mut self, path: &str, deadline: Instant) -> bool {
         self.console.clear();
         self.commands.clear();
         self.input = Default::default();
         self.eval_results.clear();
         let url = format!("{}/{path}", self.origin);
-        let ev = self.page.handle_command(PageCommand::Navigate { url }, m);
+        let ev = self.page.handle_command(PageCommand::Navigate { url }, &mut self.measurer);
         self.take(ev);
         let mut advanced = Duration::ZERO;
         let slice = Duration::from_millis(if self.scripted { 5 } else { 25 });
         while self.page.is_loading() && Instant::now() < deadline {
-            if !self.commands.is_empty() { self.dispatch_input(m); continue }
+            if !self.commands.is_empty() { self.dispatch_input(); continue }
             let due = self.scripted && (self.page.has_pending_raf() || self.page.next_wakeup().is_some());
             if due && advanced.as_secs_f64() * 1000.0 < HARNESS_VIRTUAL_MS {
-                self.frame(m);
+                self.frame();
                 advanced += FRAME;
             }
             if self.page.is_loading() && self.commands.is_empty() {
                 // A wakeup can also be the wall-clock first-paint deadline for a
                 // pending stylesheet. Give the fetch worker time even after a frame.
                 let poll = if due { Duration::from_millis(1) } else { slice };
-                let ev = self.page.poll_until_idle(m, poll.min(deadline.saturating_duration_since(Instant::now())));
+                let ev = self.page.poll_until_idle(&mut self.measurer, poll.min(deadline.saturating_duration_since(Instant::now())));
                 self.take(ev);
             }
         }
         !self.page.is_loading()
     }
 
-    fn eval(&mut self, id: u64, source: &str, m: &mut AhemTextMeasurer) -> Option<String> {
-        let ev = self.page.handle_command(PageCommand::EvalJs { id, source: source.into() }, m);
+    fn eval(&mut self, id: u64, source: &str) -> Option<String> {
+        let ev = self.page.handle_command(PageCommand::EvalJs { id, source: source.into() }, &mut self.measurer);
         self.take(ev);
         let at = self.eval_results.iter().position(|(i, ..)| *i == id)?;
         let (_, ok, value) = self.eval_results.remove(at);
         ok.then_some(value)
     }
 
-    fn frame(&mut self, m: &mut AhemTextMeasurer) {
-        let ev = self.page.advance_time(FRAME, true, m);
+    fn frame(&mut self) {
+        let ev = self.page.advance_time(FRAME, true, &mut self.measurer);
         self.take(ev);
     }
 
@@ -510,30 +541,29 @@ impl Worker<'_> {
     /// Renders `path` as a reftest screenshot: after load, after
     /// `reftest-wait` comes off, with the frame's pictures.
     fn render(&mut self, path: &str, scripted: bool, deadline: Instant) -> Result<RgbaFramebuffer, Verdict> {
-        let mut m = AhemTextMeasurer;
         self.next_eval += 2;
         let (id, rendered_id) = (self.next_eval - 1, self.next_eval);
         let s = self.session(scripted);
-        if !s.load(path, &mut m, deadline) {
+        if !s.load(path, deadline) {
             return Err(Verdict::new(WptOutcome::Timeout, format!("{path} did not finish loading")));
         }
         if scripted {
-            s.dispatch_input(&mut m);
-            s.frame(&mut m);
+            s.dispatch_input();
+            s.frame();
             let check = "document.documentElement.classList.contains('reftest-wait')";
-            if s.eval(id, check, &mut m).as_deref() == Some("true") {
+            if s.eval(id, check).as_deref() == Some("true") {
                 // WPT reftest spec: fire `TestRendered` on the root element after the initial render.
-                let _ = s.eval(rendered_id, "document.documentElement.dispatchEvent(new Event('TestRendered'))", &mut m);
-                s.frame(&mut m);
+                let _ = s.eval(rendered_id, "document.documentElement.dispatchEvent(new Event('TestRendered'))");
+                s.frame();
                 let mut frames = 0;
                 let mut waited = 0.0;
-                while s.eval(id, check, &mut m).as_deref() == Some("true") {
+                while s.eval(id, check).as_deref() == Some("true") {
                     if frames == REFTEST_WAIT_FRAMES || waited >= HARNESS_VIRTUAL_MS || Instant::now() >= deadline {
                         return Err(Verdict::new(WptOutcome::Timeout, format!("{path} kept reftest-wait")));
                     }
-                    s.dispatch_input(&mut m);
+                    s.dispatch_input();
                     if s.page.is_loading() && !s.page.has_pending_raf() {
-                        let ev = s.page.poll_until_idle(&mut m, Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
+                        let ev = s.page.poll_until_idle(&mut s.measurer, Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
                         s.take(ev);
                     }
                     let step = if s.page.has_pending_raf() || s.page.is_loading() {
@@ -543,7 +573,7 @@ impl Worker<'_> {
                     } else {
                         FRAME
                     };
-                    let ev = s.page.advance_time(step, true, &mut m);
+                    let ev = s.page.advance_time(step, true, &mut s.measurer);
                     s.take(ev);
                     waited += step.as_secs_f64() * 1000.0;
                     frames += 1;
@@ -652,15 +682,14 @@ impl Worker<'_> {
     /// Runs a `check-layout-th.js` or `testharness.js` page until its
     /// report line, advancing virtual time while it waits.
     fn harness(&mut self, path: &str, deadline: Instant) -> Verdict {
-        let mut m = AhemTextMeasurer;
         let s = self.session(true);
-        if !s.load(path, &mut m, deadline) {
+        if !s.load(path, deadline) {
             return Verdict::new(WptOutcome::Timeout, "page did not finish loading");
         }
         let mut waited = 0.0;
         while s.report().is_none() {
             if !s.commands.is_empty() && Instant::now() < deadline {
-                s.dispatch_input(&mut m);
+                s.dispatch_input();
                 continue;
             }
             let idle = s.commands.is_empty() && !s.page.has_pending_raf() && s.page.next_wakeup().is_none();
@@ -670,7 +699,7 @@ impl Worker<'_> {
                 return Verdict::new(WptOutcome::Timeout, if errors.is_empty() { why.to_owned() } else { format!("{why}: {errors}") });
             }
             let step = s.page.next_wakeup().unwrap_or(FRAME).clamp(Duration::ZERO, FRAME);
-            let ev = s.page.advance_time(step, true, &mut m);
+            let ev = s.page.advance_time(step, true, &mut s.measurer);
             s.take(ev);
             waited += step.as_secs_f64() * 1000.0 + 0.001;
         }

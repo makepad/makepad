@@ -112,7 +112,7 @@ impl Raster<'_> {
         if self.hidden > 0 || rect.width <= 0.0 || rect.height <= 0.0 { return; }
         let Some(pic) = self.res.svgs.get(&handle).cloned() else { return };
         let is_inline = (handle.0 & INLINE_SVG_HANDLE_BIT) != 0;
-        let (mut budget, mut measurer) = (SvgBudget::default(), AhemTextMeasurer);
+        let (mut budget, mut measurer) = (SvgBudget::default(), self.res.text_measurer());
         let saved = std::mem::replace(&mut self.inline_svg, is_inline.then_some(handle));
         self.render_svg_viewport(&pic.doc, rect, is_inline, &mut budget, &mut measurer);
         self.inline_svg = saved;
@@ -123,7 +123,7 @@ impl Raster<'_> {
             return;
         }
         let Some(pic) = self.res.svgs.get(&handle).cloned() else { return };
-        let (mut budget, mut measurer) = (SvgBudget::default(), AhemTextMeasurer);
+        let (mut budget, mut measurer) = (SvgBudget::default(), self.res.text_measurer());
         self.fill_svg_document(rect, radii, tile, pitch, &pic.doc, &mut budget, &mut measurer);
     }
 

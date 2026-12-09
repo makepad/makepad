@@ -8,7 +8,7 @@ use crate::js_host::{accessor, arg, internal, method, own, with_host, HostClass,
 use makepad_js::error::JsResult;
 use makepad_js::object::{SlotValue, TypedArrayKind};
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, GcTracer, HostClassDef, HostClassId, JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, GcTracer, HostClassDef, HostClassId, JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectClass, PropFlags};
 use makepad_web_idb::{CursorDirection, IdbAtom, IdbError, IdbKey, IdbKeyRange, IdbNode, IdbValue, KeyPath};
 use makepad_web_net::Origin;
 use std::collections::{HashMap, HashSet};
@@ -103,7 +103,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         ("IDBCursor", ""), ("IDBCursorWithValue", "IDBCursor"),
     ] {
         let base = h.protos.get(parent).copied().unwrap_or(vm.realm.object_proto);
-        let proto = vm.alloc_object(Some(base), ObjectKind::Ordinary);
+        let proto = vm.alloc_ordinary(Some(base));
         let cb: NativeCallback = if name == "IDBVersionChangeEvent" { version_event }
             else { |cx, _, _| Err(cx.vm.type_error("Illegal constructor")) };
         let ctor = vm.new_native_fn(name, u16::from(name == "IDBVersionChangeEvent"), cb, true);
@@ -133,7 +133,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         let name = cx.to_string(arg(a, 0))?;
         with_host(cx, |vm, h| {
             let Some(entries) = list_items(vm, h, t) else { return Err(vm.type_error("Expected DOMStringList")); };
-            Ok(JsValue::from_bool(entries.iter().any(|s| vm.str_of(s.as_str_id().unwrap()) == &name)))
+            Ok(JsValue::from_bool(entries.iter().any(|s| vm.str_of(s.as_str_id().unwrap()) == &*name)))
         })
     });
     method(vm, list, "item", 1, |cx, t, a| {
@@ -184,7 +184,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     });
     accessor(vm, store, "indexNames", Some(|cx, t, _| with_host(cx, |vm, h| {
         let Some(obj) = t.as_obj() else { return Err(vm.type_error("Expected IDBObjectStore")); };
-        if !matches!(vm.heap.obj(obj).kind,ObjectKind::Host{class_id,..} if class_id == h.sub.idb.classes["IDBObjectStore"]) {
+        if !vm.host_data(obj).is_some_and(|(class, _)| class == h.sub.idb.classes["IDBObjectStore"]) {
             return Err(vm.type_error("Expected IDBObjectStore"));
         }
         Ok(internal(vm, t, 4))
@@ -211,15 +211,12 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
 }
 
 fn make_wrapper(vm: &mut Vm, h: &WebHost, name: &str, id: u64, internal: Vec<JsValue>) -> JsValue {
-    JsValue::from_obj(vm.alloc_object(Some(h.protos[name]), ObjectKind::Host {
-        class_id: h.sub.idb.classes[name], data_id: id, internal,
-    }))
+    JsValue::from_obj(vm.alloc_host_object(Some(h.protos[name]), h.sub.idb.classes[name], id, internal))
 }
 fn list_items<'a>(vm: &'a Vm, h: &WebHost, t: JsValue) -> Option<&'a [JsValue]> {
-    match &vm.heap.obj(t.as_obj()?).kind {
-        ObjectKind::Host { class_id, internal, .. } if *class_id == h.sub.idb.classes["DOMStringList"] => Some(internal),
-        _ => None,
-    }
+    let obj = t.as_obj()?;
+    let (class_id, _) = vm.host_data(obj)?;
+    if class_id == h.sub.idb.classes["DOMStringList"] { vm.host_internal(obj) } else { None }
 }
 pub(crate) fn name_list(vm: &mut Vm, h: &WebHost, mut names: Vec<String>) -> JsValue {
     names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
@@ -260,10 +257,12 @@ pub(crate) fn key_from_js(cx: &mut JsContext, v: JsValue) -> JsResult<IdbKey> {
         if let Some(n) = v.as_number().filter(|n| !n.is_nan()) { return Ok(IdbKey::Number(if n == 0. { 0. } else { n })); }
         if v.as_str_id().is_some() { return Ok(IdbKey::String(utf16(cx, v)?)); }
         if let Some(obj) = v.as_obj() {
-            match &cx.vm.heap.obj(obj).kind {
-                ObjectKind::Date(n) if !n.is_nan() => return Ok(IdbKey::Date(*n)),
-                ObjectKind::Array { len, .. } => {
-                    let len = *len;
+            match cx.vm.object_class(obj) {
+                ObjectClass::Date => {
+                    if let Some(n) = cx.vm.date_value(obj).filter(|n| !n.is_nan()) { return Ok(IdbKey::Date(n)); }
+                }
+                ObjectClass::Array => {
+                    let len = cx.vm.array_len(obj).unwrap();
                     if stack.len() >= 64 || !stack.insert(obj) { return fail(cx, IdbError::DataError); }
                     cx.root(v);
                     let mut keys = Vec::new();
@@ -288,7 +287,7 @@ pub(crate) fn key_from_js(cx: &mut JsContext, v: JsValue) -> JsResult<IdbKey> {
 pub(crate) fn key_to_js(vm: &mut Vm, h: &mut WebHost, key: &IdbKey) -> JsResult<JsValue> {
     Ok(match key {
         IdbKey::Number(n) => JsValue::number(*n),
-        IdbKey::Date(n) => JsValue::from_obj(vm.alloc_object(Some(vm.realm.date_proto), ObjectKind::Date(*n))),
+        IdbKey::Date(n) => JsValue::from_obj(vm.alloc_date(*n)),
         IdbKey::String(s) => js_string(vm, h, s)?,
         IdbKey::Binary(bytes) => JsValue::from_obj(vm.new_array_buffer(bytes.clone())),
         IdbKey::Array(keys) => {
@@ -300,10 +299,8 @@ pub(crate) fn key_to_js(vm: &mut Vm, h: &mut WebHost, key: &IdbKey) -> JsResult<
 }
 
 fn range_of<'a>(vm: &Vm, h: &'a WebHost, v: JsValue) -> Option<&'a IdbKeyRange> {
-    match vm.heap.obj(v.as_obj()?).kind {
-        ObjectKind::Host { class_id, data_id, .. } if class_id == h.sub.idb.classes["IDBKeyRange"] => h.sub.idb.ranges.get(&data_id),
-        _ => None,
-    }
+    let (class_id, data_id) = vm.host_data(v.as_obj()?)?;
+    if class_id == h.sub.idb.classes["IDBKeyRange"] { h.sub.idb.ranges.get(&data_id) } else { None }
 }
 pub(crate) fn parse_range(cx: &mut JsContext, v: JsValue) -> JsResult<IdbKeyRange> {
     if let Some(r) = with_host(cx, |vm, h| Ok(range_of(vm, h, v).cloned()))? { Ok(r) }
@@ -343,7 +340,7 @@ pub(crate) fn alloc_cursor(vm: &mut Vm, h: &mut WebHost, proto: &str, id: u64, s
 }
 pub(crate) fn cursor_id(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<u64> {
     if let Some(obj) = t.as_obj() {
-        if let ObjectKind::Host { class_id, data_id, .. } = vm.heap.obj(obj).kind {
+        if let Some((class_id, data_id)) = vm.host_data(obj) {
             if ["IDBCursor", "IDBCursorWithValue"].iter().any(|n| h.sub.idb.classes[n] == class_id) { return Ok(data_id); }
         }
     }
@@ -391,7 +388,7 @@ struct Source { tx: JsValue, tx_id: u64, store: String, index: Option<String> }
 fn source(vm: &mut Vm, h: &WebHost, t: JsValue, record_write: Option<bool>) -> JsResult<Source> {
     let bad = |vm: &mut Vm| vm.type_error("Expected IDBObjectStore or IDBIndex");
     let obj = t.as_obj().ok_or_else(|| bad(vm))?;
-    let ObjectKind::Host { class_id, data_id, .. } = vm.heap.obj(obj).kind else { return Err(bad(vm)); };
+    let Some((class_id, data_id)) = vm.host_data(obj) else { return Err(bad(vm)); };
     let is_index = class_id == h.sub.idb.classes["IDBIndex"];
     if !is_index && class_id != h.sub.idb.classes["IDBObjectStore"] { return Err(bad(vm)); }
     let tx = internal(vm, t, 0);
@@ -406,7 +403,7 @@ fn source(vm: &mut Vm, h: &WebHost, t: JsValue, record_write: Option<bool>) -> J
     let live = schema.stores.get(&store).is_some_and(|s| {
         if let Some(name) = &index {
             let parent = internal(vm, t, 3).as_obj().unwrap();
-            matches!(vm.heap.obj(parent).kind,ObjectKind::Host{data_id,..} if s.id == data_id)
+            vm.host_data(parent).is_some_and(|(_, id)| s.id == id)
                 && s.indexes.get(name).is_some_and(|idx| idx.id == data_id)
         } else { s.id == data_id }
     });
@@ -461,7 +458,7 @@ fn change_index(cx: &mut JsContext, t: JsValue, a: &[JsValue], create: bool) -> 
         let src = source(vm, h, t, None)?;
         if src.index.is_some() { return Err(vm.type_error("Expected IDBObjectStore")); }
         let mode = own(vm, src.tx.as_obj().unwrap(), "mode");
-        if !mode.as_str_id().is_some_and(|id| &**vm.str_of(id) == "versionchange") {
+        if !mode.as_str_id().is_some_and(|id| vm.str_of(id) == "versionchange") {
             return Err(exception(vm, h, IdbError::InvalidStateError));
         }
         req::check_active(h, src.tx_id, false).map_err(|e| exception(vm, h, e))?;
@@ -470,7 +467,7 @@ fn change_index(cx: &mut JsContext, t: JsValue, a: &[JsValue], create: bool) -> 
         } else { state.delete_index(kv, &src.store, &name) }).map_err(|e| exception(vm, h, e))?;
         let schema = req::tx_schema(h, src.tx_id).map_err(|e| exception(vm, h, e))?;
         let names = name_list(vm, h, schema.stores[&src.store].indexes.keys().cloned().collect());
-        if let ObjectKind::Host { internal, .. } = &mut vm.heap.obj_mut(t.as_obj().unwrap()).kind { internal[4] = names; }
+        if let Some(internal) = vm.host_internal_mut(t.as_obj().unwrap()) { internal[4] = names; }
         if create { schema_handle(vm, h, src.tx, t, &src.store, Some(&name)) } else { Ok(JsValue::UNDEFINED) }
     })
 }
@@ -615,30 +612,35 @@ fn serialize(cx: &mut JsContext, input: JsValue) -> JsResult<IdbValue> {
                 cx.root(v);
                 let id = record.nodes.len();
                 seen.insert(obj, id as u32);
-                let node = match &cx.vm.heap.obj(obj).kind {
-                    ObjectKind::Ordinary | ObjectKind::Array { .. } => {
+                let node = match cx.vm.object_class(obj) {
+                    ObjectClass::Ordinary | ObjectClass::Array => {
                         let keys = cx.vm.own_keys(obj); cx.root_atoms(&keys);
                         for k in keys.into_iter().rev() {
                             if !cx.vm.atoms.is_private(k) && !cx.vm.atoms.is_symbol(k) { work.push((v, Edge::Property(id, k))); }
                         }
-                        match cx.vm.heap.obj(obj).kind {
-                            ObjectKind::Array { len, .. } => IdbNode::Array { len, entries: vec![], props: vec![] },
+                        match cx.vm.array_len(obj) {
+                            Some(len) => IdbNode::Array { len, entries: vec![], props: vec![] },
                             _ => IdbNode::Object(vec![]),
                         }
                     }
-                    ObjectKind::Date(n) => IdbNode::Date(*n),
-                    ObjectKind::ArrayBuffer { data, detached: false } => IdbNode::Buffer(data.clone()),
-                    ObjectKind::TypedArray { kind, buffer, byte_offset, len } => {
-                        work.push((JsValue::from_obj(*buffer), Edge::Buffer(id)));
-                        IdbNode::View { kind: Some(*kind as u8), buffer: 0, offset: *byte_offset as u32, len: *len as u32}
+                    ObjectClass::Date => IdbNode::Date(cx.vm.date_value(obj).unwrap()),
+                    ObjectClass::ArrayBuffer => {
+                        let Some(bytes) = crate::js_host::buffer_or_shared_placeholder(cx.vm, obj) else { return fail(cx, IdbError::DataCloneError) };
+                        IdbNode::Buffer(bytes.to_vec())
                     }
-                    ObjectKind::DataView { buffer, byte_offset, byte_len } => {
-                        work.push((JsValue::from_obj(*buffer), Edge::Buffer(id)));
-                        IdbNode::View { kind: None, buffer: 0, offset: *byte_offset as u32, len: *byte_len as u32 }
+                    ObjectClass::TypedArray => {
+                        let view = cx.vm.typed_array_info(obj).unwrap();
+                        work.push((JsValue::from_obj(view.buffer), Edge::Buffer(id)));
+                        IdbNode::View { kind: Some(view.kind as u8), buffer: 0, offset: view.byte_offset as u32, len: view.len as u32 }
                     }
-                    ObjectKind::Map(data) | ObjectKind::Set(data) => {
-                        let rows: Vec<_> = data.entries.iter().flatten().copied().collect();
-                        let is_map = matches!(cx.vm.heap.obj(obj).kind, ObjectKind::Map(_));
+                    ObjectClass::DataView => {
+                        let view = cx.vm.data_view_info(obj).unwrap();
+                        work.push((JsValue::from_obj(view.buffer), Edge::Buffer(id)));
+                        IdbNode::View { kind: None, buffer: 0, offset: view.byte_offset as u32, len: view.byte_len as u32 }
+                    }
+                    class @ (ObjectClass::Map | ObjectClass::Set) => {
+                        let rows: Vec<_> = cx.vm.collection_entries(obj).unwrap().iter().flatten().copied().collect();
+                        let is_map = class == ObjectClass::Map;
                         for (i, &(k, v)) in rows.iter().enumerate().rev() {
                             cx.root(k);
                             if is_map { cx.root(v); work.push((v, Edge::Map(id, i, false))); work.push((k, Edge::Map(id, i, true))); }
@@ -647,9 +649,15 @@ fn serialize(cx: &mut JsContext, input: JsValue) -> JsResult<IdbValue> {
                         if is_map { IdbNode::Map(vec![(IdbAtom::Undefined, IdbAtom::Undefined); rows.len()]) }
                         else { IdbNode::Set(Vec::with_capacity(rows.len())) }
                     }
-                    ObjectKind::RegExp(re) => IdbNode::RegExp { pattern: re.pattern.to_string(), flags: re.flags_str.to_string() },
-                    ObjectKind::BoxedPrimitive(p) => { let p = *p; IdbNode::Boxed(primitive(cx, p)?) }
-                    ObjectKind::Error => {
+                    ObjectClass::RegExp => {
+                        let re = cx.vm.regexp_compiled(obj).unwrap();
+                        IdbNode::RegExp { pattern: re.pattern.to_string(), flags: re.flags_str.to_string() }
+                    }
+                    ObjectClass::BoxedPrimitive => {
+                        let p = cx.vm.boxed_primitive(obj).unwrap();
+                        IdbNode::Boxed(primitive(cx, p)?)
+                    }
+                    ObjectClass::Error => {
                         let name = cx.get_named(v, "name")?; let name = cx.to_string(name)?.to_string();
                         let message = cx.get_named(v, "message")?; let message = cx.to_string(message)?.to_string();
                         if cx.vm.own_flags(obj, Atom::CAUSE).is_some() {
@@ -657,7 +665,7 @@ fn serialize(cx: &mut JsContext, input: JsValue) -> JsResult<IdbValue> {
                         }
                         IdbNode::Error { name, message, cause: None }
                     }
-                    ObjectKind::Host { .. } => with_host(cx, |vm, h| {
+                    ObjectClass::Host => with_host(cx, |vm, h| {
                         let data = h.try_id(vm, v, HostClass::Blob).and_then(|id| h.host_blobs.get(&id))
                             .ok_or_else(|| exception(vm, h, IdbError::DataCloneError))?;
                         Ok(IdbNode::Blob { mime: data.mime.clone(), bytes: data.slice_bytes().to_vec(), name: data.name.clone(), last_modified: data.last_modified as i64})
@@ -713,35 +721,33 @@ fn restore(vm: &mut Vm, h: &mut WebHost, record: &IdbValue) -> JsResult<JsValue>
     let mut objects = Vec::with_capacity(record.nodes.len());
     for node in &record.nodes {
         vm.tick()?;
-        let (proto, kind) = match node {
-            IdbNode::Object(_) => (vm.realm.object_proto, ObjectKind::Ordinary),
-            IdbNode::Array { len, .. } => (vm.realm.array_proto, ObjectKind::Array { elements: vec![], len: *len, length_writable: true }),
-            IdbNode::Date(n) => (vm.realm.date_proto, ObjectKind::Date(*n)),
+        let obj = match node {
+            IdbNode::Object(_) => vm.alloc_ordinary(Some(vm.realm.object_proto)),
+            IdbNode::Array { len, .. } => vm.new_array_with_len(*len),
+            IdbNode::Date(n) => vm.alloc_date(*n),
             IdbNode::Buffer(data) => {
                 vm.check_alloc(data.len())?;
-                let v = JsValue::from_obj(vm.new_array_buffer(data.clone()));
-                objects.push(v); vm.temp_roots.push(v); continue;
+                vm.new_array_buffer(data.clone())
             }
             IdbNode::View { .. } => { objects.push(JsValue::UNDEFINED); continue; }
-            IdbNode::Map(_) => (vm.realm.collection_protos[0], ObjectKind::Map(Default::default())),
-            IdbNode::Set(_) => (vm.realm.collection_protos[1], ObjectKind::Set(Default::default())),
+            IdbNode::Map(_) => vm.alloc_map(Some(vm.realm.collection_protos[0])),
+            IdbNode::Set(_) => vm.alloc_set(Some(vm.realm.collection_protos[1])),
             IdbNode::RegExp { pattern, flags } => {
                 let re = makepad_js::regexp::compile(pattern, flags).map_err(|_| exception(vm, h, IdbError::DataError))?;
-                (vm.realm.regexp_proto, ObjectKind::RegExp(re))
+                vm.alloc_regexp(re)
             }
             IdbNode::Boxed(a) => {
                 let v = atom_to_js(vm, h, a, &objects)?;
                 let p = if v.is_bool() { vm.realm.boolean_proto } else if v.as_str_id().is_some() { vm.realm.string_proto }
                     else if v.is_bigint() { vm.realm.bigint_proto } else { vm.realm.number_proto };
-                (p, ObjectKind::BoxedPrimitive(v))
+                vm.alloc_boxed_primitive(Some(p), v)
             }
             IdbNode::Error { name, message, .. } => {
                 let idx = makepad_js::ErrorKind::ALL.iter().position(|kind| kind.name() == name).unwrap_or(0);
                 let obj = vm.new_error_with_proto(vm.realm.error_protos[idx], name, message);
                 let val = vm.new_string(name);
                 vm.define_value(obj, Atom::NAME, val, PropFlags::HIDDEN);
-                let v = JsValue::from_obj(obj);
-                objects.push(v); vm.temp_roots.push(v); continue;
+                obj
             }
             IdbNode::Blob { mime, bytes, name, last_modified } => {
                 vm.check_alloc(bytes.len())?;
@@ -750,7 +756,7 @@ fn restore(vm: &mut Vm, h: &mut WebHost, record: &IdbValue) -> JsResult<JsValue>
                 objects.push(v); vm.temp_roots.push(v); continue;
             }
         };
-        let v = JsValue::from_obj(vm.alloc_object(Some(proto), kind));
+        let v = JsValue::from_obj(obj);
         objects.push(v); vm.temp_roots.push(v);
     }
     use TypedArrayKind::*;
@@ -759,11 +765,14 @@ fn restore(vm: &mut Vm, h: &mut WebHost, record: &IdbValue) -> JsResult<JsValue>
         if let IdbNode::View { kind, buffer, offset, len } = node {
             let buffer = objects.get(*buffer as usize).and_then(|v| v.as_obj()).ok_or_else(|| exception(vm, h, IdbError::DataError))?;
             let (byte_offset, len) = (*offset as usize, *len as usize);
-            let (proto, kind) = if let Some(k) = kind {
+            let obj = if let Some(k) = kind {
                 let kind = *kinds.get(*k as usize).ok_or_else(|| exception(vm, h, IdbError::DataError))?;
-                (vm.realm.typed_protos[kind as usize], ObjectKind::TypedArray { kind, buffer, byte_offset, len })
-            } else { (vm.realm.data_view_proto, ObjectKind::DataView { buffer, byte_offset, byte_len: len }) };
-            let v = JsValue::from_obj(vm.alloc_object(Some(proto), kind));
+                vm.try_alloc_typed_array(kind, buffer, byte_offset, len)
+            } else {
+                vm.try_alloc_data_view(buffer, byte_offset, len)
+            };
+            let obj = obj.ok_or_else(|| exception(vm, h, IdbError::DataError))?;
+            let v = JsValue::from_obj(obj);
             vm.temp_roots.push(v); objects[i] = v;
         }
     }
@@ -804,7 +813,6 @@ fn restore(vm: &mut Vm, h: &mut WebHost, record: &IdbValue) -> JsResult<JsValue>
                 let val = atom_to_js(vm, h, a, &objects)?;
                 vm.define_value(obj, Atom::CAUSE, val, PropFlags::HIDDEN);
             }
-            IdbNode::RegExp { .. } => vm.define_value(obj, Atom::LAST_INDEX, JsValue::from_i32(0), PropFlags(PropFlags::WRITABLE)),
             _ => {}
         }
     }

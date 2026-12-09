@@ -263,3 +263,25 @@ fn wasm_fuel_budget_traps_deterministically_in_tight_loop() {
         }
     }
 }
+
+#[test]
+fn wasm_bulk_bounds_trap_before_fuel_is_charged() {
+    let bytes = wast::wat_to_wasm(r#"(module (memory 1) (table 4 funcref) (data $d "abcd") (elem $e func $f $f) (func $f)
+      (func (param i32 i32) (memory.fill (local.get 0) (i32.const 7) (local.get 1)))
+      (func (param i32 i32) (memory.copy (local.get 0) (i32.const 0) (local.get 1)))
+      (func (param i32 i32) (memory.init $d (local.get 0) (i32.const 0) (local.get 1)))
+      (func (param i32 i32) (table.fill (local.get 0) (ref.null func) (local.get 1)))
+      (func (param i32 i32) (table.copy (local.get 0) (i32.const 0) (local.get 1)))
+      (func (param i32 i32) (table.init $e (local.get 0) (i32.const 0) (local.get 1))))"#).unwrap();
+    let mut s = load(&bytes);
+    let (memory, table) = (WasmError::Trap(TrapKind::MemoryOutOfBounds), WasmError::Trap(TrapKind::TableOutOfBounds));
+    for (func, len, trap) in [(1, 65536, &memory), (2, 65536, &memory), (3, 65536, &memory), (4, 4, &table), (5, 4, &table), (6, 4, &table)] {
+        // A u32::MAX count would cost far more than the budget; the bounds check must come first.
+        assert_eq!(invoke(&mut s, func, &[I32(0), I32(-1)], 100).as_ref(), Err(trap), "func {func}: count u32::MAX");
+        assert_eq!(invoke(&mut s, func, &[I32(len + 1), I32(0)], 100).as_ref(), Err(trap), "func {func}: empty past the end");
+        assert_eq!(invoke(&mut s, func, &[I32(len), I32(0)], 100), Ok(vec![]), "func {func}: empty at the end");
+    }
+    // In bounds, the operation is still metered: 64 KiB costs 1024 units.
+    assert_eq!(invoke(&mut s, 1, &[I32(0), I32(65536)], 100), Err(WasmError::Trap(TrapKind::BudgetExceeded)));
+    assert_eq!(invoke(&mut s, 1, &[I32(0), I32(65536)], 2000), Ok(vec![]));
+}

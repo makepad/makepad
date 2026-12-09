@@ -17,11 +17,13 @@ fn eval_str(src: &str) -> String {
 fn compile_first_fn_ops(src: &str) -> Vec<Op> {
     let mut atoms = AtomTable::new();
     let mut heap = GcHeap::new();
+    // The ops of the first function as its eager compile makes them.
+    heap.lazy_functions = false;
     let fname = heap.alloc_string("test.js".into());
     let (ast, root) = crate::parser::parse_script(src, &mut atoms).unwrap();
     let script = crate::compiler::compile_script(&ast, root, &atoms, &mut heap, fname).unwrap();
     let child = heap.func(script).children[0];
-    heap.func(child).ops.clone()
+    heap.func(child).ops.to_vec()
 }
 
 #[test]

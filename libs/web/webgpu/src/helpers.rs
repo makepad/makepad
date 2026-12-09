@@ -8,7 +8,7 @@ use std::any::TypeId;
 use makepad_js::error::{ErrorKind, JsResult};
 use makepad_js::object::SlotValue;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectClass, PropFlags};
 
 use crate::{GpuErrorKind, HostClass, WebGpuHostState};
 
@@ -192,7 +192,7 @@ pub(crate) fn gpu_error_object(vm: &mut Vm, state: &WebGpuHostState, kind: GpuEr
         GpuErrorKind::Internal => HostClass::GpuInternalError,
     };
     let proto = state.proto(class);
-    let obj = vm.alloc_object(Some(proto), ObjectKind::Ordinary);
+    let obj = vm.alloc_ordinary(Some(proto));
     let msg = vm.new_string(message);
     let msg_key = vm.atoms.intern("message");
     vm.define_value(obj, msg_key, msg, PropFlags(PropFlags::ENUMERABLE));
@@ -355,10 +355,10 @@ pub(crate) fn collect_sequence(cx: &mut JsContext<'_>, val: JsValue) -> JsResult
 /// Element byte size for a TypedArray, or `1` for ArrayBuffer/DataView (used by `queue.writeBuffer`).
 pub(crate) fn buffer_source_element_size(vm: &Vm, v: JsValue) -> Option<usize> {
     let oid = v.as_obj()?;
-    match &vm.heap.obj(oid).kind {
-        ObjectKind::ArrayBuffer { detached: false, .. } => Some(1),
-        ObjectKind::DataView { .. } => Some(1),
-        ObjectKind::TypedArray { kind, .. } => Some(kind.elem_size()),
+    match vm.object_class(oid) {
+        ObjectClass::ArrayBuffer => vm.as_bytes_view(v).map(|_| 1),
+        ObjectClass::DataView => Some(1),
+        ObjectClass::TypedArray => vm.typed_array_info(oid).map(|view| view.kind.elem_size()),
         _ => None,
     }
 }

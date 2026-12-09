@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Inline `<svg>` stylesheet forwarding and `<embed>` / `<object>` / `<video poster>`
 //! picture-resource wiring.
 //!
@@ -17,11 +18,13 @@ use crate::tree_build::Sheets;
 use crate::{ResourceOp, RuntimeEvent};
 use makepad_web_css::tokenizer::{block_end, serialize};
 use makepad_web_css::{
-    parse_inline_style, parse_stylesheet, ComplexSelector, CssRule, CustomProperties, Declaration,
-    SelectorElement, SelectorList, Specificity, Stylesheet, Token, ViewportCtx,
+    extract_subject_keys, parse_inline_style, parse_stylesheet, AncestorBloom, ComplexSelector, CssRule,
+    CustomProperties, Declaration, MediaQueryList, SelectorElement, SelectorList, Specificity, Stylesheet, SubjectKey,
+    Token, ViewportCtx,
 };
-use makepad_web_dom::{NodeData, NodeId};
+use makepad_web_dom::{Namespace, NodeData, NodeId};
 use makepad_web_types::{Size, SvgHandle};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -42,48 +45,201 @@ enum RuleOrigin { DocNode(NodeId), Adopted, AlwaysBefore }
 
 struct ScopeCond { start: Option<SelectorList>, end: Option<SelectorList> }
 
-struct FlatRule<'a> {
-    selector: &'a ComplexSelector,
-    decls: &'a [Declaration],
+struct FlatRule {
+    selector: ComplexSelector,
+    decls: Arc<[Declaration]>,
     layer_name: Option<String>,
+    layer_rank: usize,
     order: usize,
     origin: RuleOrigin,
     scopes: Vec<usize>,
+    media_chain: Option<usize>,
+    ancestor_bloom: AncestorBloom,
 }
 
-struct RulePool<'a> {
-    rules: Vec<FlatRule<'a>>,
+/// Cached, subject-bucketed & ancestor-bloom-filtered rule index for inline `<svg>` style forwarding.
+/// Viewport media queries are evaluated lazily at sync time so the index survives viewport resizes
+/// and only rebuilds when stylesheets change.
+pub(crate) struct SvgRuleIndex {
+    rules: Vec<FlatRule>,
     scopes: Vec<ScopeCond>,
     layer_order: Vec<String>,
+    media_chains: Vec<Vec<MediaQueryList>>,
     anon_counter: usize,
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_tag: HashMap<String, Vec<usize>>,
+    by_attr_tag: HashMap<String, Vec<(String, usize)>>,
+    by_attr_any_map: HashMap<String, Vec<usize>>,
+    root: Vec<usize>,
+    universal: Vec<usize>,
 }
 
-impl<'a> RulePool<'a> {
-    fn new() -> Self { Self { rules: Vec::new(), scopes: Vec::new(), layer_order: Vec::new(), anon_counter: 0 } }
+impl SvgRuleIndex {
+    fn new() -> Self {
+        Self {
+            rules: Vec::new(),
+            scopes: Vec::new(),
+            layer_order: Vec::new(),
+            media_chains: Vec::new(),
+            anon_counter: 0,
+            by_id: HashMap::new(),
+            by_class: HashMap::new(),
+            by_tag: HashMap::new(),
+            by_attr_tag: HashMap::new(),
+            by_attr_any_map: HashMap::new(),
+            root: Vec::new(),
+            universal: Vec::new(),
+        }
+    }
 
     fn record_layer(&mut self, name: &str) {
         if !self.layer_order.iter().any(|l| l == name) { self.layer_order.push(name.to_owned()); }
     }
 
-    fn layer_rank(&self, name: Option<&str>) -> usize {
-        name.and_then(|n| self.layer_order.iter().position(|l| l == n)).unwrap_or(usize::MAX)
+    fn finalize(&mut self) {
+        let ranks: HashMap<&str, usize> = self.layer_order.iter().enumerate().map(|(i, s)| (s.as_str(), i)).collect();
+        for rule in &mut self.rules {
+            rule.layer_rank = rule.layer_name.as_deref().and_then(|n| ranks.get(n).copied()).unwrap_or(usize::MAX);
+        }
+        let mut keys = Vec::new();
+        for (idx, rule) in self.rules.iter().enumerate() {
+            keys.clear();
+            let subject = &rule.selector.compounds[0].simples;
+            if !extract_subject_keys(subject, &mut keys) {
+                self.universal.push(idx);
+                continue;
+            }
+            for key in keys.drain(..) {
+                match key {
+                    SubjectKey::Id(id) => self.by_id.entry(id.to_ascii_lowercase()).or_default().push(idx),
+                    SubjectKey::Class(cls) => self.by_class.entry(cls.to_ascii_lowercase()).or_default().push(idx),
+                    SubjectKey::Attr(attr, Some(tag)) => self.by_attr_tag.entry(tag).or_default().push((attr, idx)),
+                    SubjectKey::Attr(attr, None) => self.by_attr_any_map.entry(attr).or_default().push(idx),
+                    SubjectKey::Tag(tag) => self.by_tag.entry(tag).or_default().push(idx),
+                    SubjectKey::Root => self.root.push(idx),
+                }
+            }
+        }
     }
 
-    fn collect(&mut self, rules: &'a [CssRule], vp: &ViewportCtx, layer_prefix: Option<&str>, scopes: &mut Vec<usize>, origin: RuleOrigin) {
+    fn eval_media(&self, vp: &ViewportCtx) -> Vec<bool> {
+        self.media_chains.iter().map(|chain| chain.iter().all(|q| q.matches(vp))).collect()
+    }
+
+    fn candidates_for(&self, scoped: ScopedElement<'_>, data: &makepad_web_dom::ElementData, out: &mut Vec<usize>) {
+        out.clear();
+        if !self.by_id.is_empty() {
+            if let Some(id) = data.id() {
+                let key = if id.bytes().any(|b| b.is_ascii_uppercase()) {
+                    Cow::Owned(id.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(id)
+                };
+                if let Some(indices) = self.by_id.get(key.as_ref()) {
+                    out.extend_from_slice(indices);
+                }
+            }
+        }
+        if !self.by_class.is_empty() {
+            for cls in &data.classes {
+                let key = if cls.bytes().any(|b| b.is_ascii_uppercase()) {
+                    Cow::Owned(cls.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(cls.as_str())
+                };
+                if let Some(indices) = self.by_class.get(key.as_ref()) {
+                    out.extend_from_slice(indices);
+                }
+            }
+        }
+        let tag = if data.tag.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(data.tag.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(data.tag.as_str())
+        };
+        if let Some(indices) = self.by_tag.get(tag.as_ref()) {
+            out.extend_from_slice(indices);
+        }
+        if let Some(tagged) = self.by_attr_tag.get(tag.as_ref()) {
+            for group in tagged.chunk_by(|a, b| a.0 == b.0) {
+                if scoped.attr_any_ns(&group[0].0).is_some() {
+                    for &(_, idx) in group { out.push(idx); }
+                }
+            }
+        }
+        if !self.by_attr_any_map.is_empty() {
+            for attr in &data.attrs {
+                let name = if attr.name.bytes().any(|b| b.is_ascii_uppercase()) {
+                    Cow::Owned(attr.name.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(attr.name.as_str())
+                };
+                if let Some(indices) = self.by_attr_any_map.get(name.as_ref()) {
+                    out.extend_from_slice(indices);
+                }
+            }
+        }
+        if !self.root.is_empty() && scoped.is_root() {
+            out.extend_from_slice(&self.root);
+        }
+        if !self.universal.is_empty() {
+            out.extend_from_slice(&self.universal);
+        }
+        // Sort by original rule order (rule.order == index) and deduplicate before resolving
+        // custom properties (`var()`) so declaration order matches linear scanning exactly.
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    fn intern_media(&mut self, stack: &[MediaQueryList]) -> Option<usize> {
+        if stack.is_empty() {
+            return None;
+        }
+        let idx = self.media_chains.len();
+        self.media_chains.push(stack.to_vec());
+        Some(idx)
+    }
+
+    fn collect(
+        &mut self,
+        rules: &[CssRule],
+        layer_prefix: Option<&str>,
+        scopes: &mut Vec<usize>,
+        media_stack: &mut Vec<MediaQueryList>,
+        media_chain: Option<usize>,
+        origin: RuleOrigin,
+    ) {
         for rule in rules {
             match rule {
                 CssRule::Style(st) if !st.declarations.is_empty() => {
+                    let decls: Arc<[Declaration]> = Arc::from(st.declarations.as_slice());
                     for sel in &st.selectors.selectors {
                         if sel.pseudo_element.is_some() || sel.slotted.is_some() { continue; }
                         let order = self.rules.len();
+                        let ancestor_bloom = AncestorBloom::for_selector(sel);
                         self.rules.push(FlatRule {
-                            selector: sel, decls: &st.declarations, layer_name: layer_prefix.map(str::to_owned),
-                            order, origin, scopes: scopes.clone(),
+                            selector: sel.clone(),
+                            decls: Arc::clone(&decls),
+                            layer_name: layer_prefix.map(str::to_owned),
+                            layer_rank: usize::MAX,
+                            order,
+                            origin,
+                            scopes: scopes.clone(),
+                            media_chain,
+                            ancestor_bloom,
                         });
                     }
                 }
-                CssRule::Media(m) if m.query.matches(vp) => self.collect(&m.rules, vp, layer_prefix, scopes, origin),
-                CssRule::Supports(s) if s.supported => self.collect(&s.rules, vp, layer_prefix, scopes, origin),
+                CssRule::Media(m) => {
+                    media_stack.push(m.query.clone());
+                    let next_media = self.intern_media(media_stack);
+                    self.collect(&m.rules, layer_prefix, scopes, media_stack, next_media, origin);
+                    media_stack.pop();
+                }
+                CssRule::Supports(s) if s.supported => {
+                    self.collect(&s.rules, layer_prefix, scopes, media_stack, media_chain, origin);
+                }
                 CssRule::LayerStatement(ls) => {
                     for segs in &ls.names {
                         if let Some(full) = join_layer(layer_prefix, segs) { self.record_layer(&full); }
@@ -96,13 +252,13 @@ impl<'a> RulePool<'a> {
                         layer_prefix.map_or(anon.clone(), |p| format!("{p}.{anon}"))
                     } else { join_layer(layer_prefix, &lb.name).unwrap_or_default() };
                     self.record_layer(&next_layer);
-                    self.collect(&lb.rules, vp, Some(&next_layer), scopes, origin);
+                    self.collect(&lb.rules, Some(&next_layer), scopes, media_stack, media_chain, origin);
                 }
                 CssRule::Scope(sc) => {
                     let idx = self.scopes.len();
                     self.scopes.push(ScopeCond { start: sc.start.clone(), end: sc.end.clone() });
                     scopes.push(idx);
-                    self.collect(&sc.rules, vp, layer_prefix, scopes, origin);
+                    self.collect(&sc.rules, layer_prefix, scopes, media_stack, media_chain, origin);
                     scopes.pop();
                 }
                 _ => {}
@@ -117,9 +273,9 @@ fn join_layer(prefix: Option<&str>, segs: &[String]) -> Option<String> {
     Some(prefix.map_or(joined.clone(), |p| format!("{p}.{joined}")))
 }
 
-fn matches_scopes(pool: &RulePool<'_>, scope_ids: &[usize], el: ScopedElement<'_>) -> bool {
+fn matches_scopes(index: &SvgRuleIndex, scope_ids: &[usize], el: ScopedElement<'_>) -> bool {
     for &sid in scope_ids {
-        let sc = &pool.scopes[sid];
+        let sc = &index.scopes[sid];
         let (mut cur, mut found) = (Some(el), false);
         while let Some(cand) = cur {
             if sc.start.as_ref().is_none_or(|s| s.matches(cand)) { found = true; break; }
@@ -131,17 +287,67 @@ fn matches_scopes(pool: &RulePool<'_>, scope_ids: &[usize], el: ScopedElement<'_
     true
 }
 
-fn collect_doc_sheets<'a>(sheets: &'a Sheets, vp: &ViewportCtx, out: &mut Vec<(&'a Stylesheet, RuleOrigin)>) {
-    fn visit<'a>(sheets: &'a Sheets, idx: usize, vp: &ViewportCtx, origin: RuleOrigin, out: &mut Vec<(&'a Stylesheet, RuleOrigin)>) {
+fn collect_doc_sheets<'a>(sheets: &'a Sheets, out: &mut Vec<(&'a Stylesheet, Option<&'a MediaQueryList>, RuleOrigin)>) {
+    fn visit<'a>(
+        sheets: &'a Sheets,
+        idx: usize,
+        origin: RuleOrigin,
+        out: &mut Vec<(&'a Stylesheet, Option<&'a MediaQueryList>, RuleOrigin)>,
+    ) {
         let slot = &sheets.slots[idx];
-        if slot.media.as_ref().is_some_and(|q| !q.matches(vp)) { return; }
-        for &child in &slot.imports { visit(sheets, child, vp, origin, out); }
-        if let Some(sheet) = &slot.sheet { out.push((sheet, origin)); }
+        let media = slot.media.as_ref();
+        for &child in &slot.imports { visit(sheets, child, origin, out); }
+        if let Some(sheet) = &slot.sheet { out.push((sheet, media, origin)); }
     }
     for &root in &sheets.roots {
         let origin = sheets.slots[root].origin.map_or(RuleOrigin::AlwaysBefore, RuleOrigin::DocNode);
-        visit(sheets, root, vp, origin, out);
+        visit(sheets, root, origin, out);
     }
+}
+
+fn build_doc_svg_index(host: &WebHost) -> SvgRuleIndex {
+    let mut index = SvgRuleIndex::new();
+    let mut sheets = Vec::new();
+    collect_doc_sheets(&host.page.sheets, &mut sheets);
+    for &(_, id) in &host.shadow.document_adopted {
+        if let Some(sheet) = host.shadow.sheets.get(&id) {
+            sheets.push((&sheet.parsed, None, RuleOrigin::Adopted));
+        }
+    }
+    let (mut scopes, mut media_stack) = (Vec::new(), Vec::new());
+    for (sheet, slot_media, origin) in sheets {
+        let media_chain = if let Some(q) = slot_media {
+            media_stack.push(q.clone());
+            index.intern_media(&media_stack)
+        } else {
+            None
+        };
+        index.collect(&sheet.rules, None, &mut scopes, &mut media_stack, media_chain, origin);
+        if slot_media.is_some() {
+            media_stack.pop();
+        }
+    }
+    index.finalize();
+    index
+}
+
+fn build_shadow_svg_index(host: &WebHost, root: NodeId) -> SvgRuleIndex {
+    let mut index = SvgRuleIndex::new();
+    let owned: Vec<Stylesheet> = host.shadow.shadow_style_sources.get(&root)
+        .map(|texts| texts.iter().map(|css| parse_stylesheet(css)).collect()).unwrap_or_default();
+    let (mut scopes, mut media_stack) = (Vec::new(), Vec::new());
+    for sheet in &owned {
+        index.collect(&sheet.rules, None, &mut scopes, &mut media_stack, None, RuleOrigin::AlwaysBefore);
+    }
+    if let Some(adopted) = host.shadow.shadow_adopted.get(&root) {
+        for &(_, id) in adopted {
+            if let Some(sheet) = host.shadow.sheets.get(&id) {
+                index.collect(&sheet.parsed.rules, None, &mut scopes, &mut media_stack, None, RuleOrigin::Adopted);
+            }
+        }
+    }
+    index.finalize();
+    index
 }
 
 fn resolve_var_tokens(tokens: &[Token], props: &CustomProperties, depth: u8) -> Vec<Token> {
@@ -187,6 +393,8 @@ struct ElemStylePatch {
 /// Synchronizes every connected inline `<svg>` element's `PutSvg` payload, reusing its
 /// stable `SvgHandle` on updates and emitting `ResourceOp::RemoveSvg` on disconnect.
 pub(crate) fn sync_inline_svgs(host: &mut WebHost) {
+    crate::tree_build::carousel::restyle_carousels(host);
+    crate::tree_build::carousel::request_list_style_images(host);
     let nodes = host.page.inline_svg_nodes.clone();
     if nodes.is_empty() {
         let defs_gone = host.page.svg_sources.values().any(|s| has_referable_defs(s));
@@ -210,8 +418,40 @@ pub(crate) fn sync_inline_svgs(host: &mut WebHost) {
     for handle in removed { host.events_out.push(RuntimeEvent::Resource(ResourceOp::RemoveSvg { handle })); }
     let (changed, defs) = sync_svg_node_list(host, &nodes);
     updated |= changed;
-    if defs || defs_changed { sync_doc_defs(host); }
+    let cur_defs: Vec<NodeId> = host.page.inline_svg_nodes.iter().copied()
+        .filter(|n| host.page.svg_sources.get(n).is_some_and(|s| has_referable_defs(s)))
+        .collect();
+    if defs || defs_changed || cur_defs != host.paint_cache.doc_defs_order { sync_doc_defs(host); }
     if updated { (host.dirty.layout, host.dirty.paint) = (true, true); }
+}
+
+/// Incrementally synchronizes only the inline `<svg>` nodes touched by a local
+/// structural restyle, plus reclaims any SVG handles that disconnected from
+/// `host.page.inline_svg_nodes`. Does NOT set `host.dirty.layout = true`.
+pub(crate) fn sync_inline_svgs_incremental(host: &mut WebHost, svgs: &[NodeId]) {
+    let mut defs_changed = false;
+    if !host.page.pictures.svgs.is_empty() || !host.page.svg_sources.is_empty() {
+        let live: HashSet<NodeId> = host.page.inline_svg_nodes.iter().copied().collect();
+        let mut removed: Vec<SvgHandle> = Vec::new();
+        host.page.pictures.svgs.retain(|n, (handle, _)| if live.contains(n) { true } else { removed.push(*handle); false });
+        host.page.svg_sources.retain(|n, s| live.contains(n) || { defs_changed |= has_referable_defs(s); false });
+        removed.sort_unstable_by_key(|h| h.0);
+        for handle in removed { host.events_out.push(RuntimeEvent::Resource(ResourceOp::RemoveSvg { handle })); }
+    }
+    let mut to_sync: Vec<NodeId> = svgs.to_vec();
+    for &n in &host.page.inline_svg_nodes {
+        if !host.page.svg_sources.contains_key(&n) && !to_sync.contains(&n) {
+            to_sync.push(n);
+        }
+    }
+    let (changed, defs) = if to_sync.is_empty() { (false, false) } else { sync_svg_node_list(host, &to_sync) };
+    let cur_defs: Vec<NodeId> = host.page.inline_svg_nodes.iter().copied()
+        .filter(|n| host.page.svg_sources.get(n).is_some_and(|s| has_referable_defs(s)))
+        .collect();
+    if defs || defs_changed || cur_defs != host.paint_cache.doc_defs_order {
+        sync_doc_defs(host);
+    }
+    if changed { host.dirty.paint = true; }
 }
 
 /// True when an inline `<svg>` holds a resource that an HTML element can name with `url(#id)`.
@@ -227,13 +467,16 @@ fn has_referable_defs(source: &str) -> bool {
 /// Runs only when such a source changed. Cost: one concatenation and one parse of those SVGs.
 fn sync_doc_defs(host: &mut WebHost) {
     let mut source = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\">");
-    let mut any = false;
-    for node in host.page.inline_svg_nodes.iter().rev() {
-        if let Some(s) = host.page.svg_sources.get(node).filter(|s| has_referable_defs(s)) {
+    let mut order = Vec::new();
+    for &node in host.page.inline_svg_nodes.iter().rev() {
+        if let Some(s) = host.page.svg_sources.get(&node).filter(|s| has_referable_defs(s)) {
             source.push_str(s);
-            any = true;
+            order.push(node);
         }
     }
+    order.reverse();
+    let any = !order.is_empty();
+    host.paint_cache.doc_defs_order = order;
     source.push_str("</svg>");
     let handle = SvgHandle::DOC_DEFS;
     host.events_out.push(RuntimeEvent::Resource(if any { ResourceOp::PutSvg { handle, source } } else { ResourceOp::RemoveSvg { handle } }));
@@ -266,29 +509,27 @@ fn sync_svg_node_list(host: &mut WebHost, targets: &[NodeId]) -> (bool, bool) {
         else { doc_targets.push(svg_node); }
     }
     let mut built: Vec<(NodeId, String)> = Vec::with_capacity(targets.len());
+    let mut candidates = Vec::new();
     if !doc_targets.is_empty() {
-        let mut sheets: Vec<(&Stylesheet, RuleOrigin)> = Vec::new();
-        collect_doc_sheets(&host.page.sheets, &vp, &mut sheets);
-        for &(_, id) in &host.shadow.document_adopted {
-            if let Some(sheet) = host.shadow.sheets.get(&id) { sheets.push((&sheet.parsed, RuleOrigin::Adopted)); }
+        if host.paint_cache.svg_doc_index.is_none() {
+            host.paint_cache.svg_doc_index = Some(build_doc_svg_index(host));
         }
-        let (mut pool, mut scopes) = (RulePool::new(), Vec::new());
-        for (sheet, origin) in &sheets { pool.collect(&sheet.rules, &vp, None, &mut scopes, *origin); }
-        for svg_node in doc_targets { built.push((svg_node, build_inline_svg_source_with_pool(host, svg_node, &pool))); }
+        let index = host.paint_cache.svg_doc_index.as_ref().expect("doc svg index built");
+        let media_active = index.eval_media(&vp);
+        for svg_node in doc_targets {
+            built.push((svg_node, build_inline_svg_source_with_index(host, svg_node, index, &media_active, &mut candidates)));
+        }
     }
     for (root, group) in shadow_groups {
-        let owned: Vec<Stylesheet> = host.shadow.shadow_style_sources.get(&root)
-            .map(|texts| texts.iter().map(|css| parse_stylesheet(css)).collect()).unwrap_or_default();
-        let (mut pool, mut scopes) = (RulePool::new(), Vec::new());
-        for sheet in &owned { pool.collect(&sheet.rules, &vp, None, &mut scopes, RuleOrigin::AlwaysBefore); }
-        if let Some(adopted) = host.shadow.shadow_adopted.get(&root) {
-            for &(_, id) in adopted {
-                if let Some(sheet) = host.shadow.sheets.get(&id) {
-                    pool.collect(&sheet.parsed.rules, &vp, None, &mut scopes, RuleOrigin::Adopted);
-                }
-            }
+        if !host.paint_cache.svg_shadow_indices.contains_key(&root) {
+            let built_idx = build_shadow_svg_index(host, root);
+            host.paint_cache.svg_shadow_indices.insert(root, built_idx);
         }
-        for svg_node in group { built.push((svg_node, build_inline_svg_source_with_pool(host, svg_node, &pool))); }
+        let index = host.paint_cache.svg_shadow_indices.get(&root).expect("shadow svg index built");
+        let media_active = index.eval_media(&vp);
+        for svg_node in group {
+            built.push((svg_node, build_inline_svg_source_with_index(host, svg_node, index, &media_active, &mut candidates)));
+        }
     }
     let (mut updated, mut defs) = (false, false);
     for (svg_node, source) in built {
@@ -312,105 +553,190 @@ fn sync_svg_node_list(host: &mut WebHost, targets: &[NodeId]) -> (bool, bool) {
     (updated, defs)
 }
 
-fn build_inline_svg_source_with_pool(host: &WebHost, svg_node: NodeId, pool: &RulePool<'_>) -> String {
-    let dom = &host.page.dom;
-    let inherited_color = host.styles.elements.get(&svg_node).map(|s| s.inherited.color).filter(|c| *c != makepad_web_types::Color::BLACK);
-    let base_custom = host.styles.elements.get(&svg_node).map(|s| (*s.custom_properties).clone()).unwrap_or_default();
-    let has_ns = std::iter::once(svg_node).chain(dom.descendants(svg_node)).any(|n| host.attrs.ns_attrs.contains_key(&n));
-    let has_anim = std::iter::once(svg_node).chain(dom.descendants(svg_node)).any(|n| !host.animations.animated_props_for(n).is_empty());
-    if pool.rules.is_empty() && inherited_color.is_none() && !has_ns && !has_anim {
-        return dom.serialize_html(svg_node);
-    }
-    let mut patches: HashMap<NodeId, ElemStylePatch> = HashMap::new();
-    let (mut before_css, mut after_css, mut synth_idx) = (String::new(), String::new(), 0usize);
-    let (mut custom_map, mut origin_after): (HashMap<NodeId, CustomProperties>, HashMap<NodeId, bool>) = (HashMap::new(), HashMap::new());
+struct SvgWalkCtx<'a> {
+    host: &'a WebHost,
+    svg_node: NodeId,
+    index: &'a SvgRuleIndex,
+    media_active: &'a [bool],
+    inherited_color: Option<makepad_web_types::Color>,
+    patches: HashMap<NodeId, ElemStylePatch>,
+    before_css: String,
+    after_css: String,
+    synth_idx: usize,
+    origin_after: HashMap<NodeId, bool>,
+    any_needs_walk: bool,
+    candidates: &'a mut Vec<usize>,
+}
 
-    for el in std::iter::once(svg_node).chain(dom.descendants(svg_node)) {
-        let Some(data) = dom.element_data(el) else { continue };
-        if data.tag.eq_ignore_ascii_case("style") { continue; }
-        let (is_root, scoped) = (el == svg_node, ScopedElement::new(dom, el));
-        let mut custom = if is_root { base_custom.clone() } else {
-            dom.parent(el).and_then(|p| custom_map.get(&p)).cloned().unwrap_or_else(|| base_custom.clone())
-        };
-        let mut matched: Vec<MatchedDecl> = Vec::new();
-        for rule in &pool.rules {
-            if !rule.selector.matches(scoped) || (!rule.scopes.is_empty() && !matches_scopes(pool, &rule.scopes, scoped)) { continue; }
-            let layer_rank = pool.layer_rank(rule.layer_name.as_deref());
+fn node_needs_xml_walk(host: &WebHost, n: NodeId) -> bool {
+    host.attrs.ns_attrs.contains_key(&n)
+        || !host.animations.animated_props_for(n).is_empty()
+        || host.page.dom.element_data(n).is_some_and(|e| {
+            e.ns == Namespace::Html
+                && matches!(
+                    e.tag.as_str(),
+                    "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
+                        | "source" | "track" | "wbr"
+                )
+        })
+}
+
+fn visit_svg_subtree(
+    ctx: &mut SvgWalkCtx<'_>,
+    el: NodeId,
+    bloom: AncestorBloom,
+    parent_custom: &Arc<CustomProperties>,
+) {
+    let dom = &ctx.host.page.dom;
+    let Some(data) = dom.element_data(el) else { return };
+    if node_needs_xml_walk(ctx.host, el) {
+        ctx.any_needs_walk = true;
+    }
+    if data.tag.eq_ignore_ascii_case("style") {
+        return;
+    }
+    let is_root = el == ctx.svg_node;
+    let scoped = ScopedElement::new(dom, el);
+    let mut custom = Arc::clone(parent_custom);
+    let mut matched: Vec<MatchedDecl> = Vec::new();
+    if !ctx.index.rules.is_empty() {
+        ctx.index.candidates_for(scoped, data, ctx.candidates);
+        for &idx in ctx.candidates.iter() {
+            let rule = &ctx.index.rules[idx];
+            if rule.media_chain.is_some_and(|m| !ctx.media_active[m]) {
+                continue;
+            }
+            if !rule.ancestor_bloom.is_empty() && !bloom.might_contain(rule.ancestor_bloom) {
+                continue;
+            }
+            if !rule.selector.matches(scoped)
+                || (!rule.scopes.is_empty() && !matches_scopes(ctx.index, &rule.scopes, scoped))
+            {
+                continue;
+            }
             let after_svg = match rule.origin {
                 RuleOrigin::Adopted => true,
                 RuleOrigin::AlwaysBefore => false,
-                RuleOrigin::DocNode(o) => *origin_after.entry(o).or_insert_with(|| dom.precedes(svg_node, o)),
+                RuleOrigin::DocNode(o) => *ctx.origin_after.entry(o).or_insert_with(|| dom.precedes(ctx.svg_node, o)),
             };
             for (decl_order, d) in rule.decls.iter().enumerate() {
-                if d.name.starts_with("--") { custom.insert(d.name.clone(), Arc::new(d.value.clone())); continue; }
+                if d.name.starts_with("--") {
+                    Arc::make_mut(&mut custom).insert(d.name.clone(), Arc::new(d.value.clone()));
+                    continue;
+                }
                 if is_root && !is_root_svg_prop(&d.name) { continue; }
                 let resolved = resolve_var_tokens(&d.value, &custom, 0);
                 matched.push(MatchedDecl {
-                    important: d.important, layer_rank, spec: rule.selector.specificity,
+                    important: d.important, layer_rank: rule.layer_rank, spec: rule.selector.specificity,
                     rule_order: rule.order, decl_order, after_svg,
                     name: d.name.clone(), value: serialize(&resolved).trim().to_owned(),
                 });
             }
         }
-        if let Some(inline) = data.attr("style") {
+    }
+    if let Some(inline) = data.attr("style") {
+        if inline.contains("--") {
             for d in parse_inline_style(inline) {
-                if d.name.starts_with("--") { custom.insert(d.name, Arc::new(d.value)); }
-            }
-        }
-        custom_map.insert(el, custom);
-
-        let (mut normal_before, mut normal_after, mut important_list) = (Vec::new(), Vec::new(), Vec::new());
-        for m in &matched {
-            if m.value.is_empty() { continue; }
-            if m.important { important_list.push(m); } else if m.after_svg { normal_after.push(m); } else { normal_before.push(m); }
-        }
-        normal_before.sort_by_key(|m| (m.layer_rank, m.spec, m.rule_order, m.decl_order));
-        normal_after.sort_by_key(|m| (m.layer_rank, m.spec, m.rule_order, m.decl_order));
-        important_list.sort_by_key(|m| (std::cmp::Reverse(m.layer_rank), m.spec, m.rule_order, m.decl_order));
-
-        let seed_color = if is_root {
-            inherited_color.and_then(|c| {
-                let explicit = matched.iter().any(|m| m.name == "color") || data.attr("color").is_some()
-                    || data.attr("style").is_some_and(|s| parse_inline_style(s).iter().any(|d| d.name == "color"));
-                (!explicit).then(|| format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, f32::from(c.a) / 255.0))
-            })
-        } else { None };
-
-        let synth_class = if !normal_before.is_empty() || !normal_after.is_empty() || seed_color.is_some() {
-            let cls = format!("__ms{}_{synth_idx}", svg_node.0);
-            synth_idx += 1;
-            if seed_color.is_some() || !normal_before.is_empty() {
-                before_css.push('.'); before_css.push_str(&cls); before_css.push('{');
-                if let Some(c) = seed_color { before_css.push_str("color:"); before_css.push_str(&c); before_css.push(';'); }
-                for m in &normal_before { before_css.push_str(&m.name); before_css.push(':'); before_css.push_str(&m.value); before_css.push(';'); }
-                before_css.push('}');
-            }
-            if !normal_after.is_empty() {
-                after_css.push('.'); after_css.push_str(&cls); after_css.push('{');
-                for m in &normal_after { after_css.push_str(&m.name); after_css.push(':'); after_css.push_str(&m.value); after_css.push(';'); }
-                after_css.push('}');
-            }
-            Some(cls)
-        } else { None };
-
-        let mut animated_decls: Vec<(String, String)> = Vec::new();
-        let anim_props = host.animations.animated_props_for(el);
-        if !anim_props.is_empty() {
-            if let Some(st) = host.styles.elements.get(&el) {
-                for prop in anim_props {
-                    if is_root && !is_root_svg_prop(prop) { continue; }
-                    let val = makepad_web_css::serialize_computed_property(st, None, None, host.viewport, prop);
-                    if !val.is_empty() { animated_decls.push((prop.to_owned(), val)); }
+                if d.name.starts_with("--") {
+                    Arc::make_mut(&mut custom).insert(d.name, Arc::new(d.value));
                 }
             }
         }
-        let important_decls: Vec<(String, String)> = important_list.into_iter().map(|m| (m.name.clone(), m.value.clone())).collect();
-        if synth_class.is_some() || !animated_decls.is_empty() || !important_decls.is_empty() {
-            patches.insert(el, ElemStylePatch { synth_class, animated_decls, important_decls });
+    }
+
+    let (mut normal_before, mut normal_after, mut important_list) = (Vec::new(), Vec::new(), Vec::new());
+    for m in &matched {
+        if m.value.is_empty() { continue; }
+        if m.important { important_list.push(m); } else if m.after_svg { normal_after.push(m); } else { normal_before.push(m); }
+    }
+    normal_before.sort_by_key(|m| (m.layer_rank, m.spec, m.rule_order, m.decl_order));
+    normal_after.sort_by_key(|m| (m.layer_rank, m.spec, m.rule_order, m.decl_order));
+    important_list.sort_by_key(|m| (std::cmp::Reverse(m.layer_rank), m.spec, m.rule_order, m.decl_order));
+
+    let seed_color = if is_root {
+        ctx.inherited_color.and_then(|c| {
+            let explicit = matched.iter().any(|m| m.name == "color") || data.attr("color").is_some()
+                || data.attr("style").is_some_and(|s| parse_inline_style(s).iter().any(|d| d.name == "color"));
+            (!explicit).then(|| format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, f32::from(c.a) / 255.0))
+        })
+    } else { None };
+
+    let synth_class = if !normal_before.is_empty() || !normal_after.is_empty() || seed_color.is_some() {
+        let cls = format!("__ms{}_{}", ctx.svg_node.0, ctx.synth_idx);
+        ctx.synth_idx += 1;
+        if seed_color.is_some() || !normal_before.is_empty() {
+            ctx.before_css.push('.'); ctx.before_css.push_str(&cls); ctx.before_css.push('{');
+            if let Some(c) = seed_color { ctx.before_css.push_str("color:"); ctx.before_css.push_str(&c); ctx.before_css.push(';'); }
+            for m in &normal_before { ctx.before_css.push_str(&m.name); ctx.before_css.push(':'); ctx.before_css.push_str(&m.value); ctx.before_css.push(';'); }
+            ctx.before_css.push('}');
+        }
+        if !normal_after.is_empty() {
+            ctx.after_css.push('.'); ctx.after_css.push_str(&cls); ctx.after_css.push('{');
+            for m in &normal_after { ctx.after_css.push_str(&m.name); ctx.after_css.push(':'); ctx.after_css.push_str(&m.value); ctx.after_css.push(';'); }
+            ctx.after_css.push('}');
+        }
+        Some(cls)
+    } else { None };
+
+    let mut animated_decls: Vec<(String, String)> = Vec::new();
+    let anim_props = ctx.host.animations.animated_props_for(el);
+    if !anim_props.is_empty() {
+        if let Some(st) = ctx.host.styles.elements.get(&el) {
+            for prop in anim_props {
+                if is_root && !is_root_svg_prop(prop) { continue; }
+                let val = makepad_web_css::serialize_computed_property(st, None, None, ctx.host.viewport, prop);
+                if !val.is_empty() { animated_decls.push((prop.to_owned(), val)); }
+            }
         }
     }
+    let important_decls: Vec<(String, String)> = important_list.into_iter().map(|m| (m.name.clone(), m.value.clone())).collect();
+    if synth_class.is_some() || !animated_decls.is_empty() || !important_decls.is_empty() {
+        ctx.patches.insert(el, ElemStylePatch { synth_class, animated_decls, important_decls });
+    }
+
+    let child_bloom = bloom.with_element(scoped);
+    let mut child = dom.first_child(el);
+    while let Some(c) = child {
+        if dom.element_data(c).is_some() {
+            visit_svg_subtree(ctx, c, child_bloom, &custom);
+        }
+        child = dom.next_sibling(c);
+    }
+}
+
+fn build_inline_svg_source_with_index(
+    host: &WebHost,
+    svg_node: NodeId,
+    index: &SvgRuleIndex,
+    media_active: &[bool],
+    candidates: &mut Vec<usize>,
+) -> String {
+    let dom = &host.page.dom;
+    let inherited_color = host.styles.elements.get(&svg_node).map(|s| s.inherited.color).filter(|c| *c != makepad_web_types::Color::BLACK);
+    let base_custom = host.styles.elements.get(&svg_node)
+        .map(|s| Arc::clone(&s.custom_properties))
+        .unwrap_or_else(|| Arc::new(CustomProperties::default()));
+    let root_bloom = AncestorBloom::from_ancestors(ScopedElement::new(dom, svg_node));
+    let mut ctx = SvgWalkCtx {
+        host,
+        svg_node,
+        index,
+        media_active,
+        inherited_color,
+        patches: HashMap::new(),
+        before_css: String::new(),
+        after_css: String::new(),
+        synth_idx: 0,
+        origin_after: HashMap::new(),
+        any_needs_walk: false,
+        candidates,
+    };
+    visit_svg_subtree(&mut ctx, svg_node, root_bloom, &base_custom);
+    if ctx.patches.is_empty() && ctx.before_css.is_empty() && ctx.after_css.is_empty() && !ctx.any_needs_walk {
+        return dom.serialize_html(svg_node);
+    }
     let mut out = String::new();
-    serialize_svg_node(host, svg_node, svg_node, &patches, &before_css, &after_css, &mut out);
+    serialize_svg_node(host, svg_node, svg_node, &ctx.patches, &ctx.before_css, &ctx.after_css, &mut out);
     out
 }
 
@@ -501,5 +827,24 @@ fn push_escaped(out: &mut String, s: &str, attr: bool) {
             '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"),
             '"' if attr => out.push_str("&quot;"), _ => out.push(ch),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{PageSession, RuntimeConfig};
+    use makepad_web_types::{FixedTextMeasurer, PageCommand, Size};
+
+    #[test]
+    fn svg_rule_index_preserves_var_order_and_ancestor_bloom() {
+        let html = r#"<!doctype html><style>
+            .tone { --ink: #123456; }
+            .theme svg #p { fill: var(--ink); }
+        </style><body class="theme"><svg id="s" width="16" height="16"><path id="p" class="tone" d="M0 0h10v10z"/></svg></body>"#;
+        let mut p = PageSession::new(Size::new(200., 200.), RuntimeConfig::default());
+        p.handle_command(PageCommand::LoadHtml { base_url: "https://t.test/".into(), html: html.into() }, &mut FixedTextMeasurer);
+        let svg_node = p.host.page.dom.get_element_by_id(p.host.page.doc, "s").expect("svg");
+        let src = p.host.page.svg_sources.get(&svg_node).expect("synced svg source");
+        assert!(src.contains("#123456"), "bucketed SvgRuleIndex resolves earlier --ink var() before #p fill: {src}");
     }
 }

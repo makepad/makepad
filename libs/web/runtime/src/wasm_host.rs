@@ -4,7 +4,7 @@ use crate::js_host::{arg, with_host, WebHost};
 use crate::wasm_js::{from_js, to_js};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId, PropFlags};
 use makepad_web_wasm::{CompiledModule, ExternVal, FuncAddr, Invocation, Step, TrapKind, Val, WasmError, WasmStore};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,7 +39,7 @@ pub(crate) struct WasmHost {
 }
 
 pub(crate) fn bound(vm: &mut Vm, target: ObjId, this: JsValue, args: Vec<JsValue>) -> ObjId {
-    vm.alloc_object(Some(vm.realm.function_proto), ObjectKind::BoundFn { target, bound_this: this, bound_args: args })
+    vm.alloc_bound_fn(Some(vm.realm.function_proto), target, this, args)
 }
 
 impl WasmHost {
@@ -95,22 +95,18 @@ impl WasmHost {
     pub fn shutdown(&mut self) { *self = Self::default(); }
 
     pub fn handle(&self, vm: &mut Vm, kind: &str, id: usize, internal: Vec<JsValue>) -> ObjId {
-        vm.alloc_object(self.protos.get(kind).copied(), ObjectKind::Host {
-            class_id: self.classes[kind], data_id: id as u64, internal,
-        })
+        vm.alloc_host_object(self.protos.get(kind).copied(), self.classes[kind], id as u64, internal)
     }
 
     pub fn id(&self, vm: &Vm, v: JsValue, kind: &str) -> Option<usize> {
         let mut obj = v.as_obj()?;
         if kind == FUNCTION {
-            let ObjectKind::BoundFn { bound_this, target, .. } = vm.heap.obj(obj).kind else { return None };
+            let (target, bound_this) = vm.bound_fn_parts(obj)?;
             if target != self.intrinsics["invoke"] { return None; }
             obj = bound_this.as_obj()?;
         }
-        match vm.heap.obj(obj).kind {
-            ObjectKind::Host { class_id, data_id, .. } if class_id == self.classes[kind] => Some(data_id as usize),
-            _ => None,
-        }
+        let (class_id, data_id) = vm.host_data(obj)?;
+        (class_id == self.classes[kind]).then_some(data_id as usize)
     }
 
     pub fn external(&mut self, vm: &mut Vm, ext: ExternVal) -> ObjId {
@@ -150,7 +146,7 @@ impl WasmHost {
         let resources: Vec<_> = inst.memories.iter().copied().map(ExternVal::Memory)
             .chain(inst.tables.iter().copied().map(ExternVal::Table))
             .chain(inst.globals.iter().copied().map(ExternVal::Global)).collect();
-        let exports = vm.alloc_object(None, ObjectKind::Ordinary);
+        let exports = vm.alloc_ordinary(None);
         imports.insert(0, JsValue::from_obj(exports));
         for ext in resources { imports.push(JsValue::from_obj(self.external(vm, ext))); }
         let obj = self.handle(vm, INSTANCE, i, imports);
@@ -162,7 +158,7 @@ impl WasmHost {
             let key = vm.atoms.intern(&e.name);
             vm.define_value(exports, key, JsValue::from_obj(value), PropFlags(PropFlags::ENUMERABLE));
         }
-        vm.heap.obj_mut(exports).set_extensible(false);
+        vm.set_object_extensible(exports, false);
         obj
     }
 
@@ -276,25 +272,21 @@ pub(crate) fn run(cx: &mut JsContext, addr: FuncAddr, args: &[Val]) -> JsResult<
                 [] => {}
                 &[ty] => results.push(from_js(cx, answer, ty)?),
                 types => {
-                    // The iterator helper resets its temporary roots after every step. Keep
-                    // yielded values in a traced object until all JS conversions have finished.
-                    let saved = cx.vm.new_array(vec![]);
-                    cx.root(JsValue::from_obj(saved));
+                    // Reserve result roots outside the iterator's per-step root scope.
+                    let saved = cx.root_mark();
+                    for _ in types { cx.root(JsValue::UNDEFINED); }
                     let mut count = 0usize;
                     crate::web_apis::for_each_iterable(cx, answer, |cx, v| {
                         if count < types.len() {
-                            if let ObjectKind::Array { elements, len, .. } = &mut cx.vm.heap.obj_mut(saved).kind {
-                                elements.push(v);
-                                *len += 1;
-                            }
+                            cx.vm.temp_roots[saved + count] = v;
                         }
                         count += 1;
                         Ok(())
                     })?;
                     if count != types.len() { return Err(cx.vm.type_error("Wrong number of Wasm results")); }
                     for (i, &ty) in types.iter().enumerate() {
-                        let ObjectKind::Array { elements, .. } = &cx.vm.heap.obj(saved).kind else { unreachable!() };
-                        results.push(from_js(cx, elements[i], ty)?);
+                        let value = cx.vm.temp_roots[saved + i];
+                        results.push(from_js(cx, value, ty)?);
                     }
                 }
             }
@@ -307,10 +299,10 @@ pub(crate) fn run(cx: &mut JsContext, addr: FuncAddr, args: &[Val]) -> JsResult<
 
 pub(crate) fn invoke(cx: &mut JsContext, token: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let (addr, ty) = host(cx, |vm, h| {
-        let Some(ObjectKind::Host { class_id, data_id, .. }) = token.as_obj().map(|o| &vm.heap.obj(o).kind)
+        let Some((class_id, data_id)) = token.as_obj().and_then(|o| vm.host_data(o))
             else { return Err(vm.type_error("Expected Wasm function")); };
-        if *class_id != h.classes[FUNCTION] { return Err(vm.type_error("Expected Wasm function")); }
-        let addr = *data_id as usize;
+        if class_id != h.classes[FUNCTION] { return Err(vm.type_error("Expected Wasm function")); }
+        let addr = data_id as usize;
         Ok((addr, h.store.signature(addr).unwrap().clone()))
     })?;
     if ty.results.contains(&makepad_web_wasm::ValType::V128) || ty.params.contains(&makepad_web_wasm::ValType::V128) {

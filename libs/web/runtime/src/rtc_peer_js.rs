@@ -20,7 +20,7 @@ use crate::rtc_js::{
 };
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, HostClassId, JsContext, JsValue, NativeCallback, ObjectKind, PropFlags};
+use makepad_js::{Atom, HostClassId, JsContext, JsValue, NativeCallback, PropFlags};
 use makepad_web_rtc::{
     BundlePolicy, DataChannelState, DtlsTransportState, IceCandidateInit, IceServerConfig, IceTransportPolicy,
     PeerConnectionState, RtcConfiguration, RtcEvent, RtcPeerConnection, RtcStatEntry, RtpTransceiver, SdpType,
@@ -387,7 +387,7 @@ fn report_items(cx: &mut JsContext, t: JsValue) -> JsResult<Vec<(String, JsValue
     let items = with_host(cx, |vm, h| {
         let c = h.sub.rtc.classes.expect("rtc installed").stats;
         if dyn_id(vm, t, c).is_none() { return Err(vm.type_error("Illegal invocation")); }
-        Ok(match &vm.heap.obj(t.as_obj().expect("checked")).kind { ObjectKind::Host { internal, .. } => internal.clone(), _ => Vec::new() })
+        Ok(vm.host_internal(t.as_obj().expect("checked")).unwrap_or_default().to_vec())
     })?;
     // The report object (traced, `this`) holds every item, so the reads below allocate safely.
     let mut out = Vec::with_capacity(items.len());

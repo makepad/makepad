@@ -16,6 +16,8 @@ mod h2;
 pub use h2::H2Profile;
 mod hpack;
 pub mod http;
+pub mod http_cache;
+pub use http_cache::CacheStats;
 pub mod mime;
 pub mod origin;
 mod psl;

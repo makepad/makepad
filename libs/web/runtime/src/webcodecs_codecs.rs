@@ -347,7 +347,7 @@ pub(super) fn completed(cx: &mut JsContext, t: JsValue, n: Notice, r: ResultData
                 cap.settle(cx, result)?;
             }
         }
-        Ok(Output::Picture(_)) => unreachable!(),
+        Ok(Output::Picture(_) | Output::Bitmap(_)) => unreachable!(),
     }
     Ok(())
 }

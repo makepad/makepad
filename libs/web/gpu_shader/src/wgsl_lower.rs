@@ -4,9 +4,9 @@
 //! unified raw `array<u32>` bounds-clamped storage buffers, runtime `arrayLength`,
 //! `override` specialization, atomics, barriers, and native WebGPU `[0, 1]` clip Z.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
-use makepad_shader::shader_ids::ShaderTypeId;
 use makepad_shader::shader_ir::*;
 use makepad_shader::shader_output::TextureType;
 use makepad_web_types::{GpuError, GpuShaderStage};
@@ -14,7 +14,9 @@ use makepad_web_types::{GpuError, GpuShaderStage};
 use crate::shader_ident_id;
 use crate::wgsl_ast::*;
 use crate::wgsl_check::*;
-use crate::wgsl_lower_expr::{assign_to_binop, has_runtime_array_or_atomic, wgsl_to_ir_ty};
+use crate::wgsl_link::{link_wgsl, LinkPart};
+use crate::wgsl_lower_expr::{assign_to_binop, wgsl_to_ir_ty};
+use crate::ShaderCompileLimits;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StorageBufBinding {
@@ -32,6 +34,8 @@ pub(super) struct WgslLowerEnv<'a> {
     pub(super) is_compute: bool,
     pub(super) allow_f16: bool,
     pub(super) struct_tys: Vec<TyId>,
+    /// Per IR struct with padding fields, the IR field of each WGSL field (see `wgsl_link`).
+    pub(super) field_ix: HashMap<u32, Vec<u32>>,
     pub(super) cas_struct_u32: Option<TyId>,
     pub(super) cas_struct_i32: Option<TyId>,
     pub(super) bounds_ubo: Option<(GlobalId, TyId)>,
@@ -46,16 +50,48 @@ pub(super) struct WgslLowerEnv<'a> {
     pub(super) vec3f: TyId,
     pub(super) vec4f: TyId,
     pub(super) vec3u: TyId,
+    /// A pipeline compile (overrides specialised): an override-expression error fails it.
+    pub(super) pipeline: bool,
+    /// The module's IR expression limit, and the scalars folded constants expanded to so far
+    /// (see `WgslCtx::const_expr`).
+    pub(super) max_ir_exprs: usize,
+    pub(super) folded_exprs: Cell<usize>,
+}
+
+impl WgslLowerEnv<'_> {
+    /// The IR field of WGSL field `fi` of struct type `ty`.
+    pub(super) fn ir_field(&self, m: &IrModule, ty: TyId, fi: usize) -> u32 {
+        match m.get(ty) {
+            IrTy::Struct(si) => self.field_ix.get(si).and_then(|ix| ix.get(fi).copied()).unwrap_or(fi as u32),
+            _ => fi as u32,
+        }
+    }
+
+    /// The constructor operands of struct type `ty` from its WGSL fields' values: zero in its
+    /// padding fields.
+    pub(super) fn ir_struct_args(&self, m: &IrModule, f: &mut IrFunction, ty: TyId, vals: Vec<ExprId>) -> Vec<ExprId> {
+        let IrTy::Struct(si) = m.get(ty) else { return vals };
+        let Some(ix) = self.field_ix.get(si) else { return vals };
+        let fields = &m.structs[*si as usize].fields;
+        let mut out: Vec<Option<ExprId>> = vec![None; fields.len()];
+        for (k, v) in vals.into_iter().enumerate() {
+            if let Some(slot) = ix.get(k).and_then(|&i| out.get_mut(i as usize)) {
+                *slot = Some(v);
+            }
+        }
+        out.into_iter()
+            .zip(fields)
+            .map(|(v, fd)| v.unwrap_or_else(|| f.expr(ExprKind::Construct(Vec::new()), fd.ty)))
+            .collect()
+    }
 }
 
 pub fn lower_wgsl_module(
     checked: &CheckedWgslModule,
     entry_point: Option<&str>,
     allow_f16: bool,
+    limits: &ShaderCompileLimits,
 ) -> Result<IrModule, GpuError> {
-    let mut m = IrModule::new();
-    m.dynamic_samplers = true;
-
     // Pick entry point(s)
     let mut vs_ep: Option<&WgslFnDecl> = None;
     let mut fs_ep: Option<&WgslFnDecl> = None;
@@ -84,322 +120,47 @@ pub fn lower_wgsl_module(
     } else {
         cs_ep.is_some() && vs_ep.is_none() && fs_ep.is_none()
     };
+    let mut entries = Vec::new();
     if is_compute {
-        m.workgroup = cs_wg;
-    } else if vs_ep.is_none() && fs_ep.is_none() {
-        return Err(GpuError::ShaderCompile(
-            "WGSL module has no matching @vertex, @fragment, or @compute entry point".into(),
-        ));
-    }
-
-    let vec2f = m.vec_ty(2, IrScalar::F32);
-    let vec3f = m.vec_ty(3, IrScalar::F32);
-    let vec4f = m.vec_ty(4, IrScalar::F32);
-    let vec3u = m.vec_ty(3, IrScalar::U32);
-    let u32_arr_ty = m.ty(IrTy::Array(TY_U32, 0));
-
-    // 1. Register non-runtime-array structs in IrModule
-    let mut struct_tys = vec![TY_VOID; checked.structs.len()];
-    for (i, s) in checked.structs.iter().enumerate() {
-        if has_runtime_array_or_atomic(&WgslType::Struct(i), &checked.structs) {
-            continue;
-        }
-        let idx = m.structs.len() as u32;
-        m.structs.push(IrStruct {
-            name: shader_ident_id(&s.name),
-            synth: None,
-            pod: ShaderTypeId::VOID,
-            fields: Vec::new(),
-        });
-        struct_tys[i] = m.ty(IrTy::Struct(idx));
-    }
-    for (i, s) in checked.structs.iter().enumerate() {
-        if struct_tys[i] == TY_VOID {
-            continue;
-        }
-        let IrTy::Struct(ir_idx) = *m.get(struct_tys[i]) else { continue };
-        let mut fields = Vec::with_capacity(s.fields.len());
-        for f in &s.fields {
-            fields.push(IrField {
-                name: shader_ident_id(&f.name),
-                ty: wgsl_to_ir_ty(&mut m, &f.ty, &struct_tys, allow_f16),
-            });
-        }
-        m.structs[ir_idx as usize].fields = fields;
-    }
-
-    // Helper structs for atomicCompareExchangeWeak
-    let cas_u32 = m.synthetic_struct(
-        "MpAtomicCasU32",
-        vec![
-            IrField { name: shader_ident_id("old_value"), ty: TY_U32 },
-            IrField { name: shader_ident_id("exchanged"), ty: TY_BOOL },
-        ],
-    );
-    let cas_i32 = m.synthetic_struct(
-        "MpAtomicCasI32",
-        vec![
-            IrField { name: shader_ident_id("old_value"), ty: TY_I32 },
-            IrField { name: shader_ident_id("exchanged"), ty: TY_BOOL },
-        ],
-    );
-
-    // 2. Register globals (deterministic order by (group, binding, name))
-    let mut ordered_globals: Vec<&CheckedWgslGlobal> = checked.globals.iter().collect();
-    ordered_globals.sort_by_key(|g| (g.group.unwrap_or(u32::MAX), g.binding.unwrap_or(u32::MAX)));
-
-    let mut next_binding = 0u32;
-    let mut next_sampler = 0u32;
-    let mut storage_bufs = HashMap::new();
-    let mut uniform_bufs = HashMap::new();
-    let mut workgroup_vars = HashMap::new();
-    let mut private_vars = HashMap::new();
-    let mut textures = HashMap::new();
-    let mut samplers = HashMap::new();
-
-    // Count render storage buffers to decide if we need hidden MpWgpuBounds UBO
-    let render_storage_count = if is_compute {
-        0
+        entries.push((IrStage::Compute, cs_ep.unwrap()));
     } else {
-        ordered_globals
-            .iter()
-            .filter(|g| matches!(g.space, WgslAddrSpace::Storage { .. }))
-            .count()
-    };
-    let bounds_ubo = if render_storage_count > 0 {
-        let mut bfields = Vec::new();
-        for k in 0..render_storage_count {
-            bfields.push(IrField { name: shader_ident_id(&format!("wgpu_buf_words_{k}")), ty: TY_U32 });
+        if vs_ep.is_none() && fs_ep.is_none() {
+            return Err(GpuError::ShaderCompile(
+                "WGSL module has no matching @vertex, @fragment, or @compute entry point".into(),
+            ));
         }
-        let bty = m.synthetic_struct("MpWgpuBounds", bfields);
-        let bg = m.global(IrGlobalKind::Io(IrIo::UniformBuffer), shader_ident_id("mp_wgpu_bounds"), bty);
-        m.globals[bg as usize].binding = Some(next_binding);
-        next_binding += 1;
-        Some((bg, bty))
-    } else {
-        None
-    };
-
-    let mut storage_slot = 0u32;
-    for g in ordered_globals {
-        match (&g.space, &g.ty) {
-            (WgslAddrSpace::Storage { read_write }, _) => {
-                let writable = *read_write && is_compute;
-                let sg = m.global(
-                    IrGlobalKind::Io(IrIo::Storage(writable)),
-                    shader_ident_id(&g.name),
-                    u32_arr_ty,
-                );
-                m.globals[sg as usize].binding = Some(storage_slot);
-                let (wg, wf) = if is_compute {
-                    let ug = m.global(
-                        IrGlobalKind::Io(IrIo::Uniform),
-                        shader_ident_id(&format!("wgpu_buf_words_{storage_slot}")),
-                        TY_U32,
-                    );
-                    (Some(ug), None)
-                } else {
-                    (None, Some(storage_slot))
-                };
-                storage_bufs.insert(
-                    g.name.clone(),
-                    (
-                        StorageBufBinding {
-                            global: sg,
-                            words_global: wg,
-                            words_ubo_field: wf,
-                            writable,
-                        },
-                        g.ty.clone(),
-                    ),
-                );
-                storage_slot += 1;
-            }
-            (WgslAddrSpace::Uniform, _) if is_compute => {
-                // Compute uniform buffers lower cleanly to read-only raw array<u32> storage buffers (§3.2.3)!
-                let sg = m.global(
-                    IrGlobalKind::Io(IrIo::Storage(false)),
-                    shader_ident_id(&g.name),
-                    u32_arr_ty,
-                );
-                m.globals[sg as usize].binding = Some(storage_slot);
-                let ug = m.global(
-                    IrGlobalKind::Io(IrIo::Uniform),
-                    shader_ident_id(&format!("wgpu_buf_words_{storage_slot}")),
-                    TY_U32,
-                );
-                storage_bufs.insert(
-                    g.name.clone(),
-                    (
-                        StorageBufBinding {
-                            global: sg,
-                            words_global: Some(ug),
-                            words_ubo_field: None,
-                            writable: false,
-                        },
-                        g.ty.clone(),
-                    ),
-                );
-                storage_slot += 1;
-            }
-            (WgslAddrSpace::Uniform, _) => {
-                let ir_ty = wgsl_to_ir_ty(&mut m, &g.ty, &struct_tys, allow_f16);
-                let ug = m.global(
-                    IrGlobalKind::Io(IrIo::UniformBuffer),
-                    shader_ident_id(&g.name),
-                    ir_ty,
-                );
-                m.globals[ug as usize].binding = Some(next_binding);
-                next_binding += 1;
-                uniform_bufs.insert(g.name.clone(), (ug, ir_ty, g.ty.clone()));
-            }
-            (WgslAddrSpace::Workgroup, _) => {
-                let (ir_ty, scalar_wrapped) = match &g.ty {
-                    WgslType::Array(elem, Some(n)) => {
-                        let et = wgsl_to_ir_ty(&mut m, elem, &struct_tys, allow_f16);
-                        (m.ty(IrTy::Array(et, *n)), false)
-                    }
-                    other => {
-                        let et = wgsl_to_ir_ty(&mut m, other, &struct_tys, allow_f16);
-                        (m.ty(IrTy::Array(et, 1)), true)
-                    }
-                };
-                let wg = m.global(IrGlobalKind::Io(IrIo::Workgroup), shader_ident_id(&g.name), ir_ty);
-                workgroup_vars.insert(g.name.clone(), (wg, ir_ty, scalar_wrapped));
-            }
-            (WgslAddrSpace::Private, _) => {
-                let ir_ty = wgsl_to_ir_ty(&mut m, &g.ty, &struct_tys, allow_f16);
-                let pg = m.global(IrGlobalKind::Io(IrIo::Varying), shader_ident_id(&g.name), ir_ty);
-                private_vars.insert(g.name.clone(), (pg, ir_ty));
-            }
-            (_, WgslType::Texture { tex_type, .. }) => {
-                let ir_ty = m.ty(IrTy::Texture(*tex_type));
-                let tg = m.global(
-                    IrGlobalKind::Io(IrIo::Texture(*tex_type)),
-                    shader_ident_id(&g.name),
-                    ir_ty,
-                );
-                m.globals[tg as usize].binding = Some(next_binding);
-                next_binding += 1;
-                textures.insert(g.name.clone(), (tg, ir_ty, *tex_type, false));
-            }
-            (_, WgslType::StorageTexture { ir_format, .. }) => {
-                let ir_ty = m.ty(IrTy::Texture(TextureType::Texture2d));
-                let sg = m.global(
-                    IrGlobalKind::StorageTexture(*ir_format),
-                    shader_ident_id(&g.name),
-                    ir_ty,
-                );
-                m.globals[sg as usize].binding = Some(next_binding);
-                next_binding += 1;
-                textures.insert(g.name.clone(), (sg, ir_ty, TextureType::Texture2d, true));
-            }
-            (_, WgslType::Sampler(cmp)) => {
-                let slot = next_sampler;
-                next_sampler += 1;
-                let ir_ty = m.ty(IrTy::Sampler(*cmp));
-                let sg = m.global(
-                    IrGlobalKind::Sampler(slot),
-                    shader_ident_id(&format!("s_{slot}")),
-                    ir_ty,
-                );
-                m.globals[sg as usize].binding = Some(next_binding);
-                next_binding += 1;
-                samplers.insert(g.name.clone(), slot);
-            }
-            _ => {}
-        }
+        entries.extend(vs_ep.map(|f| (IrStage::Vertex, f)));
+        entries.extend(fs_ep.map(|f| (IrStage::Fragment, f)));
     }
-
-    // 3. Pre-register non-entry helper functions
-    let mut fn_map = HashMap::new();
-    let mut helper_defs: Vec<(FuncId, &WgslFnDecl)> = Vec::new();
-    for f in &checked.ast.functions {
-        let is_entry = f.attrs.iter().any(|a| matches!(a, WgslAttr::Vertex | WgslAttr::Fragment | WgslAttr::Compute));
-        if is_entry {
-            continue;
-        }
-        let ret = match &f.ret_ty {
-            Some(rt) => {
-                let wt = resolve_wgsl_type(rt, &checked.aliases, &checked.struct_map, &checked.consts)?;
-                wgsl_to_ir_ty(&mut m, &wt, &struct_tys, allow_f16)
-            }
-            None => TY_VOID,
-        };
-        let mut ir_params = Vec::new();
-        let mut sig_params = Vec::new();
-        for p in &f.params {
-            let wt = resolve_wgsl_type(&p.ty, &checked.aliases, &checked.struct_map, &checked.consts)?;
-            let (pt, inout) = match wt {
-                WgslType::Ptr(_, inner) => (wgsl_to_ir_ty(&mut m, &inner, &struct_tys, allow_f16), true),
-                other => (wgsl_to_ir_ty(&mut m, &other, &struct_tys, allow_f16), false),
-            };
-            sig_params.push((pt, inout));
-            ir_params.push(IrParam { name: shader_ident_id(&p.name), shadow: 0, ty: pt, inout });
-        }
-        let fid = m.functions.len() as FuncId;
-        let mut ir_f = IrFunction::new(format!("fn_{}", f.name), ret);
-        ir_f.params = ir_params;
-        m.functions.push(ir_f);
-        fn_map.insert(f.name.clone(), (fid, sig_params, ret));
-        helper_defs.push((fid, f));
-    }
-
-    let env = WgslLowerEnv {
-        checked,
-        is_compute,
-        allow_f16,
-        struct_tys,
-        cas_struct_u32: Some(cas_u32),
-        cas_struct_i32: Some(cas_i32),
-        bounds_ubo,
-        storage_bufs,
-        uniform_bufs,
-        workgroup_vars,
-        private_vars,
-        textures,
-        samplers,
-        fn_map,
-        vec2f,
-        vec3f,
-        vec4f,
-        vec3u,
-    };
-
-    // 4. Lower helper function bodies
-    for (fid, func) in helper_defs {
-        let mut ir_f = std::mem::replace(&mut m.functions[fid as usize], IrFunction::new(String::new(), TY_VOID));
-        let mut scopes = vec![HashMap::new()];
-        for (pi, p) in func.params.iter().enumerate() {
-            scopes[0].insert(
-                p.name.clone(),
-                WVar::Param(pi as u32, ir_f.params[pi].ty, ir_f.params[pi].inout),
-            );
-        }
-        let mut lc = WgslCtx { m: &mut m, f: &mut ir_f, env: &env, scopes, stmts: Vec::new(), entry_ret_outputs: None };
-        for s in &func.body {
-            lc.lower_stmt(s)?;
-        }
-        ir_f.body = lc.stmts;
-        m.functions[fid as usize] = ir_f;
-    }
-
-    // 5. Lower entry points
-    if is_compute {
-        lower_compute_entry(&mut m, &env, cs_ep.unwrap())?;
-    } else {
-        if let Some(vf) = vs_ep {
-            lower_render_entry(&mut m, &env, vf, IrStage::Vertex)?;
-        }
-        if let Some(ff) = fs_ep {
-            lower_render_entry(&mut m, &env, ff, IrStage::Fragment)?;
-        }
-    }
-
-    Ok(m)
+    let part = LinkPart { checked, entries, prefix: "", workgroup: cs_wg };
+    Ok(link_wgsl(&[part], allow_f16, false, limits)?.0)
 }
 
-fn lower_compute_entry(m: &mut IrModule, env: &WgslLowerEnv<'_>, func: &WgslFnDecl) -> Result<(), GpuError> {
+/// Lowers the body of helper function `fid`, pre-registered by the linker.
+pub(super) fn lower_helper_body(
+    m: &mut IrModule,
+    env: &WgslLowerEnv<'_>,
+    fid: FuncId,
+    func: &WgslFnDecl,
+) -> Result<(), GpuError> {
+    let mut ir_f = std::mem::replace(&mut m.functions[fid as usize], IrFunction::new(String::new(), TY_VOID));
+    let mut scopes = vec![HashMap::new()];
+    for (pi, p) in func.params.iter().enumerate() {
+        scopes[0].insert(
+            p.name.clone(),
+            WVar::Param(pi as u32, ir_f.params[pi].ty, ir_f.params[pi].inout),
+        );
+    }
+    let mut lc = WgslCtx::new(m, &mut ir_f, env, scopes, Vec::new(), None);
+    for s in &func.body {
+        lc.lower_stmt(s)?;
+    }
+    ir_f.body = lc.finish()?;
+    m.functions[fid as usize] = ir_f;
+    Ok(())
+}
+
+pub(super) fn lower_compute_entry(m: &mut IrModule, env: &WgslLowerEnv<'_>, func: &WgslFnDecl) -> Result<(), GpuError> {
     let mut ir_f = IrFunction::new("kernel_main".to_string(), TY_VOID);
     let mut scopes = vec![HashMap::new()];
     let mut stmts = Vec::new();
@@ -416,6 +177,7 @@ fn lower_compute_entry(m: &mut IrModule, env: &WgslLowerEnv<'_>, func: &WgslFnDe
                 let bi = field.builtin.as_deref().unwrap_or("global_invocation_id");
                 vals.push(emit_compute_builtin(&mut ir_f, env, bi, fty));
             }
+            let vals = env.ir_struct_args(m, &mut ir_f, ty, vals);
             ir_f.expr(ExprKind::Construct(vals), ty)
         } else {
             NO_EXPR
@@ -424,11 +186,11 @@ fn lower_compute_entry(m: &mut IrModule, env: &WgslLowerEnv<'_>, func: &WgslFnDe
         scopes[0].insert(p.name.clone(), WVar::Local(lid, ty));
     }
 
-    let mut lc = WgslCtx { m, f: &mut ir_f, env, scopes, stmts, entry_ret_outputs: None };
+    let mut lc = WgslCtx::new(m, &mut ir_f, env, scopes, stmts, None);
     for s in &func.body {
         lc.lower_stmt(s)?;
     }
-    ir_f.body = lc.stmts;
+    ir_f.body = lc.finish()?;
     ir_f.entry = Some(IrEntry { stage: IrStage::Compute, inputs: Vec::new(), outputs: Vec::new() });
     m.functions.push(ir_f);
     Ok(())
@@ -460,7 +222,7 @@ struct EntryRetMap {
     out_tys: Vec<TyId>,
 }
 
-fn lower_render_entry(
+pub(super) fn lower_render_entry(
     m: &mut IrModule,
     env: &WgslLowerEnv<'_>,
     func: &WgslFnDecl,
@@ -493,6 +255,7 @@ fn lower_render_entry(
                 inputs.push(IrEntryIo { name: io_name, ty: fty, binding });
                 vals.push(ir_f.expr(ExprKind::EntryIn(idx), fty));
             }
+            let vals = env.ir_struct_args(m, &mut ir_f, ty, vals);
             let init = ir_f.expr(ExprKind::Construct(vals), ty);
             stmts.push(Stmt::Local(lid, init));
         } else {
@@ -544,14 +307,8 @@ fn lower_render_entry(
     };
 
     // Initialize private globals if any
-    let mut lc = WgslCtx {
-        m,
-        f: &mut ir_f,
-        env,
-        scopes,
-        stmts,
-        entry_ret_outputs: if !out_tys.is_empty() { Some(EntryRetMap { field_to_out, out_tys }) } else { None },
-    };
+    let ret = if !out_tys.is_empty() { Some(EntryRetMap { field_to_out, out_tys }) } else { None };
+    let mut lc = WgslCtx::new(m, &mut ir_f, env, scopes, stmts, ret);
     for g in &env.checked.globals {
         if g.space == WgslAddrSpace::Private {
             if let (Some(init), Some(&(pg, pty))) = (&g.init, env.private_vars.get(&g.name)) {
@@ -565,7 +322,7 @@ fn lower_render_entry(
     for s in &func.body {
         lc.lower_stmt(s)?;
     }
-    ir_f.body = lc.stmts;
+    ir_f.body = lc.finish()?;
     ir_f.entry = Some(IrEntry { stage, inputs, outputs });
     m.functions.push(ir_f);
     Ok(())
@@ -609,6 +366,8 @@ fn attrs_to_io_binding(location: Option<u32>, builtin: Option<&str>) -> IrIoBind
 pub(super) enum WVar {
     Local(LocalId, TyId),
     Param(u32, TyId, bool),
+    /// A function-scope `const`: index into `WgslCtx::const_vals`.
+    Const(u32),
 }
 
 pub(super) struct StoragePath {
@@ -624,9 +383,47 @@ pub(super) struct WgslCtx<'a, 'b> {
     pub(super) scopes: Vec<HashMap<String, WVar>>,
     pub(super) stmts: Vec<Stmt>,
     entry_ret_outputs: Option<EntryRetMap>,
+    /// The values of the function-scope `const`s folded so far (`WVar::Const`), and the
+    /// scalars they hold.
+    pub(super) const_vals: Vec<crate::wgsl_const::CVal>,
+    pub(super) const_leaves: usize,
+    /// Module `const`s being lowered inline (see `module_const_expr`).
+    pub(super) inline_consts: Vec<String>,
+    /// The first abstract literal converted to a type it does not fit (see `coerce`).
+    pub(super) deferred: Option<GpuError>,
 }
 
 impl<'a, 'b> WgslCtx<'a, 'b> {
+    fn new(
+        m: &'a mut IrModule,
+        f: &'a mut IrFunction,
+        env: &'a WgslLowerEnv<'b>,
+        scopes: Vec<HashMap<String, WVar>>,
+        stmts: Vec<Stmt>,
+        entry_ret_outputs: Option<EntryRetMap>,
+    ) -> Self {
+        Self {
+            m,
+            f,
+            env,
+            scopes,
+            stmts,
+            entry_ret_outputs,
+            const_vals: Vec::new(),
+            const_leaves: 0,
+            inline_consts: Vec::new(),
+            deferred: None,
+        }
+    }
+
+    /// The lowered body, or the shader-creation error `coerce` deferred.
+    fn finish(self) -> Result<Vec<Stmt>, GpuError> {
+        match self.deferred {
+            Some(e) => Err(e),
+            None => Ok(self.stmts),
+        }
+    }
+
     pub(super) fn lookup_var(&self, name: &str) -> Option<WVar> {
         for s in self.scopes.iter().rev() {
             if let Some(&v) = s.get(name) {
@@ -655,6 +452,7 @@ impl<'a, 'b> WgslCtx<'a, 'b> {
                 let inner = self.lower_block(b)?;
                 self.stmts.extend(inner);
             }
+            WgslStmt::Const { name, ty, init } if self.try_const_decl(name, ty.as_ref(), init)? => {}
             WgslStmt::Let { name, ty, init } | WgslStmt::Const { name, ty, init } => {
                 let val = self.lower_expr(init)?;
                 let target_ty = match ty {
@@ -810,9 +608,10 @@ impl<'a, 'b> WgslCtx<'a, 'b> {
                     let val = self.lower_expr(e)?;
                     if let Some(ret_map) = &self.entry_ret_outputs {
                         if let Some(field_map) = &ret_map.field_to_out {
+                            let vty = self.f.ty_of(val);
                             for (fi, &out_idx) in field_map.iter().enumerate() {
                                 let oty = ret_map.out_tys[out_idx as usize];
-                                let fv = self.f.expr(ExprKind::Field(val, fi as u32), oty);
+                                let fv = self.f.expr(ExprKind::Field(val, self.env.ir_field(self.m, vty, fi)), oty);
                                 let dst = self.f.expr(ExprKind::EntryOut(out_idx), oty);
                                 self.stmts.push(Stmt::Assign(dst, fv));
                             }

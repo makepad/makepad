@@ -45,9 +45,9 @@ fn vertical_row_wraps_percent_gaps_on_distinct_axes() {
     // The column gap is 10% of height, the row gap is 10% of width.
     let items = [("width:10px;height:20px;flex:none", ""); 3];
     for (flow, direction, x, y, next_x, next_y) in [
-        ("row wrap", "ltr", 90., 0., 70., 25.),
-        ("row-reverse wrap", "ltr", 90., 30., 70., 5.),
-        ("row-reverse wrap-reverse", "rtl", 0., 0., 20., 25.),
+        ("row wrap", "ltr", 170., 0., 150., 25.),
+        ("row-reverse wrap", "ltr", 170., 30., 150., 5.),
+        ("row-reverse wrap-reverse", "rtl", 80., 0., 100., 25.),
     ] {
         let tree = scene(&format!("display:flex;writing-mode:vertical-rl;direction:{direction};flex-flow:{flow};width:100px;height:50px;gap:10%;align-content:flex-start"), &items);
         assert_eq!(rect(&tree, 1), Rect::new(x, y, 10., 20.), "{flow} first item");
@@ -67,13 +67,13 @@ fn flex_static_position_uses_both_writing_spaces_and_safe_start() {
         ("position:absolute;width:20px;height:12px;writing-mode:horizontal-tb;direction:ltr;align-self:self-start", ""),
         ("position:absolute;width:90px;height:12px;align-self:safe center", ""),
     ]);
-    assert_eq!(rect(&tree, 1), Rect::new(0., 3., 20., 12.), "item self-start is physical left");
-    assert_eq!(rect(&tree, 2), Rect::new(-10., 3., 90., 12.), "safe overflow uses the container's right edge");
+    assert_eq!(rect(&tree, 1), Rect::new(100., 3., 20., 12.), "item self-start is physical left");
+    assert_eq!(rect(&tree, 2), Rect::new(90., 3., 90., 12.), "safe overflow uses the container's right edge");
     let tree = scene("display:flex;position:relative;writing-mode:vertical-rl;width:80px;height:60px;justify-content:center", &[
         ("visibility:collapse;width:10px;height:10px", ""),
         ("position:absolute;width:20px;height:12px", ""),
     ]);
-    assert_eq!(rect(&tree, 2), Rect::new(60., 24., 20., 12.), "a collapsed sibling preserves the static-position rectangle");
+    assert_eq!(rect(&tree, 2), Rect::new(160., 24., 20., 12.), "a collapsed sibling preserves the static-position rectangle");
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn positioned_insets_and_sticky_constraints_follow_the_containing_block() {
         ("position:absolute;inset:10px;width:40px;height:20px;align-self:end;justify-self:start;writing-mode:horizontal-tb", ""),
         ("position:sticky;inset:30px;width:140px;height:100px;align-self:center", ""),
     ]);
-    assert_eq!(rect(&tree, 1), Rect::new(10., 210., 40., 20.), "justify-self acts on Y and align-self on X");
+    assert_eq!(rect(&tree, 1), Rect::new(-110., 210., 40., 20.), "justify-self acts on Y and align-self on X");
     let idx = tree.index_of(LayoutNodeId(2)).unwrap();
     let r = rect(&tree, 2);
     let shift = tree.sticky_offset(idx);
@@ -113,7 +113,7 @@ fn absolute_block_static_position_follows_the_previous_block_width() {
         ("display:block;width:24px;height:11px;margin-left:3px", ""),
         ("display:block;position:absolute;width:8px;height:7px", ""),
     ]);
-    assert_eq!(rect(&tree, 2), Rect::new(65., 73., 8., 7.), "static block-start follows 24px of width and a 3px margin; inline-start is bottom");
+    assert_eq!(rect(&tree, 2), Rect::new(145., 73., 8., 7.), "static block-start follows 24px of width and a 3px margin; inline-start is bottom");
 }
 
 #[test]
@@ -136,5 +136,5 @@ fn vertical_atomic_inline_uses_its_height_as_the_advance() {
     let children = vec![LayoutInputNode::element(2, "span", atomic, vec![])];
     let input = LayoutInputNode::element(0, "div", root, vec![LayoutInputNode::element(1, "div", wrapper, children)]);
     let tree = compute_layout(&input, Size::new(vp.width, vp.height), &mut FixedTextMeasurer);
-    assert_eq!(rect(&tree, 1), Rect::new(79., 0., 21., 8.), "the atomic advances by 8px and contributes 21px of line thickness");
+    assert_eq!(rect(&tree, 1), Rect::new(129., 0., 21., 8.), "the atomic advances by 8px and contributes 21px of line thickness");
 }

@@ -94,11 +94,11 @@ pub(crate) fn first_line_bg_rect(tree: &PaintableTree, block: usize) -> Option<(
     // A shifted descendant cannot supply the fictional inline box's baseline metrics.
     let all_inline_baseline = !line.items.iter().any(|it| matches!(it, LineItem::InlineBox { node, .. }
         if tree.nodes[*node].style.box_style.vertical_align != VerticalAlign::Baseline));
-    let font = &parent.inherited;
+    let font = &fl.inherited;
     let metrics = line.items.iter().find_map(|it| {
         let LineItem::Text(t) = it else { return None };
         ((t.owner == block || all_inline_baseline) && (tree.fragment_font(t).size_px - font.font_size).abs() <= 0.01
-            && tree.nodes[t.owner].style.inherited.font_family == font.font_family)
+            && tree.fragment_font(t).families == font.font_family)
             .then(|| (line.baseline - t.rect.y, t.rect.bottom() - line.baseline))
     });
     let (ascent, descent) = metrics.unwrap_or_else(|| {
@@ -116,7 +116,7 @@ pub(crate) fn first_line_bg_rect(tree: &PaintableTree, block: usize) -> Option<(
         VerticalAlign::Baseline => baseline_top,
         VerticalAlign::Sub => baseline_top + font.font_size * 0.2,
         VerticalAlign::Super => baseline_top - font.font_size * 0.4,
-        VerticalAlign::Length(v) => baseline_top - v,
+        VerticalAlign::Length(v) => if std::ptr::eq(parent, &*n.style) { baseline_top } else { baseline_top - v },
         VerticalAlign::Middle => line.baseline - em_h * 0.5 - font.font_size * 0.25,
         VerticalAlign::TextTop => baseline_top + half,
         VerticalAlign::TextBottom => baseline_top - half,
@@ -363,11 +363,14 @@ pub(crate) fn bg_context<'t>(
 ///
 /// Cost: one walk of the tree; nothing is culled.
 pub fn build_display_list(tree: &PaintableTree, viewport: Size) -> DisplayList {
-    build_display_list_at_depth(tree, viewport, 0)
+    let mut isolate = Vec::new();
+    let mut list = build_display_list_at_depth(tree, viewport, 0, &mut isolate);
+    list.items = crate::frame_isolation::isolate_cross_origin(list.items, &isolate);
+    list
 }
 
 /// [`build_display_list`] for a document `depth` frames below the top-level one.
-pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, depth: u8) -> DisplayList {
+pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, depth: u8, isolate: &mut Vec<std::ops::Range<usize>>) -> DisplayList {
     let mut items = Vec::new();
     // The kind of each open `Push*`, to emit the matching pop.
     let mut open: Vec<DisplayItem> = Vec::new();
@@ -475,6 +478,14 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
                 source.extend(group.source);
                 masks.push(source);
                 open.push(DisplayItem::PopMask);
+            }
+            Op::ExtendInlineMask { node, origin_box, clip_box } => {
+                let n = &tree.nodes[node];
+                let group = crate::mask::mask_group_sliced(n, n.style.box_style.mask().expect("mask established by stacking"), origin_box, clip_box);
+                if let (Some(DisplayItem::PushMask { bounds }), Some(source)) = (items.last_mut(), masks.last_mut()) {
+                    *bounds = crate::mask::union(*bounds, group.bounds);
+                    source.extend(group.source);
+                }
             }
             Op::PushBlend(i) => {
                 items.push(DisplayItem::PushGroup { blend: tree.nodes[i].style.box_style.mix_blend_mode, isolate: true });
@@ -643,7 +654,7 @@ pub(crate) fn build_display_list_at_depth(tree: &PaintableTree, viewport: Size, 
             }
             Op::Content(i) => {
                 content(&tree.nodes[i], &mut items);
-                crate::subframe::emit_node_subframe(tree, i, depth, &mut items);
+                crate::subframe::emit_node_subframe_mapped(tree, i, depth, &mut items, isolate);
             }
             Op::TableEdges(i) => {
                 let n = &tree.nodes[i];

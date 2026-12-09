@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Host half of the RK3399 maintenance protocol. One connected IPv4 UDP socket per
 //! request binds replies to the selected peer, including during chunk retransmission.
 use crate::Result;
@@ -22,6 +23,7 @@ fn target(s: &str) -> Result<SocketAddrV4> {
 
 const RETRY: Duration = Duration::from_millis(150);
 const DEADLINE: Duration = Duration::from_secs(15);
+const COMMIT_DEADLINE: Duration = Duration::from_secs(120);
 const PIPELINE_MAX_WINDOW: usize = 24;
 const PIPELINE_MIN_WINDOW: usize = 4;
 
@@ -121,8 +123,9 @@ fn upload_chunked(socket: &UdpSocket, frame: &[u8], seq: u32, start: Instant) ->
             }
         }
 
+        let deadline = if acked_chunks + 1 >= total_chunks { COMMIT_DEADLINE } else { DEADLINE };
         if !got_any {
-            if last_progress.elapsed() >= DEADLINE {
+            if last_progress.elapsed() >= deadline {
                 return Err(format!("timed out waiting for sequence {seq}"));
             }
             next_send = acked_chunks;
@@ -142,7 +145,7 @@ fn upload_chunked(socket: &UdpSocket, frame: &[u8], seq: u32, start: Instant) ->
                     }
                 }
             }
-            if last_progress.elapsed() >= DEADLINE {
+            if last_progress.elapsed() >= deadline {
                 return Err(format!("timed out waiting for final verdict on sequence {seq}"));
             }
             next_send = acked_chunks;
@@ -257,6 +260,33 @@ fn read_kernel_image(path: &str) -> Result<Vec<u8>> {
     Ok(image)
 }
 
+/// Build the existing StorePut wire payload, including its length-prefixed key.
+fn store_put_payload(key: &str, file: impl Read, lz4: bool) -> Result<Vec<u8>> {
+    const MAX_JIT_IMAGE_BYTES: u64 = 128 << 20;
+    let key = store_key(key.as_bytes()).ok_or("invalid store key")?.as_bytes();
+    let mut payload = (key.len() as u32).to_le_bytes().to_vec();
+    payload.extend_from_slice(key);
+    let wire_limit = STORE_PUT_MAX_BYTES - payload.len();
+    if lz4 {
+        let mut data = Vec::new();
+        file.take(MAX_JIT_IMAGE_BYTES + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if data.is_empty() || data.len() as u64 > MAX_JIT_IMAGE_BYTES {
+            return Err("JIT input must be non-empty and at most 128 MiB".into());
+        }
+        let packed = crate::store_img::maybe_compress_jit(data, true)?;
+        // Already-packed input is passed through by maybe_compress_jit.
+        let header = makepad_os_core::lz4_boot::parse_header(&packed, MAX_JIT_IMAGE_BYTES)
+            .map_err(|e| format!("invalid compressed JIT image: {e:?}"))?;
+        if header.uncompressed_len == 0 { return Err("empty compressed JIT image".into()); }
+        if packed.len() > wire_limit { return Err("store upload exceeds 128 MiB including the key".into()); }
+        payload.extend_from_slice(&packed);
+    } else {
+        file.take(wire_limit as u64 + 1).read_to_end(&mut payload).map_err(|e| e.to_string())?;
+        if payload.len() > STORE_PUT_MAX_BYTES { return Err("store upload exceeds 128 MiB including the key".into()); }
+    }
+    Ok(payload)
+}
+
 fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) -> Result<()> {
     let mut positional = Vec::new();
     let mut key_arg = None;
@@ -283,6 +313,7 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
     let mut slot_trial = None;
     let (kind, payload, dry) = match (command, tail) {
         ("ping", []) => (PushKind::Ping, Vec::new(), false),
+        ("reboot-stock", []) => (PushKind::RebootStock, makepad_os_core::ota::REBOOT_STOCK_PAYLOAD.to_vec(), false),
         ("reboot", []) => (PushKind::Reboot, Vec::new(), false),
         ("console", []) => (PushKind::ReadPstore, b"console".to_vec(), false),
         ("pstore", []) => (PushKind::ReadPstore, Vec::new(), false),
@@ -292,17 +323,9 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
             let key = store_key(key.as_bytes()).ok_or("invalid JIT store key")?;
             (PushKind::StartJit, key.as_bytes().to_vec(), false)
         }
-        ("put", [key, path]) => {
-            let key = store_key(key.as_bytes()).ok_or("invalid store key")?.as_bytes();
+        ("put", [key, path] | [key, path, "--lz4"]) => {
             let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-            let mut payload = (key.len() as u32).to_le_bytes().to_vec();
-            payload.extend_from_slice(key);
-            let limit = STORE_PUT_MAX_BYTES - payload.len();
-            file.take(limit as u64 + 1).read_to_end(&mut payload).map_err(|e| e.to_string())?;
-            if payload.len() > STORE_PUT_MAX_BYTES {
-                return Err("store upload exceeds 128 MiB including the key".into());
-            }
-            (PushKind::StorePut, payload, false)
+            (PushKind::StorePut, store_put_payload(key, file, tail.len() == 3)?, false)
         }
         ("kexec", [path, ..]) if tail.len() == 1 || tail.len() == 2 && tail[1] == "--dry-run" => {
             (PushKind::KernelKexec, read_kernel_image(path)?, tail.len() == 2)
@@ -317,7 +340,7 @@ fn run_with_env(args: &[String], env_key: Option<&OsStr>, out: &mut impl Write) 
             slot_trial = Some((slot, tries));
             (PushKind::KernelSlotStage, read_kernel_image(path)?, false)
         }
-        _ => return Err("expected ping, console, pstore, reboot, kexec <Image> [--dry-run], put <key> <file>, start-jit [key], stage <A|B> <Image> [--tries N], or commit".into()),
+        _ => return Err("expected ping, console, pstore, reboot, reboot-stock, kexec <Image> [--dry-run], put <key> <file> [--lz4], start-jit [key], stage <A|B> <Image> [--tries N], or commit".into()),
     };
     let start = Instant::now();
     let seq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos();
@@ -384,6 +407,22 @@ mod tests {
     }
 
     #[test]
+    fn ota_put_lz4_payload_decodes_to_input() {
+        let input = test_image();
+        let key = "/sys/makepad-jit.elf";
+        let payload = store_put_payload(key, &input[..], true).unwrap();
+        let (stored_key, data) = makepad_os_core::ota::split_store_put(&payload).unwrap();
+        assert_eq!(stored_key, key);
+        assert!(data.starts_with(b"MKPLZ401") && data.len() < input.len());
+        let mut decoded = vec![0; input.len()];
+        let (_, n) = makepad_os_core::lz4_boot::decompress_image(data, &mut decoded, 128 << 20).unwrap();
+        assert_eq!(n, input.len());
+        assert_eq!(decoded, input);
+        assert_eq!(store_put_payload(key, data, true).unwrap(), payload);
+        assert!(store_put_payload(key, &[][..], true).is_err());
+    }
+
+    #[test]
     fn loopback_commands_retry_chunks_and_reassemble_logs() {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -402,6 +441,7 @@ mod tests {
             ("kexec", true, true),
             ("kexec", false, true),
             ("reboot", false, true),
+            ("reboot-stock", false, true),
             ("put", false, true),
             ("stage", false, true),
             ("start-jit", false, true),
@@ -440,6 +480,11 @@ mod tests {
                 assert_eq!(h.flags & OTA_FLAG_SIGNED != 0, signed, "{operation} signature");
                 authorize_ota_header(Some(&key), &h).expect("authorized after reassembly");
                 let snapshot = match operation {
+                    "reboot-stock" => {
+                        assert_eq!(h.push_kind(), Some(PushKind::RebootStock));
+                        assert_eq!(data, makepad_os_core::ota::REBOOT_STOCK_PAYLOAD);
+                        None
+                    }
                     "ping" => {
                         assert_eq!(h.push_kind(), Some(PushKind::Ping));
                         None
@@ -544,12 +589,13 @@ mod tests {
         let addr = board.local_addr().unwrap();
         board.set_read_timeout(Some(DEADLINE)).unwrap();
         let image = test_image();
-        let cases: [(PushKind, &[u8]); 4] =
-            [(PushKind::KernelKexec, &image), (PushKind::ReadPstore, b"console"), (PushKind::ReadPstore, b""), (PushKind::Reboot, b"")];
+        let cases: [(PushKind, &[u8]); 5] =
+            [(PushKind::KernelKexec, &image), (PushKind::ReadPstore, b"console"), (PushKind::ReadPstore, b""), (PushKind::Reboot, b""),
+             (PushKind::RebootStock, makepad_os_core::ota::REBOOT_STOCK_PAYLOAD)];
         let request_count = cases.len() + 1;
         let task = thread::spawn(move || {
             let mut buf = [0; UDP_MAX_PAYLOAD];
-            // Four unsigned packets bypass the client's local check, then one wrong-key CLI request.
+            // The unsigned packets bypass the client's local check, then one wrong-key CLI request.
             for _ in 0..request_count {
                 let (n, peer) = board.recv_from(&mut buf).unwrap();
                 let header = if let Some((chunk, data)) = parse_chunk(&buf[..n]) {

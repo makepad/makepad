@@ -60,6 +60,7 @@ pub struct ParsedCssFont {
 }
 
 /// The descriptors needed to select Ahem metrics, including later sources at equal weight.
+#[derive(Clone)]
 pub(crate) struct AhemFaceSpec {
     family: String,
     min: u16,

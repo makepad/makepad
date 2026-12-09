@@ -1,7 +1,11 @@
 //! BAR0 byte offsets and little-endian host DMA structures.
+#![forbid(unsafe_code)]
+
 use core::mem::size_of;
 use makepad_os_core::drv::DmaMem;
 
+pub const PCI_VID_DID: u32 = 0x00;
+pub const EXPECTED_VID_DID: u32 = (crate::PCI_DEV_BCM57762 as u32) << 16 | crate::PCI_VENDOR_BROADCOM as u32;
 pub const MISC_HOST_CTRL: u32 = 0x68;
 pub const MEM_WIN_BASE_ADDR: u32 = 0x7c;
 pub const MASK_PCI_INT: u32 = 1 << 1;
@@ -19,8 +23,8 @@ pub const MAC_PORT_MASK: u32 = 3 << 2;
 pub const MAC_DMA: u32 = (1 << 23) | (1 << 22) | (1 << 21);
 pub const MAC_ADDR_0_HIGH: u32 = 0x410;
 pub const MAC_ADDR_0_LOW: u32 = 0x414;
-pub const MAC_TX_BACKOFF_SEED: u32 = 0x43c;
-pub const MAC_RX_MTU_SIZE: u32 = 0x440;
+pub const MAC_TX_BACKOFF_SEED: u32 = 0x438;
+pub const MAC_RX_MTU_SIZE: u32 = 0x43c;
 pub const MAC_MI_COM: u32 = 0x44c;
 pub const MAC_MI_MODE: u32 = 0x454;
 pub const MI_BUSY: u32 = 1 << 29;
@@ -28,6 +32,7 @@ pub const MI_READ_FAILED: u32 = 1 << 28;
 pub const MI_READ: u32 = 2 << 26;
 pub const MI_WRITE: u32 = 1 << 26;
 pub const MAC_TX_MODE: u32 = 0x45c;
+pub const MAC_TX_MODE_MBUF_LOCKUP_FIX: u32 = 1 << 8;
 pub const MAC_TX_LENGTHS: u32 = 0x464;
 pub const MAC_RX_MODE: u32 = 0x468;
 pub const MAC_HASH_REG_0: u32 = 0x470;
@@ -35,7 +40,7 @@ pub const MAC_RCV_RULE_0: u32 = 0x480;
 pub const MAC_RCV_RULE_CFG: u32 = 0x500;
 pub const RCV_RULE_CFG_DEFAULT_CLASS: u32 = 1 << 3;
 pub const MAC_LOW_WMARK_MAX_RX_FRAME: u32 = 0x504;
-pub const MAC_RSS_MODE: u32 = 0x630;
+pub const MAC_RSS_INDIR_0: u32 = 0x630;
 
 pub const ENABLE: u32 = 2;
 pub const SNDDATAI: u32 = 0x0c00;
@@ -45,7 +50,7 @@ pub const SNDBDI: u32 = 0x1800;
 pub const SNDBDC: u32 = 0x1c00;
 pub const RCVLPC: u32 = 0x2000;
 pub const RCVLPC_CONFIG: u32 = 0x2010;
-pub const RCVLPC_CONFIG_1LIST: u32 = 0x09;
+pub const RCVLPC_CONFIG_1LIST: u32 = 0x0181;
 pub const RCVDATAI: u32 = 0x2400;
 // BCM57765+ producer RCBs. The standard length word holds the entry count in
 // bits 31:16 and the maximum wire frame size (including FCS) in bits 15:2.
@@ -72,8 +77,14 @@ pub const HOSTCC_TX_MAX_INT: u32 = 0x3c24;
 pub const HOSTCC_STATUS_ADDR: u32 = 0x3c38;
 pub const MEMARB_MODE: u32 = 0x4000;
 pub const BUFMGR_MODE: u32 = 0x4400;
+pub const BUFMGR_MBUF_LOW_WATER: u32 = 0x4410;
+pub const BUFMGR_DMA_LOW_WATER: u32 = 0x4414;
+pub const BUFMGR_HIGH_WATER: u32 = 0x4418;
 pub const RDMAC_MODE: u32 = 0x4800;
 pub const RDMAC_MODE_FIFO_SIZE_128: u32 = 1 << 17;
+pub const RDMAC_MODE_VALUE: u32 = 0x03fe;
+pub const RDMAC_LSO_CRPTEN_CTRL: u32 = 0x4900;
+pub const RDMAC_LSO_CRPTEN_CTRL_FIFO_FIX: u32 = 1 << 2;
 pub const WDMAC_MODE: u32 = 0x4c00;
 pub const FTQ_RESET: u32 = 0x5c00;
 pub const MSGINT_MODE: u32 = 0x6000;
@@ -104,7 +115,7 @@ pub const RCB_DISABLED: u32 = 1 << 1;
 pub const TXD_FLAG_END: u32 = 1 << 2;
 pub const RXD_FLAG_END: u32 = 1 << 2;
 pub const RXD_FLAG_ERROR: u32 = 1 << 10;
-pub const RXD_ERR_MASK: u32 = 0x01ff_0000;
+pub const RXD_ERR_MASK: u32 = 0x01ef_0000;
 pub const STATUS_UPDATED: u32 = 1;
 
 #[repr(C)]

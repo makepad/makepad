@@ -3,12 +3,14 @@
 //! - Head stage: up to 8 partitions of `B1 = 128` (`N1 = 256` FFT), zero latency.
 //! - Tail stage: partitions of `B2 = 1024` (`N2 = 2048` FFT), amortized across the 8 quanta
 //!   of each super-block, seamlessly aligned at frame `1024`.
+//! - Responses of at most `DIRECT_MAX` frames skip the FFTs and convolve in direct form, which
+//!   is cheaper at that size and exact for sparse taps (a delta response is a pure delay).
 //! - Supports 1-, 2-, and 4-channel (true-stereo) IR routing per W3C §1.13.3, with W3C equal-power
 //!   RMS normalization when `normalize = true`.
 //! - All IR spectra and working buffers are pre-computed off the audio thread (`ConvolverIr::from_buffer`),
 //!   guaranteeing zero allocations during render.
 
-use crate::buffer::{AudioBufferData, AudioBus};
+use crate::buffer::{AudioBufferData, AudioBus, ChannelInterpretation};
 use crate::fft::FftPlan;
 use crate::{AudioError, RENDER_QUANTUM_FRAMES};
 
@@ -17,6 +19,10 @@ const HEAD_FFT: usize = HEAD_BLOCK * 2; // 256
 const HEAD_PARTITIONS: usize = 8; // covers IR samples 0..1024
 const TAIL_BLOCK: usize = HEAD_BLOCK * HEAD_PARTITIONS; // 1024
 const TAIL_FFT: usize = TAIL_BLOCK * 2; // 2048
+/// Longest response convolved in direct form: `128 * 32` MACs per quantum costs about what the
+/// head stage's two 256-point FFTs do.
+const DIRECT_MAX: usize = 32;
+const DIRECT_HIST: usize = DIRECT_MAX - 1;
 
 #[derive(Clone, Debug)]
 struct ComplexSpectrum {
@@ -52,6 +58,9 @@ impl ComplexSpectrum {
 
 #[derive(Clone, Debug)]
 struct PartitionedChannelIr {
+    /// Scaled time-domain taps when the response is at most `DIRECT_MAX` frames (then `head`
+    /// and `tail` are empty).
+    direct: Vec<f32>,
     head: Vec<ComplexSpectrum>, // len <= 8, each len 256
     tail: Vec<ComplexSpectrum>, // each len 2048
 }
@@ -92,12 +101,18 @@ impl ConvolverIr {
             1.0
         };
 
-        let fft_head = FftPlan::new(HEAD_FFT).expect("256 is power of two");
-        let fft_tail = FftPlan::new(TAIL_FFT).expect("2048 is power of two");
+        let fft_head = (len > DIRECT_MAX).then(|| FftPlan::new(HEAD_FFT).expect("256 is power of two"));
+        let fft_tail = (len > TAIL_BLOCK).then(|| FftPlan::new(TAIL_FFT).expect("2048 is power of two"));
 
         let mut ir_channels = Vec::with_capacity(ch);
         for c in 0..ch {
             let data = buf.channel_data(c)?;
+            if len <= DIRECT_MAX {
+                let direct = data.iter().map(|&v| v * scale).collect();
+                ir_channels.push(PartitionedChannelIr { direct, head: Vec::new(), tail: Vec::new() });
+                continue;
+            }
+            let fft_head = fft_head.as_ref().unwrap();
             let head_end = len.min(TAIL_BLOCK);
             let num_head = head_end.div_ceil(HEAD_BLOCK);
             let mut head = Vec::with_capacity(num_head);
@@ -113,7 +128,7 @@ impl ConvolverIr {
             }
 
             let mut tail = Vec::new();
-            if len > TAIL_BLOCK {
+            if let Some(fft_tail) = fft_tail.as_ref() {
                 let tail_len = len - TAIL_BLOCK;
                 let num_tail = tail_len.div_ceil(TAIL_BLOCK);
                 tail.reserve(num_tail);
@@ -128,7 +143,7 @@ impl ConvolverIr {
                     tail.push(spec);
                 }
             }
-            ir_channels.push(PartitionedChannelIr { head, tail });
+            ir_channels.push(PartitionedChannelIr { direct: Vec::new(), head, tail });
         }
 
         // Pre-allocate matching audio-thread convolution engines right here on the JS thread!
@@ -188,6 +203,8 @@ fn compute_w3c_normalization_scale(buf: &AudioBufferData) -> f32 {
 /// Pre-allocated per-channel 2-stage partitioned FFT overlap-add engine (zero alloc on render).
 #[derive(Clone, Debug)]
 struct PartitionedChannelEngine {
+    /// Direct form: the last `DIRECT_HIST` input frames, then the current quantum.
+    direct_buf: [f32; DIRECT_HIST + HEAD_BLOCK],
     // Head stage (B1 = 128, N1 = 256)
     head_fdl: Vec<ComplexSpectrum>, // len = HEAD_PARTITIONS (8)
     head_pos: usize,
@@ -221,6 +238,7 @@ impl PartitionedChannelEngine {
         }
         let tail_fft_len = if tail_parts > 0 { TAIL_FFT } else { 0 };
         Self {
+            direct_buf: [0.0; DIRECT_HIST + HEAD_BLOCK],
             head_fdl,
             head_pos: 0,
             head_overlap: [0.0; HEAD_BLOCK],
@@ -249,6 +267,9 @@ impl PartitionedChannelEngine {
         out: &mut [f32; HEAD_BLOCK],
         add_to_out: bool,
     ) {
+        if !ir.direct.is_empty() {
+            return self.process_direct(input, &ir.direct, out, add_to_out);
+        }
         // --- 1. Head stage (zero latency, B1 = 128, N1 = 256) ---
         let slot = &mut self.head_fdl[self.head_pos];
         slot.clear();
@@ -344,12 +365,29 @@ impl PartitionedChannelEngine {
     }
 }
 
+impl PartitionedChannelEngine {
+    /// `out[i] (+)= sum_k taps[k] * x[i - k]`, with `x` reaching back into the history.
+    fn process_direct(&mut self, input: &[f32; HEAD_BLOCK], taps: &[f32], out: &mut [f32; HEAD_BLOCK], add_to_out: bool) {
+        self.direct_buf[DIRECT_HIST..].copy_from_slice(input);
+        for (i, o) in out.iter_mut().enumerate() {
+            let x = &self.direct_buf[DIRECT_HIST + i + 1 - taps.len()..=DIRECT_HIST + i];
+            let acc = taps.iter().zip(x.iter().rev()).fold(0.0f32, |acc, (h, v)| acc + h * v);
+            *o = if add_to_out { *o + acc } else { acc };
+        }
+        self.direct_buf.copy_within(HEAD_BLOCK.., 0);
+    }
+}
+
 /// W3C `ConvolverNode` DSP state.
 #[derive(Clone, Debug)]
 pub struct ConvolverNodeState {
     ir: Option<Box<ConvolverIr>>,
     fft_head: FftPlan,
     fft_tail: FftPlan,
+    /// Frames a mono response's right-channel engine still rings after its last multi-channel
+    /// input. Until then mono input is upmixed into it rather than the stereo tail being cut,
+    /// which keeps the node linear across channel-count changes.
+    stereo_ring: u64,
 }
 
 impl Default for ConvolverNodeState {
@@ -364,16 +402,23 @@ impl ConvolverNodeState {
             ir: None,
             fft_head: FftPlan::new(HEAD_FFT).expect("256 is power of two"),
             fft_tail: FftPlan::new(TAIL_FFT).expect("2048 is power of two"),
+            stereo_ring: 0,
         }
     }
 
     /// Replace the active pre-computed IR, returning the old IR so the caller can retire it
     /// off the audio thread without deallocating here.
     pub fn set_ir(&mut self, ir: Option<Box<ConvolverIr>>) -> Option<Box<ConvolverIr>> {
+        self.stereo_ring = 0;
         std::mem::replace(&mut self.ir, ir)
     }
 
-    pub fn process(&mut self, input: &AudioBus, out: &mut AudioBus) {
+    /// Frames the response keeps sounding after the input stops (its length plus block latency).
+    pub fn tail_frames(&self) -> u64 {
+        self.ir.as_ref().map_or(0, |ir| (ir.length() + 2 * RENDER_QUANTUM_FRAMES) as u64)
+    }
+
+    pub fn process(&mut self, input: &AudioBus, interpretation: ChannelInterpretation, out: &mut AudioBus) {
         let Some(ir) = self.ir.as_mut() else {
             out.silence(1);
             return;
@@ -382,33 +427,45 @@ impl ConvolverNodeState {
         let in_ch = input.channels();
         match ir.channels {
             1 => {
-                if in_ch == 1 {
-                    out.silence(1);
-                    ir.engines[0].process_block(
-                        input.channel(0),
-                        &ir.ir_channels[0],
-                        &self.fft_head,
-                        &self.fft_tail,
-                        out.channel_mut(0),
-                        false,
-                    );
+                let ringing = self.stereo_ring > 0;
+                if in_ch >= 2 {
+                    self.stereo_ring = (ir.length() + 2 * RENDER_QUANTUM_FRAMES) as u64;
                 } else {
-                    out.silence(2);
-                    ir.engines[0].process_block(
-                        input.channel(0),
-                        &ir.ir_channels[0],
-                        &self.fft_head,
-                        &self.fft_tail,
-                        out.channel_mut(0),
-                        false,
-                    );
+                    self.stereo_ring = self.stereo_ring.saturating_sub(RENDER_QUANTUM_FRAMES as u64);
+                }
+                out.silence(if in_ch == 1 && !ringing { 1 } else { 2 });
+                ir.engines[0].process_block(
+                    input.channel(0),
+                    &ir.ir_channels[0],
+                    &self.fft_head,
+                    &self.fft_tail,
+                    out.channel_mut(0),
+                    false,
+                );
+                if out.channels() == 2 {
+                    // The right engine convolves only what the left one does not cover, so its
+                    // state stays right across mono stretches: under a speakers upmix mono
+                    // feeds both sides alike and it takes R - L (zero while mono) on top of
+                    // the left output; under discrete it takes R (zero while mono).
+                    let speakers = interpretation == ChannelInterpretation::Speakers;
+                    let mut side = [0.0f32; RENDER_QUANTUM_FRAMES];
+                    if in_ch >= 2 {
+                        let (l, r) = (input.channel(0), input.channel(1));
+                        for i in 0..RENDER_QUANTUM_FRAMES {
+                            side[i] = if speakers { r[i] - l[i] } else { r[i] };
+                        }
+                    }
+                    if speakers {
+                        let left = *out.channel(0);
+                        *out.channel_mut(1) = left;
+                    }
                     ir.engines[1].process_block(
-                        input.channel(1),
+                        &side,
                         &ir.ir_channels[0],
                         &self.fft_head,
                         &self.fft_tail,
                         out.channel_mut(1),
-                        false,
+                        speakers,
                     );
                 }
             }
@@ -473,6 +530,98 @@ impl ConvolverNodeState {
                 );
             }
             _ => out.silence(1),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mono_response_stays_linear_across_input_channel_changes() {
+        const Q: usize = RENDER_QUANTUM_FRAMES;
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        let mut ir = vec![0.0; 201];
+        (ir[0], ir[200]) = (1.0, 1.0);
+        let ir = AudioBufferData::from_planar(48_000.0, vec![ir]).unwrap();
+        let ir = ConvolverIr::from_buffer(&ir, false, 48_000).unwrap();
+        for interpretation in [ChannelInterpretation::Speakers, ChannelInterpretation::Discrete] {
+            let speakers = (interpretation == ChannelInterpretation::Speakers) as u8 as f32;
+            let mut conv = ConvolverNodeState::new();
+            conv.set_ir(Some(Box::new(ir.clone())));
+            let (mut input, mut out) = (AudioBus::new_max(2), AudioBus::new_max(2));
+            let mut channels = Vec::new();
+            for quantum in 0..8 {
+                input.silence(if quantum == 0 || quantum == 7 { 2 } else { 1 });
+                match quantum {
+                    0 => input.channel_mut(1)[0] = 1.0,
+                    1 => input.channel_mut(0)[10] = 1.0,
+                    6 => input.channel_mut(0)[0] = 1.0,
+                    _ => {}
+                }
+                conv.process(&input, interpretation, &mut out);
+                channels.push(out.channels());
+                let (l, r) = (out.channel(0), if out.channels() > 1 { out.channel(1) } else { out.channel(0) });
+                if quantum == 1 {
+                    assert!(near(r[200 - Q], 1.0), "{interpretation:?}: the stereo tail rings on");
+                    assert!(near(l[10], 1.0), "{interpretation:?}: mono input on the left");
+                    assert!(near(r[10], speakers), "{interpretation:?}: mono upmixed to the right");
+                }
+                if quantum == 7 {
+                    // Mono history reaches the right side when stereo resumes (speakers only).
+                    assert!(near(l[200 - Q], 1.0) && near(r[200 - Q], speakers), "{interpretation:?}: history");
+                }
+            }
+            assert_eq!(channels, [2, 2, 2, 2, 2, 1, 1, 2], "{interpretation:?}: stereo while the tail (IR + 2 quanta) rings");
+        }
+    }
+
+    #[test]
+    fn short_responses_convolve_in_direct_form() {
+        const Q: usize = RENDER_QUANTUM_FRAMES;
+        let signal = |n: usize| ((n * 7919) % 211) as f32 / 105.0 - 1.0;
+        let run = |taps: Vec<Vec<f32>>, stereo: bool| {
+            let ir = AudioBufferData::from_planar(8192.0, taps).unwrap();
+            let mut conv = ConvolverNodeState::new();
+            conv.set_ir(Some(Box::new(ConvolverIr::from_buffer(&ir, false, 8192).unwrap())));
+            let (mut input, mut out, mut got) = (AudioBus::new_max(2), AudioBus::new_max(2), vec![Vec::new(); 2]);
+            for quantum in 0..3 {
+                input.silence(if stereo { 2 } else { 1 });
+                for i in 0..Q {
+                    input.channel_mut(0)[i] = signal(quantum * Q + i);
+                    if stereo {
+                        input.channel_mut(1)[i] = signal(quantum * Q + i + 50) * 0.5;
+                    }
+                }
+                conv.process(&input, ChannelInterpretation::Speakers, &mut out);
+                for (c, got) in got.iter_mut().enumerate() {
+                    got.extend_from_slice(out.channel(c.min(out.channels() - 1)));
+                }
+            }
+            got
+        };
+        // Direct form (20 taps) matches the FFT path (the same taps padded past DIRECT_MAX),
+        // across quantum boundaries.
+        let taps: Vec<f32> = (0..20).map(|k| ((k * 37) % 11) as f32 / 10.0 - 0.5).collect();
+        let mut padded = taps.clone();
+        padded.resize(DIRECT_MAX + 8, 0.0);
+        let (direct, fft) = (run(vec![taps.clone(), taps], true), run(vec![padded.clone(), padded], true));
+        for c in 0..2 {
+            for n in 0..3 * Q {
+                assert!((direct[c][n] - fft[c][n]).abs() < 1e-5, "channel {c} frame {n}: direct form matches the FFT path");
+            }
+        }
+        // A delta response is an exact delay: mono response on stereo input, and a true-stereo
+        // response on mono input (outL = in * delta(1) + in * delta(3)).
+        let delta = |at: usize| (0..4).map(|k| (k == at) as u8 as f32).collect::<Vec<f32>>();
+        let mono = run(vec![delta(1)], true);
+        let quad = run(vec![delta(1), delta(2), delta(3), delta(3)], false);
+        for n in 3..3 * Q {
+            assert_eq!(mono[0][n], signal(n - 1), "frame {n}: mono response, left is the input delayed");
+            let right = signal(n - 1 + 50) * 0.5;
+            assert!((mono[1][n] - right).abs() <= f32::EPSILON * 2.0, "frame {n}: mono response, right is the input delayed");
+            assert_eq!(quad[0][n], signal(n - 1) + signal(n - 3), "frame {n}: true-stereo response on mono input");
         }
     }
 }

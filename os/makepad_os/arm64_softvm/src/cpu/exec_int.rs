@@ -1,14 +1,16 @@
 use super::{
     add_with_carry_32, add_with_carry_64, cond_holds,
     decode::{ones, transfer_format, ALU_CONTROL, LITERAL, PAIR, POST, PRE, REG_OFF, SF},
-    exec_atomic, exec_sys,
+    exec_atomic, exec_fp, exec_simd_fp, exec_simd_int, exec_simd_mem, exec_sys,
     insn::{DecodedInsn, Op::*, DECODE_LINE_COST, INSNS_PER_PAGE},
-    set_nz_32, set_nz_64, Cpu,
+    mmu::{AccessKind, SoftTlb},
+    set_nz_32, set_nz_64, Cpu, REG_SP,
 };
 use crate::{
     bus::{Bus, MmioBus},
+    dev::psci,
     ram::decode_code_inval,
-    EntropySource, GuestRam, SoftVm, SoftVmError, StepOutcome, VmAuditRing, RAM_BASE, SLICE_QUANTUM,
+    EntropySource, GuestRam, SoftVm, StepOutcome, VmAuditRing, RAM_BASE, SLICE_QUANTUM,
 };
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,23 +21,58 @@ enum InnerExit {
     Outcome(StepOutcome),
 }
 
+/// The memory side of one vCPU step: RAM, MMIO and the stage-1 TLB.
+pub(super) struct Mem<'a> {
+    pub ram: &'a mut GuestRam,
+    pub bus: &'a mut MmioBus,
+    pub mmu: &'a mut SoftTlb,
+}
+
 impl SoftVm {
     pub fn run(&mut self, budget: u64, stop_flag: &AtomicBool) -> StepOutcome {
-        let cpu = &mut self.cpu;
-        if cpu.halted {
+        if self.cpu.halted {
             return StepOutcome::Halted;
         }
-        let start = cpu.retired_insns;
+        let start = self.cpu.retired_insns;
         let mut remaining = budget;
         loop {
             if stop_flag.load(Ordering::Relaxed) {
                 return StepOutcome::Stopped;
             }
-            if remaining == 0 {
-                return StepOutcome::BudgetExhausted { retired: cpu.retired_insns.wrapping_sub(start) };
+            remaining = remaining.saturating_sub(self.bus.take_virtio_cost());
+            let virtio_cost = if self.has_pending_virtio() && remaining > 0 {
+                self.service_notified_virtio(&mut remaining)
+            } else {
+                0
+            };
+            self.sync_irq_lines();
+            if self.cpu.wfi {
+                // A pending interrupt wakes WFI even while PSTATE.I masks it.
+                if self.bus.gic.irq_pending() {
+                    self.cpu.wfi = false;
+                } else if self.has_pending_virtio() {
+                    if virtio_cost == 0 {
+                        return StepOutcome::BudgetExhausted { retired: self.cpu.retired_insns.wrapping_sub(start) };
+                    }
+                    continue;
+                } else {
+                    let wake_in_ns = self.timer.next_deliverable_wake_in_ns(&self.cpu, &self.bus.gic);
+                    return StepOutcome::WaitingForInterrupt { wake_in_ns };
+                }
             }
-            if cpu.wfi {
-                return StepOutcome::WaitingForInterrupt { wake_in_ns: None };
+            if remaining == 0 {
+                return StepOutcome::BudgetExhausted { retired: self.cpu.retired_insns.wrapping_sub(start) };
+            }
+            let cpu = &mut self.cpu;
+            if cpu.daif & (1 << 7) == 0 && self.bus.gic.irq_pending() {
+                if cpu.vbar_el1 == 0 {
+                    cpu.exclusive.active = false;
+                    cpu.elr_el1 = cpu.pc;
+                    return StepOutcome::Trapped { ec: 0xff, iss: self.bus.gic.hppir(), pc: cpu.pc };
+                }
+                cpu.pc = cpu.take_irq();
+                remaining -= 1;
+                continue;
             }
             for entry in self.ram.drain_pending_code_inval() {
                 let (pfn, line) = decode_code_inval(entry);
@@ -46,7 +83,11 @@ impl SoftVm {
             } else if cpu.pc & 3 != 0 {
                 Err((0x22, 0, Some(cpu.pc)))
             } else {
-                self.ram.pa_to_pfn(cpu.pc).ok_or((if cpu.el == 0 { 0x20 } else { 0x21 }, 0x10, Some(cpu.pc)))
+                let ec = if cpu.el == 0 { 0x20 } else { 0x21 };
+                match self.mmu.translate_fetch(cpu, &self.ram, cpu.pc) {
+                    Ok(pa) => self.ram.pa_to_pfn(pa).ok_or((ec, 0x10, Some(cpu.pc))),
+                    Err(fsc) => Err((ec, fsc, Some(cpu.pc))),
+                }
             };
             let pfn = match fetch {
                 Ok(pfn) => pfn,
@@ -59,6 +100,7 @@ impl SoftVm {
                     Err(outcome) => return outcome,
                 },
             };
+            // The virtual page, tag bits included: any branch off it re-translates.
             let page_base = cpu.pc & !4095;
             let mut idx = ((cpu.pc & 4095) >> 2) as usize;
             let slot = self.cache.get_or_alloc_slot(pfn as u32, &mut self.ram);
@@ -66,11 +108,15 @@ impl SoftVm {
                 self.cache.decode_line(slot, idx / 16, &self.ram);
                 remaining = remaining.saturating_sub(DECODE_LINE_COST);
             }
+            let mut limit = remaining.min(SLICE_QUANTUM);
+            if let Some(deadline) = self.timer.insns_until_next_deadline(cpu) {
+                limit = limit.min(deadline);
+            }
             let page = self.cache.slot_insns(slot);
-            let limit = remaining.min(SLICE_QUANTUM);
+            let mut mem = Mem { ram: &mut self.ram, bus: &mut self.bus, mmu: &mut self.mmu };
             let mut retired = 0;
             let exit = loop {
-                if self.ram.has_pending_code_inval() || idx >= INSNS_PER_PAGE || retired == limit {
+                if mem.ram.has_pending_code_inval() || idx >= INSNS_PER_PAGE || retired == limit {
                     break InnerExit::ContinuePage;
                 }
                 let d = page[idx];
@@ -78,7 +124,7 @@ impl SoftVm {
                     break InnerExit::LazyDecode;
                 }
                 let pc = page_base + (idx as u64) * 4;
-                let flow = step(cpu, &mut self.ram, &mut self.bus, &mut self.audit, &mut *self.entropy, d, pc, retired);
+                let flow = step(cpu, &mut mem, &mut self.audit, &mut *self.entropy, d, pc, retired);
                 match flow {
                     Flow::Next => {
                         retired += 1;
@@ -143,21 +189,34 @@ impl Cpu {
         self.exception_flow(pc, ec, iss, far, pc, false)
     }
 
+    pub(super) fn fp_trap(&mut self, pc: u64) -> Flow {
+        self.fault(pc, 0x07, 0x01e0_0000, None)
+    }
+
     pub(super) fn data_abort(&mut self, pc: u64, addr: u64, write: bool, dfsc: u32) -> Flow {
         let ec = if self.el == 0 { 0x24 } else { 0x25 };
         self.fault(pc, ec, (u32::from(write) << 6) | (dfsc & 63), Some(addr))
     }
 
-    pub(super) fn memory_error(&mut self, pc: u64, addr: u64, write: bool, error: SoftVmError) -> Flow {
-        let far = if let SoftVmError::BusFault { pa, .. } = error { pa } else { addr };
-        self.data_abort(pc, far, write, 0x10)
+    /// A synchronous external abort after translation. FAR_EL1 holds the VA.
+    pub(super) fn memory_error(&mut self, pc: u64, va: u64, write: bool) -> Flow {
+        self.data_abort(pc, va, write, 0x10)
+    }
+
+    /// SCTLR_EL1.SA (EL1) or SA0 (EL0) and an SP base off 16 bytes.
+    pub(super) fn sp_misaligned(&self, base: u64) -> bool {
+        let check = if self.el == 0 { 1 << 4 } else { 1 << 3 };
+        self.sctlr_el1 & check != 0 && base & 15 != 0
+    }
+
+    pub(super) fn sp_alignment_fault(&mut self, pc: u64) -> Flow {
+        self.fault(pc, 0x26, 0, None)
     }
 }
 
 fn step(
     cpu: &mut Cpu,
-    ram: &mut GuestRam,
-    bus: &mut MmioBus,
+    mem: &mut Mem,
     audit: &mut VmAuditRing,
     entropy: &mut dyn EntropySource,
     d: DecodedInsn,
@@ -171,10 +230,10 @@ fn step(
             if d.op == Bl {
                 cpu.set_x(30, pc.wrapping_add(4));
             }
-            return Flow::Branch(relative);
+            return Flow::Branch(cpu.branch_target(relative));
         }
         Br | Blr | Ret => {
-            let target = cpu.x(d.rn);
+            let target = cpu.branch_target(cpu.x(d.rn));
             if d.op == Blr {
                 cpu.set_x(30, pc.wrapping_add(4));
             }
@@ -182,22 +241,23 @@ fn step(
         }
         BCond => {
             if cond_holds(cpu.nzcv, d.rm) {
-                return Flow::Branch(relative);
+                return Flow::Branch(cpu.branch_target(relative));
             }
         }
         Cbz32 | Cbnz32 | Cbz64 | Cbnz64 => {
             let zero = if matches!(d.op, Cbz32 | Cbnz32) { cpu.w(d.rn) == 0 } else { cpu.x(d.rn) == 0 };
             if zero == matches!(d.op, Cbz32 | Cbz64) {
-                return Flow::Branch(relative);
+                return Flow::Branch(cpu.branch_target(relative));
             }
         }
         Tbz | Tbnz => {
             if (cpu.x(d.rn) & (1 << d.aux) == 0) == (d.op == Tbz) {
-                return Flow::Branch(relative);
+                return Flow::Branch(cpu.branch_target(relative));
             }
         }
         Adr => cpu.set_x(d.rd, relative),
         Adrp => cpu.set_x(d.rd, (pc & !4095).wrapping_add(d.imm)),
+        Hlt if cpu.el == 0 => return cpu.fault(pc, 0, 0, None),
         Hlt => {
             cpu.pc = pc.wrapping_add(4);
             cpu.halted = true;
@@ -205,11 +265,16 @@ fn step(
         }
         Wfi if cpu.el == 0 && cpu.sctlr_el1 & (1 << 16) == 0 => return cpu.fault(pc, 1, 0, None),
         Wfi => {
-            cpu.pc = pc.wrapping_add(4);
+            // The outer loop commits ticks, then sleeps unless an IRQ is pending.
             cpu.wfi = true;
-            return Flow::Exit(StepOutcome::WaitingForInterrupt { wake_in_ns: None }, true);
+            return Flow::Resample;
         }
         Svc => return cpu.exception_flow(pc, 0x15, d.imm as u32, None, pc.wrapping_add(4), true),
+        Hvc if cpu.el == 1 && d.imm == 0 => {
+            if let Some(outcome) = psci::dispatch(cpu, pc) {
+                return Flow::Exit(outcome, true);
+            }
+        }
         Hvc if cpu.el == 1 => {
             cpu.exclusive.active = false;
             cpu.pc = pc.wrapping_add(4);
@@ -217,30 +282,36 @@ fn step(
         }
         Brk => return cpu.fault(pc, 0x3c, d.imm as u32, None),
         Eret => return cpu.eret(pc),
-        Ldadd64 | Cas64 | Swp64 => return exec_atomic::fast(cpu, ram, bus, d, pc),
-        AtomicSlow => return exec_atomic::slow(cpu, ram, bus, d.aux, pc),
+        Ldadd64 | Cas64 | Swp64 => return exec_atomic::fast(cpu, mem, d, pc),
+        AtomicSlow => return exec_atomic::slow(cpu, mem, d.aux, pc),
         MrsFast | MsrFast => return exec_sys::fast(cpu, d, pc, retired),
-        SysSlow => return exec_sys::slow(cpu, ram, audit, entropy, d.aux, pc, retired),
+        SysSlow => return exec_sys::slow(cpu, mem, audit, entropy, d.aux, pc, retired),
         Ldr64 | Str64 | Ldr32 | Str32 | Ldrsw | Ldrh | Strh | Ldrsh64 | Ldrsh32 | Ldrb | Strb | Ldrsb64 | Ldrsb32
         | Ldp64 | Stp64 | LdpPre64 | StpPre64 | LdpPost64 | StpPost64 | Ldp32 | Stp32 | Ldur64 | Stur64 | Ldur32
         | Stur32 | LdrPrePost64 | StrPrePost64 | LdrReg64 | StrReg64 | LdrReg32 | StrReg32 => {
-            return transfer(cpu, ram, bus, d, pc, d.aux);
+            return transfer(cpu, mem, d, pc, d.aux, false);
         }
-        LdrSlow | StrSlow | LdpStpSlow | LdrLitSlow => return transfer_slow(cpu, ram, bus, d, pc),
-        Hvc | Undef | LazyDecode | SimdLd1 | SimdSt1 | SimdMovi | SimdCmeq | FpSlow | SimdIntSlow | SimdFpSlow => {
-            return cpu.fault(pc, 0, 0, None);
-        }
+        LdrSlow | StrSlow | LdpStpSlow | LdrLitSlow => return transfer_slow(cpu, mem, d, pc),
+        SimdLd1 | SimdSt1 => return exec_simd_mem::fast_ld_st1(cpu, mem, d, pc),
+        FpSlow => return exec_fp::slow(cpu, mem, d, pc),
+        SimdMovi => return exec_simd_int::fast_movi(cpu, d, pc),
+        SimdCmeq => return exec_simd_int::fast_cmeq(cpu, d, pc),
+        SimdIntSlow => return exec_simd_int::slow(cpu, d.aux, pc),
+        SimdFpSlow => return exec_simd_fp::slow(cpu, d.aux, pc),
+        Hvc | Undef | LazyDecode => return cpu.fault(pc, 0, 0, None),
         _ => return alu(cpu, d, pc),
     }
     Flow::Next
 }
 
 #[inline(never)]
-fn transfer_slow(cpu: &mut Cpu, ram: &mut GuestRam, bus: &mut MmioBus, d: DecodedInsn, pc: u64) -> Flow {
-    transfer(cpu, ram, bus, d, pc, transfer_format(d.aux))
+fn transfer_slow(cpu: &mut Cpu, mem: &mut Mem, d: DecodedInsn, pc: u64) -> Flow {
+    // LDTR/STTR keep their raw word: unscaled, immediate, bits 11:10 = 0b10.
+    let unprivileged = matches!(d.op, LdrSlow | StrSlow) && d.aux & 0x3b20_0c00 == 0x3800_0800;
+    transfer(cpu, mem, d, pc, transfer_format(d.aux), unprivileged)
 }
 
-fn extend(value: u64, option: u32) -> u64 {
+pub(super) fn extend(value: u64, option: u32) -> u64 {
     match option {
         0 => value as u8 as u64,
         1 => value as u16 as u64,
@@ -252,11 +323,35 @@ fn extend(value: u64, option: u32) -> u64 {
     }
 }
 
-/// One guest memory access. RAM pair writes validate the whole range before changing either element.
+/// One guest memory access of `size` bytes, or two consecutive elements.
 pub(super) struct Access {
     pub addr: u64,
     pub size: usize,
     pub pair: bool,
+}
+
+/// A translated access: one chunk per 4 KiB page touched, each `(va, pa, len)`
+/// already permission- and range-checked.
+pub(super) struct Plan {
+    chunks: [(u64, u64, usize); 2],
+    count: usize,
+}
+
+impl Plan {
+    pub fn pa(&self) -> u64 {
+        self.chunks[0].1
+    }
+}
+
+/// The next MMIO transfer size at `pos` bytes into an access: a whole
+/// element when it is aligned and inside this page, else one byte.
+fn mmio_piece(pa: u64, pos: usize, left: usize, elem: usize) -> usize {
+    let elem = elem.min(8); // The bus moves a Q element as two D transactions.
+    if pos % elem == 0 && left >= elem && pa % elem as u64 == 0 {
+        elem
+    } else {
+        1
+    }
 }
 
 impl Access {
@@ -268,36 +363,18 @@ impl Access {
         }
     }
 
-    pub fn read(&self, ram: &GuestRam, bus: &mut MmioBus, for_write: bool) -> Result<u128, SoftVmError> {
-        let len = self.len();
-        if self.addr < RAM_BASE {
-            MmioBus::check_range(self.addr, len, for_write)?;
-            let mask = ones(self.size as u32 * 8);
-            let low = bus.read(self.addr, self.size)? & mask;
-            let high = if self.pair { bus.read(self.addr + self.size as u64, self.size)? & mask } else { 0 };
-            Ok(u128::from(low) | (u128::from(high) << (self.size * 8)))
-        } else {
-            let mut bytes = [0; 16];
-            ram.read_bytes(self.addr, &mut bytes[..len])?;
-            Ok(u128::from_le_bytes(bytes))
-        }
+    pub fn plan(&self, cpu: &Cpu, mem: &mut Mem, kind: AccessKind, el: u8) -> Result<Plan, (u64, u32)> {
+        plan_range(cpu, mem, self.addr, self.len(), kind, el)
     }
 
-    pub fn write(&self, ram: &mut GuestRam, bus: &mut MmioBus, value: u128) -> Result<bool, SoftVmError> {
-        let len = self.len();
-        if self.addr < RAM_BASE {
-            MmioBus::check_range(self.addr, len, true)?;
-            let mask = ones(self.size as u32 * 8);
-            let mut resample = bus.write(self.addr, self.size, value as u64 & mask)?;
-            if self.pair {
-                resample |=
-                    bus.write(self.addr + self.size as u64, self.size, (value >> (self.size * 8)) as u64 & mask)?;
-            }
-            Ok(resample)
-        } else {
-            ram.write_bytes(self.addr, &value.to_le_bytes()[..len])?;
-            Ok(false)
-        }
+    pub fn load(&self, mem: &mut Mem, plan: &Plan) -> Result<u128, u64> {
+        let mut bytes = [0; 16];
+        load_bytes(mem, plan, self.size, &mut bytes)?;
+        Ok(u128::from_le_bytes(bytes))
+    }
+
+    pub fn store(&self, mem: &mut Mem, plan: &Plan, value: u128) -> Result<bool, u64> {
+        store_bytes(mem, plan, self.size, &value.to_le_bytes())
     }
 
     pub fn pack(&self, first: u64, second: u64) -> u128 {
@@ -307,31 +384,120 @@ impl Access {
     }
 }
 
-fn transfer(cpu: &mut Cpu, ram: &mut GuestRam, bus: &mut MmioBus, d: DecodedInsn, pc: u64, format: u32) -> Flow {
+/// Translate the complete transfer (at most 64 bytes) before any guest side effect.
+pub(super) fn plan_range(cpu: &Cpu, mem: &mut Mem, addr: u64, len: usize, kind: AccessKind, el: u8) -> Result<Plan, (u64, u32)> {
+    let first = len.min(4096 - (addr & 4095) as usize);
+    let pages = [(addr, first), ((addr & !4095).wrapping_add(4096), len - first)];
+    let mut plan = Plan { chunks: [(0, 0, 0); 2], count: 0 };
+    for (va, n) in pages {
+        if n == 0 {
+            break;
+        }
+        let pa = mem.mmu.translate(cpu, mem.ram, va, kind, el).map_err(|fsc| (va, fsc))?;
+        let mapped = if pa < RAM_BASE {
+            MmioBus::check_range(pa, n, kind == AccessKind::Write).is_ok()
+        } else {
+            mem.ram.contains_range(pa, n)
+        };
+        if !mapped {
+            return Err((va, 0x10));
+        }
+        plan.chunks[plan.count] = (va, pa, n);
+        plan.count += 1;
+    }
+    Ok(plan)
+}
+
+pub(super) fn load_bytes(mem: &mut Mem, plan: &Plan, elem_size: usize, bytes: &mut [u8]) -> Result<(), u64> {
+    let mut pos = 0;
+    for &(va, pa, n) in &plan.chunks[..plan.count] {
+        if pa < RAM_BASE {
+            let mut at = 0;
+            while at < n {
+                let size = mmio_piece(pa + at as u64, pos + at, n - at, elem_size);
+                let value = mem.bus.read(pa + at as u64, size).map_err(|_| va)?;
+                bytes[pos + at..pos + at + size].copy_from_slice(&value.to_le_bytes()[..size]);
+                at += size;
+            }
+        } else {
+            mem.ram.read_bytes(pa, &mut bytes[pos..pos + n]).map_err(|_| va)?;
+        }
+        pos += n;
+    }
+    Ok(())
+}
+
+/// Prepare all RAM pages and code invalidations before the first RAM or MMIO write.
+pub(super) fn store_bytes(mem: &mut Mem, plan: &Plan, elem_size: usize, bytes: &[u8]) -> Result<bool, u64> {
+    let chunks = &plan.chunks[..plan.count];
+    for &(va, pa, n) in chunks {
+        if pa >= RAM_BASE {
+            let pfn = mem.ram.pa_to_pfn(pa).ok_or(va)?;
+            #[cfg(test)]
+            if mem.bus.fail_preflight_page == Some(pa & !4095) {
+                return Err(va);
+            }
+            mem.ram.try_write_page_range_mut(pfn, (pa & 4095) as usize, n).map_err(|_| va)?;
+        }
+    }
+    let mut resample = false;
+    let mut pos = 0;
+    for &(va, pa, n) in chunks {
+        if pa < RAM_BASE {
+            let mut at = 0;
+            while at < n {
+                let size = mmio_piece(pa + at as u64, pos + at, n - at, elem_size);
+                let mut word = [0; 8];
+                word[..size].copy_from_slice(&bytes[pos + at..pos + at + size]);
+                resample |= mem.bus.write(pa + at as u64, size, u64::from_le_bytes(word)).map_err(|_| va)?;
+                at += size;
+            }
+        } else {
+            // Already private with its invalidations recorded: no allocation here.
+            let pfn = mem.ram.pa_to_pfn(pa).ok_or(va)?;
+            let page = mem.ram.try_write_page_range_mut(pfn, 0, 0).map_err(|_| va)?;
+            let off = (pa & 4095) as usize;
+            page[off..off + n].copy_from_slice(&bytes[pos..pos + n]);
+        }
+        pos += n;
+    }
+    Ok(resample)
+}
+
+fn transfer(cpu: &mut Cpu, mem: &mut Mem, d: DecodedInsn, pc: u64, format: u32, unprivileged: bool) -> Flow {
     let size = 1 << (format & 3);
     let kind = (format >> 2) & 3;
     let mode = (format >> 4) & 7;
     let pair = format & PAIR != 0;
     let base = if mode == LITERAL { pc } else { cpu.x(d.rn) };
+    if mode != LITERAL && d.rn == REG_SP && cpu.sp_misaligned(base) {
+        return cpu.sp_alignment_fault(pc);
+    }
     let offset = if mode == REG_OFF { extend(cpu.x(d.rm), (d.imm >> 8) as u32) << (d.imm & 3) } else { d.imm };
     let updated = base.wrapping_add(offset);
     let addr = if mode == POST { base } else { updated };
     let access = Access { addr, size, pair };
+    let write = kind == 0;
     if cpu.sctlr_el1 & 2 != 0 && addr & (size as u64 - 1) != 0 {
-        return cpu.data_abort(pc, addr, kind == 0, 0x21);
+        return cpu.data_abort(pc, addr, write, 0x21);
     }
+    let el = if unprivileged { 0 } else { cpu.el };
+    let plan = match access.plan(cpu, mem, if write { AccessKind::Write } else { AccessKind::Read }, el) {
+        Ok(plan) => plan,
+        Err((far, fsc)) => return cpu.data_abort(pc, far, write, fsc),
+    };
     let mut resample = false;
-    if kind == 0 {
+    if write {
         let second = if pair { cpu.x(d.rm) } else { 0 };
         let value = access.pack(cpu.x(d.rd), second);
-        match access.write(ram, bus, value) {
+        match access.store(mem, &plan, value) {
             Ok(wake) => resample = wake,
-            Err(error) => return cpu.memory_error(pc, addr, true, error),
+            Err(va) => return cpu.memory_error(pc, va, true),
         }
     } else {
-        let value = match access.read(ram, bus, false) {
+        let value = match access.load(mem, &plan) {
             Ok(value) => value,
-            Err(error) => return cpu.memory_error(pc, addr, false, error),
+            Err(va) => return cpu.memory_error(pc, va, false),
         };
         let unpack = |element: u64| {
             let unsigned = element & ones(size as u32 * 8);

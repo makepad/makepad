@@ -59,8 +59,8 @@ fn compress_lz4_hc_block(input: &[u8], hc_level: i32) -> Vec<u8> {
         return out;
     }
 
-    let max_attempts = (1usize << (hc_level.clamp(2, 9) as u32)).min(256);
-    let nice_len = if hc_level >= 9 { 128 } else { 64 };
+    let max_attempts = 1usize << hc_level.clamp(2, 11);
+    let nice_len = if hc_level >= 10 { 256 } else if hc_level >= 9 { 128 } else { 64 };
     let mf_limit = input.len() - MFLIMIT;
     let match_limit = input.len() - LASTLITERALS;
 
@@ -145,7 +145,7 @@ fn compress_lz4_hc_block(input: &[u8], hc_level: i32) -> Vec<u8> {
             continue;
         }
 
-        // Lazy matching: check if advancing by 1 literal yields a strictly better match.
+        // Pay for extra literals only when a later match saves more bytes.
         while pos + 1 <= mf_limit && ml < nice_len {
             insert_up_to(&mut head, &mut chain, &mut next_to_insert, pos + 1);
             let (ml2, off2) = find_best(&head, &chain, pos + 1);
@@ -153,9 +153,24 @@ fn compress_lz4_hc_block(input: &[u8], hc_level: i32) -> Vec<u8> {
                 pos += 1;
                 ml = ml2;
                 off = off2;
-            } else {
-                break;
+                continue;
             }
+            if hc_level >= 10 && pos + 2 <= mf_limit {
+                insert_up_to(&mut head, &mut chain, &mut next_to_insert, pos + 2);
+                let (ml3, off3) = find_best(&head, &chain, pos + 2);
+                if ml3 > ml + 2 {
+                    pos += 2;
+                    ml = ml3;
+                    off = off3;
+                    continue;
+                }
+            }
+            break;
+        }
+        // Absorb preceding literals if this candidate also matches backwards.
+        while pos > anchor && pos > off && input[pos - 1] == input[pos - off - 1] {
+            pos -= 1;
+            ml += 1;
         }
 
         emit_lz4_sequence(&mut out, &input[anchor..pos], off, ml);
@@ -211,7 +226,7 @@ pub fn encode_mkplz4(raw: &[u8], block_size: u32, hc_level: i32) -> Vec<u8> {
 }
 
 pub fn compress_mkplz4_verified(raw: &[u8]) -> Result<Vec<u8>> {
-    let encoded = encode_mkplz4(raw, MKPLZ4_DEFAULT_BLOCK_SIZE, 6);
+    let encoded = encode_mkplz4(raw, MKPLZ4_DEFAULT_BLOCK_SIZE, 12);
     let mut decoded = vec![0; raw.len()];
     lz4_boot::decompress_image(&encoded, &mut decoded, raw.len() as u64)
         .map_err(|e| format!("MKPLZ401 verification: {e:?}"))?;
@@ -229,7 +244,20 @@ pub fn sha256_hex(data: &[u8]) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn roundtrips_binary_payload_through_core_decoder() {
+    fn hc_roundtrips_with_boot_decoder() {
+        let mut state = 0x7d93_42f1u32;
+        let noise: Vec<_> = (0..4096).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        }).collect();
+        for raw in [&[][..], b"x", b"tiny input", &noise] {
+            let packed = compress_mkplz4_verified(raw).unwrap();
+            let mut out = vec![0; raw.len()];
+            let (_, n) = lz4_boot::decompress_image(&packed, &mut out, raw.len() as u64).unwrap();
+            assert_eq!(&out[..n], raw);
+        }
         let mut data = vec![0x80; MKPLZ4_DEFAULT_BLOCK_SIZE as usize];
         data.extend(0..=255);
         let encoded = compress_mkplz4_verified(&data).unwrap();

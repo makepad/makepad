@@ -310,8 +310,16 @@ pub struct BufferEntry {
     pub generation: u64,
     pub zero_initialized: bool,
     pub cpu_shadow: Option<Vec<u8>>,
+    /// Whether `cpu_shadow` holds the buffer's contents. A GPU-side copy from a buffer without
+    /// a current shadow stales it, until a CPU write or clear of the whole buffer.
+    pub shadow_valid: bool,
     pub index_cache: Option<IndexChunkCache>,
     pub widened_u16_hal: Option<(HalId, u64)>,
+    /// HAL view buffers of bound sub-ranges, keyed `(offset, size, buffer kind)`, with the
+    /// generation their contents were copied at (see `bind_state::buffer_view`).
+    pub views: HashMap<(u64, u64, u16), (HalId, u64)>,
+    /// Bytes of `views`, charged to the origin's VRAM quota.
+    pub view_bytes: u64,
 }
 
 impl BufferEntry {
@@ -339,8 +347,11 @@ impl BufferEntry {
             generation: 1,
             zero_initialized: true,
             cpu_shadow: shadow,
+            shadow_valid: true,
             index_cache,
             widened_u16_hal: None,
+            views: HashMap::new(),
+            view_bytes: 0,
         })
     }
 
@@ -352,6 +363,7 @@ impl BufferEntry {
                 cache.invalidate_byte_range(off, data.len());
             }
         }
+        self.shadow_valid |= offset == 0 && data.len() as u64 == self.size;
         self.generation += 1;
     }
 
@@ -364,7 +376,32 @@ impl BufferEntry {
                 cache.invalidate_byte_range(off, n);
             }
         }
+        self.shadow_valid |= offset == 0 && len == self.size;
         self.generation += 1;
+    }
+
+    /// A GPU write (a writable storage binding): the shadow no longer holds the contents.
+    pub fn mark_gpu_written(&mut self) {
+        self.shadow_valid = false;
+        self.generation += 1;
+    }
+
+    /// Whether a CPU consumer of the shadow (vertex repacking, index validation) must first
+    /// read the buffer back.
+    pub fn shadow_stale(&self) -> bool {
+        self.cpu_shadow.is_some() && !self.shadow_valid
+    }
+
+    /// Replaces the shadow with the buffer's contents read back from the GPU.
+    pub fn refresh_shadow(&mut self, bytes: &[u8]) {
+        if let Some(shadow) = &mut self.cpu_shadow {
+            let n = shadow.len().min(bytes.len());
+            shadow[..n].copy_from_slice(&bytes[..n]);
+            if let Some(cache) = &mut self.index_cache {
+                cache.invalidate_byte_range(0, shadow.len());
+            }
+            self.shadow_valid = n == shadow.len();
+        }
     }
 }
 

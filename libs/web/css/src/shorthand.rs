@@ -1,5 +1,5 @@
-//! Declaration preparation, shorthand expansion, and computed-value parsing.
 #![forbid(unsafe_code)]
+//! Declaration preparation, shorthand expansion, and computed-value parsing.
 
 use crate::parser::Declaration;
 use crate::style::*;
@@ -197,12 +197,10 @@ impl<'a> Builder<'a> {
         b.ctx.font_size = base.inherited.font_size;
         b.ctx.root_font_size = base.inherited.root_font_size;
         b.ctx.line_height = Some(base.inherited.line_height_px(base.inherited.font_size * 1.2));
-        let w = b.bx.border_width;
+        let w = b.bx.border_width_computed;
         b.border_width = [w.top,w.right,w.bottom,w.left];
-        b.border_color = b.bx.border_color.map(Some);
-        if b.bx.outline_style != makepad_web_types::BorderStyle::None {
-            b.outline_width = b.bx.outline_width;
-        }
+        b.border_color = std::array::from_fn(|i| (b.bx.border_color_current & (1 << i) == 0).then_some(b.bx.border_color[i]));
+        b.outline_width = b.bx.outline_width_computed;
         b.outline_color = Some(b.bx.outline_color);
         b.dark_mode = b.inherited.color_scheme.is_dark(b.prefers_dark);
         b
@@ -238,19 +236,19 @@ impl<'a> Builder<'a> {
         (px >= 0.0).then_some(px)
     }
 
-    pub(crate) fn parse_font_weight(&self, v: &[Token]) -> Option<u16> {
-        let parent = self.parent.inherited.font_weight;
-        if let Some(w) = kw(v, &[("normal", 400u16), ("bold", 700)]) {
+    pub(crate) fn parse_font_weight(&self, v: &[Token]) -> Option<f32> {
+        let parent = self.parent.inherited.computed_font_weight();
+        if let Some(w) = kw(v, &[("normal", 400.0), ("bold", 700.0)]) {
             return Some(w);
         }
         if ident_in(v, &["bolder"]) {
-            return Some(if parent < 350 { 400 } else if parent < 550 { 700 } else { 900 });
+            return Some(if parent < 350. { 400. } else if parent < 550. { 700. } else { 900. });
         }
         if ident_in(v, &["lighter"]) {
-            return Some(if parent < 550 { 100 } else if parent < 750 { 400 } else { 700 });
+            return Some(if parent < 550. { 100. } else if parent < 750. { 400. } else { 700. });
         }
         let n = parse_number(single(v)?, &self.ctx)?;
-        (1.0..=1000.0).contains(&n).then_some(n.round() as u16)
+        (1.0..=1000.0).contains(&n).then_some(n)
     }
 
     /// Copies one property from `src`: the parent (`inherit`) or the initial style.
@@ -277,7 +275,7 @@ impl<'a> Builder<'a> {
             }
             P::FontFamily => set_inh!(self, font_family, si.font_family.clone()),
             P::FontSize => { self.bx.inherits_font_size = inherit; set_inh!(self, font_size, si.font_size); }
-            P::FontWeight => set_inh!(self, font_weight, si.font_weight),
+            P::FontWeight => Arc::make_mut(&mut self.inherited).set_computed_font_weight(si.computed_font_weight()),
             P::FontStyle => { set_inh!(self, font_italic, si.font_italic); self.copy_inh_extra(P::FontStyle, si); }
             P::LineHeight => set_inh!(self, line_height, si.line_height),
             P::TextAlign => {
@@ -349,7 +347,7 @@ impl<'a> Builder<'a> {
             }
             P::BorderTopWidth | P::BorderRightWidth | P::BorderBottomWidth | P::BorderLeftWidth => {
                 let i = id as usize - P::BorderTopWidth as usize;
-                self.border_width[i] = if inherit { edge(&sb.border_width, i) } else { 3.0 };
+                self.border_width[i] = if inherit { edge(&sb.border_width_computed, i) } else { 3.0 };
             }
             P::BorderTopStyle | P::BorderRightStyle | P::BorderBottomStyle | P::BorderLeftStyle => {
                 let i = id as usize - P::BorderTopStyle as usize;
@@ -362,7 +360,7 @@ impl<'a> Builder<'a> {
                         let _ = self.apply_checked(id, &toks);
                         return;
                     }
-                    self.border_color[i] = Some(sb.border_color[i]);
+                    self.border_color[i] = (sb.border_color_current & (1 << i) == 0).then_some(sb.border_color[i]);
                     let css = sb.ext.as_ref().and_then(|e| e.computed_color(id)).map(str::to_owned);
                     if css.is_some() || self.bx.ext.is_some() {
                         let ext = self.bx.ext.get_or_insert_with(Default::default);
@@ -437,6 +435,9 @@ impl<'a> Builder<'a> {
             P::BackgroundPositionX | P::BackgroundPositionY => {
                 let is_y = id == P::BackgroundPositionY;
                 self.bx.set_bg_position_axis(is_y, sb.bg_position_axis(is_y));
+                if let Some(kw) = sb.ext.as_ref().and_then(|e| e.extra(id)) {
+                    self.bx.ext.get_or_insert_with(Default::default).set_extra(id, Some(kw.to_owned()));
+                }
             }
             P::BackgroundRepeat => self.bx.background_repeats = sb.background_repeats.clone(),
             P::BackgroundOrigin => self.bx.background_origins = sb.background_origins.clone(),
@@ -456,7 +457,7 @@ impl<'a> Builder<'a> {
                 }
             }
             P::Isolation => self.bx.isolation = sb.isolation,
-            P::OutlineWidth => self.outline_width = if inherit { sb.outline_width } else { 3.0 },
+            P::OutlineWidth => self.outline_width = if inherit { sb.outline_width_computed } else { 3.0 },
             P::OutlineStyle => (self.bx.outline_style, self.bx.outline_auto) = (sb.outline_style, sb.outline_auto),
             P::OutlineColor => {
                 if inherit {
@@ -495,8 +496,14 @@ impl<'a> Builder<'a> {
             P::FlexShrink => self.bx.flex_shrink = sb.flex_shrink,
             P::FlexBasis => self.bx.flex_basis = sb.flex_basis.clone(),
             P::Order => self.bx.order = sb.order,
-            P::RowGap => self.bx.row_gap = sb.row_gap.clone(),
-            P::ColumnGap => self.bx.column_gap = sb.column_gap.clone(),
+            P::RowGap => {
+                self.bx.row_gap = sb.row_gap.clone();
+                self.bx.row_gap_normal = sb.row_gap_normal;
+            }
+            P::ColumnGap => {
+                self.bx.column_gap = sb.column_gap.clone();
+                self.bx.column_gap_normal = sb.column_gap_normal;
+            }
             P::VerticalAlign => self.bx.vertical_align = sb.vertical_align,
             P::TextDecorationLine => self.bx.text_decoration_line = sb.text_decoration_line,
             P::TextDecorationColor => {
@@ -517,7 +524,6 @@ impl<'a> Builder<'a> {
             P::GridTemplateColumns | P::GridTemplateRows => {
                 let cols = id == P::GridTemplateColumns;
                 let rn = sb.ext.as_ref().and_then(|e| if cols { e.grid_col_repeat_names.clone() } else { e.grid_row_repeat_names.clone() });
-                let sub = sb.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned);
                 if cols {
                     self.bx.grid_template_columns = sb.grid_template_columns.clone();
                     if rn.is_some() || self.bx.ext.as_ref().is_some_and(|e| e.grid_col_repeat_names.is_some()) {
@@ -529,9 +535,7 @@ impl<'a> Builder<'a> {
                         self.bx.ext.get_or_insert_with(Default::default).grid_row_repeat_names = rn;
                     }
                 }
-                if sub.is_some() || self.bx.ext.is_some() {
-                    self.bx.ext.get_or_insert_with(Default::default).set_extra(id, sub);
-                }
+                crate::grid_shorthand::copy_subgrid(&mut self.bx, sb, usize::from(!cols));
             }
             P::GridAutoColumns => self.bx.grid_auto_columns = sb.grid_auto_columns.clone(),
             P::GridAutoRows => self.bx.grid_auto_rows = sb.grid_auto_rows.clone(),
@@ -597,15 +601,34 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// A declaration as the cascade stores it.
+/// A declaration as the cascade stores it. 24 bytes: a value that is one canonical token
+/// keeps no tokens (`Color`, `CssWide`, `Fast`; see `prepared_fast`), and the rarer
+/// custom-property and `var()` declarations live behind one box.
 pub(crate) enum Prepared {
-    Longhand(PropId, Vec<Token>),
+    Longhand(PropId, Box<[Token]>),
     /// Literal foreground, background or border colour in light and dark schemes.
-    Color(PropId, [Color; 2], Vec<Token>),
-    Logical(crate::logical::LogicalProp, Vec<Token>),
-    Custom(String, Arc<Vec<Token>>),
+    Color(PropId, [Color; 2], crate::prepared_fast::ColorSrc),
+    /// `initial`, `inherit`, `unset`, `revert`, `revert-layer` or `revert-rule`.
+    CssWide(PropId, crate::prepared_fast::CssWideKeyword),
+    /// A keyword, `<n>px`, `<n>%` or number the property reads without context.
+    Fast(PropId, crate::prepared_fast::FastValue),
+    Logical(crate::logical::LogicalProp, Box<[Token]>),
+    Custom(Box<CustomDecl>),
     /// A property whose value holds `var()`: substituted and expanded per element.
-    WithVar(String, Vec<Token>),
+    WithVar(Box<VarDecl>),
+}
+
+/// A custom property declaration: its canonical tokens and, unregistered, its specified ones.
+pub(crate) struct CustomDecl {
+    pub(crate) name: String,
+    pub(crate) canonical: Arc<Vec<Token>>,
+    pub(crate) specified: Option<Arc<Vec<Token>>>,
+}
+
+/// A declaration that substitutes `var()`, `env()`, `attr()` or `if()`: property name and value.
+pub(crate) struct VarDecl {
+    pub(crate) name: String,
+    pub(crate) tokens: Box<[Token]>,
 }
 
 pub(crate) const BLOCK_HAS_DIR_WM: u8 = 1 << 0;
@@ -622,32 +645,45 @@ pub(crate) fn has_sibling_fn(tokens: &[Token]) -> bool {
 
 impl Prepared {
     fn longhand(id: PropId, tokens: Vec<Token>) -> Self {
-        use PropId as P;
-        if matches!(id, P::Color | P::BackgroundColor | P::BorderTopColor | P::BorderRightColor
-            | P::BorderBottomColor | P::BorderLeftColor) {
-            let colors = match tokens.as_slice() {
-                [Token::Hash { value, .. }] => crate::color::parse_hex(value).map(|c| [c; 2]),
-                [Token::Ident(word)] if word.eq_ignore_ascii_case("transparent") => Some([Color::TRANSPARENT; 2]),
-                [Token::Ident(word)] => crate::color::named_color_ctx(word, false)
-                    .zip(crate::color::named_color_ctx(word, true)).map(|(light, dark)| [light, dark]),
-                _ => None,
-            };
-            if let Some(colors) = colors { return Self::Color(id, colors, tokens); }
+        #[cfg(test)]
+        if crate::prepared_fast::TOKENS_ONLY.with(std::cell::Cell::get) {
+            return Self::Longhand(id, tokens.into_boxed_slice());
         }
-        Self::Longhand(id, tokens)
+        if let Some(kw) = crate::prepared_fast::CssWideKeyword::parse(&tokens) {
+            return Self::CssWide(id, kw);
+        }
+        if let Some((colors, src)) = crate::prepared_fast::literal_color(id, &tokens) {
+            return Self::Color(id, colors, src);
+        }
+        if let Some(value) = crate::prepared_fast::FastValue::parse(id, &tokens) {
+            return Self::Fast(id, value);
+        }
+        Self::Longhand(id, tokens.into_boxed_slice())
     }
 
+    fn with_var(d: &Declaration) -> Self {
+        Self::WithVar(Box::new(VarDecl { name: d.name.clone(), tokens: d.value.clone().into_boxed_slice() }))
+    }
+
+    /// The declared tokens; empty for the token-free `Color`, `CssWide` and `Fast`.
     pub(crate) fn tokens(&self) -> &[Token] {
         match self {
-            Self::Longhand(_, t) | Self::Color(_, _, t) | Self::Logical(_, t) | Self::WithVar(_, t) => t,
-            Self::Custom(_, t) => t,
+            Self::Longhand(_, t) | Self::Logical(_, t) => t,
+            Self::WithVar(v) => &v.tokens,
+            Self::Custom(c) => &c.canonical,
+            Self::Color(..) | Self::CssWide(..) | Self::Fast(..) => &[],
         }
     }
 
     fn flags(&self) -> u8 {
         let mut flags = match self {
+            Self::Color(..) | Self::Fast(..) => return 0,
+            Self::CssWide(id, kw) => {
+                let dir_wm = if matches!(id, PropId::Direction | PropId::WritingMode) { BLOCK_HAS_DIR_WM } else { 0 };
+                return dir_wm | if kw.revert_kind().is_some() { BLOCK_MAY_REVERT } else { 0 };
+            }
             Self::Custom(..) => BLOCK_HAS_CUSTOM_PROP,
-            Self::WithVar(name, _) => BLOCK_HAS_VAR_REF | BLOCK_MAY_REVERT | match canonical_property(name) {
+            Self::WithVar(v) => BLOCK_HAS_VAR_REF | BLOCK_MAY_REVERT | match canonical_property(&v.name) {
                 "direction" | "writing-mode" => BLOCK_HAS_DIR_WM,
                 _ => 0,
             },
@@ -678,14 +714,16 @@ pub(crate) fn prepare_block(decls: &[Declaration]) -> Block {
     for d in decls {
         let list = if d.important { &mut block.important } else { &mut block.normal };
         if d.name.starts_with("--") {
-            list.push(Prepared::Custom(d.name.clone(), Arc::new(d.value.clone())));
+            let specified = d.raw.as_ref().filter(|_| !crate::attr::contains_subst(&d.value))
+                .map(|text| Arc::new(crate::tokenizer::tokenize_custom_value(text)));
+            list.push(Prepared::Custom(Box::new(CustomDecl { name: d.name.clone(), canonical: Arc::new(d.value.clone()), specified })));
         } else if crate::attr::contains_subst(&d.value) {
             if is_supported_property(&d.name) && crate::attr::valid_subst_calls(&d.value, false) {
-                list.push(Prepared::WithVar(d.name.clone(), d.value.clone()));
+                list.push(Prepared::with_var(d));
             }
         } else if let Some(valid) = anchor_sized(&d.name, &d.value) {
             if valid {
-                list.push(Prepared::WithVar(d.name.clone(), d.value.clone()));
+                list.push(Prepared::with_var(d));
             }
         } else if crate::logical::is_logical(&d.name) {
             log_tmp.clear();
@@ -698,7 +736,7 @@ pub(crate) fn prepare_block(decls: &[Declaration]) -> Block {
                     continue;
                 }
             }
-            list.extend(log_tmp.drain(..).map(|(lp, v)| Prepared::Logical(lp, v)));
+            list.extend(log_tmp.drain(..).map(|(lp, v)| Prepared::Logical(lp, v.into_boxed_slice())));
         } else {
             tmp.clear();
             if !expand(&d.name, &d.value, &mut tmp) {

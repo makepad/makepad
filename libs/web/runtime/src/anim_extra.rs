@@ -1,9 +1,9 @@
+#![forbid(unsafe_code)]
 //! Extended CSS animation & transition interpolation, `transition-behavior`,
 //! `animation-composition` parsing, discrete property transitions/animations,
 //! and continuous interpolation for `filter`, `backdrop-filter`, `background-*`,
 //! `object-position`, `perspective-origin`, `clip`, `clip-path`, `aspect-ratio`,
 //! `grid-template-*`, `tab-size`, `outline-*`, and `transform` edge cases.
-#![forbid(unsafe_code)]
 
 #[path = "anim_shapes.rs"]
 mod shapes;
@@ -45,7 +45,7 @@ const EXTRA_CONTINUOUS: &[P] = &[
     P::Clip,
     P::ClipPath,
     P::ObjectViewBox, P::ContainIntrinsicWidth, P::ContainIntrinsicHeight,
-    P::HyphenateLimitChars, P::HyphenateLimitLines,
+    P::HyphenateLimitChars, P::HyphenateLimitLines, P::FitTolerance, P::TextSizeAdjust,
     P::MaskBorderSlice, P::MaskBorderWidth, P::MaskBorderOutset,
     P::AspectRatio,
     P::GridTemplateColumns,
@@ -129,6 +129,7 @@ const DISCRETE_PROPS: &[P] = &[
     P::MaskType,
     P::MaskBorderSource, P::MaskBorderRepeat, P::MaskBorderMode,
     P::ImageRendering, P::ImageOrientation,
+    P::EmptyCells, P::ScrollAxisLock, P::OverflowClipMargin,
     P::Appearance,
     P::FontStyle,
     P::FontFamily,
@@ -259,7 +260,7 @@ pub(crate) fn extra_declared_props(decls: &[Declaration], base: &ComputedStyle) 
 pub(crate) fn is_continuously_interpolable(prop: P, a: &ComputedStyle, b: &ComputedStyle) -> bool {
     let (ba, bb) = (&a.box_style, &b.box_style);
     match prop {
-        id if SIZE_PROPS.contains(&id) => !size_pair_needs_basis(id, a, b) ||
+        id if SIZE_PROPS.contains(&id) => !size_pair_needs_basis(id, a, b) || stretch_pair(id, a, b).is_some() ||
             a.interpolate_size_css(id, b, ext_prop(b, P::InterpolateSize) == Some("allow-keywords"), 0.5).is_some(),
         P::MarginTop => matches!((&ba.margin.top, &bb.margin.top), (LengthOrAuto::Length(_), LengthOrAuto::Length(_))),
         P::MarginRight => matches!((&ba.margin.right, &bb.margin.right), (LengthOrAuto::Length(_), LengthOrAuto::Length(_))),
@@ -308,6 +309,8 @@ pub(crate) fn is_continuously_interpolable(prop: P, a: &ComputedStyle, b: &Compu
             mix_sizing_extra(prop, a, b, 0.5).is_some(),
         P::HyphenateLimitLines | P::HyphenateLimitChars => ext_prop(a, prop).zip(ext_prop(b, prop))
             .is_some_and(|(x, y)| mix_hyphen_limits(prop == P::HyphenateLimitLines, x, y, 0.5).is_some()),
+        P::TextSizeAdjust => percentage(a, prop).is_some() && percentage(b, prop).is_some(),
+        P::FitTolerance => ext_prop(a, prop).zip(ext_prop(b, prop)).is_some_and(|(x, y)| mix_fit_tolerance(x, y, 0.5).is_some()),
         P::MaskBorderSlice | P::MaskBorderWidth | P::MaskBorderOutset => mask_border_mix(prop, a, b, 0.5).is_some(),
         P::AspectRatio => aspect_ratio_interpolable(ba.aspect_ratio, bb.aspect_ratio),
         P::GridTemplateColumns => grid_tracks_interpolable(&ba.grid_template_columns, &bb.grid_template_columns),
@@ -328,8 +331,15 @@ fn ext_prop<'a>(s: &'a ComputedStyle, id: P) -> Option<&'a str> {
     }
 }
 
+fn percentage(style: &ComputedStyle, prop: P) -> Option<f32> {
+    ext_prop(style, prop)?.strip_suffix('%')?.parse().ok()
+}
+
 fn copy_ext_prop(src: &ComputedStyle, out: &mut ComputedStyle, id: P) {
-    let val = ext_prop(src, id).map(str::to_owned);
+    set_ext_prop(out, id, ext_prop(src, id).map(str::to_owned));
+}
+
+fn set_ext_prop(out: &mut ComputedStyle, id: P, val: Option<String>) {
     if id.is_inherited() {
         if val.is_some() || out.inherited.ext.is_some() {
             let inh = Arc::make_mut(&mut out.inherited);
@@ -395,7 +405,9 @@ pub(crate) fn prop_differs_any(prop: P, a: &ComputedStyle, b: &ComputedStyle) ->
         P::BackgroundClip => ba.background_clips != bb.background_clips || ba.ext.as_ref().and_then(|e| e.bg_clips_css.as_ref()) != bb.ext.as_ref().and_then(|e| e.bg_clips_css.as_ref()),
         P::BackgroundOrigin => ba.background_origins != bb.background_origins,
         P::BackgroundRepeat => ba.background_repeats != bb.background_repeats,
-        P::BackgroundImage => ba.background_images != bb.background_images,
+        P::BackgroundImage => ba.background_images != bb.background_images
+            || ba.ext.as_ref().and_then(|e| e.bg_cross_fades.as_ref()) != bb.ext.as_ref().and_then(|e| e.bg_cross_fades.as_ref())
+            || ext_prop(a, P::BackgroundImage) != ext_prop(b, P::BackgroundImage),
         P::GridAutoColumns => ba.grid_auto_columns != bb.grid_auto_columns,
         P::GridAutoRows => ba.grid_auto_rows != bb.grid_auto_rows,
         P::GridAutoFlow => ba.grid_auto_flow != bb.grid_auto_flow,
@@ -610,6 +622,10 @@ pub(crate) fn interpolate_any(prop: P, a: &ComputedStyle, b: &ComputedStyle, p: 
                 Arc::make_mut(ext).set_extra(prop, value);
             }
         }
+        P::TextSizeAdjust => set_ext_prop(out, prop, percentage(a, prop).zip(percentage(b, prop))
+            .map(|(x, y)| format!("{}%", positive(x, y, p))).or_else(|| ext_prop(pick, prop).map(str::to_owned))),
+        P::FitTolerance => set_ext_prop(out, prop, ext_prop(a, prop).zip(ext_prop(b, prop))
+            .and_then(|(x, y)| mix_fit_tolerance(x, y, p)).or_else(|| ext_prop(pick, prop).map(str::to_owned))),
         P::MaskBorderSlice | P::MaskBorderWidth | P::MaskBorderOutset => match mask_border_mix(prop, a, b, p) {
             Some(css) => set_mask_border(&mut out.box_style, prop, css),
             None => copy_ext_prop(pick, out, prop),
@@ -701,7 +717,13 @@ pub(crate) fn interpolate_any(prop: P, a: &ComputedStyle, b: &ComputedStyle, p: 
         }
         P::BackgroundOrigin => out.box_style.background_origins = pick.box_style.background_origins.clone(),
         P::BackgroundRepeat => out.box_style.background_repeats = pick.box_style.background_repeats.clone(),
-        P::BackgroundImage => out.box_style.background_images = pick.box_style.background_images.clone(),
+        P::BackgroundImage => {
+            // A `cross-fade()` layer keeps its blend beside the image list, which holds its fallback.
+            out.box_style.background_images = pick.box_style.background_images.clone();
+            let c = pick.box_style.ext.as_ref().and_then(|e| e.bg_cross_fades.clone());
+            if c.is_some() || out.box_style.ext.is_some() { out.box_style.ext.get_or_insert_with(Default::default).bg_cross_fades = c; }
+            copy_ext_prop(pick, out, prop);
+        }
         P::GridAutoColumns => out.box_style.grid_auto_columns = pick.box_style.grid_auto_columns.clone(),
         P::GridAutoRows => out.box_style.grid_auto_rows = pick.box_style.grid_auto_rows.clone(),
         P::GridAutoFlow => out.box_style.grid_auto_flow = pick.box_style.grid_auto_flow,

@@ -4,6 +4,8 @@
 //! Cost: `STEPS` more inline layouts of a block that asks for it, plus one
 //! at the width found; a block that does not ask pays one comparison.
 
+#![forbid(unsafe_code)]
+
 use crate::bfc::{layout_block_children, Ctx, FloatContext, Inner, EPS};
 use crate::box_tree::BoxNode;
 use crate::ifc::{layout_inline_at_para_wraps, layout_inline_at_wrap};
@@ -254,8 +256,8 @@ pub(crate) fn balance_after_clamp<'a>(
                     }
                 } else if probe.lines.len() == c_count {
                     if let Some(ell) = clamp.ellipsis.as_deref() {
-                        let last_idx = c_count - 1;
-                        block_ellipsize(ctx, style, &mut probe.lines[last_idx], &mut probe.children, &[], ell);
+                        let (line, preceding) = probe.lines.split_last_mut().unwrap();
+                        block_ellipsize(ctx, style, line, &mut probe.children, &[], preceding, ell);
                     }
                 } else {
                     return false;
@@ -272,8 +274,8 @@ pub(crate) fn balance_after_clamp<'a>(
                         apply_line_clamp(ctx, &mut balanced, style, ch_w, &count_clamp, f32::INFINITY);
                     } else if balanced.lines.len() == c_count {
                         if let Some(ell) = clamp.ellipsis.as_deref() {
-                            let last_idx = c_count - 1;
-                            block_ellipsize(ctx, style, &mut balanced.lines[last_idx], &mut balanced.children, &[], ell);
+                            let (line, preceding) = balanced.lines.split_last_mut().unwrap();
+                            block_ellipsize(ctx, style, line, &mut balanced.children, &[], preceding, ell);
                         }
                     }
                 }

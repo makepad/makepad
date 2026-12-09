@@ -26,7 +26,15 @@ static MALI_REGISTERED: Once = Once::new();
 static SHADER_CACHE: OnceLock<Arc<MidgardShaderCache>> = OnceLock::new();
 
 fn compile_midgard_cached(output: &ShaderOutput, ir: &mut IrModule, types: &dyn ShaderTypes) -> Result<Vec<u8>, String> {
-    SHADER_CACHE.get().expect("registered Midgard compiler").compile_or_lookup(output, ir, types)
+    let cache = SHADER_CACHE.get().expect("registered Midgard compiler");
+    if !hal_mali::profiling_shaders() { return cache.compile_or_lookup(output, ir, types); }
+    // A validated hit leaves the IR untouched. Every successful compile emits the vertex
+    // and fragment entry functions into it. Errors are misses too. Time includes the lookup.
+    let functions = ir.functions.len();
+    let start = std::time::Instant::now();
+    let result = cache.compile_or_lookup(output, ir, types);
+    hal_mali::note_boot_shader(result.is_ok() && ir.functions.len() == functions, start);
+    result
 }
 
 /// Writes the persistent Midgard shader cache (`/cache/midgard_shaders.bin`) on a thread of its
@@ -93,7 +101,12 @@ pub unsafe fn boot_static_app(pal: *const KernelPalTable, app: fn()) -> ! {
         );
         init_mali_and_dho900(table);
         perf_telemetry::set_jit_enabled(false);
-        hal_mali::set_hud_mode(makepad_os_core::jit_hud::HudMode::AlwaysLive);
+        let hud_mode = if std::env::var_os("MAKEPAD_SHOW_FPS").is_some() {
+            makepad_os_core::jit_hud::HudMode::AlwaysLive
+        } else {
+            makepad_os_core::jit_hud::HudMode::AutoHide
+        };
+        hal_mali::set_hud_mode(hud_mode);
         #[cfg(feature = "perf-trace")]
         {
             let t1_ms = (table.monotonic_ns)() / 1_000_000;

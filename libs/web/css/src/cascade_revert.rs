@@ -1,5 +1,5 @@
-//! Cascade rollback boundaries shared by ordinary and custom properties.
 #![forbid(unsafe_code)]
+//! Cascade rollback boundaries shared by ordinary and custom properties.
 use crate::container::ContainerScope;
 use crate::scratch::with_scratch;
 use crate::selector::SelectorElement;
@@ -28,11 +28,11 @@ pub(crate) enum RevertKind {
 
 /// Where a declaration sits in the cascade: its origin (0 UA normal, 1
 /// author, 2 UA important), context (0 UA, 1 hints, 2 `:host`, 3 `::slotted`,
-/// 4 author tree, 5 inline), cascade layer rank, importance and rule identity.
+/// 4 author tree, 5 inline, 6 dynamic presentational hints, 7 onward for successive part hosts), cascade layer rank, importance and rule identity.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stage {
     pub(crate) origin: u8,
-    pub(crate) context: u8,
+    pub(crate) context: usize,
     pub(crate) layer_rank: u32,
     pub(crate) important: bool,
     pub(crate) rule_id: u32,

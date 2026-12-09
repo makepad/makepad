@@ -697,10 +697,13 @@ fn execute_async_module(cx: &mut JsContext, m: ModuleId) -> JsResult<()> {
     // The order tags this run: a reaction left by a run that a budget
     // overrun aborted must not settle a later run of the same module.
     let order = JsValue::number(cx.vm.module(m).async_eval_order as f64);
-    let mut handler = |reject| cx.vm.helper(ObjectKind::BoundFn {
-        target, bound_this: JsValue::UNDEFINED,
-        bound_args: vec![JsValue::from_i32(m.0 as i32), JsValue::from_bool(reject), order],
-    }, 1);
+    let mut handler = |reject| {
+        cx.vm.heap.note_alloc(3 * std::mem::size_of::<JsValue>());
+        cx.vm.helper(ObjectKind::new_bound_fn(
+            target, JsValue::UNDEFINED,
+            vec![JsValue::from_i32(m.0 as i32), JsValue::from_bool(reject), order],
+        ), 1)
+    };
     let yes = handler(false);
     let no = handler(true);
     cx.await_handlers(promise, yes, Some(no));

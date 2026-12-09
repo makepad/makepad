@@ -599,13 +599,20 @@ extern "C" fn arm64_trap(frame: &mut TrapFrame, kind: u64) {
             if frame.elr >> 48 == 0 && super::sched_arm64::thread_is_rt() != 0 {
                 super::sched_arm64::stop_faulted_rt();
             }
-            let _irq = makepad_os_core::lockdep::IrqDepthGuard::<super::Arm64>::enter();
             // Before any page-in: a no-demand user read under a lock never reaches `REGIONS`.
             if let Some(fixup) = uaccess::lookup_fixup_no_demand(frame.elr, frame.esr, frame.far) {
                 frame.elr = fixup;
                 return;
             }
-            if pal_arm64::try_fault_hook(frame, kind) {
+            match pal_arm64::demand_page(frame) {
+                pal_arm64::PageIn::Mapped => return,
+                pal_arm64::PageIn::StoreFill(req) => {
+                    if super::store_mmap::fill(frame, req) { return; }
+                }
+                pal_arm64::PageIn::NotMapped => {}
+            }
+            let _irq = makepad_os_core::lockdep::IrqDepthGuard::<super::Arm64>::enter();
+            if pal_arm64::redirect_to_hook(frame, kind) {
                 return;
             }
             if let Some(fixup) = uaccess::lookup_fixup_demand(frame.elr, frame.esr, frame.far) {

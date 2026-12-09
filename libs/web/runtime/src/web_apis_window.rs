@@ -241,17 +241,18 @@ fn random_values(cx: &mut JsContext,_: JsValue,a: &[JsValue]) -> JsResult<JsValu
     let value = arg(a,0);
     with_host(cx,|vm,h| {
         // The integer kinds are named, so a float view of any width is refused (Web Crypto §10.1.1).
-        let view = match value.as_obj().map(|o| &vm.heap.obj(o).kind) {
-            Some(&ObjectKind::TypedArray {kind:kind @ (Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|BigInt64|BigUint64),buffer,byte_offset,len}) =>
-                (buffer,byte_offset,len.saturating_mul(kind.elem_size())),
-            Some(ObjectKind::TypedArray {..} | ObjectKind::DataView {..}) =>
+        let obj = value.as_obj();
+        let (buffer, start, len) = match obj.and_then(|o| vm.typed_array_info(o)) {
+            Some(view) if matches!(view.kind, Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|BigInt64|BigUint64) =>
+                (view.buffer, view.byte_offset, view.len.saturating_mul(view.kind.elem_size())),
+            Some(_) => return Err(h.dom_exception(vm,"TypeMismatchError","Expected an integer TypedArray")),
+            None if obj.is_some_and(|o| vm.data_view_info(o).is_some()) =>
                 return Err(h.dom_exception(vm,"TypeMismatchError","Expected an integer TypedArray")),
             _ => return Err(vm.type_error("Expected an integer TypedArray")),
         };
-        let (buffer,start,len) = view;
         if len > 65_536 { return Err(h.dom_exception(vm,"QuotaExceededError","Random byte quota exceeded")); }
-        let ObjectKind::ArrayBuffer {data,detached:false} = &mut vm.heap.obj_mut(buffer).kind else {
-            return Err(vm.type_error("Detached buffer"));
+        let Some(data) = vm.array_buffer_bytes_mut(buffer) else {
+            return Err(vm.type_error("Detached, immutable or shared buffer"));
         };
         let bytes = data.get_mut(start..start.saturating_add(len)).ok_or_else(|| std::io::Error::other("Invalid view"));
         if bytes.and_then(h.config.random_bytes).is_err() { return Err(h.dom_exception(vm,"OperationError","OS randomness unavailable")); }

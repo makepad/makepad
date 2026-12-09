@@ -11,14 +11,14 @@ use crate::{RuntimeConfig, RuntimeEvent};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{Atom, GcTracer, HostClassDef, HostClassId, HostTraceHook, JsBudget, JsContext,
-    JsException, JsRuntime, JsValue, NativeCallback, ObjId, ObjectKind, PropFlags};
+    JsException, JsRuntime, JsValue, NativeCallback, ObjId, PropFlags};
 use makepad_web_css::StyleEngine;
-use makepad_web_dom::{Dom, Namespace, NodeData, NodeId};
+use makepad_web_dom::{Namespace, NodeData, NodeId};
 use makepad_web_layout::{LayoutNodeId, PaintableTree};
 use makepad_web_net::{diag, Url};
 use makepad_web_types::{PageEvent, Size};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 use crate::OriginStorage;
 use crate::fetch_js::{AbortState, PendingFetchJob, PendingJsFetch, ResponseData};
 use crate::fetch_worker::FetchId;
@@ -28,6 +28,9 @@ use makepad_web_net::UrlSearchParams;
 use makepad_web_dom::ObserverId;
 use std::num::NonZeroU32;
 use std::rc::Rc;
+#[path = "dom_reap.rs"]
+mod dom_reap;
+pub(crate) use dom_reap::{arena_root, component};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -67,6 +70,8 @@ pub(crate) enum HostAction {
     Resource(ResourceKind, Url), RunDynamicScript(crate::scripts::ScriptOptions), JsFetch(PendingFetchJob),
     ModuleFetch { url_id: u64, url: Url, credentials: makepad_web_net::CredentialsMode, blocks_load: bool, blob: Option<crate::blob_js::BlobData> },
     ModuleAdvance, ModuleDeferContinue,
+    /// A frame document's module script settled or failed (the frame's document).
+    ModuleFrameProgress(NodeId),
     FrameNavigate(NodeId), FrameNavigateUrl(NodeId, Url), FrameLoadRelease, WindowStop,
     PushState(Url, Option<String>), ReplaceState(Url, Option<String>), HistoryGo(isize),
     LocationNavigate { url: Url, replace: bool, user_activated: bool }, LocationHash(Url, Url, bool), LocationReload,
@@ -96,14 +101,22 @@ pub(crate) fn prop(cx: &mut JsContext, obj: JsValue, key: &str) -> JsResult<JsVa
     cx.get_v(obj,atom)
 }
 
-pub(crate) fn internal(vm: &Vm, obj: JsValue, index: usize) -> JsValue {
-    match &vm.heap.obj(obj.as_obj().expect("checked receiver")).kind {
-        ObjectKind::Host { internal, .. } => arg(internal,index),
-        _ => JsValue::UNDEFINED,
+/// An attached buffer's own storage. For a shared buffer this holds the worker
+/// clone marker, while the JavaScript-visible bytes live in the shared block.
+pub(crate) fn buffer_or_shared_placeholder(vm: &mut Vm, obj: ObjId) -> Option<&[u8]> {
+    if vm.is_array_buffer(obj) {
+        vm.array_buffer_bytes(obj)
+    } else {
+        vm.shared_buffer_placeholder_mut(obj).map(|bytes| bytes.as_slice())
     }
 }
 
+pub(crate) fn internal(vm: &Vm, obj: JsValue, index: usize) -> JsValue {
+    vm.host_internal(obj.as_obj().expect("checked receiver")).map_or(JsValue::UNDEFINED, |slots| arg(slots, index))
+}
+
 pub(crate) struct WebHost {
+    pub js_abort: Arc<AtomicBool>,
     pub timezone: Option<String>,
     pub(crate) navigator_obj: Option<ObjId>,
     pub(crate) nav_slots: Vec<JsValue>,
@@ -183,6 +196,14 @@ pub(crate) struct WebHost {
     pub resize_observers: BTreeMap<u64, crate::observers_js::ResizeObserverState>,
     pub detached_roots: HashSet<NodeId>,
     marked_detached_roots: HashSet<NodeId>,
+    /// Grows on every host object finalization (a wrapper, range, traversal or collection gone).
+    pub(crate) finalized_host_seq: u64,
+    /// Grows on in-place edits the reap reads that leave the DOM generation alone.
+    pub(crate) reap_epoch: u64,
+    /// The inputs of the last reap that freed nothing; an equal state skips the next.
+    pub(crate) last_noop_reap: Option<dom_reap::ReapState>,
+    /// Reaps that ran the full pin pass (a diagnostic counter).
+    pub(crate) reap_full_walks: u64,
     /// Mutation observers by observed node, rebuilt at the start of each GC mark so a
     /// marked node finds its observers in O(1) (observers change only between GCs).
     pub(crate) observer_by_target: HashMap<NodeId, Vec<ObserverId>>,
@@ -243,6 +264,7 @@ impl WebHost {
     pub fn new(page: Page, viewport: Size, config: RuntimeConfig, worker: Rc<FetchPool>, local_storage: Arc<OriginStorage>, session_storage: Arc<OriginStorage>) -> Self {
         let media_playback = crate::html_media::MediaPlaybackHost::new(&config);
         Self { timezone: None, navigator_obj: None, nav_slots: Vec::new(), screen_orientation: None,
+            js_abort: Arc::new(AtomicBool::new(false)),
             page, config, worker, viewport, dpi: 1.0, dark_mode: false, engine: StyleEngine::new(),
             base_styles: Default::default(), has_rendered_once: false, animations: Default::default(),
             smooth_scrolls: Default::default(),
@@ -269,7 +291,7 @@ impl WebHost {
             dataset_to_obj: Default::default(),
             canvas_ctx_to_obj: Default::default(), canvases: Default::default(), gradients: Default::default(),
             media_queries: Default::default(), resize_observers: Default::default(), websockets: Default::default(), resize_pending: false, node_to_obj: HashMap::new(), style_to_obj: HashMap::new(), classlist_to_obj: HashMap::new(), namednodemap_to_obj: HashMap::new(), children_to_obj: HashMap::new(), child_nodes_to_obj: HashMap::new(), cached_collections: HashMap::new(), collections: HashMap::new(),
-            detached_roots: HashSet::new(), marked_detached_roots: HashSet::new(), observer_by_target: HashMap::new(), events: Default::default(),
+            detached_roots: HashSet::new(), marked_detached_roots: HashSet::new(), finalized_host_seq: 0, reap_epoch: 0, last_noop_reap: None, reap_full_walks: 0, observer_by_target: HashMap::new(), events: Default::default(),
             live_events: HashMap::new(), event_dispatch_depth: 0, current_script: None, inline_scripts: Vec::new(), inline_script_count: 0, pinned_nodes: vec![], ready_state: ReadyState::Loading,
             timers: Default::default(), actions: vec![], events_out: vec![], js_errors: 0, next_id: 0,
             shadow: Default::default(), custom_elements: Default::default(), frames: Default::default(), media: Default::default(), web_anim: Default::default(), media_playback, gpu3d: Default::default(), sub: Default::default() }
@@ -284,6 +306,7 @@ impl WebHost {
         if !self.config.enable_js { return None; }
         let mut js = JsRuntime::with_budget(JsBudget { ops_remaining: self.config.script_ops_budget,
             max_heap_bytes: self.config.max_js_heap_bytes, max_call_depth: self.config.max_call_depth, ..Default::default() });
+        js.set_abort_flag(Some(Arc::clone(&self.js_abort)));
         let clock = self.clock.clone();
         js.set_module_hooks(Some(crate::modules_js::module_hooks()));
         js.set_typed_import_hook(Some(crate::modules_js::typed_dynamic_import));
@@ -328,7 +351,7 @@ impl WebHost {
                 if safari && name == "IdleDeadline" { continue; }
                 let base = host.protos.get(parent).copied().unwrap_or(vm.realm.object_proto);
                 let base = if name == "DOMException" { vm.realm.error_protos[0] } else { base };
-                let proto = vm.alloc_object(Some(base), ObjectKind::Ordinary);
+                let proto = vm.alloc_ordinary(Some(base));
                 host.protos.insert(name, proto);
                 let cb = crate::dom_bindings::constructor(name).or_else(||crate::ranges::constructor(name)).or_else(|| crate::events_js::constructor(name)).or_else(|| crate::web_apis::constructor(name))
                     .or_else(|| crate::dom_extra_js::constructor(name)).or_else(|| crate::shadow_js::constructor(name))
@@ -351,7 +374,7 @@ impl WebHost {
                 let key = vm.atoms.intern(name);
                 vm.define_value(global, key, JsValue::from_obj(ctor), PropFlags::HIDDEN);
             }
-            host.protos.insert("PairIterator",vm.alloc_object(Some(vm.realm.iterator_proto),ObjectKind::Ordinary));
+            host.protos.insert("PairIterator",vm.alloc_ordinary(Some(vm.realm.iterator_proto)));
             let tag = vm.new_string("DOMStringMap");
             vm.define_value(host.protos["DOMStringMap"],Atom::SYM_TO_STRING_TAG,tag,PropFlags(PropFlags::CONFIGURABLE));
             vm.set_object_proto(global, Some(host.protos["Window"]));
@@ -418,6 +441,7 @@ impl WebHost {
             method(vm,console,"debug",0,console_line::<0>);
             method(vm,console,"warn",0,console_line::<2>);
             method(vm,console,"error",0,console_line::<3>);
+            method(vm,console,"assert",0,console_assert);
             field(vm, global, "console", JsValue::from_obj(console));
             Ok(())
         })).expect("install document realm");
@@ -426,6 +450,7 @@ impl WebHost {
         js.with_context(Some(self), |cx| with_host(cx, |vm, h| { crate::platform_subsystems::PlatformSubsystems::install(vm, h); Ok(()) }))
             .expect("install platform subsystems");
         js.with_context(Some(self), crate::webcodecs_js::install).expect("install WebCodecs");
+        js.with_context(Some(self), crate::frames::snapshot_intrinsics).expect("snapshot frame intrinsics");
         js.set_stress_gc(stress);
         Some(js)
     }
@@ -455,9 +480,7 @@ impl WebHost {
         if let Some(&obj) = self.style_to_obj.get(&n) { return JsValue::from_obj(obj); }
         let target = self.alloc(vm, CssStyleDecl, u64::from(n.0.get()), vec![]);
         vm.temp_roots.push(target);
-        vm.has_proxies = true;
-        let proxy = vm.alloc_object(None, ObjectKind::Proxy { target: target.as_obj(),
-            handler: Some(self.intrinsics.unwrap().style_handler), callable: false, constructable: false });
+        let proxy = vm.alloc_proxy(target.as_obj(), Some(self.intrinsics.unwrap().style_handler), false, false);
         vm.temp_roots.pop();
         self.style_to_obj.insert(n, proxy);
         JsValue::from_obj(proxy)
@@ -474,9 +497,7 @@ impl WebHost {
             HostClass::CanvasContext2d => &mut self.canvas_ctx_to_obj,
             _ => unreachable!(),
         };
-        JsValue::from_obj(*table.entry(n).or_insert_with(|| vm.alloc_object(Some(proto), ObjectKind::Host {
-            class_id: self.classes[class as usize], data_id: u64::from(n.0.get()), internal: vec![],
-        })))
+        JsValue::from_obj(*table.entry(n).or_insert_with(|| vm.alloc_host_object(Some(proto), self.classes[class as usize], u64::from(n.0.get()), vec![])))
     }
 
     pub fn host_class(&self, id: HostClassId) -> Option<HostClass> {
@@ -486,14 +507,12 @@ impl WebHost {
         self.alloc_with_proto(vm,class,self.protos[CLASSES[class as usize].1],id,internal)
     }
     pub fn alloc_with_proto(&self, vm: &mut Vm, class: HostClass, proto: ObjId, id: u64, internal: Vec<JsValue>) -> JsValue {
-        JsValue::from_obj(vm.alloc_object(Some(proto), ObjectKind::Host {
-            class_id: self.classes[class as usize], data_id: id, internal,
-        }))
+        JsValue::from_obj(vm.alloc_host_object(Some(proto), self.classes[class as usize], id, internal))
     }
     pub fn fresh_id(&mut self) -> u64 { self.next_id += 1; self.next_id }
     pub fn unwrap_proxy_target(&self, vm: &Vm, value: JsValue, class: HostClass) -> JsValue {
         if let Some(obj) = value.as_obj() {
-            if let ObjectKind::Proxy { target: Some(t), handler: Some(h), .. } = vm.heap.obj(obj).kind {
+            if let Some(makepad_js::ProxyInfo { target: Some(t), handler: Some(h), .. }) = vm.proxy_info(obj) {
                 let matches = self.intrinsics.is_some_and(|i| {
                     ((class == CssStyleDecl || class == HostClass::CssStyleRule) && i.style_handler == h)
                         || (class == HostClass::ComputedStyle && i.computed_style_handler == h)
@@ -509,7 +528,7 @@ impl WebHost {
     pub fn try_id(&self, vm: &Vm, value: JsValue, class: HostClass) -> Option<u64> {
         let value = self.unwrap_proxy_target(vm, value, class);
         if let Some(obj) = value.as_obj() {
-            if let ObjectKind::Host { class_id, data_id, .. } = vm.heap.obj(obj).kind {
+            if let Some((class_id, data_id)) = vm.host_data(obj) {
                 if class_id == self.classes[class as usize] { return Some(data_id); }
             }
         }
@@ -531,9 +550,7 @@ impl WebHost {
         event.time_stamp = self.clock.coarsened_now();
         event.is_mouse = crate::events_extra::is_mouse_event_class(kind);
         self.live_events.insert(id, event);
-        let obj = vm.alloc_object(Some(self.protos[kind]), ObjectKind::Host {
-            class_id: self.classes[Event as usize], data_id: id, internal: vec![],
-        });
+        let obj = vm.alloc_host_object(Some(self.protos[kind]), self.classes[Event as usize], id, vec![]);
         let key = vm.atoms.intern("isTrusted");
         vm.define_accessor(obj,key,self.intrinsics.unwrap().event_trusted,true,PropFlags(PropFlags::ENUMERABLE));
         (id, JsValue::from_obj(obj))
@@ -563,103 +580,6 @@ impl WebHost {
     }
     fn console_event(&mut self, level: u8, message: String) {
         self.events_out.push(RuntimeEvent::Page(PageEvent::Console { level, message }));
-    }
-
-    fn pinned_roots(&self) -> HashSet<NodeId> {
-        let mut roots = HashSet::new();
-        let mut pin = |n| { roots.insert(arena_root(&self.page.dom,n)); };
-        if let Some(parser) = &self.page.parser { parser.visit_retained_nodes(&mut pin); }
-        for n in self.current_script.iter().map(|&(_, s)| s).chain(self.inline_scripts.iter().copied()).chain(self.pinned_nodes.iter().copied()).chain(self.page.blocking_script.iter().copied())
-            .chain(self.page.written_scripts.iter().map(|script| script.node))
-            .chain(self.page.pending_script_errors.iter().copied()).chain(self.page.async_scripts.values().copied())
-            .chain(self.page.defer_queue.iter().chain(&self.page.ordered_scripts).map(|item| *item.node())) { pin(n); }
-        self.modules.pin_nodes(&mut pin);
-        self.shadow.pin_nodes(&mut pin);
-        self.custom_elements.pin_nodes(&mut pin);
-        self.frames.pin_roots(&mut pin);
-        self.media.pin_nodes(&mut pin); self.media_playback.pin_nodes(&mut pin);
-        for ev in self.live_events.values() {
-            for step in &ev.path { pin(step.node); pin(step.target); }
-        }
-        for action in &self.actions {
-            match action {
-                HostAction::RunDynamicScript(script) => pin(script.node),
-                HostAction::FrameNavigate(iframe) => pin(*iframe),
-                _ => {}
-            }
-        }
-        roots
-    }
-
-    pub fn reap_detached_dom(&mut self) {
-        if self.event_dispatch_depth != 0 { return; }
-        self.reap_detached_dom_force();
-    }
-
-    pub fn reap_detached_dom_force(&mut self) {
-        if self.detached_roots.is_empty() || !self.page.dom.observers_with_records().is_empty() || self.transient_mutations_pending { return; }
-        let mut pins = self.pinned_roots();
-        for n in self.ranges.values().flat_map(|r|[r.start.node,r.end.node])
-            .chain(self.traversals.values().flat_map(|w|w.nodes()))
-            .chain(self.collections.values().map(|c| c.root)){
-            pins.insert(arena_root(&self.page.dom,n));
-            pins.insert(self.owner_document(n));
-        }
-        // A detached node can keep a foreign document alive before JS has
-        // ever requested its ownerDocument wrapper.
-        for &root in &self.detached_roots {
-            if self.page.dom.node(root).is_some() && self.page.dom.parent(root).is_none() {
-                let owner = self.owner_document(root);
-                if owner != root { pins.insert(owner); }
-            }
-        }
-        // Preserve the lazily allocated document while its owner is alive.
-        for (&owner,&doc) in &self.documents.template_docs {
-            if owner!=doc && (owner==self.page.doc || self.node_to_obj.contains_key(&owner) || pins.contains(&owner)){pins.insert(doc);}
-        }
-        for (&n,attr) in &self.attrs.nodes {
-            if self.node_to_obj.contains_key(&n) || pins.contains(&n) {
-                if let Some(el)=attr.element { pins.insert(arena_root(&self.page.dom,el)); }
-            }
-        }
-        let dom = &mut self.page.dom;
-        let mut freed = HashSet::new();
-        for n in std::mem::take(&mut self.detached_roots) {
-            if dom.node(n).is_none() || arena_root(dom,n) != n { continue; }
-            if pins.contains(&n) { self.detached_roots.insert(n); continue; }
-            let nodes = component(dom,n);
-            if nodes.iter().any(|n| self.node_to_obj.contains_key(n) || self.style_to_obj.contains_key(n)
-                || self.classlist_to_obj.contains_key(n) || self.namednodemap_to_obj.contains_key(n)
-                || self.children_to_obj.contains_key(n) || self.child_nodes_to_obj.contains_key(n) || self.dataset_to_obj.contains_key(n)
-                || self.canvas_ctx_to_obj.contains_key(n)) { self.detached_roots.insert(n); continue; }
-            freed.extend(nodes);
-            dom.free_subtree(n);
-        }
-        if freed.is_empty() { return; }
-        self.documents.prune(&freed);
-        self.frames.prune(&freed);
-        self.media.prune(&freed); self.media_playback.prune(&freed, &mut self.events_out, &mut self.page.pictures.videos);
-        self.events.detached_frame_docs.retain(|n| !freed.contains(n));
-        self.attrs.prune(&freed);
-        for node in &freed {
-            if let Some(surface) = self.canvases.remove(node) {
-                self.page.pictures.canvases.remove(node);
-                self.events_out.push(RuntimeEvent::Resource(crate::ResourceOp::RemoveCanvas { handle: surface.handle }));
-            }
-        }
-        for obs in self.intersection_observers.values_mut() { obs.prune(&freed); }
-        self.shadow.prune_nodes(&freed);
-        self.custom_elements.prune_nodes(&freed);
-        self.animations.prune_nodes(&freed);
-        self.web_anim.prune_nodes(&freed);
-        self.page.non_force_async.retain(|n| !freed.contains(n));
-        self.input.forget(&freed);
-        self.transient_nodes.retain(|n| !freed.contains(n));
-        for obs in self.observers.values_mut() { obs.targets.retain(|n| !freed.contains(n)); }
-        self.owners.retain(|_,n| !freed.contains(n));
-        let controls: Vec<_> = dom.descendants(self.page.doc).filter(|n| dom.element_data(*n).and_then(|e| e.form.as_ref())
-            .and_then(|f| f.owner).is_some_and(|owner| freed.contains(&owner))).collect();
-        for n in controls { dom.form_state_mut(n).unwrap().owner = None; }
     }
 
     fn trace_component(&mut self,tr:&mut GcTracer<'_>,n:NodeId){
@@ -713,24 +633,6 @@ impl Drop for WebHost {
 /// DFS and per-node walks.
 const ANCESTOR_WALK_DEPTH: usize = 16;
 
-/// The root reached through parents, shadow hosts and template hosts.
-pub(crate) fn arena_root(dom: &Dom, n: NodeId) -> NodeId {
-    dom.host_including_root(n)
-}
-
-fn component(dom: &Dom, root: NodeId) -> Vec<NodeId> {
-    let mut nodes = vec![root];
-    let mut i = 0;
-    while i < nodes.len() {
-        let n = nodes[i];
-        nodes.extend(dom.children(n));
-        nodes.extend(dom.template_content(n));
-        nodes.extend(dom.shadow_root(n));
-        i += 1;
-    }
-    nodes
-}
-
 impl HostTraceHook for WebHost {
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> { Some(self) }
     fn host_extension_mut(&mut self, t: std::any::TypeId) -> Option<&mut dyn std::any::Any> { self.gpu3d.extension(t) }
@@ -767,7 +669,7 @@ impl HostTraceHook for WebHost {
             query.trace(tr);
         }
         for observer in self.resize_observers.values() {
-            if observer.targets.iter().any(|&n| self.page.dom.is_connected(self.page.doc,n)) { observer.trace(tr); }
+            if observer.targets.iter().any(|&n| self.is_in_active_doc(n)) { observer.trace(tr); }
         }
         for socket in self.websockets.values().filter(|s| s.keep_alive()) { tr.mark_obj(socket.obj); }
         for reader in self.host_readers.values().filter(|r| r.keep_alive()) { tr.mark_obj(reader.obj); }
@@ -862,6 +764,7 @@ impl HostTraceHook for WebHost {
     }
 
     fn finalize_host_object(&mut self, class: HostClassId, id: u64) {
+        self.finalized_host_seq = self.finalized_host_seq.wrapping_add(1);
         use HostClass::*;
         let node = || NodeId(NonZeroU32::new(id as u32).expect("node wrapper"));
         if self.sub.owns_class(class) { return self.sub.finalize_object(class, id); }
@@ -936,6 +839,16 @@ pub(crate) fn format_value(cx: &mut JsContext<'_>, value: JsValue) -> JsResult<S
 fn console_line<const LEVEL: u8>(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
     let line = args.iter().map(|&v| format_value(cx,v)).collect::<JsResult<Vec<_>>>()?.join(" ");
     with_host(cx, |_,host| { host.console_from_js(LEVEL,args.len(),line); Ok(JsValue::UNDEFINED) })
+}
+
+/// `console.assert(condition, ...data)`: nothing while `condition` holds, else an error line,
+/// "Assertion failed" followed by the data.
+fn console_assert(cx: &mut JsContext, _: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+    if args.first().is_some_and(|&v| cx.vm.truthy(v)) { return Ok(JsValue::UNDEFINED); }
+    let data = args.get(1..).unwrap_or(&[]);
+    let text = data.iter().map(|&v| format_value(cx,v)).collect::<JsResult<Vec<_>>>()?.join(" ");
+    let line = if data.is_empty() { "Assertion failed".to_owned() } else { format!("Assertion failed: {text}") };
+    with_host(cx, |_,host| { host.console_from_js(3,args.len(),line); Ok(JsValue::UNDEFINED) })
 }
 
 pub(crate) fn report_throw(cx: &mut JsContext, value: JsValue) -> JsResult<()> {

@@ -1,13 +1,34 @@
 //! Thermal sensor ADC (TSADC) with its hardware over-temperature shutdown, the PWM block (LCD
 //! backlight), the software-toggled beeper, and the DesignWare watchdog.
 
+use crate::cru_grf::{hiword, Cru, CruUnit, GateBit, ResetBit, CRU_BASE, CRU_CLKSEL_CON0, CRU_SOFTRST_COUNT, GRF_BASE};
 use crate::gpio::{dho900, Gpio};
 use crate::mmio::MmioSpace;
 use crate::{SocError, SocResult};
 
 // --- TSADC ------------------------------------------------------------------------------------
 
+pub const GRF_SARADC_TESTBIT: u64 = GRF_BASE + 0xE644;
+pub const GRF_TSADC_TESTBIT_L: u64 = GRF_BASE + 0xE648;
+pub const GRF_TSADC_TESTBIT_H: u64 = GRF_BASE + 0xE64C;
+pub const GRF_TSADC_VCM_EN_L: u32 = 0x0080_0080;
+pub const GRF_TSADC_VCM_EN_H: u32 = 0x0080_0080;
+pub const GRF_SARADC_TESTBIT_ON: u32 = 0x0004_0004;
+pub const GRF_TSADC_TESTBIT_H_ON: u32 = 0x0004_0004;
+pub const TSADCV3_INT_PD_CLEAR_MASK: u32 = !(1 << 16);
+pub const TSADC_CLKGATE_SCLK: GateBit = GateBit { unit: CruUnit::Cru, con: 9, bit: 10 };
+pub const TSADC_CLKGATE_PCLK: GateBit = GateBit { unit: CruUnit::Cru, con: 22, bit: 13 };
+pub const TSADC_SRST_PCLK: ResetBit = ResetBit { unit: CruUnit::Cru, con: 13, bit: 5 };
+pub const TSADC_SRST_DEFAULT: ResetBit = ResetBit { unit: CruUnit::Cru, con: 14, bit: 8 };
+
+pub fn tsadc_reset_from_id(id: u32) -> Option<ResetBit> {
+    (id / 16 < u32::from(CRU_SOFTRST_COUNT)).then_some(ResetBit {
+        unit: CruUnit::Cru, con: (id / 16) as u16, bit: (id % 16) as u8,
+    })
+}
+
 pub const TSADC_BASE: u64 = 0xFF26_0000;
+pub const TSADC_CLKSEL: u64 = CRU_BASE + CRU_CLKSEL_CON0 + 27 * 4;
 pub const TSADC_USER_CON: u64 = 0x00;
 pub const TSADC_AUTO_CON: u64 = 0x04;
 pub const TSADC_INT_EN: u64 = 0x08;
@@ -106,6 +127,28 @@ pub enum ShutdownMode {
     Gpio,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TsadcDiag {
+    pub grf_saradc: u32, pub grf_l: u32, pub grf_h: u32,
+    pub user_con: u32, pub auto_con: u32, pub int_en: u32, pub int_pd: u32,
+    pub data0: u32, pub data1: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmDecision { Arm, ArmStuckLow, Refuse }
+
+pub fn arm_decision(codes: &[u32], shutdown_code: u32) -> ArmDecision {
+    if codes.is_empty() { return ArmDecision::Refuse; }
+    if codes.iter().all(|&c| code_to_mc(c).is_some()) { return ArmDecision::Arm; }
+    if codes.iter().all(|&c| c & TSADC_DATA_MASK < shutdown_code) { return ArmDecision::ArmStuckLow; }
+    ArmDecision::Refuse
+}
+
+fn validate_chans(chans: &[u8]) -> SocResult<()> {
+    if chans.is_empty() || chans.iter().any(|&c| c > CHAN_GPU) { return Err(SocError::InvalidArg); }
+    Ok(())
+}
+
 pub struct Tsadc<M: MmioSpace> {
     mmio: M,
     base: u64,
@@ -116,36 +159,94 @@ impl<M: MmioSpace> Tsadc<M> {
         Self { mmio, base: TSADC_BASE }
     }
 
+    pub fn enable_clocks(&self) {
+        let cru = Cru::new(&self.mmio);
+        cru.clk_enable(TSADC_CLKGATE_SCLK).expect("valid TSADC SCLK gate");
+        cru.clk_enable(TSADC_CLKGATE_PCLK).expect("valid TSADC PCLK gate");
+    }
+
+    /// Select xin24m / 32 for the SAR conversion clock.
+    pub fn configure_clock_750khz(&self) {
+        self.enable_clocks();
+        self.mmio.write32(TSADC_CLKSEL, hiword(0x83ff, 0x001f));
+    }
+
     fn w(&self, off: u64, v: u32) {
         self.mmio.write32(self.base + off, v)
     }
 
-    /// Starts automatic conversions of `chans` and arms the hardware shutdown at `shutdown_mc`
-    /// on each. The TSADC clock must run (its CRU gate open).
-    pub fn arm_shutdown(&self, chans: &[u8], shutdown_mc: i32, mode: ShutdownMode) -> SocResult<u32> {
-        let code = mc_to_code(shutdown_mc).ok_or(SocError::InvalidArg)?;
-        if chans.is_empty() || chans.iter().any(|&c| c > 1) {
-            return Err(SocError::InvalidArg);
-        }
+    fn r(&self, off: u64) -> u32 { self.mmio.read32(self.base + off) }
+
+    fn clear_pending(&self) { self.w(TSADC_INT_PD, self.r(TSADC_INT_PD) & TSADCV3_INT_PD_CLEAR_MASK); }
+
+    pub fn disarm(&self) {
+        self.w(TSADC_INT_EN, 0);
         self.w(TSADC_AUTO_CON, 0);
-        self.w(TSADC_AUTO_PERIOD, (TSADC_CLK_HZ / 4) as u32); // every 250 ms
-        self.w(TSADC_AUTO_PERIOD_HT, (TSADC_CLK_HZ / 20) as u32); // every 50 ms once hot
+        self.clear_pending();
+    }
+
+    pub fn power_up(&self) {
+        self.mmio.write32(GRF_TSADC_TESTBIT_L, GRF_TSADC_VCM_EN_L);
+        self.mmio.write32(GRF_TSADC_TESTBIT_H, GRF_TSADC_VCM_EN_H);
+        self.mmio.delay_us(20);
+        self.mmio.write32(GRF_SARADC_TESTBIT, GRF_SARADC_TESTBIT_ON);
+        self.mmio.write32(GRF_TSADC_TESTBIT_H, GRF_TSADC_TESTBIT_H_ON);
+        self.mmio.delay_us(100);
+        let period = (TSADC_CLK_HZ / 400) as u32;
+        self.w(TSADC_AUTO_PERIOD, period);
+        self.w(TSADC_AUTO_PERIOD_HT, period);
         self.w(TSADC_HIGHT_INT_DEBOUNCE, 4);
         self.w(TSADC_HIGHT_TSHUT_DEBOUNCE, 4);
-        let mut int_en = 0;
+        self.w(TSADC_AUTO_CON, AUTO_Q_SEL | AUTO_TSHUT_POLARITY_HIGH);
+    }
+
+    pub fn start_conversions(&self, chans: &[u8], shutdown_mc: i32) -> SocResult<u32> {
+        validate_chans(chans)?;
+        let code = mc_to_code(shutdown_mc).ok_or(SocError::InvalidArg)?;
+        self.w(TSADC_INT_EN, 0);
         let mut auto = AUTO_Q_SEL | AUTO_TSHUT_POLARITY_HIGH;
         for &c in chans {
             self.w(TSADC_COMP0_SHUT + u64::from(c) * 4, code);
-            int_en |= match mode {
-                ShutdownMode::Cru => int_tshut_2cru(c),
-                ShutdownMode::Gpio => int_tshut_2gpio(c),
-            };
             auto |= auto_src_en(c);
         }
-        self.w(TSADC_INT_PD, 0xFFFF_FFFF);
-        self.w(TSADC_INT_EN, int_en);
+        self.clear_pending();
         self.w(TSADC_AUTO_CON, auto);
         self.w(TSADC_AUTO_CON, auto | AUTO_EN);
+        Ok(code)
+    }
+
+    pub fn raw_code(&self, chan: u8) -> u32 {
+        self.r(TSADC_DATA0 + u64::from(chan) * 4) & TSADC_DATA_MASK
+    }
+
+    pub fn enable_shutdown(&self, chans: &[u8], mode: ShutdownMode) -> SocResult<()> {
+        validate_chans(chans)?;
+        let mut bits = 0;
+        for &c in chans {
+            bits |= match mode { ShutdownMode::Cru => int_tshut_2cru(c), ShutdownMode::Gpio => int_tshut_2gpio(c) };
+        }
+        self.clear_pending();
+        self.w(TSADC_INT_EN, bits);
+        Ok(())
+    }
+
+    pub fn diag(&self) -> TsadcDiag {
+        TsadcDiag {
+            grf_saradc: self.mmio.read32(GRF_SARADC_TESTBIT),
+            grf_l: self.mmio.read32(GRF_TSADC_TESTBIT_L), grf_h: self.mmio.read32(GRF_TSADC_TESTBIT_H),
+            user_con: self.r(TSADC_USER_CON), auto_con: self.r(TSADC_AUTO_CON),
+            int_en: self.r(TSADC_INT_EN), int_pd: self.r(TSADC_INT_PD),
+            data0: self.r(TSADC_DATA0), data1: self.r(TSADC_DATA0 + 4),
+        }
+    }
+
+    pub fn arm_shutdown(&self, chans: &[u8], shutdown_mc: i32, mode: ShutdownMode) -> SocResult<u32> {
+        validate_chans(chans)?;
+        mc_to_code(shutdown_mc).ok_or(SocError::InvalidArg)?;
+        self.disarm();
+        self.power_up();
+        let code = self.start_conversions(chans, shutdown_mc)?;
+        self.enable_shutdown(chans, mode)?;
         Ok(code)
     }
 
@@ -154,8 +255,7 @@ impl<M: MmioSpace> Tsadc<M> {
         if chan > 1 {
             return Err(SocError::InvalidArg);
         }
-        let code = self.mmio.read32(self.base + TSADC_DATA0 + u64::from(chan) * 4);
-        code_to_mc(code).ok_or(SocError::Io)
+        code_to_mc(self.raw_code(chan)).ok_or(SocError::Io)
     }
 }
 
@@ -297,6 +397,81 @@ mod tests {
     use crate::mmio::MockMmio;
 
     #[test]
+    fn tsadc_power_up_writes_linux_grf_sequence_in_order() {
+        use crate::cru_grf::CRU_CLKGATE_CON0;
+        use core::cell::RefCell;
+        use alloc::vec::Vec;
+
+        #[derive(Default)]
+        struct TimedWrites { mmio: MockMmio, writes: RefCell<Vec<(u64, u64, u32)>> }
+        impl MmioSpace for TimedWrites {
+            fn read32(&self, addr: u64) -> u32 { self.mmio.read32(addr) }
+            fn write32(&self, addr: u64, value: u32) {
+                self.writes.borrow_mut().push((self.now_us(), addr, value));
+                self.mmio.write32(addr, value);
+            }
+            fn delay_us(&self, us: u64) { self.mmio.delay_us(us); }
+            fn now_us(&self) -> u64 { self.mmio.now_us() }
+        }
+        let m = TimedWrites::default();
+        let ts = Tsadc::new(&m);
+        ts.configure_clock_750khz();
+        ts.power_up();
+        let gate = CRU_BASE + CRU_CLKGATE_CON0;
+        let writes = m.writes.borrow();
+        let registers: Vec<_> = writes.iter().map(|&(_, addr, v)| (addr, v)).collect();
+        assert_eq!(registers, [
+            (gate + 9 * 4, 0x0400_0000), (gate + 22 * 4, 0x2000_0000), (TSADC_CLKSEL, 0x83ff_001f),
+            (GRF_TSADC_TESTBIT_L, 0x0080_0080), (GRF_TSADC_TESTBIT_H, 0x0080_0080),
+            (GRF_SARADC_TESTBIT, 0x0004_0004), (GRF_TSADC_TESTBIT_H, 0x0004_0004),
+            (TSADC_BASE + TSADC_AUTO_PERIOD, 1875), (TSADC_BASE + TSADC_AUTO_PERIOD_HT, 1875),
+            (TSADC_BASE + TSADC_HIGHT_INT_DEBOUNCE, 4), (TSADC_BASE + TSADC_HIGHT_TSHUT_DEBOUNCE, 4),
+            (TSADC_BASE + TSADC_AUTO_CON, AUTO_Q_SEL | AUTO_TSHUT_POLARITY_HIGH),
+        ]);
+        assert!(writes[5].0 - writes[4].0 >= 15);
+        assert!(writes[7].0 - writes[6].0 >= 90);
+    }
+
+    #[test]
+    fn tsadc_start_conversions_keeps_shutdown_path_off_and_enable_clears_v3_pd() {
+        let m = MockMmio::new();
+        let ts = Tsadc::new(&m);
+        let chans = [CHAN_CPU, CHAN_GPU];
+        let pending = TSADC_BASE + TSADC_INT_PD;
+        m.set(pending, 0x1_0003);
+        ts.disarm();
+        assert_eq!(m.writes_to(pending), [3]);
+        m.set(pending, 0x1_0005);
+        assert_eq!(ts.start_conversions(&chans, SHUTDOWN_MC), Ok(677));
+        assert_eq!(m.writes_to(TSADC_BASE + TSADC_INT_EN), [0, 0]);
+        assert_eq!(ts.diag().auto_con & AUTO_EN, AUTO_EN);
+        m.set(pending, 0x1_0009);
+        ts.enable_shutdown(&chans, ShutdownMode::Cru).unwrap();
+        assert_eq!(m.writes_to(pending), [3, 5, 9]);
+        assert_eq!(&m.writes()[m.writes().len() - 2..], &[(pending, 9), (TSADC_BASE + TSADC_INT_EN, 0x300)]);
+    }
+
+    #[test]
+    fn tsadc_arm_decision_table() {
+        use ArmDecision::*;
+        for (codes, expected) in [
+            ([513, 521], Arm), ([0, 0], ArmStuckLow), ([0x3ff, 513], Refuse),
+            ([690, 600], Refuse), ([680, 513], Arm), ([1024 + 513, 521], Arm),
+            ([0, 677], Refuse),
+        ] {
+            assert_eq!(arm_decision(&codes, 677), expected);
+        }
+        assert_eq!(arm_decision(&[], 677), Refuse);
+    }
+
+    #[test]
+    fn tsadc_reset_from_id_maps_cru_cell() {
+        assert_eq!(tsadc_reset_from_id(232), Some(TSADC_SRST_DEFAULT));
+        assert_eq!(tsadc_reset_from_id(213), Some(TSADC_SRST_PCLK));
+        assert_eq!(tsadc_reset_from_id(u32::from(CRU_SOFTRST_COUNT) * 16), None);
+    }
+
+    #[test]
     fn tsadc_table_conversions_and_shutdown_arming() {
         assert!(CODE_TABLE.windows(2).all(|w| w[0].0 < w[1].0 && w[1].1 - w[0].1 == 5_000), "codes rise, 5 degree steps");
         assert_eq!(code_to_mc(470), Some(0));
@@ -323,13 +498,26 @@ mod tests {
         assert_eq!(auto, AUTO_EN | AUTO_Q_SEL | AUTO_TSHUT_POLARITY_HIGH | (1 << 4) | (1 << 5), "auto mode on both sources");
         let writes = m.writes_to(TSADC_BASE + TSADC_AUTO_CON);
         assert_eq!((writes[0], writes.last().unwrap() & AUTO_EN), (0, AUTO_EN), "disabled while programmed, enabled last");
-        assert_eq!(m.get(TSADC_BASE + TSADC_AUTO_PERIOD), 187_500, "250 ms at 750 kHz");
         assert_eq!(ts.arm_shutdown(&[2], SHUTDOWN_MC, ShutdownMode::Gpio), Err(SocError::InvalidArg), "two channels only");
         assert_eq!(ts.arm_shutdown(&[0], 200_000, ShutdownMode::Gpio), Err(SocError::InvalidArg), "outside the table");
         m.set(TSADC_BASE + TSADC_DATA0, 555);
         assert_eq!(ts.read_mc(CHAN_CPU), Ok(50_000));
         m.set(TSADC_BASE + TSADC_DATA0 + 4, 5);
         assert_eq!(ts.read_mc(CHAN_GPU), Err(SocError::Io), "a code off the table is a fault");
+    }
+
+    #[test]
+    fn tsadc_clock_750khz_and_fast_auto_period() {
+        let m = MockMmio::new();
+        m.hiword_range(TSADC_CLKSEL, 4);
+        m.set(TSADC_CLKSEL, 3);
+        let ts = Tsadc::new(&m);
+        ts.configure_clock_750khz();
+        ts.arm_shutdown(&[CHAN_CPU, CHAN_GPU], SHUTDOWN_MC, ShutdownMode::Cru).unwrap();
+        assert_eq!(m.writes_to(TSADC_CLKSEL), [hiword(0x83ff, 0x001f)]);
+        assert_eq!(m.get(TSADC_CLKSEL), 31);
+        assert_eq!(m.get(TSADC_BASE + TSADC_AUTO_PERIOD), 1_875);
+        assert_eq!(m.get(TSADC_BASE + TSADC_AUTO_PERIOD_HT), 1_875);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::messaging_js::{define_interface, dyn_id, illegal};
 use crate::session::{Events, PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId, ObjectKind};
+use makepad_js::{GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,7 +119,7 @@ fn start(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
         let st = &mut h.sub.view_transitions;
         let class = st.class.unwrap_or(HostClassId(u32::MAX));
         let promises = caps.iter().map(|c| JsValue::from_obj(c.promise())).collect();
-        let obj = vm.alloc_object(Some(h.protos["ViewTransition"]), ObjectKind::Host { class_id: class, data_id: id, internal: promises });
+        let obj = vm.alloc_host_object(Some(h.protos["ViewTransition"]), class, id, promises);
         let previous = st.active.replace(id);
         st.live.insert(id, Transition { obj, callback: callback.as_obj(), caps, phase: Phase::Queued, ready_settled: false });
         Ok((obj, previous))

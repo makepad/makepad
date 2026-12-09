@@ -1,4 +1,5 @@
 use crate::ir::*;
+use crate::jit::{WasmJitBackend, WasmJitModule};
 use crate::{ExternVal, FuncAddr, Result, TrapKind, Val, WasmError, WasmLimits, PAGE_SIZE};
 use std::sync::Arc;
 
@@ -8,6 +9,8 @@ impl<T> Default for Slots<T> {
     fn default() -> Self { Self { slots: vec![], free: vec![] } }
 }
 impl<T> Slots<T> {
+    pub(crate) fn len(&self) -> usize { self.slots.len() }
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item=&mut T> { self.slots.iter_mut().flatten() }
     fn next(&self) -> usize { self.free.last().copied().unwrap_or(self.slots.len()) }
     fn put(&mut self, value: T) -> usize {
         if let Some(i) = self.free.pop() { self.slots[i] = Some(value); i }
@@ -35,14 +38,26 @@ impl<T> std::ops::IndexMut<usize> for Slots<T> {
 pub struct WasmMemory { pub bytes: Vec<u8>, pub grown: bool, pub limits: Limits }
 pub struct WasmTable { pub elements: Vec<Val>, pub ty: TableType }
 pub struct WasmGlobal { pub value: Val, pub ty: GlobalType }
-pub struct WasmInstance {
+/// Immutable after linking. Direct-call reachability and native function indices use these bindings.
+pub struct WasmFunctionBindings {
     pub module: Arc<CompiledModule>,
     pub funcs: Vec<FuncAddr>,
+}
+
+pub struct WasmInstance {
+    functions: WasmFunctionBindings,
     pub tables: Vec<usize>,
     pub memories: Vec<usize>,
     pub globals: Vec<usize>,
+    pub(crate) jit_module: Option<Arc<dyn WasmJitModule>>,
+    pub(crate) wasm_only_reachable: Box<[bool]>,
     pub(crate) data: Vec<Option<Vec<u8>>>,
     pub(crate) elements: Vec<Option<Vec<Val>>>,
+}
+
+impl std::ops::Deref for WasmInstance {
+    type Target = WasmFunctionBindings;
+    fn deref(&self) -> &Self::Target { &self.functions }
 }
 
 impl WasmInstance {
@@ -59,18 +74,39 @@ impl WasmInstance {
     }
     pub fn start(&self) -> Option<FuncAddr> { self.module.start.map(|i| self.funcs[i as usize]) }
     fn eval(&self, init: Init, globals: &Slots<WasmGlobal>) -> Val {
-        match init { Init::Value(v) => v, Init::RefFunc(i) => Val::FuncRef(Some(self.funcs[i as usize])),
-            Init::Global(i) => globals[self.globals[i as usize]].value }
+        match init {
+            Init::Value(v) => v, Init::RefFunc(i) => Val::FuncRef(Some(self.funcs[i as usize])),
+            Init::Global(i) => globals[self.globals[i as usize]].value,
+            // The decoder checked operand types and that exactly one value remains.
+            Init::Expr(i) => {
+                let mut stack = Vec::new();
+                for &item in self.module.const_exprs[i as usize].iter() {
+                    let Init::Op(op) = item else { stack.push(self.eval(item, globals)); continue };
+                    let (b, a) = (stack.pop().unwrap(), stack.pop().unwrap());
+                    stack.push(match (a, b) {
+                        (Val::I32(x), Val::I32(y)) => Val::I32(match op {
+                            0x6a => x.wrapping_add(y), 0x6b => x.wrapping_sub(y), _ => x.wrapping_mul(y) }),
+                        (Val::I64(x), Val::I64(y)) => Val::I64(match op {
+                            0x7c => x.wrapping_add(y), 0x7d => x.wrapping_sub(y), _ => x.wrapping_mul(y) }),
+                        _ => unreachable!(),
+                    });
+                }
+                stack.pop().unwrap()
+            }
+            Init::Op(_) => unreachable!(),
+        }
     }
     fn offset(&self, expr: Init, globals: &Slots<WasmGlobal>) -> usize {
         let Val::I32(n) = self.eval(expr, globals) else { unreachable!() }; n as u32 as usize
     }
 }
 
-pub(crate) enum Body { Host(u64), Wasm(usize, Arc<CompiledFunc>) }
+pub(crate) enum Body { Host(u64), Wasm(usize, usize, Arc<CompiledFunc>) }
 pub(crate) struct Function { pub ty: Arc<FuncType>, pub body: Body }
 
 pub struct WasmStore {
+    pub(crate) jit_backend: Option<Arc<dyn WasmJitBackend>>,
+    pub(crate) has_host_funcs: bool,
     pub limits: WasmLimits,
     pub instances: Slots<WasmInstance>,
     pub memories: Slots<WasmMemory>,
@@ -99,14 +135,15 @@ pub(crate) fn region(offset: usize, count: usize, len: usize, trap: TrapKind) ->
 
 impl WasmStore {
     pub fn new(limits: WasmLimits) -> Self {
-        Self { limits, instances: Default::default(), functions: Default::default(), memories: Default::default(), tables: Default::default(), globals: Default::default() }
+        Self { limits, jit_backend: None, has_host_funcs: false, instances: Default::default(), functions: Default::default(), memories: Default::default(), tables: Default::default(), globals: Default::default() }
     }
     pub fn add_host_func(&mut self, ty: FuncType, host: u64) -> FuncAddr {
+        self.has_host_funcs = true;
         self.functions.put(Function { ty: Arc::new(ty), body: Body::Host(host) })
     }
     pub fn signature(&self, addr: FuncAddr) -> Option<&FuncType> { self.functions.get(addr).map(|f| f.ty.as_ref()) }
     pub fn owner(&self, addr: FuncAddr) -> Option<usize> {
-        match &self.functions.get(addr)?.body { Body::Wasm(owner, _) => Some(*owner), Body::Host(_) => None }
+        match &self.functions.get(addr)?.body { Body::Wasm(owner, _, _) => Some(*owner), Body::Host(_) => None }
     }
     pub fn host_id(&self, addr: FuncAddr) -> Option<u64> {
         match self.functions.get(addr)?.body { Body::Host(id) => Some(id), _ => None }
@@ -156,11 +193,11 @@ impl WasmStore {
     pub fn link(&mut self, module: Arc<CompiledModule>, imports: &[ExternVal]) -> Result<usize> {
         let m = &module;
         if imports.len() != m.imports.len() { return Err(WasmError::LinkError("import count")); }
-        let mut inst = WasmInstance { module: module.clone(), funcs: vec![], tables: vec![],
-            memories: vec![], globals: vec![], data: vec![], elements: vec![] };
+        let mut inst = WasmInstance { functions: WasmFunctionBindings { module: module.clone(), funcs: vec![] }, tables: vec![],
+            memories: vec![], globals: vec![], jit_module: None, wasm_only_reachable: Box::default(), data: vec![], elements: vec![] };
         for (def, &val) in m.imports.iter().zip(imports) {
             match (def.ty, val) {
-                (ExternType::Func(i), ExternVal::Func(a)) if self.signature(a) == m.signature(i) => inst.funcs.push(a),
+                (ExternType::Func(i), ExternVal::Func(a)) if self.signature(a) == m.signature(i) => inst.functions.funcs.push(a),
                 (ExternType::Memory(t), ExternVal::Memory(a)) if self.memories.get(a)
                     .is_some_and(|v| compatible(v.limits, v.bytes.len() / PAGE_SIZE, t)) => inst.memories.push(a),
                 (ExternType::Table(t), ExternVal::Table(a)) if self.tables.get(a)
@@ -172,10 +209,13 @@ impl WasmStore {
         let id = self.instances.next();
         // Allocate definitions transactionally. No imported state changes until all definitions exist.
         let defined = (|| {
-            for (&ty, code) in m.funcs[m.imported[0]..].iter().zip(&m.code) {
-                inst.funcs.push(self.functions.put(Function { ty: m.types[ty as usize].clone(), body: Body::Wasm(id, code.clone()) }));
+            for (defined_idx, (&ty, code)) in m.funcs[m.imported[0]..].iter().zip(&m.code).enumerate() {
+                inst.functions.funcs.push(self.functions.put(Function { ty: m.types[ty as usize].clone(), body: Body::Wasm(id, defined_idx, code.clone()) }));
             }
-            for &t in &m.tables[m.imported[1]..] { inst.tables.push(self.new_table(t, t.element.zero())?); }
+            for (&t, &init) in m.tables[m.imported[1]..].iter().zip(&m.table_inits) {
+                let value = inst.eval(init, &self.globals);
+                inst.tables.push(self.new_table(t, value)?);
+            }
             for &t in &m.memories[m.imported[2]..] { inst.memories.push(self.new_memory(t)?); }
             for (&ty, &init) in m.globals[m.imported[3]..].iter().zip(&m.initializers) {
                 inst.globals.push(self.new_global(ty, inst.eval(init, &self.globals))?);
@@ -191,6 +231,10 @@ impl WasmStore {
         }
         inst.elements = m.elements.iter().map(|e| Some(e.items.iter().map(|&v| inst.eval(v,&self.globals)).collect())).collect();
         inst.data = m.data.iter().map(|_| Some(Vec::new())).collect();
+        if self.jit_backend.is_some() {
+            inst.wasm_only_reachable = self.wasm_only_reachability(id, &inst, None);
+        }
+        inst.jit_module = self.jit_backend.as_ref().map(|backend| backend.compile_module(m));
         Ok(self.instances.put(inst))
     }
     pub fn initialize(&mut self, id:usize) -> Result<()> {

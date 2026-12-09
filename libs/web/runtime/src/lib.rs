@@ -21,12 +21,16 @@ pub mod charset;
 pub mod dom_adapter;
 pub mod fetch_worker;
 pub mod history;
+pub mod protocol_check;
+pub mod site_host;
+pub mod site_wire;
 mod canvas2d;
 mod cssom_extra;
 mod cssom_js;
 mod cssom_runtime;
 mod cssom_view_js;
 mod dom_bindings;
+mod dom_node_ops;
 mod dom_replace;
 mod documents;
 mod attributes;
@@ -45,9 +49,11 @@ mod writable_stream_js;
 mod elem_bindings;
 mod events_extra;
 mod events_js;
+mod favicon;
 mod fetch_js;
 mod headers_js;
 mod xhr_js;
+mod font_unit_metrics;
 mod fonts_js;
 mod frames;
 mod frames_nav;
@@ -84,6 +90,7 @@ mod devtools_perf;
 mod devtools_resources;
 mod import_map;
 mod media_js;
+mod lazy_images;
 mod picture_src;
 mod media_codecs;
 mod webcodecs_js;
@@ -128,6 +135,7 @@ mod platform_subsystems;
 mod structured_wire;
 mod messaging_js;
 mod broadcast_hub;
+mod origin_storage;
 mod perf_observer_js;
 mod trusted_types_js;
 mod subtle_js;
@@ -200,6 +208,8 @@ pub use messaging_js::{PortEnvelope, PortHub};
 pub use structured_wire::{PortId, WireNode, WirePayload, WireValue};
 pub use worker_js::{OriginWorkerQuota, WorkerQuotaLease, WorkerScope, WorkerType, DEFAULT_MAX_WORKERS_PER_DOC};
 pub use session::{navigation::NavigationInitiator, PageSession};
+pub use site_host::{SiteTextMeasurerOps, SiteTransport, SiteTransportConfig, ThreadSiteTransport};
+pub use site_wire::{BrowserServicesHandle, CommittedFrame, SiteCommand, SiteError, SiteEvent, SiteKey, SiteQuery, SiteReply};
 
 use makepad_web_types::{
     media::{MediaDecodeBackend, VideoFrameSurface, VideoHandle},
@@ -213,18 +223,10 @@ pub use makepad_web_types::{
 };
 #[cfg(feature = "audio")]
 pub use makepad_web_audio::AudioLimits;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+pub use origin_storage::OriginStorage;
 pub use makepad_js::HeapStats;
 pub use makepad_web_net::{SharedCookieJar, WireProfile};
-
-/// Origin-scoped storage shared by sessions in a profile.
-#[derive(Default)]
-pub struct OriginStorage(pub Mutex<HashMap<String, BTreeMap<String, String>>>);
-
-impl OriginStorage {
-    pub fn new() -> Self { Self::default() }
-}
 
 /// Optional callback invoked by the background fetch worker whenever a fetch
 /// completes, so a UI host can call `SignalToUI::set_ui_signal()`.
@@ -236,6 +238,10 @@ pub struct RuntimeConfig {
     /// subresources loaded by `http://` or `https://` pages are NEVER allowed
     /// to read `file://` URLs.
     pub allow_file_urls: bool,
+    /// Fetch the shown document's site icon (`<link rel="icon">`, else `/favicon.ico`) and report
+    /// it as [`RuntimeEvent::FaviconChanged`] (default: false, so a headless session asks for
+    /// nothing the page did not).
+    pub fetch_favicons: bool,
     /// Host OS entropy provider shared by the integer views and UUID generator.
     pub random_bytes: fn(&mut [u8]) -> std::io::Result<()>,
     /// Browser profile used for requests, HTTP/2 sessions and JavaScript identity.
@@ -246,7 +252,8 @@ pub struct RuntimeConfig {
     pub accept_language: String,
     /// Maximum `@import` recursion depth per stylesheet (default: 4).
     pub max_import_depth: u8,
-    /// Maximum subresource fetches per navigation (default: 256).
+    /// Maximum subresource fetches per navigation (default: 1024). Frame documents count
+    /// against a budget of the same size of their own; `0` turns every subresource off.
     pub max_subresources: usize,
     /// Optional UI wakeup callback (e.g., `SignalToUI::set_ui_signal`).
     pub wake: Option<WakeFn>,
@@ -365,12 +372,13 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             allow_file_urls: false,
+            fetch_favicons: false,
             random_bytes: web_apis::system_random,
             wire_profile: WireProfile::SafariMacOs,
             user_agent: makepad_web_net::SAFARI_USER_AGENT.to_string(),
             accept_language: makepad_web_net::SAFARI_ACCEPT_LANGUAGE.to_string(),
             max_import_depth: 4,
-            max_subresources: 256,
+            max_subresources: 1024,
             wake: None,
             enable_js: true,
             script_ops_budget: 25_000_000,
@@ -469,6 +477,15 @@ pub enum ResourceOp {
     },
 }
 
+/// Decoded site favicon ready for browser chrome upload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FaviconImage {
+    /// Upright pixels, row by row from the top, not premultiplied.
+    Rgba { width: u32, height: u32, rgba: Vec<u8> },
+    /// An SVG document's source, for the host to rasterize at the size it shows it.
+    Svg { source: String },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PageStats {
     pub dom_nodes: usize,
@@ -516,4 +533,6 @@ pub enum RuntimeEvent {
         mime: String,
         bytes: Vec<u8>,
     },
+    /// The document's site icon changed (`None` when a new document commits without one yet).
+    FaviconChanged(Option<FaviconImage>),
 }

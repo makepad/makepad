@@ -8,7 +8,7 @@ use super::hw::cpu_impl_reg;
 use super::*;
 use core::fmt::{self, Write};
 
-const STRINGS: &[u8] = b"compatible\0#address-cells\0#size-cells\0device_type\0reg\0ranges\0no-map\0model\0format\0width\0height\0stride\0reg-names\0apple,die-count\0apple,cluster-type\0interrupt-controller\0#interrupt-cells\0apple,dart-sid\0apple,dart-sid-mask\0apple,dart-vm-base\0apple,pmgr-ps-reg\0apple,sart-version\0apple,msi-range\0apple,port-macs\0apple,cpu-impl-reg\0";
+const STRINGS: &[u8] = b"compatible\0#address-cells\0#size-cells\0device_type\0reg\0ranges\0no-map\0model\0format\0width\0height\0stride\0reg-names\0apple,die-count\0apple,cluster-type\0interrupt-controller\0#interrupt-cells\0apple,dart-sid\0apple,dart-sid-mask\0apple,dart-vm-base\0apple,pmgr-ps-reg\0apple,sart-version\0apple,msi-range\0apple,port-macs\0apple,cpu-impl-reg\0apple,pmgr-cpu-start\0apple,dart-vm-size\0apple,pt-region\0apple,ufp\0apple,pmgr-ps-chain\0apple,port-perst-gpio\0apple,dart-tunables\0apple,lane-cfg\0apple,port-timing\0apple,apcie-common-tunables\0apple,apcie-phy-tunables\0apple,apcie-phy-ip-pll-tunables\0apple,apcie-phy-ip-auspma-tunables\0apple,apcie-axi2af-tunables\0apple,apcie-cio3pllcore-tunables\0apple,apcie-pcieclkgen-tunables\0apple,apcie-config-tunables\0apple,pcie-rc-tunables\0apple,pcie-rc-gen3-shadow-tunables\0apple,pcie-rc-gen4-shadow-tunables\0apple,clkreq-wait-time\0";
 struct FdtWriter<'a> {
     out: &'a mut [u8],
     pos: usize,
@@ -55,6 +55,9 @@ impl FdtWriter<'_> {
         self.align()
     }
     fn prop(&mut self, key: &str, v: &[u8]) -> Result<()> { self.value(key, |w| w.put(v)) }
+    fn u64s(&mut self, key: &str, values: &[u64]) -> Result<()> {
+        self.value(key, |w| values.iter().try_for_each(|v| w.put(&v.to_be_bytes())))
+    }
     fn cells(&mut self, size: u32) -> Result<()> {
         self.prop("#address-cells", &2u32.to_be_bytes())?;
         self.prop("#size-cells", &size.to_be_bytes())
@@ -133,6 +136,9 @@ pub fn synthesize_apple_fdt(
     w.tag(2)?;
     w.node("cpus", None)?;
     w.cells(0)?;
+    let t8132_misc_cores = (hw.chip_id == 0x8132).then(|| adt.pmgr_reg0()).flatten()
+        .filter(|r| r.size >= hw::T8132_PMGR_MISC_CORES_OFF + 0x20)
+        .map(|r| r.base + hw::T8132_PMGR_MISC_CORES_OFF);
     let mut boot_cpu = 0;
     traverse(adt.bytes, |n, p| {
         if is_cpu(n, p) {
@@ -151,6 +157,13 @@ pub fn synthesize_apple_fdt(
                 })?;
             }
             if let Some(c @ ("E" | "M" | "P")) = n.text("cluster-type") { w.prop("apple,cluster-type", &[c.as_bytes()[0], 0])?; }
+            if let (Some(base), Some(bit), Some(cluster)) = (t8132_misc_cores, hw::cpu_enable_core_bit(n), hw::cpu_cluster_id(n, id)) {
+                let start = base + 8 + 4 * u64::from(cluster);
+                w.value("apple,pmgr-cpu-start", |w| {
+                    w.put(&start.to_be_bytes())?;
+                    w.put(&bit.to_be_bytes())
+                })?;
+            }
             if let Some(r) = cpu_impl_reg(n) {
                 w.value("apple,cpu-impl-reg", |w| {
                     w.put(&r.base.to_be_bytes())?;
@@ -233,7 +246,7 @@ pub fn synthesize_apple_fdt(
         let ps_reg = port.pmgr_dev_id.and_then(|id| adt.resolve_pmgr_ps_reg(id));
         usb_node(&mut w, b"makepad,apple-usb-host\0", port, dart, ps_reg)?;
     }
-    if let Some(pcie) = adt.pcie()? { pcie_node(&mut w, &pcie, hw.chip_id)?; }
+    if let Some(pcie) = adt.pcie()? { pcie_node(&mut w, adt, &pcie, hw.chip_id)?; }
     if let Some(ans) = adt.ans_nvme()? {
         w.node("nvme", Some(ans.nvme.base))?;
         w.prop("compatible", b"apple,nvme-ans2\0")?;
@@ -245,8 +258,25 @@ pub fn synthesize_apple_fdt(
     }
     if let Some(asc) = hw.smc[0] {
         w.node("smc", Some(asc.base))?;
-        w.prop("compatible", b"apple,smc\0")?;
+        w.prop("compatible", if hw.smc_asc_v6 { b"iop,ascwrap-v6\0apple,smc\0" } else { b"apple,smc\0" })?;
         w.regs(hw.smc.iter().flatten().copied())?;
+        w.tag(2)?;
+    }
+    let display = adt.display_graph();
+    for pipe in display.pipes.iter().flatten() { display_pipe_node(&mut w, pipe)?; }
+    if let Some(phy) = display.dptx {
+        w.node("dptx-phy", Some(phy.regs[0].base))?;
+        w.prop("compatible", b"makepad,apple-dptx-phy\0")?;
+        w.regs(phy.regs)?;
+        if phy.domains_complete && phy.domains_len > 0 {
+            w.u64s("apple,pmgr-ps-reg", &phy.domains[..usize::from(phy.domains_len)])?;
+        }
+        w.tag(2)?;
+    }
+    if let Some(hpd) = display.hpd {
+        w.node("hdmi-hpd", Some(hpd.pin_reg.base))?;
+        w.prop("compatible", b"makepad,apple-hdmi-hpd\0")?;
+        w.regs([hpd.pin_reg])?;
         w.tag(2)?;
     }
     w.tag(2)?;
@@ -258,6 +288,33 @@ pub fn synthesize_apple_fdt(
         dst.copy_from_slice(&v.to_be_bytes());
     }
     Ok(w.pos)
+}
+
+fn display_pipe_node(w: &mut FdtWriter, pipe: &AdtDisplayPipe) -> Result<()> {
+    let (fw, scan) = (&pipe.fw_dart, &pipe.scan_dart);
+    w.node("display-pipe", Some(pipe.asc.base))?;
+    w.prop("compatible", if pipe.asc_v6 { b"iop,ascwrap-v6\0makepad,apple-dcp\0" } else { b"makepad,apple-dcp\0" })?;
+    let regs = [(b"asc\0".as_slice(), Some(pipe.asc)), (b"dart-dcp\0", Some(fw.regs)),
+        (b"dart-dcp-blk\0", fw.regs_blk), (b"dart-disp\0", Some(scan.regs)), (b"dart-disp-blk\0", scan.regs_blk)];
+    w.regs(regs.iter().filter_map(|&(_, r)| r))?;
+    w.value("reg-names", |w| regs.iter().filter(|(_, r)| r.is_some()).try_for_each(|(name, _)| w.put(name)))?;
+    for (key, a, b) in [("apple,dart-sid", u32::from(fw.sid), u32::from(scan.sid)), ("apple,dart-sid-mask", fw.sid_mask, scan.sid_mask)] {
+        w.value(key, |w| { w.tag(a)?; w.tag(b) })?;
+    }
+    w.u64s("apple,dart-vm-base", &[fw.vm_base, scan.vm_base])?;
+    w.u64s("apple,dart-vm-size", &[fw.vm_size, scan.vm_size])?;
+    w.value("apple,pt-region", |w| {
+        for dart in [fw, scan] {
+            let triple = dart.pt.map_or([0; 3], |p| [p.region.base, p.region.base + p.region.size, p.l2_tt]);
+            for v in triple { w.put(&v.to_be_bytes())?; }
+        }
+        Ok(())
+    })?;
+    if pipe.domains_complete && pipe.domains_len > 0 {
+        w.u64s("apple,pmgr-ps-reg", &pipe.domains[..usize::from(pipe.domains_len)])?;
+    }
+    if let Some(ufp) = pipe.ufp { w.prop("apple,ufp", &u32::from(ufp).to_be_bytes())?; }
+    w.tag(2)
 }
 
 fn usb_node(w: &mut FdtWriter, compat: &[u8], port: &AdtUsbPort, dart: Region, pmgr_ps_reg: Option<u64>) -> Result<()> {
@@ -274,24 +331,55 @@ fn usb_node(w: &mut FdtWriter, compat: &[u8], port: &AdtUsbPort, dart: Region, p
     w.tag(2)
 }
 
-/// `apple,pcie`: `reg` = ECAM, root-complex core, one block per port, then each port's DART;
-/// standard 3-cell PCI `ranges` (big-endian); `apple,msi-range = <die base count>`;
-/// `apple,port-macs` = one `<port, 0, mac[6]>` record per port with a factory MAC.
-fn pcie_node(w: &mut FdtWriter, pcie: &AdtPcie, chip: u32) -> Result<()> {
+/// `apple,pcie`: `reg` = ECAM, root-complex core, optional Gen4 common/GPIO blocks, one block per
+/// port (plus optional `portN-phy` glue and `portN-intr2axi`), then each port's DART; standard 3-cell PCI `ranges`
+/// (big-endian); `apple,msi-range = <die base count>`; `apple,port-macs` = one `<port, 0, mac[6]>`
+/// record per port with a factory MAC; plus optional `apple,pmgr-ps-chain`, `apple,dart-vm-base`,
+/// `apple,dart-vm-size`, `apple,port-perst-gpio`, and `apple,dart-tunables`.
+fn pcie_node(w: &mut FdtWriter, adt: &AdtView<'_>, pcie: &AdtPcie, chip: u32) -> Result<()> {
     let ports = pcie.ports.iter().flatten();
+    let extras = [
+        (b"phy\0".as_slice(), pcie.phy),
+        (b"phy-ip\0", pcie.phy_ip),
+        (b"axi2af\0", pcie.axi2af),
+        (b"clkgen\0", pcie.clkgen),
+        (b"cio3pll\0", pcie.cio3pll),
+        (b"gpio0\0", pcie.gpio0),
+    ];
     w.node("pcie", Some(pcie.ecam.base))?;
     w.value("compatible", |w| {
+        if pcie.is_t8132 {
+            w.put(b"apple,pcie-gen4\0")?;
+        }
         write!(w, "apple,t{chip:04x}-pcie\0").map_err(|_| AdtError::OutputFull)?;
         w.put(b"apple,pcie\0")
     })?;
     w.prop("device_type", b"pci\0")?;
     w.prop("#address-cells", &3u32.to_be_bytes())?;
     w.prop("#size-cells", &2u32.to_be_bytes())?;
-    w.regs([pcie.ecam, pcie.rc].into_iter().chain(ports.clone().map(|p| p.regs)).chain(ports.clone().filter_map(|p| p.dart)))?;
+    w.regs(
+        [pcie.ecam, pcie.rc]
+            .into_iter()
+            .chain(extras.iter().filter_map(|&(_, r)| r))
+            .chain(ports.clone().map(|p| p.regs))
+            .chain(ports.clone().flat_map(|p| p.phy_glue.into_iter().chain(p.intr2axi)))
+            .chain(ports.clone().filter_map(|p| p.dart)),
+    )?;
     w.value("reg-names", |w| {
         w.put(b"ecam\0rc\0")?;
+        for &(name, r) in &extras {
+            if r.is_some() { w.put(name)?; }
+        }
         for p in ports.clone() {
             write!(w, "port{}\0", p.index).map_err(|_| AdtError::OutputFull)?;
+        }
+        for p in ports.clone() {
+            if p.phy_glue.is_some() {
+                write!(w, "port{}-phy\0", p.index).map_err(|_| AdtError::OutputFull)?;
+            }
+            if p.intr2axi.is_some() {
+                write!(w, "port{}-intr2axi\0", p.index).map_err(|_| AdtError::OutputFull)?;
+            }
         }
         for p in ports.clone().filter(|p| p.dart.is_some()) {
             write!(w, "dart{}\0", p.index).map_err(|_| AdtError::OutputFull)?;
@@ -324,6 +412,123 @@ fn pcie_node(w: &mut FdtWriter, pcie: &AdtPcie, chip: u32) -> Result<()> {
             Ok(())
         })?;
     }
+    if ports.clone().any(|p| p.dart_vm_base != 0) {
+        w.value("apple,dart-vm-base", |w| {
+            for p in ports.clone().filter(|p| p.dart_vm_base != 0) {
+                w.put(&u32::from(p.index).to_be_bytes())?;
+                w.put(&0u32.to_be_bytes())?;
+                w.put(&p.dart_vm_base.to_be_bytes())?;
+            }
+            Ok(())
+        })?;
+    }
+    if ports.clone().any(|p| p.dart_vm_size != 0) {
+        w.value("apple,dart-vm-size", |w| {
+            for p in ports.clone().filter(|p| p.dart_vm_size != 0) {
+                w.put(&u32::from(p.index).to_be_bytes())?;
+                w.put(&0u32.to_be_bytes())?;
+                w.put(&p.dart_vm_size.to_be_bytes())?;
+            }
+            Ok(())
+        })?;
+    }
+    if ports.clone().any(|p| p.perst_pin.is_some() || p.clkreq_pin.is_some() || p.has_bridge) {
+        w.value("apple,port-perst-gpio", |w| {
+            for p in ports.clone().filter(|p| p.perst_pin.is_some() || p.clkreq_pin.is_some() || p.has_bridge) {
+                let flags = u32::from(p.manual_enable) | (u32::from(p.max_link_speed) << 4) | (u32::from(p.has_bridge) << 12)
+                    | (u32::from(p.appclk_auto_dis) << 16) | (u32::from(p.perst_active_high) << 17);
+                w.put(&u32::from(p.index).to_be_bytes())?;
+                w.put(&p.perst_pin.unwrap_or(u32::MAX).to_be_bytes())?;
+                w.put(&p.clkreq_pin.unwrap_or(u32::MAX).to_be_bytes())?;
+                w.put(&flags.to_be_bytes())?;
+            }
+            Ok(())
+        })?;
+    }
+    if ports.clone().any(|p| p.dart_tunables_len > 0) {
+        w.value("apple,dart-tunables", |w| {
+            for p in ports.clone() {
+                for t in &p.dart_tunables[..usize::from(p.dart_tunables_len)] {
+                    w.put(&u32::from(p.index).to_be_bytes())?;
+                    w.put(&t.offset.to_be_bytes())?;
+                    w.put(&t.mask.to_be_bytes())?;
+                    w.put(&t.value.to_be_bytes())?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if pcie.is_t8132 {
+        w.prop("apple,lane-cfg", &pcie.lane_cfg.to_be_bytes())?;
+        let bridges = ports.clone().filter(|p| p.has_bridge);
+        w.value("apple,port-timing", |w| {
+            for p in bridges.clone() {
+                w.tag(u32::from(p.index))?;
+                w.tag(p.t_refclk_to_perst_us)?;
+                w.tag(p.perst_to_config_ms)?;
+            }
+            Ok(())
+        })?;
+        if bridges.clone().any(|p| p.clkreq_wait_ms != 0) {
+            w.value("apple,clkreq-wait-time", |w| {
+                for p in bridges.filter(|p| p.clkreq_wait_ms != 0) {
+                    w.tag(u32::from(p.index))?;
+                    w.tag(p.clkreq_wait_ms)?;
+                }
+                Ok(())
+            })?;
+        }
+        pcie_tunables(w, adt, pcie)?;
+    }
+    if pcie.is_t8132 && pcie.pmgr_chain_len > 0 {
+        w.u64s("apple,pmgr-ps-chain", &pcie.pmgr_chain[..usize::from(pcie.pmgr_chain_len)])?;
+    }
     if let Some(pa) = pcie.pmgr_ps_reg { w.prop("apple,pmgr-ps-reg", &pa.to_be_bytes())?; }
     w.tag(2)
+}
+
+/// Borrow just the property sources. Even large PHY tables stream straight into the FDT.
+fn pcie_tunables(w: &mut FdtWriter, adt: &AdtView<'_>, pcie: &AdtPcie) -> Result<()> {
+    let (host, _) = adt.apcie_node()?.ok_or(AdtError::InvalidProperty)?;
+    let mut bridges = [None; MAX_PCIE_PORTS];
+    adt.walk(|n, path| {
+        if n.depth == 3 && under_arm_io(path) && path[2].is_some_and(|p| p.name == host.name) && n.enabled() {
+            if let Some(i) = hw::bridge_port_index(n).filter(|&i| pcie.ports.get(i).and_then(Option::as_ref).is_some_and(|p| p.has_bridge)) {
+                bridges[i] = Some(*n);
+            }
+        }
+        false
+    });
+    for key in [
+        "apple,apcie-common-tunables", "apple,apcie-phy-tunables", "apple,apcie-phy-ip-pll-tunables",
+        "apple,apcie-phy-ip-auspma-tunables", "apple,apcie-axi2af-tunables",
+        "apple,apcie-cio3pllcore-tunables", "apple,apcie-pcieclkgen-tunables",
+    ] {
+        write_pcie_table(w, key, [(None, host)].into_iter())?;
+    }
+    for key in [
+        "apple,apcie-config-tunables", "apple,pcie-rc-tunables",
+        "apple,pcie-rc-gen3-shadow-tunables", "apple,pcie-rc-gen4-shadow-tunables",
+    ] {
+        let sources = bridges.iter().enumerate().filter_map(|(i, n)| Some((Some(i as u32), (*n)?)));
+        write_pcie_table(w, key, sources)?;
+    }
+    Ok(())
+}
+
+fn write_pcie_table<'a>(
+    w: &mut FdtWriter, key: &str, sources: impl Iterator<Item = (Option<u32>, AdtNode<'a>)>,
+) -> Result<()> {
+    let adt_key = &key["apple,".len()..];
+    let mut records = sources.flat_map(|(port, n)| n.tunables32(adt_key).map(move |t| (port, t))).peekable();
+    if records.peek().is_none() { return Ok(()); }
+    w.value(key, |w| {
+        for (port, t) in records {
+            if let Some(i) = port { w.tag(i)?; }
+            w.tag(t.offset)?;
+            w.tag(t.mask)?;
+            w.tag(t.value)?;
+        }
+        Ok(())
+    })
 }

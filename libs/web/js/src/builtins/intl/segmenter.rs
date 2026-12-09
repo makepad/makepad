@@ -113,7 +113,7 @@ fn segment_method(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> Js
     let (_, IntlData::Segmenter(seg)) = this_data(cx, this, SEGMENTER)? else { unreachable!() };
     let str_id = cx.to_str_id(arg(args, 0))?;
     let ill_formed = cx.vm.heap.ill_formed.get(&str_id.0).cloned();
-    let input = cx.vm.str_of(str_id).clone();
+    let input = cx.vm.heap.str_rc(str_id);
     let (spans, utf16_len) = if let Some(ref u16s) = ill_formed {
         compute_segments_u16(u16s, seg.granularity)
     } else {

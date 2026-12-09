@@ -110,6 +110,7 @@ fn gpu_core_index_validator_oob_blocked() {
     let pipe = dev
         .create_render_pipeline(GpuRenderPipelineDesc {
             shader,
+            fragment_shader: None,
             vertex_entry: "vertex_main".into(),
             fragment_entry: Some("fragment_main".into()),
             vertex_constants: Vec::new(),

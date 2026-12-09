@@ -61,8 +61,8 @@ fn take_staged(stage: &Stage, val: JsValue) -> Option<(u32, u32, Vec<u8>, bool)>
 #[derive(Default)]
 pub(crate) struct Gpu3d {
     canvases: HashMap<NodeId, Canvas3d>,
-    /// `(active, api)` pairs the chrome was already told about in this document.
-    noticed: Vec<(bool, Web3dApi)>,
+    /// `(active, api, origin)` the chrome was already told about in this document.
+    noticed: Vec<(bool, Web3dApi, String)>,
     revoked: bool,
     /// The originals of the texture upload methods wrapped to stage DOM pictures.
     originals: Vec<ObjId>,
@@ -145,23 +145,46 @@ fn secure_context(h: &WebHost) -> bool {
     makepad_web_net::is_potentially_trustworthy(&h.page.url) || h.page.is_file
 }
 
+/// Whether `doc` is a secure context: the page is, and so is every frame's own URL on the way
+/// up to it (an `about:` document takes its parent's).
+fn doc_secure(h: &WebHost, mut doc: NodeId) -> bool {
+    if !secure_context(h) { return false; }
+    for _ in 0..=crate::frames::MAX_IFRAME_DEPTH + 1 {
+        if doc == h.page.doc { return true; }
+        let url = h.document_url(doc);
+        if !(makepad_web_net::is_potentially_trustworthy(&url) || url.scheme() == "about"
+            || (url.scheme() == "file" && h.page.is_file)) { return false; }
+        // A document in no frame (one script created) has no ancestors to ask.
+        let Some(&iframe) = h.frames.by_doc.get(&doc) else { return true };
+        doc = h.page.dom.composed_root(iframe);
+    }
+    false
+}
+
 pub(crate) fn gate(h: &WebHost, api: Web3dApi) -> Gate {
+    gate_for(h, api, h.page.doc)
+}
+
+/// The gate of `api` for a canvas of `doc`: a frame's origin and secure context decide its own.
+fn gate_for(h: &WebHost, api: Web3dApi, doc: NodeId) -> Gate {
     let c = &h.config;
     if c.web_gpu_policy == WebGpuPolicy::Disabled || c.gpu_backend.is_none() || !compiled(api) { return Gate::Hidden; }
-    let secure = secure_context(h);
+    let secure = doc_secure(h, doc);
     if api == Web3dApi::WebGpu && !secure { return Gate::Hidden; }
     let allowed = c.web_gpu_policy == WebGpuPolicy::AllowAll || c.web_3d_permissions.as_ref()
-        .is_some_and(|p| p.is_allowed(c.web_gpu_policy, &h.page.origin.to_string(), secure, api));
+        .is_some_and(|p| p.is_allowed(c.web_gpu_policy, &h.document_origin(doc).to_string(), secure, api));
     if allowed { Gate::Allowed }
     else if api == Web3dApi::WebGpu && c.wire_profile == crate::WireProfile::SafariMacOs { Gate::Hidden }
     else { Gate::Blocked }
 }
 
-/// Tells the chrome once per document and API that 3D was blocked or went live.
-fn notice(h: &mut WebHost, api: Web3dApi, active: bool) {
-    if h.gpu3d.noticed.contains(&(active, api)) { return; }
-    h.gpu3d.noticed.push((active, api));
-    let origin = h.page.origin.to_string();
+/// Tells the chrome once per document, API and origin that 3D was blocked or went live, with
+/// the origin of the document `doc` that asked (a frame's own): one frame's notice never hides
+/// another origin's.
+fn notice(h: &mut WebHost, api: Web3dApi, active: bool, doc: NodeId) {
+    let origin = h.document_origin(doc).to_string();
+    if h.gpu3d.noticed.iter().any(|(a, k, o)| (*a, *k) == (active, api) && *o == origin) { return; }
+    h.gpu3d.noticed.push((active, api, origin.clone()));
     h.events_out.push(RuntimeEvent::Page(if active {
         PageEvent::Web3dActive { origin, api }
     } else {
@@ -278,7 +301,11 @@ pub(crate) fn install(cx: &mut JsContext<'_>) -> JsResult<()> {
 
 /// `navigator.gpu.requestAdapter()` of an origin without 3D: tells the chrome, resolves `null`.
 fn blocked_request_adapter(cx: &mut JsContext<'_>, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_host(cx, |_, h| { notice(h, Web3dApi::WebGpu, false); Ok(()) })?;
+    with_host(cx, |vm, h| {
+        let doc = crate::frames_nav::caller_doc(vm, h).unwrap_or(h.page.doc);
+        notice(h, Web3dApi::WebGpu, false, doc);
+        Ok(())
+    })?;
     let ctor = cx.vm.realm.promise_ctor;
     let resolve = own(cx.vm, ctor, "resolve");
     cx.call(resolve, JsValue::from_obj(ctor), &[JsValue::NULL])
@@ -322,6 +349,11 @@ fn wrapped<const SLOT: usize>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsV
     }
     let orig = with_host(cx, |vm, h| {
         for &v in &sources {
+            // An `ImageBitmap` (a decoded texture of a GLB, say) or `VideoFrame` hands over its pixels.
+            if let (Some(obj), Some((w, ht, px, clean))) = (v.as_obj(), crate::webcodecs_js::bitmap_rgba(vm, h, v)) {
+                *h.gpu3d.stage.borrow_mut() = Some((obj, w, ht, px, clean));
+                break;
+            }
             let Some(n) = h.try_id(vm, v, HostClass::Node).and_then(|id| std::num::NonZeroU32::new(id as u32)).map(NodeId) else { continue };
             let (Some(obj), Some((w, ht, px, clean))) = (v.as_obj(), dom_picture(h, n)) else { continue };
             *h.gpu3d.stage.borrow_mut() = Some((obj, w, ht, px, clean));
@@ -340,24 +372,47 @@ fn wrapped<const SLOT: usize>(cx: &mut JsContext<'_>, this: JsValue, args: &[JsV
 fn dom_picture(h: &mut WebHost, n: NodeId) -> Option<(u32, u32, Vec<u8>, bool)> {
     let data = h.page.dom.element_data(n)?;
     if data.is_html("canvas") {
-        if let Some(s) = h.canvases.get(&n) { return Some((s.width, s.height, s.rgba.clone(), true)); }
+        if let Some(s) = h.canvases.get(&n) { return Some((s.width, s.height, s.rgba.clone(), s.origin_clean)); }
         let (w, ht) = crate::canvas2d::canvas_dimensions(data);
         let clean = canvas_origin_clean(h, n);
         return readback(h, n).map(|(w, ht, px)| (w, ht, px, clean))
             .or_else(|| Some((w, ht, vec![0; w as usize * ht as usize * 4], true)));
     }
-    let src = data.attr("src").map(str::to_string)?;
-    let url = makepad_web_net::Url::parse_with_base(&src, &h.page.url).ok()?;
-    let clean = matches!(url.scheme(), "data" | "blob") || url.origin() == h.page.origin;
+    // The element's own document resolves it (a frame's base and origin, not the page's).
+    let doc = h.owner_document(n);
     if data.is_html("img") {
         let idx = h.page.pictures.images.get(&n).copied().or_else(|| h.media.node_image.get(&n).copied())?;
         let (w, ht, px) = h.page.pictures.raster_rgba.get(&idx)?.clone();
-        return Some((w, ht, px, clean));
+        return Some((w, ht, px, picture_clean(h, doc, n, idx)));
     }
     if data.is_html("video") {
+        data.attr("src")?;
+        let clean = video_clean(h, n);
         return h.media_playback.video_frame_rgba(n).map(|(w, ht, px)| (w, ht, px, clean));
     }
     None
+}
+
+/// Whether `<video>` `n`'s frames may be read by its document: the player did not taint them
+/// (an answer that left the origin without CORS), and a `src` is of that origin or `data:`/`blob:`.
+pub(crate) fn video_clean(h: &WebHost, n: NodeId) -> bool {
+    if h.media_playback.players.get(&n).is_some_and(|p| p.taint_flag.load(std::sync::atomic::Ordering::Acquire)) { return false; }
+    let doc = h.owner_document(n);
+    h.page.dom.element_data(n).and_then(|d| d.attr("src")).is_none_or(|src| {
+        makepad_web_net::Url::parse_with_base(src, &h.document_base(doc)).ok()
+            .is_some_and(|url| matches!(url.scheme(), "data" | "blob") || url.origin() == h.document_origin(doc))
+    })
+}
+
+/// Whether `<img>` `n`'s picture `idx` may be read by `doc`: its selected URL (`srcset` as
+/// well as `src`) is of that origin or `data:`/`blob:`, or it was fetched in CORS mode
+/// (`crossorigin`), whose load fails unless the server allowed it.
+pub(crate) fn picture_clean(h: &WebHost, doc: NodeId, n: NodeId, idx: usize) -> bool {
+    // An opaque answer (a no-CORS redirect chain that left the origin) never is.
+    if h.page.pictures.opaque.contains(&idx) { return false; }
+    let cors = h.page.image_meta.get(&idx).is_some_and(|&(_, c)| c != crate::session_ext::CorsSetting::NoCors);
+    cors || crate::media_js::selected_image_url(h, n)
+        .is_some_and(|u| matches!(u.scheme(), "data" | "blob") || u.origin() == h.document_origin(doc))
 }
 
 /// `canvas.getContext("webgl" | "experimental-webgl" | "webgl2" | "webgpu" | other)`.
@@ -375,9 +430,10 @@ pub(crate) fn get_context(cx: &mut JsContext<'_>, t: JsValue, kind: &str, attrs:
         let Some(api) = api else { return Ok(Err(JsValue::NULL)) };
         if h.canvases.contains_key(&n) { return Ok(Err(JsValue::NULL)); }
         if let Some(c) = h.gpu3d.canvases.get(&n) { return Ok(Err(if c.api == api { c.obj } else { JsValue::NULL })); }
-        Ok(match gate(h, api) {
+        let doc = h.owner_document(n);
+        Ok(match gate_for(h, api, doc) {
             Gate::Hidden => Err(JsValue::NULL),
-            Gate::Blocked => { notice(h, api, false); Err(JsValue::NULL) }
+            Gate::Blocked => { notice(h, api, false, doc); Err(JsValue::NULL) }
             Gate::Allowed if h.gpu3d.canvases.len() >= crate::canvas2d::MAX_CANVASES_PER_PAGE => Err(JsValue::NULL),
             Gate::Allowed => Ok((n, w, ht, api)),
         })
@@ -417,8 +473,9 @@ fn register(h: &mut WebHost, n: NodeId, api: Web3dApi, ctx: u64, obj: JsValue) {
     let handle = CanvasHandle(u64::from(n.0.get()));
     h.gpu3d.canvases.insert(n, Canvas3d { api, ctx, obj, handle });
     h.page.pictures.canvases.insert(n, handle);
-    h.dirty.layout = true;
-    notice(h, api, true);
+    let doc = h.owner_document(n);
+    h.mark_layout_dirty_for(doc);
+    notice(h, api, true, doc);
 }
 
 /// A 3D canvas's `width`/`height` changed: its drawing buffer follows.
@@ -455,8 +512,9 @@ pub(crate) fn readback(h: &mut WebHost, n: NodeId) -> Option<(u32, u32, Vec<u8>)
     }
 }
 
-/// A WebGL canvas fed a cross-origin picture is tainted: it may no longer be read back.
-fn canvas_origin_clean(h: &WebHost, n: NodeId) -> bool {
+/// A 2D or WebGL canvas fed a cross-origin picture is tainted: it may no longer be read back.
+pub(crate) fn canvas_origin_clean(h: &WebHost, n: NodeId) -> bool {
+    if let Some(s) = h.canvases.get(&n) { return s.origin_clean; }
     let Some(c) = h.gpu3d.canvases.get(&n) else { return true };
     let _ = c;
     #[cfg(feature = "webgl")]
@@ -569,7 +627,8 @@ impl PageSession {
                 let r = js.with_context(Some(&mut self.host), makepad_web_webgpu::poll_devices);
                 if let Err(e) = r { self.report_error(e); }
             }
-            if self.host.gpu3d.gpu_active.replace(false) { notice(&mut self.host, Web3dApi::WebGpu, true); }
+            let doc = self.host.page.doc;
+            if self.host.gpu3d.gpu_active.replace(false) { notice(&mut self.host, Web3dApi::WebGpu, true, doc); }
             self.microtasks(events);
         }
         self.present_web_3d(events);
@@ -596,7 +655,8 @@ impl PageSession {
         }
         for (api, ctx, surface) in frames {
             let Some((n, handle)) = h.gpu3d.node_of(api, ctx) else { continue };
-            if h.page.dom.is_connected(h.page.doc, n) {
+            // A canvas of an active frame's document draws as well as one of the page's.
+            if h.is_in_active_doc(n) {
                 events.push(RuntimeEvent::Resource(ResourceOp::PutCanvasGpu { handle, surface }));
             }
         }

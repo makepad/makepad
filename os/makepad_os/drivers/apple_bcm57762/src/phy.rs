@@ -15,25 +15,39 @@ const RESTART: u16 = 1 << 9;
 const POWER_DOWN: u16 = 1 << 11;
 const ISOLATE: u16 = 1 << 10;
 const LINK: u16 = 1 << 2;
+// A frame at the default MDIO divider can take 1.5 ms on warm restart.
+pub(super) const MDIO_BUSY_TIMEOUT_NS: u64 = 25_000_000;
+const PHY_READY_TIMEOUT_NS: u64 = 100_000_000;
 
-fn transfer(mmio: &impl Mmio, clock: &impl Clock, reg: u8, write: Option<u16>) -> Result<u16, HalError> {
+// A completed command with MI_READ_FAILED has no data. A busy timeout is an I/O error.
+fn try_transfer(mmio: &impl Mmio, clock: &impl Clock, reg: u8, write: Option<u16>) -> Result<Option<u16>, HalError> {
     let ready = || mmio.r32(MAC_MI_COM) & MI_BUSY == 0;
-    wait_until(clock, 1_000_000, 10_000, ready)?;
+    wait_until(clock, MDIO_BUSY_TIMEOUT_NS, 10_000, ready)?;
     let op = write.map_or(MI_READ, |data| MI_WRITE | u32::from(data));
     mmio.w32(MAC_MI_COM, MI_BUSY | op | (u32::from(PHY_ADDR) << 21) | (u32::from(reg) << 16));
-    wait_until(clock, 1_000_000, 10_000, ready)?;
+    wait_until(clock, MDIO_BUSY_TIMEOUT_NS, 10_000, ready)?;
     let result = mmio.r32(MAC_MI_COM);
-    if result & MI_READ_FAILED != 0 {
-        Err(HalError::Io)
-    } else {
-        Ok(result as u16)
-    }
+    Ok((result & MI_READ_FAILED == 0).then_some(result as u16))
+}
+
+fn transfer(mmio: &impl Mmio, clock: &impl Clock, reg: u8, write: Option<u16>) -> Result<u16, HalError> {
+    try_transfer(mmio, clock, reg, write)?.ok_or(HalError::Io)
 }
 
 pub(crate) fn init(mmio: &impl Mmio, clock: &impl Clock) -> Result<(), HalError> {
     // Take ownership from the hardware autopoller. Set the MDIO clock divider to its default.
     mmio.w32(MAC_MI_MODE, 0x000c_0000);
     crate::settle(clock, 80_000);
+    // The integrated PHY can take several milliseconds to answer MDIO after a warm reset.
+    let start = clock.now_ns();
+    while try_transfer(mmio, clock, BMSR, None)?.is_none() {
+        let remaining = PHY_READY_TIMEOUT_NS.saturating_sub(clock.now_ns().wrapping_sub(start));
+        if remaining == 0 {
+            return Err(HalError::Io);
+        }
+        crate::settle(clock, remaining.min(1_000_000));
+    }
+
     let mut changed = false;
     for (reg, offer) in [(ANAR, 0x01e1), (GBCR, 1 << 9)] {
         let old = transfer(mmio, clock, reg, None)?;

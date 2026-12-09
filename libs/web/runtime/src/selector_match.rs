@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Matcher for DOM selector queries parsed by [`crate::selector_query`].
 use crate::dom_adapter::{is_checked, is_disabled, is_link};
 use crate::form_build::input_type;
@@ -185,6 +186,9 @@ impl MatchCtx<'_> {
             P::Not(list) => !list.iter().any(|s| self.match_complex(s, el)),
             P::Is(list) | P::Where(list) => list.iter().any(|s| self.match_complex(s, el)),
             P::Has(rels) => rels.iter().any(|r| self.match_has(r, el)),
+            P::TargetCurrent => data.pseudo.contains(DomState::TARGET_CURRENT),
+            P::TargetBefore => data.pseudo.contains(DomState::TARGET_BEFORE),
+            P::TargetAfter => data.pseudo.contains(DomState::TARGET_AFTER),
             P::Hover => data.pseudo.contains(DomState::HOVER),
             P::Active => data.pseudo.contains(DomState::ACTIVE),
             P::Focus => data.pseudo.contains(DomState::FOCUS),

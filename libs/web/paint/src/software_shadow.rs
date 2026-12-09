@@ -33,6 +33,21 @@ fn box_blur(mask: &mut [f32], w: usize, h: usize, r: usize, passes: usize) {
     }
 }
 
+/// CSS Backgrounds 3 §7.1.1 adjusts an expanding corner by the fraction of the
+/// original border box its diameter covers in both dimensions.
+fn spread_radius(v: f32, d: f32, rect: Rect) -> f32 {
+    if v <= 0.0 || !v.is_finite() { return 0.0; }
+    if d > 0.0 && v <= d {
+        let coverage = if rect.width > 0.0 && rect.width.is_finite() && rect.height > 0.0 && rect.height.is_finite() {
+            (2.0 * v / rect.width).min(2.0 * v / rect.height)
+        } else { f32::INFINITY };
+        if coverage <= 1.0 {
+            return v + d * (1.0 - (1.0 - v / d).powi(3) * (1.0 - coverage.powi(3)));
+        }
+    }
+    (v + d).max(0.0)
+}
+
 impl Raster<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn shadow(&mut self, rect: Rect, offset: Point, blur: f32, spread: f32, color: Color, radii: BorderRadii, inset: bool) {
@@ -41,24 +56,13 @@ impl Raster<'_> {
             return;
         }
         let r = (blur.max(0.0) * 0.5).round().min(MAX_SHADOW_BLUR_RADIUS as f32) as usize;
-        // CSS Backgrounds 3 §7.1.1 / CSSWG #7103: cubic spread corner adjustment when
-        // expanding small radii, while preserving full circular/pill arcs (`2*r >= min(w, h)`).
-        let min_side = rect.width.min(rect.height);
-        let grow = |v: f32, d: f32| {
-            if v <= 0.0 {
-                0.0
-            } else if d > 0.0 && v < d && !(min_side > 0.0 && v * 2.0 >= min_side - 1e-3) {
-                v + d * (1.0 + (v / d - 1.0).powi(3))
-            } else {
-                (v + d).max(0.0)
-            }
-        };
         let d = if inset { -spread } else { spread };
         let shape = Rect::new(rect.x + offset.x - d, rect.y + offset.y - d, rect.width + 2.0 * d, rect.height + 2.0 * d);
         if !inset && (shape.width <= 0.0 || shape.height <= 0.0) {
             return;
         }
-        let shape_radii = BorderRadii { tl: grow(radii.tl, d), tr: grow(radii.tr, d), br: grow(radii.br, d), bl: grow(radii.bl, d) };
+        let grow = |v| spread_radius(v, d, rect);
+        let shape_radii = BorderRadii { tl: grow(radii.tl), tr: grow(radii.tr), br: grow(radii.br), bl: grow(radii.bl) };
         let area = if inset { rect } else { shape };
         let bounds = intersect(
             pixel_bounds(sp.device_rect(area), 1.0 + 3.0 * r as f32),

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Computed values for inherited text, fonts and text decorations.
 use crate::shorthand::*;
 use crate::style::*;
@@ -49,7 +50,7 @@ impl Builder<'_> {
             }
             P::FontWeight => {
                 let Some(w) = self.parse_font_weight(v) else { return false };
-                set_inh!(self, font_weight, w);
+                Arc::make_mut(&mut self.inherited).set_computed_font_weight(w);
             }
             P::FontStyle => {
                 let (i, ext_css) = match split_components(v).as_slice() {

@@ -37,6 +37,24 @@ fn one(v: &mut SoftVm, word: u32) {
     assert_eq!(execute(v, word), StepOutcome::Halted, "instruction {word:08x}");
 }
 
+// EL0 cannot HLT, so EL0 instructions end on `SVC #0xffff` with VBAR_EL1 = 0.
+fn el0_landing(v: &mut SoftVm, start: u64, svc: u64) {
+    assert_eq!(v.cpu.vbar_el1, 0);
+    let landing = StepOutcome::Trapped { ec: 0x15, iss: 0xffff, pc: svc };
+    assert_eq!((run_at(v, start, 256), v.cpu.el), (landing, 0));
+}
+
+fn one_el0(v: &mut SoftVm, word: u32) {
+    words(v, RAM_BASE, &[word, exception(Exception::Svc, 0xffff)]);
+    el0_landing(v, RAM_BASE, RAM_BASE + 4);
+}
+
+/// Decodes the line at `at` by running its first word, an SVC, at EL0.
+fn prewarm_el0(v: &mut SoftVm, at: u64) {
+    words(v, at, &[exception(Exception::Svc, 0xffff)]);
+    el0_landing(v, at, at);
+}
+
 fn trap(v: &mut SoftVm, word: u32, ec: u8, iss: u32) {
     assert_eq!(execute(v, word), StepOutcome::Trapped { ec, iss, pc: RAM_BASE }, "instruction {word:08x}");
     assert_eq!(v.cpu.esr_el1, u64::from(ec) << 26 | 1 << 25 | u64::from(iss), "ESR for {word:08x}");
@@ -346,8 +364,12 @@ fn el1_to_el0_svc_brk_illegal_eret_and_ec18_traps() {
     one(&mut v, msr(SP_EL0, 0));
     v.cpu.elr_el1 = RAM_BASE + 64;
     v.cpu.spsr_el1 = 0xb000_0140;
-    words(&mut v, RAM_BASE + 64, &[HLT, exception(Exception::Svc, 0x7654), HLT]);
-    one(&mut v, ERET);
+    let landing = exception(Exception::Svc, 0xffff);
+    words(&mut v, RAM_BASE + 64, &[landing, exception(Exception::Svc, 0x7654), landing]);
+    v.cpu.vbar_el1 = 0;
+    let landed = StepOutcome::Trapped { ec: 0x15, iss: 0xffff, pc: RAM_BASE + 64 };
+    assert_eq!(execute(&mut v, ERET), landed);
+    v.cpu.vbar_el1 = VBAR;
     assert_eq!((v.cpu.el, v.cpu.sp_sel, v.cpu.x(REG_SP)), (0, 0, DATA + 0x100));
     assert_eq!((v.cpu.nzcv, v.cpu.daif), (0xb000_0000, 0x140));
     v.cpu.set_x(REG_SP, DATA + 0x88);
@@ -357,7 +379,10 @@ fn el1_to_el0_svc_brk_illegal_eret_and_ec18_traps() {
     assert_eq!((v.cpu.pc, v.cpu.elr_el1, v.cpu.esr_el1), (VBAR + 0x404, RAM_BASE + 72, 0x5600_7654));
     assert_eq!((v.cpu.spsr_el1, v.cpu.daif), (0xb000_0140, 0x3c0));
     assert_eq!((v.cpu.el, v.cpu.sp_sel, v.cpu.x(REG_SP), v.cpu.sp_el0), (1, 1, DATA + 0x200, DATA + 0x88));
-    one(&mut v, ERET);
+    v.cpu.vbar_el1 = 0;
+    let landed = StepOutcome::Trapped { ec: 0x15, iss: 0xffff, pc: RAM_BASE + 72 };
+    assert_eq!(execute(&mut v, ERET), landed);
+    v.cpu.vbar_el1 = VBAR;
     assert_eq!((v.cpu.pc, v.cpu.x(REG_SP)), (RAM_BASE + 76, DATA + 0x88));
     for (el, sel, offset, mode) in [(0, 0, 0x400, 0), (1, 0, 0, 4), (1, 1, 0x200, 5)] {
         v.cpu.switch_el_sp(el, sel);
@@ -429,6 +454,7 @@ fn el1_to_el0_svc_brk_illegal_eret_and_ec18_traps() {
         sys(0, 8, 7, 0, 31),
         sys(0, 7, 8, 0, 0),
         sys(0, 7, 5, 0, 31),
+        HLT,
     ] {
         trap(&mut v, word, 0, 0);
     }
@@ -441,7 +467,7 @@ fn el1_to_el0_svc_brk_illegal_eret_and_ec18_traps() {
     trap(&mut v, mrs(0, CTR), 0x18, 0x32c001);
     trap(&mut v, mrs(31, CTR), 0x18, 0x32c3e1);
     v.cpu.sctlr_el1 = 1 << 15;
-    one(&mut v, mrs(0, CTR));
+    one_el0(&mut v, mrs(0, CTR));
     assert_eq!(v.cpu.x(0), 0xb444_c004);
 
     let zva = sys(3, 7, 4, 1, 0);
@@ -449,11 +475,10 @@ fn el1_to_el0_svc_brk_illegal_eret_and_ec18_traps() {
     trap(&mut v, sys(3, 7, 4, 1, 31), 0x18, 0x12dfe8);
     v.cpu.sctlr_el1 = 1 << 14;
     v.ram.write_bytes(DATA - 1, &[0xab; 66]).unwrap();
-    words(&mut v, DATA, &[HLT]);
-    assert_eq!(run_at(&mut v, DATA, 256), StepOutcome::Halted);
+    prewarm_el0(&mut v, DATA);
     assert!(v.cache.is_line_decoded(1, 0));
     v.cpu.set_x(0, DATA + 37);
-    one(&mut v, zva);
+    one_el0(&mut v, zva);
     let mut bytes = [0xff; 66];
     v.ram.read_bytes(DATA - 1, &mut bytes).unwrap();
     assert_eq!((bytes[0], &bytes[1..65], bytes[65]), (0xab, &[0; 64][..], 0xab));
@@ -466,15 +491,14 @@ fn el1_to_el0_svc_brk_illegal_eret_and_ec18_traps() {
     v.cpu.set_x(REG_SINK, DATA);
     trap(&mut v, sys(3, 7, 4, 1, 31), 0x24, 0x50);
     assert_eq!(v.cpu.far_el1, 0);
-    words(&mut v, DATA, &[HLT]);
-    assert_eq!(run_at(&mut v, DATA, 256), StepOutcome::Halted);
+    prewarm_el0(&mut v, DATA);
     v.cpu.set_x(0, DATA);
     for (crm, iss) in [(5, 0x12dc0a), (10, 0x12dc14), (11, 0x12dc16), (14, 0x12dc1c)] {
         v.cpu.sctlr_el1 = 0;
         let word = sys(3, 7, crm, 1, 0);
         trap(&mut v, word, 0x18, iss);
         v.cpu.sctlr_el1 = 1 << 26;
-        one(&mut v, word);
+        one_el0(&mut v, word);
         assert!(v.cache.is_line_decoded(1, 0));
     }
 
@@ -504,20 +528,20 @@ fn el1_to_el0_svc_brk_illegal_eret_and_ec18_traps() {
         v.cpu.insn_tick_rem = 0;
         v.cpu.cntp_cval_el0 = 506;
         v.cpu.cntv_cval_el0 = 506;
-        one(&mut v, mrs(0, key));
+        one_el0(&mut v, mrs(0, key));
         assert_eq!(v.cpu.x(0), expected);
         if key.3 != 0 {
             v.cpu.set_x(0, 10);
-            one(&mut v, msr(key, 0));
+            one_el0(&mut v, msr(key, 0));
             assert_eq!(if key.3 == 3 { v.cpu.cntv_cval_el0 } else { v.cpu.cntp_cval_el0 }, 510);
         }
     }
     v.cpu.sctlr_el1 = 1 << 9;
     v.cpu.set_x(0, 0xffff_ffff_0000_0041);
-    one(&mut v, msr(DAIF, 0));
-    one(&mut v, daifset(0b1100));
-    one(&mut v, daifclr(0b0101));
-    one(&mut v, mrs(2, DAIF));
+    one_el0(&mut v, msr(DAIF, 0));
+    one_el0(&mut v, daifset(0b1100));
+    one_el0(&mut v, daifclr(0b0101));
+    one_el0(&mut v, mrs(2, DAIF));
     assert_eq!(v.cpu.x(2), 0x200);
 
     for el in [0, 1] {
@@ -625,7 +649,11 @@ fn id_space_debug_stubs_rndr_and_sysreg_undef_audit() {
             for op2 in [0, 1] {
                 v.cpu.nzcv = 0xf000_0000;
                 v.cpu.set_x(2, u64::MAX);
-                one(&mut v, mrs(2, (3, 3, 2, 4, op2)));
+                if el == 0 {
+                    one_el0(&mut v, mrs(2, (3, 3, 2, 4, op2)));
+                } else {
+                    one(&mut v, mrs(2, (3, 3, 2, 4, op2)));
+                }
                 let expected = if available { (reference.next_u64().unwrap(), 0) } else { (0, 1 << 30) };
                 assert_eq!((v.cpu.x(2), v.cpu.nzcv), expected);
             }
@@ -675,18 +703,22 @@ fn id_space_debug_stubs_rndr_and_sysreg_undef_audit() {
     v.cpu.set_x(0, (1 << 22) | (1 << 36));
     one(&mut v, msr((3, 0, 2, 0, 2), 0));
     assert_eq!((v.cpu.cur_asid, v.cpu.tlb_gen), (0x9876, 2));
+    // MMU off: a 40-bit flat map of Device-nGnRnE, Outer Shareable memory.
     v.cpu.set_x(0, 0xabcd_1234_5678_9abc);
+    v.cpu.set_x(1, 0x0000_0012_3456_789a);
     for op2 in 0..=3 {
         one(&mut v, sys(0, 7, 8, op2, 0));
-        assert_eq!(v.cpu.par_el1, 0xff00_1234_5678_9000);
+        assert_eq!(v.cpu.par_el1, 1, "address size fault, level 0");
+        one(&mut v, sys(0, 7, 8, op2, 1));
+        assert_eq!(v.cpu.par_el1, 0x0000_0012_3456_7100);
     }
     one(&mut v, sys(0, 7, 8, 0, 31));
-    assert_eq!(v.cpu.par_el1, 0xff00_0000_0000_0000);
+    assert_eq!(v.cpu.par_el1, 0x100);
     for crm in [3, 7] {
         for op2 in [0, 1, 2, 3, 5, 7] {
             let generation = v.cpu.tlb_gen;
             one(&mut v, sys(0, 8, crm, op2, 31));
-            assert_eq!(v.cpu.tlb_gen, generation + 1);
+            assert_eq!(v.cpu.tlb_gen, generation + u32::from(op2 == 0), "only VMALLE1 bumps the generation");
         }
     }
     one(&mut v, msr((3, 2, 0, 0, 0), 0));
@@ -707,10 +739,11 @@ fn id_space_debug_stubs_rndr_and_sysreg_undef_audit() {
         one(&mut v, mrs(1, key));
         assert_eq!(v.cpu.x(1), v.cpu.x(0), "round trip {key:?}");
     }
-    for key in [(3, 3, 4, 4, 0), (3, 3, 4, 4, 1)] {
+    v.cpu.set_x(0, u64::MAX);
+    for (key, mask) in [((3, 3, 4, 4, 0), 0x07c0_0000), ((3, 3, 4, 4, 1), 0x0800_009f)] {
         one(&mut v, msr(key, 0));
         one(&mut v, mrs(1, key));
-        assert_eq!(v.cpu.x(1), u64::from(v.cpu.w(0)));
+        assert_eq!(v.cpu.x(1), u64::from(v.cpu.w(0) & mask), "reserved bits read as zero");
     }
     v.cpu.set_x(REG_SINK, u64::MAX);
     for key in [SP_EL0, (3, 3, 13, 0, 2), (3, 3, 4, 2, 0), (3, 0, 13, 0, 4)] {

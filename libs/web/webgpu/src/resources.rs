@@ -4,7 +4,7 @@
 
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsValue, ObjId, ObjectKind};
+use makepad_js::{JsContext, JsValue, ObjId};
 use makepad_web_types::{
     GpuCompilationMessage, GpuCompilationMessageKind, GpuError, GpuSamplerDesc, GpuShaderId,
     GpuSurfaceId, GpuTextureAspect, GpuTextureDesc, GpuTextureDimension, GpuTextureFormat,
@@ -482,7 +482,7 @@ fn shader_get_compilation_info(cx: &mut JsContext<'_>, this: JsValue, _: &[JsVal
         let msg_proto = s.proto(HostClass::GpuCompilationMessage);
         let mut js_msgs = Vec::with_capacity(messages.len());
         for m in messages {
-            let obj = vm.alloc_object(Some(msg_proto), ObjectKind::Ordinary);
+            let obj = vm.alloc_ordinary(Some(msg_proto));
             let msg_s = vm.new_string(&m.message);
             let kind_s = vm.new_string(match m.kind {
                 GpuCompilationMessageKind::Error => "error",
@@ -498,7 +498,7 @@ fn shader_get_compilation_info(cx: &mut JsContext<'_>, this: JsValue, _: &[JsVal
             js_msgs.push(JsValue::from_obj(obj));
         }
         let arr = vm.new_array(js_msgs);
-        let info = vm.alloc_object(Some(s.proto(HostClass::GpuCompilationInfo)), ObjectKind::Ordinary);
+        let info = vm.alloc_ordinary(Some(s.proto(HostClass::GpuCompilationInfo)));
         define_readonly_field(vm, info, "messages", JsValue::from_obj(arr));
         Ok(JsValue::from_obj(info))
     })?;

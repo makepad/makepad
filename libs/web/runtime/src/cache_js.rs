@@ -13,7 +13,7 @@ use crate::messaging_js::{define_interface, dyn_id, illegal};
 use crate::session::{Events, PageSession};
 use makepad_js::error::{ErrorKind, JsResult};
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId, ObjectKind, PropFlags};
+use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId, PropFlags};
 use makepad_web_net::{CredentialsMode, Origin, RequestMode, Url};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -129,7 +129,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         add_all(cx, t, list)
     });
     method(vm, cache, "addAll", 1, |cx, t, a| add_all(cx, t, arg(a, 0)));
-    let obj = vm.alloc_object(Some(storage), ObjectKind::Host { class_id: storage_class, data_id: 0, internal: vec![] });
+    let obj = vm.alloc_host_object(Some(storage), storage_class, 0, vec![]);
     let key = vm.atoms.intern("caches");
     vm.define_value(vm.global, key, JsValue::from_obj(obj), PropFlags(PropFlags::CONFIGURABLE | PropFlags::ENUMERABLE));
     h.frames.intrinsic_keys.push(key);
@@ -257,9 +257,7 @@ pub(crate) fn compile_function(cx: &mut JsContext, source: &str, name: &str) -> 
     let compiled = makepad_js::parser::parse_script(source, &mut vm.atoms)
         .and_then(|(ast, root)| makepad_js::compiler::compile_script(&ast, root, &vm.atoms, &mut vm.heap, file));
     let func = compiled.map_err(|e| vm.throw_error(ErrorKind::SyntaxError, &e.message))?;
-    let script = vm.alloc_object(Some(vm.realm.function_proto), ObjectKind::Closure {
-        func, upvalues: vec![], home_object: None, field_init: None, is_arrow: false,
-    });
+    let script = vm.alloc_script_closure(func);
     let global = JsValue::from_obj(cx.vm.global);
     let f = cx.call(JsValue::from_obj(script), global, &[])?;
     f.as_obj().ok_or_else(|| cx.vm.type_error("not a function"))
@@ -282,7 +280,7 @@ fn answer(vm: &mut Vm, h: &mut WebHost, want: Want, reply: Result<CacheReply, Ca
             let id = h.fresh_id();
             let class = state(h).classes.map_or(HostClassId(0), |(_, c)| c);
             state(h).names.insert(id, name);
-            JsValue::from_obj(vm.alloc_object(Some(h.protos["Cache"]), ObjectKind::Host { class_id: class, data_id: id, internal: vec![] }))
+            JsValue::from_obj(vm.alloc_host_object(Some(h.protos["Cache"]), class, id, vec![]))
         }
         (_, CacheReply::Bool(b)) => JsValue::from_bool(b),
         (_, CacheReply::Unit) => JsValue::UNDEFINED,

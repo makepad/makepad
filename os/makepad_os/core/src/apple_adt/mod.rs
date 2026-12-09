@@ -11,6 +11,7 @@
 use crate::apple_silicon::{AicGen, AicNode, FbFormat};
 use crate::dtb::{DtbMemRegion, DtbRegionList, DTB_MAX_REGIONS};
 
+pub mod display;
 mod fdt;
 pub mod hw;
 #[cfg(test)]
@@ -18,8 +19,9 @@ mod tests;
 #[cfg(test)]
 mod tests_m4;
 
+pub use display::{AdtDartPt, AdtDisplayDart, AdtDisplayGraph, AdtDisplayPipe, AdtDptxPhy, AdtHdmiHpd, DisplayPipeId, MAX_DISPLAY_PIPES};
 pub use fdt::synthesize_apple_fdt;
-pub use hw::{AdtAnsNvme, AdtCpuWake, AdtPcie, AdtPciePort, PcieRangeSpec, MAX_PCIE_PORTS, MAX_PCIE_RANGES, MAX_USB_PORTS};
+pub use hw::{AdtAnsNvme, AdtCpuWake, AdtPcie, AdtPciePort, AdtTunable32, PcieRangeSpec, MAX_DART_TUNABLES, MAX_PCIE_PORTS, MAX_PCIE_RANGES, MAX_USB_PORTS};
 
 pub const ADT_MAX_DEPTH: usize = 16;
 pub const MAX_FDT_SIZE: usize = 2 << 20;
@@ -116,6 +118,7 @@ pub struct AdtHardwareSummary {
     pub usb_hosts: [Option<AdtUsbPort>; MAX_USB_PORTS],
     /// `/arm-io/smc` registers in ADT order: the coprocessor's ASC block first.
     pub smc: [Option<Region>; 4],
+    pub smc_asc_v6: bool,
     pub reserved: DtbRegionList,
 }
 #[derive(Clone, Copy, Debug)]
@@ -157,6 +160,18 @@ impl<'a> AdtNode<'a> {
     pub fn prop(&self, key: &str) -> Option<&'a [u8]> { self.properties().find(|&(name, _)| name == key).map(|(_, v)| v) }
     fn u32(&self, key: &str) -> Option<u32> { word(self.prop(key)?) }
     fn text(&self, key: &str) -> Option<&'a str> { string(self.prop(key)?) }
+    /// Iterate word-sized ADT tunables in firmware order, including repeated offsets.
+    fn tunables32(&self, key: &str) -> impl Iterator<Item = AdtTunable32> + 'a {
+        self.prop(key).unwrap_or_default().chunks_exact(24).filter_map(|r| {
+            let offset = word(&r[..4])?;
+            if offset % 4 != 0 || word(&r[4..8])? != 4 { return None; }
+            Some(AdtTunable32 {
+                offset,
+                mask: u32::try_from(number(&r[8..16])?).ok()?,
+                value: u32::try_from(number(&r[16..])?).ok()?,
+            })
+        })
+    }
     fn child_cells(&self, key: &str) -> Result<u32> { self.prop(key).map_or(Ok(2), |v| word(v).ok_or(AdtError::InvalidProperty)) }
     fn compats(&self) -> impl Iterator<Item = &'a str> {
         self.prop("compatible").unwrap_or(&[]).split(|&b| b == 0).filter_map(|s| core::str::from_utf8(s).ok())
@@ -474,6 +489,7 @@ impl AdtView<'_> {
                     }
                 }
                 "smc" => {
+                    hw.smc_asc_v6 = n.compats().any(|c| c == "iop,ascwrap-v6");
                     for (slot, r) in hw.smc.iter_mut().zip(n.regs()?.filter(|r| r.size != 0)) {
                         *slot = Some(translate(r, p)?);
                     }

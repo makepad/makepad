@@ -6,10 +6,23 @@ use crate::{
 use std::sync::Arc;
 
 /// One call per render quantum, with planar channel slices grouped by port.
-/// Unconnected inputs have no channels. Output channels start at zero.
-/// Returning false finishes the processor after delivering the current block.
+/// An input with no actively processing connection has no channels. Output channels start at zero.
+/// A parameter that is constant over the quantum has one value. The return value is the node's
+/// active source flag: false stops the calls once no input is actively processing either.
 pub trait WorkletProcessorBridge: Send {
     fn set_current_frame(&mut self, _frame: u64) {}
+
+    fn has_pending_output(&self) -> bool {
+        false
+    }
+
+    fn due_output_channels(&self, _port: usize) -> usize {
+        0
+    }
+
+    fn collect_pending(&mut self, _outputs: &mut [&mut [&mut [f32]]]) -> bool {
+        false
+    }
 
     fn process(
         &mut self,
@@ -32,11 +45,13 @@ struct Parameter {
     name: String,
     state: AudioParamState,
     values: [f32; RENDER_QUANTUM_FRAMES],
+    len: usize,
 }
 
 pub struct WorkletNodeState {
     pub(crate) number_of_inputs: usize,
     pub(crate) output_channels: Vec<usize>,
+    /// The active source flag: what the processor's last call returned.
     pub(crate) active: bool,
     parameters: Vec<Parameter>,
     processor: Option<Box<dyn WorkletProcessorBridge>>,
@@ -103,6 +118,7 @@ impl WorkletNodeState {
                     max_events,
                 ),
                 values: [0.0; RENDER_QUANTUM_FRAMES],
+                len: RENDER_QUANTUM_FRAMES,
             });
         }
         Ok(Self {
@@ -119,6 +135,10 @@ impl WorkletNodeState {
         self.processor.take();
     }
 
+    pub(crate) fn is_callable(&self) -> bool {
+        self.processor.is_some()
+    }
+
     pub(crate) fn num_params(&self) -> usize {
         self.parameters.len()
     }
@@ -127,53 +147,63 @@ impl WorkletNodeState {
         self.parameters.get_mut(index).map(|p| &mut p.state)
     }
 
+    /// Render one quantum; answers whether the node is actively processing in it: its processor
+    /// still exists and either its active source flag is set or one of its inputs is active.
     pub(crate) fn process(
         &mut self,
         frame: u64,
         sample_rate: f32,
         inputs: &[AudioBus],
-        max_connected_channels: &[usize],
+        input_active: &[bool],
         outputs: &mut [AudioBus],
         has_modulation: &[bool],
         modulation: &[[f32; RENDER_QUANTUM_FRAMES]],
         retire_curve: &mut impl FnMut(Arc<[f32]>),
-    ) {
-        for (bus, &width) in outputs.iter_mut().zip(&self.output_channels) {
-            bus.silence(if width == 0 {
-                inputs[0].channels()
+    ) -> bool {
+        let Some(processor) = self.processor.as_mut() else {
+            for (bus, &width) in outputs.iter_mut().zip(&self.output_channels) {
+                bus.silence(if width == 0 { inputs[0].channels() } else { width });
+            }
+            return false;
+        };
+        let any_input = input_active.iter().any(|&a| a);
+        for (port, (bus, &width)) in outputs.iter_mut().zip(&self.output_channels).enumerate() {
+            let w = if width == 0 {
+                inputs[0].channels().max(processor.due_output_channels(port))
             } else {
                 width
-            });
+            };
+            bus.silence(w);
         }
-        if !self.active {
-            return;
+        if !self.active && !any_input {
+            if processor.has_pending_output() {
+                processor.set_current_frame(frame);
+                return with_outputs(outputs, |output_views| processor.collect_pending(output_views));
+            }
+            return false;
         }
-
         for (index, param) in self.parameters.iter_mut().enumerate() {
-            param.state.compute_quantum(
+            let constant = param.state.compute_quantum(
                 frame,
                 sample_rate,
                 has_modulation[index].then_some(&modulation[index]),
                 &mut param.values,
                 retire_curve,
             );
+            param.len = if constant { 1 } else { RENDER_QUANTUM_FRAMES };
         }
-        let Some(processor) = self.processor.as_mut() else { return };
         processor.set_current_frame(frame);
         self.active = with_slots(self.parameters.len(), |params: &mut [(&str, &[f32])]| {
             for (slot, param) in params.iter_mut().zip(&self.parameters) {
-                let len = match param.state.automation_rate {
-                    AutomationRate::ARate => RENDER_QUANTUM_FRAMES,
-                    AutomationRate::KRate => 1,
-                };
-                *slot = (&param.name, &param.values[..len]);
+                *slot = (&param.name, &param.values[..param.len]);
             }
-            with_inputs(inputs, max_connected_channels, |input_views| {
+            with_inputs(inputs, input_active, |input_views| {
                 with_outputs(outputs, |output_views| {
                     processor.process(input_views, output_views, params)
                 })
             })
         });
+        true
     }
 }
 
@@ -202,13 +232,13 @@ fn with_slots<T: Default>(count: usize, visit: impl FnOnce(&mut [T]) -> bool) ->
 
 fn with_inputs(
     inputs: &[AudioBus],
-    max_connected_channels: &[usize],
+    input_active: &[bool],
     visit: impl FnOnce(&[&[&[f32]]]) -> bool,
 ) -> bool {
     let widths = inputs
         .iter()
-        .zip(max_connected_channels)
-        .map(|(bus, &max)| if max == 0 { 0 } else { bus.channels() });
+        .zip(input_active)
+        .map(|(bus, &active)| if active { bus.channels() } else { 0 });
     let count = widths.clone().sum();
     with_slots(count, |channels: &mut [&[f32]]| {
         with_slots(inputs.len(), |ports: &mut [&[&[f32]]]| {
@@ -271,7 +301,7 @@ mod tests {
         ) -> bool {
             assert!(
                 matches!(self.frame, 0 | 128),
-                "processor called after retirement"
+                "processor called while the node was not actively processing"
             );
             assert_eq!(inputs.len(), 2);
             assert!(
@@ -295,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn worklet_routes_ports_renders_automation_and_finishes_after_false() {
+    fn worklet_routes_ports_renders_automation_and_follows_active_inputs() {
         let sample_rate = 48_000.0;
         let mut graph = AudioGraph::new(sample_rate, 2, AudioLimits::default(), None, None);
         let source = graph.add_node(NodeSpec::ConstantSource).unwrap();
@@ -303,6 +333,8 @@ mod tests {
             unreachable!()
         };
         state.start(0.0).unwrap();
+        // The processor returns false at frame 128; its input stays active until frame 256.
+        state.stop(256.0 / sample_rate as f64).unwrap();
         let descriptor = |name: &str, default_value, automation_rate| WorkletParameter {
             name: name.into(),
             default_value,
@@ -369,7 +401,12 @@ mod tests {
                     _ => 0.0,
                 };
                 assert_eq!(left[i], expected_gain, "gain at block {block} frame {i}");
-                let expected_bias = if block < 2 && i > 0 { 0.25 } else { 0.0 };
+                if block < 2 && i == 0 {
+                    // W3C: NaN flows between nodes; only the device output sanitizes it.
+                    assert!(right[i].is_nan(), "NaN reaches the destination at block {block}");
+                    continue;
+                }
+                let expected_bias = if block < 2 { 0.25 } else { 0.0 };
                 assert_eq!(right[i], expected_bias, "bias at block {block} frame {i}");
             }
         }

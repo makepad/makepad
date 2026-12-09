@@ -79,8 +79,12 @@ pub(crate) fn serialize_edges_and_layers(
         .map(str::to_owned).unwrap_or_else(|| images(&b.background_images)),
     "background-size" => list_layers(&b.background_sizes, bg_size),
     "background-position" => list_layers(&b.background_positions, position),
-    "background-position-x" => list_layers(&b.bg_position_axis(false), lp_computed),
-    "background-position-y" => list_layers(&b.bg_position_axis(true), lp_computed),
+    "background-position-x" | "background-position-y" => {
+        let is_y = key == "background-position-y";
+        let id = if is_y { PropId::BackgroundPositionY } else { PropId::BackgroundPositionX };
+        b.ext.as_ref().and_then(|e| e.extra(id)).map(str::to_owned)
+            .unwrap_or_else(|| list_layers(&b.bg_position_axis(is_y), lp_computed))
+    }
     "background-repeat" => list_layers(&b.background_repeats, bg_repeat),
     "background-origin" => list_layers(&b.background_origins, |o| keyword(*o)),
     "background-clip" => b.ext.as_ref().and_then(|e| e.bg_clips_css.as_ref())

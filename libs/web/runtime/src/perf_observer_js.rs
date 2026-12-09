@@ -9,14 +9,16 @@
 //! Cost: queueing an entry is a push plus one check per live observer; observer callbacks run in
 //! the lane's turn step, one task per observer with buffered entries, each followed by a
 //! microtask checkpoint. Lifecycle entries (navigation, paint) are checked once per turn.
-use crate::js_host::{arg, field, method, own, prop, with_host, WebHost};
+#![forbid(unsafe_code)]
+
+use crate::js_host::{accessor, arg, field, method, own, prop, with_host, WebHost};
 use crate::messaging_js::{define_interface, dyn_id, illegal, new_proto, NO_CLASS};
 use crate::scripts::ReadyState;
 use crate::session::{Events, PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId, ObjectKind, PropFlags};
-use makepad_web_net::Url;
+use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId, PropFlags};
+use makepad_web_net::{HttpProtocol, NetTiming, Url};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -37,7 +39,15 @@ pub(crate) enum PerfEntryKind {
 pub(crate) struct ResourceTimingData {
     pub initiator_type: &'static str,
     pub next_hop_protocol: String,
+    pub delivery_type: &'static str,
+    pub redirect_start: f64,
+    pub redirect_end: f64,
     pub fetch_start: f64,
+    pub domain_lookup_start: f64,
+    pub domain_lookup_end: f64,
+    pub connect_start: f64,
+    pub secure_connection_start: f64,
+    pub connect_end: f64,
     pub request_start: f64,
     pub response_start: f64,
     pub response_end: f64,
@@ -46,6 +56,34 @@ pub(crate) struct ResourceTimingData {
     pub decoded_body_size: u64,
     pub response_status: u16,
     pub tao_passed: bool,
+}
+
+pub(crate) struct ResourceNetSample {
+    pub initiator_type: &'static str,
+    pub requested_url: Url,
+    pub final_url: Url,
+    pub same_origin_chain: bool,
+    pub headers: Vec<(String, String)>,
+    pub status: u16,
+    pub timing: NetTiming,
+    pub redirect_count: u8,
+    pub decoded_bytes: usize,
+    pub wall_elapsed_ms: f64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NavDocMeta {
+    pub initial_url: String,
+    pub nav_type: &'static str,
+    pub status: u16,
+    pub encoded_body_size: u64,
+    pub decoded_body_size: u64,
+}
+
+impl Default for NavDocMeta {
+    fn default() -> Self {
+        Self { initial_url: String::new(), nav_type: "navigate", status: 200, encoded_body_size: 0, decoded_body_size: 0 }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -106,7 +144,8 @@ pub(crate) struct PerfObserverState {
     pub class_entry_list: HostClassId,
     resource_count: usize,
     overflow_logged: bool,
-    interactive_at: Option<f64>,
+    pub nav_meta: NavDocMeta,
+    pub nav_obj: Option<ObjId>,
     paint_emitted: bool,
     nav_emitted: bool,
 }
@@ -115,7 +154,7 @@ impl Default for PerfObserverState {
     fn default() -> Self {
         Self { entries: Vec::new(), resource_buffer_size: 250, observers: BTreeMap::new(), delivery_queued: false,
             class_observer: NO_CLASS, class_entry_list: NO_CLASS, resource_count: 0, overflow_logged: false,
-            interactive_at: None, paint_emitted: false, nav_emitted: false }
+            nav_meta: NavDocMeta::default(), nav_obj: None, paint_emitted: false, nav_emitted: false }
     }
 }
 
@@ -126,6 +165,7 @@ impl PerfObserverState {
 
     /// A registered observer is held by the document's performance object.
     pub(crate) fn mark_roots(&self, tr: &mut GcTracer<'_>) {
+        if let Some(obj) = self.nav_obj { tr.mark_obj(obj); }
         for o in self.observers.values().filter(|o| o.observing || !o.buffer.is_empty()) {
             tr.mark_obj(o.obj);
             tr.mark_obj(o.callback);
@@ -159,23 +199,90 @@ pub(crate) fn queue_entry(h: &mut WebHost, rec: PerfEntryRecord) {
     p.entries.push(rec);
 }
 
-/// A subresource response that arrived for the document (Resource Timing §4.5).
-pub(crate) fn record_resource(h: &mut WebHost, initiator_type: &'static str, url: &Url, headers: &[(String, String)], status: u16, body_len: usize) {
+fn ms(us: u32) -> f64 { f64::from(us) / 1000.0 }
+fn coarsen(value: f64) -> f64 { (value * 200.0).floor() / 200.0 }
+fn phase_sum(nt: &NetTiming) -> f64 {
+    ms(nt.dns_us) + ms(nt.tcp_us) + ms(nt.tls_us) + ms(nt.ttfb_us) + ms(nt.download_us)
+}
+pub(crate) fn net_lead_ms(nt: &NetTiming) -> f64 { ms(nt.total_us).max(phase_sum(nt)) }
+fn alpn_protocol_str(proto: HttpProtocol) -> String {
+    match proto {
+        HttpProtocol::Local | HttpProtocol::Unknown => String::new(),
+        other => other.as_str().into(),
+    }
+}
+
+pub(crate) fn encoded_body_size(headers: &[(String, String)], transfer: usize, decoded: usize) -> u64 {
+    if headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && !v.trim().eq_ignore_ascii_case("identity")) {
+        let header_len = headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+        transfer.saturating_sub(header_len).max(1).min(transfer) as u64
+    } else {
+        decoded as u64
+    }
+}
+
+pub(crate) fn init_navigation(h: &mut WebHost, meta: NavDocMeta) { h.sub.wiz.perf.nav_meta = meta; }
+
+/// Timing of a completed subresource, anchored at the page clock's response end.
+pub(crate) fn record_resource_from_net(h: &mut WebHost, sample: ResourceNetSample) {
+    let nt = &sample.timing;
     let now = h.clock.coarsened_now();
+    let sum = phase_sum(nt);
+    let span = net_lead_ms(nt).max(sample.wall_elapsed_ms).min(now);
+    let scale = if sum > span && sum > 0.0 { span / sum } else { 1.0 };
+    let start = coarsen((now - span).max(0.0));
     let doc_origin = h.page.origin.to_string();
-    let tao_passed = url.origin() == h.page.origin || headers.iter()
+    let tao_passed = (sample.same_origin_chain && sample.final_url.origin() == h.page.origin) || sample.headers.iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("timing-allow-origin"))
         .flat_map(|(_, v)| v.split(','))
         .any(|v| v.trim() == "*" || v.trim() == doc_origin);
-    let size = body_len as u64;
-    let (keep, zero) = (|v: u64| if tao_passed { v } else { 0 }, |v: f64| if tao_passed { v } else { 0. });
+    let phase = |offset| if tao_passed { coarsen(start + offset * scale).min(now) } else { 0.0 };
+    let dns = ms(nt.dns_us);
+    let tcp = dns + ms(nt.tcp_us);
+    let connect = tcp + ms(nt.tls_us);
+    let redirect = if sample.redirect_count > 0 { phase(0.0) } else { 0.0 };
+    let encoded = if tao_passed { encoded_body_size(&sample.headers, nt.transfer_bytes, sample.decoded_bytes) } else { 0 };
     let data = ResourceTimingData {
-        initiator_type, next_hop_protocol: if tao_passed { "http/1.1".into() } else { String::new() },
-        fetch_start: now, request_start: zero(now), response_start: zero(now), response_end: now,
-        transfer_size: keep(size + 300), encoded_body_size: keep(size), decoded_body_size: keep(size),
-        response_status: if tao_passed { status } else { 0 }, tao_passed,
+        initiator_type: sample.initiator_type, delivery_type: "",
+        next_hop_protocol: if tao_passed { alpn_protocol_str(nt.protocol) } else { String::new() },
+        redirect_start: redirect, redirect_end: redirect, fetch_start: start, domain_lookup_start: phase(0.0),
+        domain_lookup_end: phase(dns), connect_start: phase(dns), connect_end: phase(connect),
+        secure_connection_start: if nt.connection_reused || nt.tls_us == 0 { 0.0 } else { phase(tcp) },
+        request_start: phase(connect), response_start: phase(connect + ms(nt.ttfb_us)), response_end: now,
+        transfer_size: if tao_passed { (nt.transfer_bytes as u64).max(encoded) } else { 0 },
+        encoded_body_size: encoded, decoded_body_size: if tao_passed { sample.decoded_bytes as u64 } else { 0 },
+        response_status: if tao_passed { sample.status } else { 0 }, tao_passed,
     };
-    queue_entry(h, PerfEntryRecord { name: url.to_string(), kind: PerfEntryKind::Resource(data), start_time: now, duration: 0. });
+    queue_entry(h, PerfEntryRecord { name: sample.requested_url.to_string(), kind: PerfEntryKind::Resource(data),
+        start_time: start, duration: (now - start).max(0.0) });
+}
+
+fn build_navigation_entry(h: &WebHost) -> PerfEntryRecord {
+    let marks = &h.page.timing;
+    let meta = &h.sub.wiz.perf.nav_meta;
+    let nt = marks.net_timing.unwrap_or_default();
+    let dns = ms(nt.dns_us);
+    let tcp = dns + ms(nt.tcp_us);
+    let connect = coarsen(tcp + ms(nt.tls_us));
+    let response_start = coarsen(connect + ms(nt.ttfb_us));
+    let response_end = coarsen(response_start + ms(nt.download_us)).max(coarsen(net_lead_ms(&nt)));
+    let resource = ResourceTimingData {
+        initiator_type: "navigation", next_hop_protocol: alpn_protocol_str(nt.protocol), delivery_type: "",
+        redirect_start: 0.0, redirect_end: 0.0, fetch_start: 0.0, domain_lookup_start: 0.0,
+        domain_lookup_end: coarsen(dns), connect_start: coarsen(dns),
+        secure_connection_start: if nt.connection_reused || nt.tls_us == 0 { 0.0 } else { coarsen(tcp) },
+        connect_end: connect, request_start: connect, response_start, response_end, transfer_size: nt.transfer_bytes as u64,
+        encoded_body_size: meta.encoded_body_size, decoded_body_size: meta.decoded_body_size, response_status: meta.status, tao_passed: true,
+    };
+    let mut previous = response_end;
+    let mut milestone = |offset: Option<f64>| offset.map_or(0.0, |v| { previous = coarsen(v).max(previous); previous });
+    let nav = NavigationTimingData {
+        resource, dom_interactive: milestone(marks.dom_interactive_ms), dom_content_loaded_start: milestone(marks.dcl_start_ms),
+        dom_content_loaded_end: milestone(marks.dcl_end_ms), dom_complete: milestone(marks.dom_complete_ms),
+        load_event_start: milestone(marks.load_start_ms), load_event_end: milestone(marks.load_end_ms),
+        nav_type: meta.nav_type, redirect_count: u16::from(marks.redirect_count),
+    };
+    PerfEntryRecord { name: meta.initial_url.clone(), start_time: 0.0, duration: nav.load_event_end, kind: PerfEntryKind::Navigation(nav) }
 }
 
 /// A task the lane ran: a long task entry when it took more than 50 ms.
@@ -192,7 +299,7 @@ pub(crate) fn has_pending(h: &WebHost) -> bool {
     let p = &h.sub.wiz.perf;
     let watched = |ty| p.observers.values().any(|o| o.observing && o.types.contains(&ty));
     p.delivery_queued || (!p.paint_emitted && h.has_rendered_once && watched("paint"))
-        || (!p.nav_emitted && h.ready_state == ReadyState::Complete && watched("navigation"))
+        || (!p.nav_emitted && h.ready_state == ReadyState::Complete && h.page.timing.load_end_ms.is_some() && watched("navigation"))
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
@@ -234,6 +341,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         ("PerformanceResourceTiming", "PerformanceEntry"), ("PerformanceNavigationTiming", "PerformanceResourceTiming")] {
         define_interface(vm, h, name, parent, illegal);
     }
+    install_legacy_navigation(vm, h);
     let perf = h.protos["Performance"];
     method(vm, perf, "getEntries", 0, |cx, _, _| timeline(cx, None, None));
     method(vm, perf, "getEntriesByType", 1, |cx, _, a| { let ty = cx.to_string(arg(a, 0))?.to_string(); timeline(cx, None, Some(ty)) });
@@ -251,6 +359,31 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     });
 }
 
+fn legacy_navigation_type(h: &WebHost) -> f64 {
+    match h.sub.wiz.perf.nav_meta.nav_type { "reload" => 1.0, "back_forward" => 2.0, _ => 0.0 }
+}
+
+fn install_legacy_navigation(vm: &mut Vm, h: &mut WebHost) {
+    let proto = define_interface(vm, h, "PerformanceNavigation", "", illegal);
+    let ctor = own(vm, proto, "constructor").as_obj().unwrap();
+    for (name, value) in [("TYPE_NAVIGATE", 0.), ("TYPE_RELOAD", 1.), ("TYPE_BACK_FORWARD", 2.), ("TYPE_RESERVED", 255.)] {
+        let key = vm.atoms.intern(name);
+        for obj in [proto, ctor] { vm.define_value(obj, key, JsValue::number(value), PropFlags(PropFlags::ENUMERABLE)); }
+    }
+    accessor(vm, proto, "type", Some(|cx, _, _| with_host(cx, |_, h| Ok(JsValue::number(legacy_navigation_type(h))))), None);
+    accessor(vm, proto, "redirectCount", Some(|cx, _, _| with_host(cx, |_, h| Ok(JsValue::number(f64::from(h.page.timing.redirect_count))))), None);
+    method(vm, proto, "toJSON", 0, |cx, _, _| with_host(cx, |vm, h| {
+        let out = vm.new_object();
+        num(vm, out, "type", legacy_navigation_type(h));
+        num(vm, out, "redirectCount", f64::from(h.page.timing.redirect_count));
+        Ok(JsValue::from_obj(out))
+    }));
+    accessor(vm, h.protos["Performance"], "navigation", Some(|cx, _, _| with_host(cx, |vm, h| {
+        let obj = h.sub.wiz.perf.nav_obj.get_or_insert_with(|| vm.alloc_ordinary(Some(h.protos["PerformanceNavigation"])));
+        Ok(JsValue::from_obj(*obj))
+    })), None);
+}
+
 fn observer_id(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<u64> {
     dyn_id(vm, t, h.sub.wiz.perf.class_observer).filter(|id| h.sub.wiz.perf.observers.contains_key(id))
         .ok_or_else(|| vm.type_error("Illegal invocation"))
@@ -263,7 +396,7 @@ fn construct(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue>
     with_host(cx, |vm, h| {
         let id = h.fresh_id();
         let class_id = h.sub.wiz.perf.class_observer;
-        let obj = vm.alloc_object(Some(proto), ObjectKind::Host { class_id, data_id: id, internal: vec![] });
+        let obj = vm.alloc_host_object(Some(proto), class_id, id, vec![]);
         h.sub.wiz.perf.observers.insert(id, LivePerfObserver { obj, callback: callback.as_obj().unwrap(), types: Vec::new(),
             mode: ObserveMode::Unset, buffer: Vec::new(), observing: false });
         Ok(JsValue::from_obj(obj))
@@ -321,11 +454,12 @@ fn text(vm: &mut Vm, o: ObjId, key: &str, v: &str) { let s = vm.new_string(v); f
 fn resource_fields(vm: &mut Vm, o: ObjId, r: &ResourceTimingData) {
     text(vm, o, "initiatorType", r.initiator_type);
     text(vm, o, "nextHopProtocol", &r.next_hop_protocol);
+    text(vm, o, "deliveryType", r.delivery_type);
     text(vm, o, "renderBlockingStatus", "non-blocking");
-    let tao = |v: f64| if r.tao_passed { v } else { 0. };
-    for (key, v) in [("workerStart", 0.), ("redirectStart", 0.), ("redirectEnd", 0.), ("fetchStart", r.fetch_start),
-        ("domainLookupStart", tao(r.fetch_start)), ("domainLookupEnd", tao(r.fetch_start)), ("connectStart", tao(r.fetch_start)),
-        ("connectEnd", tao(r.fetch_start)), ("secureConnectionStart", 0.), ("requestStart", r.request_start),
+    debug_assert!(r.tao_passed || (r.response_status == 0 && r.next_hop_protocol.is_empty()));
+    for (key, v) in [("workerStart", 0.), ("redirectStart", r.redirect_start), ("redirectEnd", r.redirect_end), ("fetchStart", r.fetch_start),
+        ("domainLookupStart", r.domain_lookup_start), ("domainLookupEnd", r.domain_lookup_end), ("connectStart", r.connect_start),
+        ("connectEnd", r.connect_end), ("secureConnectionStart", r.secure_connection_start), ("requestStart", r.request_start),
         ("responseStart", r.response_start), ("responseEnd", r.response_end), ("transferSize", r.transfer_size as f64),
         ("encodedBodySize", r.encoded_body_size as f64), ("decodedBodySize", r.decoded_body_size as f64),
         ("responseStatus", f64::from(r.response_status))] {
@@ -339,7 +473,7 @@ fn entry_object(vm: &mut Vm, h: &WebHost, rec: &PerfEntryRecord) -> JsValue {
         PerfEntryKind::Paint => "PerformancePaintTiming", PerfEntryKind::LongTask => "PerformanceLongTaskTiming",
         PerfEntryKind::Resource(_) => "PerformanceResourceTiming", PerfEntryKind::Navigation(_) => "PerformanceNavigationTiming",
     };
-    let o = vm.alloc_object(Some(h.protos[proto]), ObjectKind::Ordinary);
+    let o = vm.alloc_ordinary(Some(h.protos[proto]));
     vm.temp_roots.push(JsValue::from_obj(o));
     text(vm, o, "name", &rec.name);
     text(vm, o, "entryType", rec.entry_type());
@@ -381,6 +515,10 @@ fn timeline(cx: &mut JsContext, name: Option<String>, ty: Option<String>) -> JsR
     with_host(cx, |vm, h| {
         emit_lifecycle_entries(h);
         let mut records: Vec<PerfEntryRecord> = h.sub.wiz.perf.entries.iter().filter(|r| matches(r, &name, &ty)).cloned().collect();
+        if !h.sub.wiz.perf.nav_emitted && ty.as_deref().is_none_or(|t| t == "navigation") {
+            let nav = build_navigation_entry(h);
+            if matches(&nav, &name, &ty) { records.push(nav); }
+        }
         records.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
         Ok(entry_array(vm, h, &records))
     })
@@ -401,10 +539,10 @@ fn list_entries(cx: &mut JsContext, t: JsValue, name: Option<String>, ty: Option
     with_host(cx, |vm, h| {
         dyn_id(vm, t, h.sub.wiz.perf.class_entry_list).ok_or_else(|| vm.type_error("Illegal invocation"))?;
         let all = crate::js_host::internal(vm, t, 0);
-        let len = match all.as_obj().map(|o| &vm.heap.obj(o).kind) { Some(ObjectKind::Array { elements, .. }) => elements.len(), _ => 0 };
+        let len = all.as_obj().and_then(|o| vm.array_elements(o)).map_or(0, <[JsValue]>::len);
         let mut out = Vec::new();
         for i in 0..len {
-            let Some(ObjectKind::Array { elements, .. }) = all.as_obj().map(|o| &vm.heap.obj(o).kind) else { break };
+            let Some(elements) = all.as_obj().and_then(|o| vm.array_elements(o)) else { break };
             let Some(e) = elements[i].as_obj() else { continue };
             let read = |vm: &mut Vm, key: &str| { let v = own(vm, e, key); v.as_str_id().map(|s| vm.str_of(s).to_string()) };
             let (n, k) = (read(vm, "name").unwrap_or_default(), read(vm, "entryType").unwrap_or_default());
@@ -447,7 +585,7 @@ impl PageSession {
                     let entries = entry_array(vm, h, &records);
                     let class_id = h.sub.wiz.perf.class_entry_list;
                     let proto = h.protos["PerformanceObserverEntryList"];
-                    Ok(JsValue::from_obj(vm.alloc_object(Some(proto), ObjectKind::Host { class_id, data_id: 0, internal: vec![entries] })))
+                    Ok(JsValue::from_obj(vm.alloc_host_object(Some(proto), class_id, 0, vec![entries])))
                 });
                 let r = list.and_then(|list| { cx.root(list); cx.call(callback, obj, &[list, obj]) });
                 cx.root_reset(mark);
@@ -464,22 +602,14 @@ impl PageSession {
 /// The navigation entry once the document is complete, and the paint entries once it painted.
 fn emit_lifecycle_entries(h: &mut WebHost) {
     let now = h.clock.coarsened_now();
-    if h.ready_state != ReadyState::Loading && h.sub.wiz.perf.interactive_at.is_none() { h.sub.wiz.perf.interactive_at = Some(now); }
     if !h.sub.wiz.perf.paint_emitted && h.has_rendered_once {
         h.sub.wiz.perf.paint_emitted = true;
         for name in ["first-paint", "first-contentful-paint"] {
             queue_entry(h, PerfEntryRecord { name: name.into(), kind: PerfEntryKind::Paint, start_time: now, duration: 0. });
         }
     }
-    if h.sub.wiz.perf.nav_emitted || h.ready_state != ReadyState::Complete { return; }
-    h.sub.wiz.perf.nav_emitted = true;
-    let interactive = h.sub.wiz.perf.interactive_at.unwrap_or(now);
-    let resource = ResourceTimingData { initiator_type: "navigation", next_hop_protocol: "http/1.1".into(), fetch_start: 0.,
-        request_start: 0., response_start: 0., response_end: interactive, transfer_size: 0, encoded_body_size: 0,
-        decoded_body_size: 0, response_status: 200, tao_passed: true };
-    let nav = NavigationTimingData { resource, dom_interactive: interactive, dom_content_loaded_start: interactive,
-        dom_content_loaded_end: interactive, dom_complete: now, load_event_start: now, load_event_end: now,
-        nav_type: "navigate", redirect_count: 0 };
-    let name = h.page.url.to_string();
-    queue_entry(h, PerfEntryRecord { name, kind: PerfEntryKind::Navigation(nav), start_time: 0., duration: now });
+    if !h.sub.wiz.perf.nav_emitted && h.ready_state == ReadyState::Complete && h.page.timing.load_end_ms.is_some() {
+        h.sub.wiz.perf.nav_emitted = true;
+        queue_entry(h, build_navigation_entry(h));
+    }
 }

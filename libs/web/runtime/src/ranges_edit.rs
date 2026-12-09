@@ -146,6 +146,7 @@ pub(super) fn contents(vm: &mut Vm, h: &mut WebHost, id: u64, mode: &str) -> JsR
     apply(vm, h, list, out, edit)?;
     if edit {
         h.ranges.insert(id, LiveRange::collapsed(at));
+        h.bump_reap_epoch();
     }
     Ok(out)
 }
@@ -185,6 +186,7 @@ pub(super) fn insert_node(vm: &mut Vm, h: &mut WebHost, id: u64, n: NodeId) -> J
             node: parent,
             offset,
         };
+        h.bump_reap_epoch();
     }
     Ok(())
 }
@@ -226,5 +228,6 @@ pub(super) fn surround(vm: &mut Vm, h: &mut WebHost, id: u64, n: NodeId) -> JsRe
             end: after(&h.page.dom, n).unwrap(),
         },
     );
+    h.bump_reap_epoch();
     Ok(())
 }

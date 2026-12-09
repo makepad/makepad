@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Live `contentEditable` editing: the editing host of a node (`contenteditable`, `designMode`),
 //! the caret and selection on `WebHost::selected_range` with its direction, typing, deletion,
 //! paragraph and line breaks, caret movement, IME composition and the per-host undo history.
@@ -120,6 +121,18 @@ fn explicit(dom: &Dom, n: NodeId) -> Option<Option<EditableMode>> {
         "false" => None,
         _ => return None,
     })
+}
+
+/// The nearest valid contenteditable declaration determines inherited editability.
+pub(crate) fn is_editable(dom: &Dom, n: NodeId) -> bool {
+    std::iter::once(n).chain(dom.ancestors(n)).find_map(|node| explicit(dom, node)).flatten().is_some()
+}
+
+pub(crate) fn invalidate_focus_text_overflow(h: &mut WebHost, node: NodeId) {
+    if h.styles.elements.get(&node).is_some_and(|s| s.box_style.text_overflow != makepad_web_css::TextOverflow::Clip)
+        && is_editable(&h.page.dom, node) {
+        h.dirty.layout = true;
+    }
 }
 
 pub(crate) fn document_element(dom: &Dom, doc: NodeId) -> Option<NodeId> {

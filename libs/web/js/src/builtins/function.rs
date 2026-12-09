@@ -44,11 +44,11 @@ pub(crate) fn sloppy_fn_prop(vm: &mut Vm, key: Atom, receiver: JsValue) -> Optio
     let callee = receiver.as_obj()?;
     let ObjectKind::Closure { func, .. } = vm.heap.obj(callee).kind else { return None };
     let code = vm.heap.func(func);
-    if code.strict
+    if code.strict()
         || code.kind != crate::bytecode::FuncKind::Normal
-        || code.is_arrow
-        || code.is_async
-        || code.is_generator
+        || code.is_arrow()
+        || code.is_async()
+        || code.is_generator()
     {
         return None;
     }
@@ -62,12 +62,12 @@ pub(crate) fn sloppy_fn_prop(vm: &mut Vm, key: Atom, receiver: JsValue) -> Optio
         i -= 1;
         let caller = &vm.frames[i];
         let cc = vm.heap.func(caller.func);
-        if cc.is_eval && !cc.strict {
+        if cc.is_eval() && !cc.strict() {
             continue;
         }
-        if cc.strict
-            || cc.is_async
-            || cc.is_generator
+        if cc.strict()
+            || cc.is_async()
+            || cc.is_generator()
             || matches!(cc.kind, crate::bytecode::FuncKind::Script | crate::bytecode::FuncKind::Module)
         {
             return Some(JsValue::NULL);
@@ -102,12 +102,12 @@ pub(crate) fn create_dynamic_function(
         if args.is_empty() {
             let empty = JsValue::from_str_id(cx.vm.empty_str);
             let id = hook(cx, empty, "Function", false)?.expect("Function hook returns StrId");
-            parts.push(cx.vm.heap.str(id).clone());
+            parts.push(cx.vm.heap.str_rc(id));
         }
         for &arg in args {
             cx.vm.tick()?;
             let id = hook(cx, arg, "Function", false)?.expect("Function hook returns StrId");
-            parts.push(cx.vm.heap.str(id).clone());
+            parts.push(cx.vm.heap.str_rc(id));
         }
     } else {
         for &arg in args { cx.vm.tick()?; parts.push(cx.to_string(arg)?); }
@@ -137,8 +137,8 @@ fn compile_function_parts(
 ) -> JsResult<JsValue> {
     let vm = &mut *cx.vm;
     vm.check_alloc(params.len().saturating_add(body.len()))?;
-    let active_module = vm.frames.last().and_then(|f| vm.heap.func(f.func).module_id);
-    let filename = vm.heap.alloc_string(std::rc::Rc::from("<Function>"));
+    let active_module = vm.frames.last().and_then(|f| vm.heap.func(f.func).module_id());
+    let filename = vm.heap.alloc_str("<Function>");
     let compiled = crate::parser::parse_function_flags(params, body, &mut vm.atoms, is_async, is_generator)
         .and_then(|(ast, root)| {
             crate::compiler::compile(
@@ -189,10 +189,7 @@ fn bind(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) -> JsResult<JsV
     let name = if name.is_string() { cx.to_string(name)?.to_string() } else { String::new() };
     let vm = &mut *cx.vm;
     let length = (target_len - bound_args.len() as f64).max(0.0);
-    let obj = vm.alloc_object(
-        proto,
-        ObjectKind::BoundFn { target, bound_this: arg(args, 0), bound_args },
-    );
+    let obj = vm.alloc_bound_fn(proto, target, arg(args, 0), bound_args);
     let name = vm.new_string(&format!("bound {name}"));
     let fn_shape = vm.realm.fn_shape;
     vm.heap.obj_mut(obj).init_inline_2(fn_shape, JsValue::number(length), name);
@@ -207,8 +204,8 @@ fn to_string(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]) -> JsResu
     if this.as_obj().is_some_and(|o| cx.vm.is_proxy(o)) { return Ok(cx.vm.new_string(&format!("function () {body}"))); }
     // Script functions answer with their exact source text.
     if let Some(ObjectKind::Closure { func, .. }) = this.as_obj().map(|o| &cx.vm.heap.obj(o).kind) {
-        if let Some(source) = cx.vm.heap.func(*func).source {
-            let text = cx.vm.heap.str(source.text).clone();
+        if let Some(source) = cx.vm.heap.func(*func).source() {
+            let text = cx.vm.heap.str_buf(source.text);
             // A function that is its whole source needs no new string.
             if source.start == 0 && source.end as usize == text.len() {
                 return Ok(JsValue::from_str_id(source.text));

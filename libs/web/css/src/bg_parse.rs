@@ -1,6 +1,6 @@
+#![forbid(unsafe_code)]
 //! Background values (Backgrounds 3, Images 3): layered images, sizes, positions, repeats and boxes, the `background`
 //! shorthand, `<position>` (shared with `object-position`) and box shadows.
-#![forbid(unsafe_code)]
 
 use crate::gradient::{parse_gradient, Gradient};
 use crate::layout_props::BackgroundClip;
@@ -742,7 +742,8 @@ fn shorthand_layers(value: &[Token], mask: bool, out: &mut Vec<Longhand>) -> Opt
     Some(())
 }
 
-pub(crate) fn parse_box_shadow(v: &[Token], ctx: &LengthCtx, current: Color) -> Option<Vec<BoxShadow>> {
+/// `cc` resolves colors with the element's foreground and color scheme.
+pub(crate) fn parse_box_shadow(v: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Option<Vec<BoxShadow>> {
     if ident_in(v, &["none"]) {
         return Some(Vec::new());
     }
@@ -769,7 +770,7 @@ pub(crate) fn parse_box_shadow(v: &[Token], ctx: &LengthCtx, current: Color) -> 
                 if !lengths.is_empty() {
                     lengths_done = true;
                 }
-                color = Some(parse_color(c, current)?);
+                color = Some(parse_color_ctx(c, cc)?);
             } else {
                 return None;
             }
@@ -782,7 +783,7 @@ pub(crate) fn parse_box_shadow(v: &[Token], ctx: &LengthCtx, current: Color) -> 
             offset_y: lengths[1],
             blur: lengths.get(2).copied().unwrap_or(0.0).max(0.0),
             spread: lengths.get(3).copied().unwrap_or(0.0),
-            color: color.unwrap_or(current),
+            color: color.unwrap_or(cc.current),
             inset,
         });
     }

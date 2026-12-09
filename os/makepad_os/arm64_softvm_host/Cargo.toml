@@ -1,0 +1,20 @@
+[package]
+name = "makepad-os-arm64-softvm-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Host adapters for arm64_softvm: the lazy metadata-only workspace base with a sanitized .git projection, and the OS entropy source"
+publish = false
+
+[lib]
+name = "makepad_os_arm64_softvm_host"
+
+# In-repo path dependencies only, by rule: no external crates.
+[dependencies]
+makepad-os-core = { path = "../core" }
+makepad-os-arm64-softvm = { path = "../arm64_softvm" }
+makepad-os-arm64-softvm-accel = { path = "../arm64_softvm_accel" }
+
+[lints.rust]
+# `--cfg makepad_os` marks a bare-metal MakepadOS build (.cargo/config.toml).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }

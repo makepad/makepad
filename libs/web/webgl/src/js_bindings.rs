@@ -2,7 +2,7 @@
 
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsValue, NativeCallback, ObjId, ObjectKind, PropFlags};
+use makepad_js::{JsContext, JsValue, NativeCallback, ObjId, PropFlags};
 
 use crate::buffers_draw as bd;
 use crate::fbo_rbo as fr;
@@ -294,7 +294,7 @@ pub(crate) fn context_event_ctor(cx: &mut JsContext<'_>, _: JsValue, args: &[JsV
         .and_then(|c| cx.get_named(c, "prototype").ok())
         .and_then(|p| p.as_obj())
         .unwrap_or(cx.vm.realm.object_proto);
-    let obj = cx.vm.alloc_object(Some(proto), ObjectKind::Ordinary);
+    let obj = cx.vm.alloc_ordinary(Some(proto));
     let k_type = cx.vm.atoms.intern("type");
     let k_msg = cx.vm.atoms.intern("statusMessage");
     let v_type = cx.vm.new_string(&ev_type);

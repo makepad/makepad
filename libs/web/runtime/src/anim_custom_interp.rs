@@ -1,6 +1,6 @@
+#![forbid(unsafe_code)]
 //! Sample custom property tracks in their registered computed-value space, keeping the
 //! `attr()` taint (CSS Values 5 §7.7) of every value an animation or a transition shows.
-#![forbid(unsafe_code)]
 use crate::anim_extra::CompositeOp;
 use crate::anim_interp::{lerp, mix_color};
 use crate::dom_adapter::DomElement;
@@ -241,14 +241,17 @@ pub(crate) fn sample_custom_tracks(
     changed
 }
 
-/// Recomputes the animated nodes as `recompute_animated_custom_vars` does, the overrides that
-/// carry `attr()`-derived values staying tainted, then their subtrees.
+/// Recomputes the animated nodes with their custom property overrides, then their subtrees.
+/// Overrides carrying `attr()`-derived values stay `attr()`-tainted, and the names a CSS or
+/// Web animation (not a transition) supplies on a node in `animated` become animation-tainted
+/// (CSS Variables 1 §3.1), which descendants inherit through `var()` and `ident()`.
 pub(crate) fn recompute_animated_custom_vars_tainted(
     dom: &Dom,
     out: &mut Styles,
     engine: &StyleEngine,
     vp: ViewportCtx,
     mut changed: HashMap<NodeId, Vec<CustomOverride>>,
+    animated: &HashMap<NodeId, Vec<String>>,
     animated_nodes: &mut HashSet<NodeId>,
 ) {
     let mut stack: Vec<_> = changed.keys().copied().filter(|&node| {
@@ -259,10 +262,17 @@ pub(crate) fn recompute_animated_custom_vars_tainted(
         let mut tainted = Vec::new();
         for (name, value, t) in changed.remove(&node).unwrap_or_default() {
             if t { tainted.push(name.clone()); }
-            inline.push(Declaration { name, value, important: false });
+            inline.push(Declaration { name, value, raw: None, important: false });
         }
         let parent = dom.parent(node).and_then(|p| out.elements.get(&p));
-        let fresh = engine.compute_style_with_custom_taint(DomElement::new(dom, node), parent, &inline, vp, &tainted);
+        let mut fresh = engine.compute_style_with_custom_taint(DomElement::new(dom, node), parent, &inline, vp, &tainted);
+        if let Some(names) = animated.get(&node) {
+            let mut e = fresh.inherited.ext.as_deref().cloned().unwrap_or_default();
+            for n in names {
+                if !e.anim_taint.contains(n) { e.anim_taint.push(n.clone()); }
+            }
+            Arc::make_mut(&mut fresh.inherited).ext = Some(Arc::new(e));
+        }
         out.elements.insert(node, fresh);
         animated_nodes.insert(node);
         stack.extend(dom.children(node).filter(|&c| dom.element_data(c).is_some()));
@@ -376,5 +386,40 @@ mod tests {
         assert!(parts[2].contains("b.png"), "an untainted keyframe string still becomes a URL: {out}");
         assert_eq!(parts[3], "none", "the attr() string is tainted before the transition: {out}");
         assert_eq!(parts[4], "none", "a discrete transition from a tainted value keeps the taint: {out}");
+    }
+}
+
+/// Cascade 5 §7.3.3: `revert` in a keyframe rolls the property back to the user-agent
+/// origin, the only origin below author animations here; the declaration takes the value
+/// the UA cascade gives `node` (`margin-top: revert` on an `<h1>` is its `0.67em`). `all:
+/// revert` gives every longhand of `all` its UA value, after the `all` declaration, which
+/// keeps reverting a longhand with no serialized value. Cost: one UA-only cascade of `node`,
+/// only for a keyframe that names `revert`.
+pub(crate) fn resolve_keyframe_revert(dom: &Dom, node: NodeId, engine: &StyleEngine, parent: Option<&ComputedStyle>,
+    vp: ViewportCtx, decls: &mut Vec<Declaration>) {
+    let reverts = |d: &Declaration| !d.name.starts_with("--")
+        && matches!(d.value.iter().filter(|t| !matches!(t, Token::Whitespace)).collect::<Vec<_>>().as_slice(),
+            [Token::Ident(v)] if v.eq_ignore_ascii_case("revert"));
+    if !decls.iter().any(reverts) {
+        return;
+    }
+    let ua = engine.compute_ua_property_style(DomElement::new(dom, node), parent, vp);
+    let ua_value = |name: &str| makepad_web_css::serialize_computed_property(&ua, None, None, makepad_web_types::Size::default(), name);
+    for d in std::mem::take(decls) {
+        if !reverts(&d) {
+            decls.push(d);
+        } else if d.name.eq_ignore_ascii_case("all") {
+            let important = d.important;
+            decls.push(d);
+            for name in makepad_web_css::declared_longhands("all: initial;") {
+                let value = ua_value(&name);
+                if !value.is_empty() {
+                    decls.push(Declaration { raw: None, value: tokenize(&value), name, important });
+                }
+            }
+        } else {
+            let value = ua_value(&d.name);
+            decls.push(Declaration { raw: None, value: tokenize(&value), ..d });
+        }
     }
 }

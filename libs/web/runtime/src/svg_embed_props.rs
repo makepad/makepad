@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Picture-element URL resolution, SVG presentation validation, intrinsic sizing, and `#svgView` patching.
 
 use makepad_svg::values::{
@@ -6,6 +7,7 @@ use makepad_svg::values::{
 use makepad_svg::{parse_svg_with, SvgDocument, SvgParseOptions};
 use makepad_web_dom::{ElementData, Namespace};
 use makepad_web_net::Url;
+use makepad_web_types::Size;
 
 pub(crate) fn is_picture_element(e: &ElementData) -> bool {
     (e.ns == Namespace::Svg && e.tag == "svg")
@@ -90,16 +92,63 @@ pub(crate) fn validate_svg_presentation_prop(name: &str, value: &str) -> bool {
 
 /// Root `<svg>` intrinsic sizing metadata (CSS Images 3).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SvgIntrinsic { pub abs_w: Option<f32>, pub abs_h: Option<f32>, pub has_viewbox: bool }
+pub struct SvgIntrinsic {
+    pub abs_w: Option<f32>,
+    pub abs_h: Option<f32>,
+    pub has_viewbox: bool,
+    pub vb_ratio: Option<f32>,
+}
+
+/// SVG 2 intrinsic sizing keeps the natural aspect ratio independent of the two axes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SvgNatural {
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    pub ratio: Option<f32>,
+}
+
+impl From<SvgNatural> for makepad_web_layout::NaturalDims {
+    fn from(n: SvgNatural) -> Self {
+        Self { width: n.width, height: n.height, ratio: n.ratio }
+    }
+}
+
+impl SvgIntrinsic {
+    pub(crate) fn from_parts(abs_w: Option<f32>, abs_h: Option<f32>, viewbox: Option<(f32, f32)>) -> Self {
+        let vb_ratio = viewbox.filter(|&(w, h)| w > 0.0 && h > 0.0).map(|(w, h)| w / h);
+        Self { abs_w, abs_h, has_viewbox: vb_ratio.is_some(), vb_ratio }
+    }
+
+    pub(crate) fn natural(&self) -> SvgNatural {
+        let ratio = match (self.abs_w, self.abs_h) {
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+            _ => self.vb_ratio,
+        };
+        let height = match (self.abs_w, self.abs_h, ratio) {
+            (Some(w), Some(0.0), Some(r)) if w > 0.0 => Some(w / r),
+            _ => self.abs_h,
+        };
+        SvgNatural { width: self.abs_w, height, ratio }
+    }
+}
+
+impl SvgNatural {
+    pub(crate) fn legacy_size(&self, ratio_only: Size) -> Size {
+        match (self.width, self.height) {
+            (Some(w), Some(h)) => Size::new(w, h),
+            (Some(w), None) => Size::new(w, self.ratio.map_or(150.0, |r| w / r)),
+            (None, Some(h)) => Size::new(self.ratio.map_or(300.0, |r| h * r), h),
+            (None, None) if self.ratio.is_some() => ratio_only,
+            (None, None) => Size::new(300.0, 150.0),
+        }
+    }
+}
 
 pub(crate) fn svg_intrinsic_from_doc(doc: &SvgDocument) -> SvgIntrinsic {
     let abs = |l: Option<makepad_svg::values::SvgLen>| {
         l.and_then(|v| v.as_abs_px()).filter(|&v| v.is_finite() && v >= 0.0).map(|v| if v == 0.0 { 0.0 } else { v })
     };
-    SvgIntrinsic {
-        abs_w: abs(doc.width_len), abs_h: abs(doc.height_len),
-        has_viewbox: doc.viewbox.is_some_and(|vb| vb.width > 0.0 && vb.height > 0.0),
-    }
+    SvgIntrinsic::from_parts(abs(doc.width_len), abs(doc.height_len), doc.viewbox.map(|vb| (vb.width, vb.height)))
 }
 
 pub(crate) fn parse_svg_viewbox(raw: &str) -> Option<(f32, f32)> {
@@ -178,3 +227,7 @@ fn patch_root_svg_attrs(source: &str, vb: Option<&str>, par: Option<&str>, tf: O
     out.push_str(&source[body_end..]);
     Some(out)
 }
+
+#[cfg(test)]
+#[path = "e1_runtime_tests.rs"]
+mod e1_tests;

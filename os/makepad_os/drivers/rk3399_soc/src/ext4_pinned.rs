@@ -503,6 +503,10 @@ impl<M: MmioSpace> Ext4PinnedFileDevice<M> {
     pub fn extents(&self) -> &[PinnedExtent] {
         &self.extents
     }
+    pub fn host(&self) -> &DwMmc<M> { &self.mmc }
+
+    pub fn host_mut(&mut self) -> &mut DwMmc<M> { &mut self.mmc }
+
     pub fn into_mmc(self) -> DwMmc<M> {
         self.mmc
     }

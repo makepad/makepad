@@ -12,6 +12,8 @@ use crate::painter::{
 };
 use crate::spatial::{has_fixed_bg, Bounds, FLAG_FIXED_BG};
 use crate::stacking::{has_inline_effects, is_flex_or_grid, is_float, is_hoisted, is_hoisted_inline};
+use crate::stacking_order::z_of;
+use crate::inline_tree::{assign_members, group_of, merge_later, own_decor, split_nested, Ancestry, Chains, Later};
 use crate::windowed::{filter_cull_expand, WindowPainter};
 use makepad_web_css::{BorderCollapse, Display};
 use makepad_web_layout::{CollapsedSeg, LineItem, PaintContent};
@@ -282,15 +284,39 @@ impl<'t> WindowPainter<'t> {
         (pushed, cull)
     }
 
-    fn emit_inline_group(&mut self, block: usize, u: usize, list: &[(usize, usize)], with_sticky: bool, mut cull: Bounds) {
-        let n = &self.tree.nodes[block];
-        let frags: Vec<(usize, Rect)> = list
-            .iter()
-            .filter_map(|&(gl, gi)| match n.lines[gl].items[gi] {
-                LineItem::InlineBox { node, rect } if node == u => Some((gl, rect)),
-                _ => None,
-            })
-            .collect();
+    /// The effect chains (outermost first) of `block`'s line items: the inline boxes that group
+    /// paint, effectful or hoisted.
+    fn effect_chains(&self, block: usize) -> Chains {
+        let tree = self.tree;
+        let keep = |u: usize| has_inline_effects(&tree.nodes[u].style.box_style) || is_hoisted_inline(tree, u);
+        Ancestry::new(tree, block).chains(&keep)
+    }
+
+    /// Paints `list`, members of `u`'s group in document order: each item `u` holds itself in
+    /// place, and each nested effect group as a whole where its first item stands.
+    /// A nested sticky box paints in `u`'s stacking context by its z-index ([`split_nested`]);
+    /// one at or above zero goes to `later`, when given, as in the full walk.
+    fn emit_members(&mut self, block: usize, u: usize, list: &[(usize, usize)], chains: &Chains, cull: Bounds,
+                    mut later: Option<&mut Vec<(usize, Vec<(usize, usize)>)>>) {
+        let tree = self.tree;
+        for (v, items) in split_nested(chains, u, list, |v| is_hoisted_inline(tree, v).then(|| z_of(tree, v)), |it| own_decor(tree, block, u, it)) {
+            match (v, later.as_deref_mut()) {
+                (None, _) => items.iter().for_each(|&(gl, gi)| self.emit_line_item(block, gl, gi, cull)),
+                (Some(v), Some(later)) if is_hoisted_inline(tree, v) && z_of(tree, v) >= 0 => later.push((v, items)),
+                (Some(v), _) => self.emit_inline_group(block, v, &items, is_hoisted_inline(tree, v), cull, chains),
+            }
+        }
+    }
+
+    /// As the full walk's: a sliced mask positions over every fragment of `u` in the block and
+    /// splits the members by fragment, each masking its own or, with boxes reparented into `u`,
+    /// one mask wrapping the whole group; those boxes paint around its line content by z-index,
+    /// in one order with its nested sticky boxes.
+    fn emit_inline_group(&mut self, block: usize, u: usize, list: &[(usize, usize)], with_sticky: bool, mut cull: Bounds,
+                         chains: &Chains) {
+        let tree = self.tree;
+        let (lo, near) = chains.fragments_over(tree, u, list);
+        let frags: Vec<(usize, Rect)> = near.iter().filter(|f| list.binary_search(&(f.0, f.1)).is_ok()).map(|f| (f.0, f.2)).collect();
         let frame = self.outlines.len();
         let mut pushed = 0;
         if with_sticky {
@@ -298,31 +324,68 @@ impl<'t> WindowPainter<'t> {
             pushed += p;
             cull = c;
         }
-        let slice_mask = self.tree.nodes[u].style.box_style.mask().is_some() && frags.len() > 1;
+        let slice_mask = tree.nodes[u].style.box_style.mask().is_some() && chains.fragments(tree, u).len() > 1;
         let (fx_pushed, inner_cull) = self.push_inline_effects(u, !slice_mask, &frags, cull);
         pushed += fx_pushed;
-        if slice_mask {
-            let total_w: f32 = frags.iter().map(|(_, r)| r.width).sum();
-            let mut acc_x = 0.0f32;
-            for (fl, fr) in frags {
-                let origin_box = Rect::new(fr.x - acc_x, fr.y, total_w, fr.height);
-                let un = &self.tree.nodes[u];
-                let group = crate::mask::mask_group_sliced(un, un.style.box_style.mask().expect("mask"), origin_box, fr);
-                self.push_state(DisplayItem::PushMask { bounds: group.bounds }, DisplayItem::PopMask);
-                let mut source = vec![DisplayItem::MaskSource { luminance: group.luminance }];
-                source.extend(group.source);
+        let origins = if slice_mask { chains.origins(tree, u).get(lo..lo + near.len()).unwrap_or(&[]) } else { &[] };
+        let un = &tree.nodes[u];
+        let mask_of = |slices: &mut dyn Iterator<Item = (Rect, Rect)>| {
+            let group = crate::mask::mask_group_slices(un, un.style.box_style.mask().expect("mask"), slices);
+            let mut source = vec![DisplayItem::MaskSource { luminance: group.luminance }];
+            source.extend(group.source);
+            (DisplayItem::PushMask { bounds: group.bounds }, source)
+        };
+        // Boxes reparented into the inline paint in its group: z < 0 after its own backgrounds,
+        // z >= 0 after its line content, all inside one mask of the fragments when it is sliced.
+        let entry = self.index.stacking.get(&u);
+        let whole_mask = slice_mask && self.index.reparented.contains_key(&u);
+        if whole_mask {
+            let (item, source) = mask_of(&mut near.iter().zip(origins).map(|(f, &o)| (o, f.2)));
+            self.push_state(item, DisplayItem::PopMask);
+            self.masks.push(source);
+            pushed += 1;
+        }
+        let mut list = list.to_vec();
+        if let Some(entry) = entry.filter(|e| e.split > 0) {
+            for &(gl, gi) in list.iter().filter(|&&it| own_decor(tree, block, u, it)) {
+                self.emit_line_item(block, gl, gi, inner_cull);
+            }
+            list.retain(|&it| !own_decor(tree, block, u, it));
+            self.visit_hoisted_slice(u, entry, true, true, &[], inner_cull);
+        }
+        let per_fragment = slice_mask && !whole_mask;
+        let parts = if slice_mask { assign_members(tree, block, near, &list) } else { vec![list] };
+        let mut later = Vec::new();
+        for (k, members) in parts.into_iter().enumerate() {
+            if members.is_empty() {
+                continue;
+            }
+            if per_fragment {
+                let (item, source) = mask_of(&mut std::iter::once((origins[k], near[k].2)));
+                self.push_state(item, DisplayItem::PopMask);
                 self.masks.push(source);
-                for &(gl, gi) in list {
-                    if gl == fl {
-                        self.emit_line_item(block, gl, gi, inner_cull);
-                    }
-                }
+            }
+            self.emit_members(block, u, &members, chains, inner_cull, (!per_fragment).then_some(&mut later));
+            if per_fragment {
                 self.pop_states(1);
-                acc_x += fr.width;
+            }
+        }
+        let positive = entry.map_or(&[][..], |e| &e.hoisted[e.split..]);
+        if later.is_empty() {
+            if let Some(entry) = entry {
+                self.visit_hoisted_slice(u, entry, false, true, &[], inner_cull);
             }
         } else {
-            for &(gl, gi) in list {
-                self.emit_line_item(block, gl, gi, inner_cull);
+            for x in merge_later(tree, later, positive) {
+                match x {
+                    Later::Nested(v, items) => self.emit_inline_group(block, v, &items, true, inner_cull, chains),
+                    Later::Reparented(k) => {
+                        let e = entry.expect("reparented");
+                        if !e.hoisted_bounds[e.split + k].intersect(inner_cull).is_empty() {
+                            self.paint_hoisted(u, positive[k], true, &[], inner_cull);
+                        }
+                    }
+                }
             }
         }
         self.flush_outlines(frame, inner_cull);
@@ -331,38 +394,18 @@ impl<'t> WindowPainter<'t> {
 
     pub(crate) fn paint_hoisted_inline(&mut self, u: usize, cull: Bounds) {
         let Some(block) = self.tree.nodes[u].parent else { return };
-        let n = &self.tree.nodes[block];
+        let chains = self.effect_chains(block);
+        let tree = self.tree;
         let mut list: Vec<(usize, usize)> = Vec::new();
-        for (line, l) in n.lines.iter().enumerate() {
-            let mut active: Vec<(usize, Rect)> = Vec::new();
-            for (item, it) in l.items.iter().enumerate() {
-                let (r, owner_hint) = match it {
-                    LineItem::InlineBox { node, rect } => (*rect, Some(*node)),
-                    LineItem::Text(t) => (t.rect, Some(t.owner)),
-                    LineItem::Atomic { node } => (self.tree.nodes[*node].border_box, None),
-                };
-                while let Some(&(a, ur)) = active.last() {
-                    if owner_hint == Some(a) {
-                        break;
-                    }
-                    if r.width > 0.0 && ur.right() <= r.x + 0.5 {
-                        active.pop();
-                    } else {
-                        break;
-                    }
-                }
-                if let LineItem::InlineBox { node, rect } = it {
-                    if is_hoisted_inline(self.tree, *node) {
-                        active.push((*node, *rect));
-                    }
-                }
-                if active.last().is_some_and(|&(a, _)| a == u) {
+        for (line, l) in chains.iter().enumerate() {
+            for (item, c) in l.iter().enumerate() {
+                if group_of(tree, c) == Some(u) {
                     list.push((line, item));
                 }
             }
         }
-        if !list.is_empty() {
-            self.emit_inline_group(block, u, &list, true, cull);
+        if !list.is_empty() || self.index.reparented.contains_key(&u) {
+            self.emit_inline_group(block, u, &list, true, cull, &chains);
         }
     }
 
@@ -379,7 +422,7 @@ impl<'t> WindowPainter<'t> {
         if !matches!(n.content, PaintContent::Box | PaintContent::Inline) {
             if !self.index.own_bounds[i].intersect(cull).is_empty() {
                 content(n, &mut self.items);
-                crate::subframe::emit_node_subframe(self.tree, i, 0, &mut self.items);
+                crate::subframe::emit_node_subframe_mapped(self.tree, i, 0, &mut self.items, &mut self.isolate);
             }
         }
         if !n.lines.is_empty() {
@@ -427,43 +470,20 @@ impl<'t> WindowPainter<'t> {
                     }
                 }
             } else {
-                let mut item_group: Vec<Vec<Option<usize>>> = Vec::with_capacity(n.lines.len());
+                // Group by inline ancestry: an item's innermost hoisted inline box (painted in its
+                // own step) or else its outermost effectful one.
+                let chains = self.effect_chains(i);
+                let tree = self.tree;
+                let mut item_group: Vec<Vec<Option<usize>>> = Vec::with_capacity(chains.len());
                 let mut group_items: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-                for (line, l) in n.lines.iter().enumerate() {
-                    let mut active: Vec<(usize, Rect)> = Vec::new();
-                    let mut groups = Vec::with_capacity(l.items.len());
-                    for (item, it) in l.items.iter().enumerate() {
-                        let (r, owner_hint) = match it {
-                            LineItem::InlineBox { node, rect } => (*rect, Some(*node)),
-                            LineItem::Text(t) => (t.rect, Some(t.owner)),
-                            LineItem::Atomic { node } => (self.tree.nodes[*node].border_box, None),
-                        };
-                        while let Some(&(u, ur)) = active.last() {
-                            if owner_hint == Some(u) {
-                                break;
-                            }
-                            if r.width > 0.0 && ur.right() <= r.x + 0.5 {
-                                active.pop();
-                            } else {
-                                break;
-                            }
+                for (line, l) in chains.iter().enumerate() {
+                    let groups = l.iter().enumerate().map(|(item, c)| {
+                        let g = group_of(tree, c);
+                        if let Some(u) = g.filter(|&u| !is_hoisted_inline(tree, u)) {
+                            group_items.entry(u).or_default().push((line, item));
                         }
-                        if let LineItem::InlineBox { node, rect } = it {
-                            if has_inline_effects(&self.tree.nodes[*node].style.box_style)
-                                || is_hoisted_inline(self.tree, *node)
-                            {
-                                active.push((*node, *rect));
-                            }
-                        }
-                        let hoisted = active.iter().rev().find(|&&(u, _)| is_hoisted_inline(self.tree, u)).map(|&(u, _)| u);
-                        let g = hoisted.or_else(|| active.first().map(|&(u, _)| u));
-                        if let Some(u) = g {
-                            if !is_hoisted_inline(self.tree, u) {
-                                group_items.entry(u).or_default().push((line, item));
-                            }
-                        }
-                        groups.push(g);
-                    }
+                        g
+                    }).collect();
                     item_group.push(groups);
                 }
                 let mut emitted = HashMap::<usize, bool>::new();
@@ -475,7 +495,7 @@ impl<'t> WindowPainter<'t> {
                             Some(u) => {
                                 if emitted.insert(u, true).is_none() {
                                     let list = group_items.get(&u).map(Vec::as_slice).unwrap_or(&[]);
-                                    self.emit_inline_group(i, u, list, false, cull);
+                                    self.emit_inline_group(i, u, list, false, cull, &chains);
                                 }
                             }
                         }

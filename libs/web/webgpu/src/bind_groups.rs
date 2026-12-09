@@ -100,6 +100,15 @@ pub(crate) struct ResolvedBindEntry {
     pub binding: u32,
     pub has_dynamic_offset: bool,
     pub resource: ResolvedBindResource,
+    /// A dynamic-offset buffer entry: the offset alignment its binding type requires and its
+    /// buffer's size, checked against each `setBindGroup` offset.
+    pub dyn_bounds: Option<DynBounds>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DynBounds {
+    pub align: u64,
+    pub buffer_size: u64,
 }
 
 impl ResolvedBindEntry {
@@ -155,6 +164,39 @@ pub(crate) struct BindGroupState {
     pub dynamic_offset_count: usize,
     pub valid: bool,
     pub label: String,
+}
+
+impl BindGroupState {
+    /// `setBindGroup` validation of `offsets`: one per dynamic-offset entry (in binding
+    /// order), each aligned to its binding type's offset alignment, and each entry's range
+    /// moved by it still inside its buffer.
+    pub(crate) fn check_dynamic_offsets(&self, offsets: &[u32]) -> Result<(), String> {
+        if !self.valid {
+            return Err("Invalid GPUBindGroup".into());
+        }
+        if offsets.len() != self.dynamic_offset_count {
+            return Err(format!("Expected {} dynamic offsets, got {}", self.dynamic_offset_count, offsets.len()));
+        }
+        let dynamic = self.entries.iter().filter(|e| e.has_dynamic_offset);
+        for (e, &off) in dynamic.zip(offsets) {
+            let (Some(b), ResolvedBindResource::UniformBuffer { offset, size: Some(size), .. }
+                | ResolvedBindResource::StorageBuffer { offset, size: Some(size), .. }) = (e.dyn_bounds, &e.resource)
+            else {
+                continue;
+            };
+            let off = u64::from(off);
+            if off % b.align != 0 {
+                return Err(format!("Dynamic offset {off} of binding {} is not a multiple of {}", e.binding, b.align));
+            }
+            if offset.checked_add(off).and_then(|o| o.checked_add(*size)).is_none_or(|end| end > b.buffer_size) {
+                return Err(format!(
+                    "Dynamic offset {off} of binding {} moves its {size}-byte range at {offset} past the buffer's {} bytes",
+                    e.binding, b.buffer_size
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn install(vm: &mut Vm, state: &mut WebGpuHostState) {
@@ -453,12 +495,15 @@ fn resolve_bind_entry(
                     return Ok(Err(format!("Binding {binding}: buffer binding range invalid")));
                 }
                 let buffer = b.backend_id.unwrap_or(GpuBufferId(0));
+                // The resolved extent: a dynamic offset moves the range, never shrinks it.
+                let size = Some(eff_size);
                 let res = if is_storage {
-                    ResolvedBindResource::StorageBuffer { buffer, offset, size: size_opt, read_only }
+                    ResolvedBindResource::StorageBuffer { buffer, offset, size, read_only }
                 } else {
-                    ResolvedBindResource::UniformBuffer { buffer, offset, size: size_opt }
+                    ResolvedBindResource::UniformBuffer { buffer, offset, size }
                 };
-                Ok(Ok(ResolvedBindEntry { binding, has_dynamic_offset, resource: res }))
+                let dyn_bounds = has_dynamic_offset.then_some(DynBounds { align, buffer_size: b.size });
+                Ok(Ok(ResolvedBindEntry { binding, has_dynamic_offset, resource: res, dyn_bounds }))
             })
         }
         GpuBindingType::Sampler { comparison, .. } => with_state(cx, |vm, s| {
@@ -474,6 +519,7 @@ fn resolve_bind_entry(
             Ok(Ok(ResolvedBindEntry {
                 binding,
                 has_dynamic_offset: false,
+                dyn_bounds: None,
                 resource: ResolvedBindResource::Sampler(samp.desc),
             }))
         }),
@@ -497,6 +543,7 @@ fn resolve_bind_entry(
             Ok(Ok(ResolvedBindEntry {
                 binding,
                 has_dynamic_offset: false,
+                dyn_bounds: None,
                 resource: ResolvedBindResource::Texture {
                     texture,
                     base_mip: v.base_mip_level,
@@ -524,6 +571,7 @@ fn resolve_bind_entry(
             Ok(Ok(ResolvedBindEntry {
                 binding,
                 has_dynamic_offset: false,
+                dyn_bounds: None,
                 resource: ResolvedBindResource::Texture {
                     texture,
                     base_mip: v.base_mip_level,

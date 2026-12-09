@@ -36,21 +36,9 @@ pub(crate) fn wrap_inline_table_internals<'a>(
         b.finish_children(&mut anon, std::mem::take(trun));
         wrapped.push(Built::Box(anon));
     };
-    let mut iter = kids.into_iter().peekable();
-    while let Some(k) = iter.next() {
+    for k in crate::box_tree_anon::table_siblings(kids) {
         if is_table_internal(&k) {
             trun.push(k);
-        } else if is_blank(&k) && !trun.is_empty() {
-            let mut blanks = vec![k];
-            while iter.peek().is_some_and(is_blank) {
-                blanks.push(iter.next().unwrap());
-            }
-            if iter.peek().is_some_and(is_table_internal) {
-                trun.extend(blanks);
-            } else {
-                flush_t(builder, &mut trun, &mut wrapped);
-                wrapped.extend(blanks);
-            }
         } else {
             flush_t(builder, &mut trun, &mut wrapped);
             wrapped.push(k);

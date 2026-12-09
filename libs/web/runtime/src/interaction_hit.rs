@@ -1,7 +1,7 @@
+#![forbid(unsafe_code)]
 //! Pointer targeting for [`PageSession`]: pointer capture and hit testing,
 //! hover chains and cursors, link targets, `:active`, drag selection and wheel
 //! scrolling of the innermost scrollable box.
-#![forbid(unsafe_code)]
 
 use super::*;
 
@@ -104,6 +104,10 @@ impl PageSession {
 
     pub(super) fn element_at(&mut self, point: Point) -> Option<(NodeId, CursorKind)> {
         let hit = self.deep_hit_test(point);
+        if self.host.input.carousel.has_groups() {
+            let pseudo = hit.as_ref().filter(|h| h.frame.is_none()).and_then(|h| carousel_active::pseudo_at(&self.host, h.layout_id));
+            carousel_active::set_pointer(&mut self.host, pseudo);
+        }
         self.host.input.pointer_frame = hit.as_ref().and_then(|h| h.frame.map(|f| (f, h.frame_point)));
         self.host.input.pointer_doc = hit.as_ref().map(|h| h.doc);
         hit.map(|h| (h.node, h.cursor))
@@ -131,15 +135,20 @@ impl PageSession {
         let node = found.map(|(node, _)| node);
         let hover = node.map_or_else(Vec::new, |n| self.hover_chain(n));
         if hover != self.host.input.hover {
-            let synced = self.host.page.generation == Some(self.host.page.dom.generation());
+            let main_doc = self.host.page.doc;
             for &n in self.host.input.hover.iter().filter(|n| !hover.contains(n)) {
-                self.host.page.dom.set_pseudo_state(n, PseudoState::HOVER, false);
+                crate::hover_fast::set_pseudo_for_doc(&mut self.host.page.dom, main_doc, n, PseudoState::HOVER, false);
             }
             for &n in hover.iter().filter(|n| !self.host.input.hover.contains(n)) {
-                self.host.page.dom.set_pseudo_state(n, PseudoState::HOVER, true);
+                crate::hover_fast::set_pseudo_for_doc(&mut self.host.page.dom, main_doc, n, PseudoState::HOVER, true);
             }
             let previous = std::mem::replace(&mut self.host.input.hover,hover.clone());
-            if synced { self.host.sync_dom_generation(); }
+            let mut changed = Vec::new();
+            for &n in previous.iter().filter(|n| !hover.contains(n)) { changed.push(n); }
+            for &n in hover.iter().filter(|n| !previous.contains(n)) { changed.push(n); }
+            if !crate::hover_fast::try_fast_hover_update(&mut self.host, &changed) {
+                self.host.dirty.style = true;
+            }
             if let Some(&old) = previous.first() {
                 self.mouse(old,"mouseout",true,false,0,events);
                 if self.document != document { return None; }
@@ -155,12 +164,6 @@ impl PageSession {
             for n in hover.iter().rev().filter(|n| !previous.contains(n)) {
                 self.mouse(*n,"mouseenter",false,false,0,events);
                 if self.document != document { return None; }
-            }
-            let mut changed = Vec::new();
-            for &n in previous.iter().filter(|n| !hover.contains(n)) { changed.push(n); }
-            for &n in hover.iter().filter(|n| !previous.contains(n)) { changed.push(n); }
-            if !crate::hover_fast::try_fast_hover_update(&mut self.host, &changed) {
-                self.host.dirty.style = true;
             }
         }
         let cursor = match found {
@@ -181,7 +184,7 @@ impl PageSession {
     }
 
     pub(super) fn patch_form(&mut self, node: NodeId) -> bool {
-        let ok = !self.host.dirty.style && !self.host.dirty.layout_pending() && crate::form_build::patch_paint_form(
+        let ok = !self.host.dirty.style && !self.host.dirty.layout && crate::form_build::patch_paint_form(
             &mut self.host.paint_tree, &self.host.page.dom, node, self.host.input.focus, self.host.input.caret,
         );
         if ok { self.host.paint_cache.invalidate_paint(); }
@@ -190,13 +193,22 @@ impl PageSession {
 
     pub(super) fn set_active(&mut self, active: Vec<NodeId>) {
         if active == self.host.input.active { return; }
-        let synced = self.host.page.generation == Some(self.host.page.dom.generation());
-        for &n in &self.host.input.active { self.host.page.dom.set_pseudo_state(n, PseudoState::ACTIVE, false); }
-        for &n in &active { self.host.page.dom.set_pseudo_state(n, PseudoState::ACTIVE, true); }
-        if synced { self.host.sync_dom_generation(); }
+        let main_doc = self.host.page.doc;
+        for &n in &self.host.input.active {
+            crate::hover_fast::set_pseudo_for_doc(&mut self.host.page.dom, main_doc, n, PseudoState::ACTIVE, false);
+        }
+        for &n in &active {
+            crate::hover_fast::set_pseudo_for_doc(&mut self.host.page.dom, main_doc, n, PseudoState::ACTIVE, true);
+        }
         let prev = std::mem::replace(&mut self.host.input.active, active);
-        if self.host.page.traits.active { self.host.dirty.style = true; return; }
-        for n in prev.into_iter().chain(self.host.input.active.clone()) {
+        let mut changed = Vec::new();
+        for &n in prev.iter().filter(|n| !self.host.input.active.contains(n)) { changed.push(n); }
+        for &n in self.host.input.active.iter().filter(|n| !prev.contains(n)) { changed.push(n); }
+        if !crate::hover_fast::try_fast_active_update(&mut self.host, &changed) {
+            self.host.dirty.style = true;
+            return;
+        }
+        for n in changed {
             if self.host.page.dom.element_data(n).is_some_and(|e| e.is_html("button") || e.is_html("input")) {
                 if self.patch_form(n) { self.host.dirty.paint = true; }
                 else if self.host.paint_tree.find(layout_id(n)).is_none() { self.host.dirty.layout = true; }

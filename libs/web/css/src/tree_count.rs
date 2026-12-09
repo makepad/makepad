@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSS Values 5 tree-counting functions in an element's selector tree.
 use crate::SelectorElement;
 
@@ -8,7 +9,7 @@ pub struct TreeCountCtx {
 }
 
 impl TreeCountCtx {
-    pub(crate) fn for_element<E: SelectorElement>(el: E) -> Self {
+    pub fn for_element<E: SelectorElement>(el: E) -> Self {
         let before = std::iter::successors(el.prev_element_sibling(), |e| e.prev_element_sibling()).count();
         let after = std::iter::successors(el.next_element_sibling(), |e| e.next_element_sibling()).count();
         Self { sibling_index: (before + 1) as u32, sibling_count: (before + 1 + after) as u32 }

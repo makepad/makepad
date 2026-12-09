@@ -1,5 +1,5 @@
-//! Concurrent navigation and subresource fetching. Only workers perform I/O or image decoding.
 #![forbid(unsafe_code)]
+//! Concurrent navigation and subresource fetching. Only workers perform I/O or image decoding.
 use crate::data_url::parse_data_url_whatwg;
 use crate::{charset, RuntimeConfig};
 use makepad_image_decode::{decode_with, Limits};
@@ -8,8 +8,12 @@ use makepad_web_net::{
     CredentialsMode, FetchMetadata, FetchRequest, NetError, NetLimits, NetTransport, Origin,
     RedirectMode, ReferrerPolicy, RequestDestination, RequestMode, SharedCookieJar, SharedFetchClient, ProfiledSocketTransport, Url,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::cell::Cell;
+#[path = "url_fetch_meta.rs"]
+pub(crate) mod url_fetch_meta;
+use url_fetch_meta::IntegrityCheck;
+pub(crate) use url_fetch_meta::{ResourceFetchOverride, ResourceOverrideKey};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use crate::devtools_net::FetchTelemetry;
@@ -18,7 +22,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-const IMAGE_LIMITS: Limits =
+pub(crate) const IMAGE_LIMITS: Limits =
     Limits { max_dimension: 8192, max_decoded_bytes: 64 * 1024 * 1024, max_frames: 512 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -109,6 +113,8 @@ struct QueuedJob {
     meta: FetchMetadata,
     reply: Option<Sender<FetchCompleted>>,
     basic_auth: Option<String>,
+    /// Integrity metadata the response bytes must match before they are decoded.
+    integrity: Option<IntegrityCheck>,
 }
 
 const MAX_QUEUED_BEACONS: usize = 64;
@@ -133,7 +139,7 @@ pub enum DecodedPayload {
         final_url: Url, status: u16, redirected: bool, manual_redirect: bool, same_origin_chain: bool,
     },
     /// Upright pixels, and the EXIF orientation (1-8) they were turned from.
-    ImageRgba { width: u32, height: u32, rgba: Vec<u8>, exif_orientation: u8 },
+    ImageRgba { width: u32, height: u32, rgba: Vec<u8>, exif_orientation: u8, opaque: bool },
     Svg { width: f32, height: f32, intrinsic: crate::svg_embed::SvgIntrinsic, source: String },
 }
 
@@ -152,7 +158,7 @@ struct Seen<'a> { telemetry: &'a mut FetchTelemetry, keep_source: bool }
 
 trait FetchExecutor: Send + Sync {
     fn execute(&self, job: FetchJob, meta: FetchMetadata, config: &RuntimeConfig, basic_auth: Option<String>,
-        seen: Option<Seen<'_>>) -> Result<DecodedPayload, String>;
+        seen: Option<Seen<'_>>, integrity: Option<&IntegrityCheck>) -> Result<DecodedPayload, String>;
     fn cookie_header_for_ws(&self, url: &Url, origin: &Origin) -> String;
     fn set_cookie_from_ws(&self, url: &Url, origin: &Origin, field: &str) -> bool;
     fn register_blob(&self, origin: &Origin, mime: &str, data: Vec<u8>) -> Result<Url, NetError>;
@@ -176,8 +182,8 @@ fn blob_range(value:&str,size:usize)->Option<std::ops::Range<usize>> {
 
 impl<T: NetTransport> FetchExecutor for SharedFetchClient<T> {
     fn execute(&self, job: FetchJob, meta: FetchMetadata, config: &RuntimeConfig, basic_auth: Option<String>,
-        mut seen: Option<Seen<'_>>) -> Result<DecodedPayload, String> {
-        let kind = job.kind;
+        mut seen: Option<Seen<'_>>, integrity: Option<&IntegrityCheck>) -> Result<DecodedPayload, String> {
+        let (kind, mode) = (job.kind, job.mode);
         let orig_fragment = job.url.fragment().map(str::to_owned);
         let mut local = true;
         let (bytes, headers, content_type, final_url, status, redirected, manual_redirect, same_origin_chain) = if job.url.scheme() == "file" {
@@ -266,6 +272,9 @@ impl<T: NetTransport> FetchExecutor for SharedFetchClient<T> {
             && !(200..300).contains(&status) {
             return Err(format!("HTTP status {status}"));
         }
+        if let Some(c) = integrity {
+            url_fetch_meta::check_integrity(&c.metadata, c.eligibility_mode(mode), same_origin_chain, &bytes)?;
+        }
         if matches!(kind, ResourceKind::Font { .. }) {
             let limits = makepad_web_net::FontLimits { max_input_bytes: config.max_font_bytes,
                 max_output_bytes: config.max_font_bytes, ..Default::default() };
@@ -273,7 +282,11 @@ impl<T: NetTransport> FetchExecutor for SharedFetchClient<T> {
                 .map_err(|e| e.to_string())
         } else if matches!(kind, ResourceKind::Image { .. }) {
             let frag = final_url.fragment().or(orig_fragment.as_deref());
-            decode_picture(bytes, content_type.as_deref(), frag)
+            let mut picture = decode_picture(bytes, content_type.as_deref(), frag)?;
+            if let DecodedPayload::ImageRgba { opaque, .. } = &mut picture {
+                *opaque = !same_origin_chain && mode == RequestMode::NoCors;
+            }
+            Ok(picture)
         } else {
             Ok(DecodedPayload::Bytes { bytes, headers, content_type, final_url, status, redirected, manual_redirect, same_origin_chain })
         }
@@ -329,13 +342,16 @@ struct PoolState {
     config: RuntimeConfig,
     done: Sender<FetchCompleted>,
     doc_ctx: Mutex<DocumentFetchContext>,
+    /// What CSS request URL modifiers change about loads the page is about to queue.
+    /// Each load's in queue order: one per load queued under that key.
+    overrides: Mutex<HashMap<ResourceOverrideKey, VecDeque<ResourceFetchOverride>>>,
     /// The Sources panel was opened: workers keep the whole text of the scripts they fetch.
     keep_sources: AtomicBool,
 }
 
 impl PoolState {
     fn process(&self, queued: QueuedJob, overflow: bool) {
-        let QueuedJob { job, meta, reply, basic_auth } = queued;
+        let QueuedJob { job, meta, reply, basic_auth, integrity } = queued;
         let FetchJob { nav_id, fetch_id, kind, ref url, .. } = job;
         let stale = |q: &PoolQueue| q.shutdown || nav_id.0 < q.min_nav_id || q.cancelled_fetches.contains(&fetch_id);
         let publish = if stale(&self.queue.lock().unwrap()) {
@@ -345,7 +361,7 @@ impl PoolState {
             let mut telemetry = Box::new(FetchTelemetry::begin(&job.method));
             let seen = Seen { telemetry: &mut telemetry, keep_source: self.keep_sources.load(Ordering::Relaxed) };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.client.execute(job, meta, &self.config, basic_auth, Some(seen))
+                self.client.execute(job, meta, &self.config, basic_auth, Some(seen), integrity.as_ref())
             })).unwrap_or_else(|_| Err("the resource could not be read".into()));
             if let Ok(payload) = &result { telemetry.decoded(payload); }
             telemetry.finished = std::time::Instant::now();
@@ -376,7 +392,7 @@ impl PoolState {
             credentials: CredentialsMode::Include, redirect: RedirectMode::Follow,
         };
         let meta = FetchMetadata { destination: RequestDestination::Empty, referrer, referrer_policy, user_activated: false };
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.execute(job, meta, &self.config, None, None)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.client.execute(job, meta, &self.config, None, None, None)));
         if let Some(url) = diag_url {
             use makepad_web_net::diag::resource_failure;
             match &outcome {
@@ -438,7 +454,7 @@ impl FetchPool {
         let (done, rx) = channel();
         let state = Arc::new(PoolState {
             queue: Mutex::default(), ready: Condvar::new(), config: config.clone(), done, client,
-            doc_ctx: Mutex::default(), keep_sources: AtomicBool::new(false),
+            doc_ctx: Mutex::default(), overrides: Mutex::default(), keep_sources: AtomicBool::new(false),
         });
         let mut pool_size = 0;
         for i in 0..config.fetch_workers.clamp(1, 8) {
@@ -485,9 +501,23 @@ impl FetchPool {
         self.submit_with_meta(job, meta, reply, basic_auth)
     }
 
-    pub(crate) fn submit_with_meta(&self, job: FetchJob, meta: FetchMetadata, reply: Option<Sender<FetchCompleted>>,
+    /// Queues `job`, first applying the request URL modifiers the page registered for it.
+    pub(crate) fn submit_with_meta(&self, mut job: FetchJob, mut meta: FetchMetadata, reply: Option<Sender<FetchCompleted>>,
         basic_auth: Option<String>) -> Result<(), String> {
-        self.submit_queued(QueuedJob { job, meta, reply, basic_auth })
+        let integrity = ResourceOverrideKey::of(job.kind, &job.url).and_then(|key| {
+            let mut overrides = self.state.overrides.lock().unwrap();
+            let queue = overrides.get_mut(&key)?;
+            let next = queue.pop_front();
+            if queue.is_empty() { overrides.remove(&key); }
+            next
+        }).and_then(|o| o.apply(&mut job, &mut meta));
+        self.submit_queued(QueuedJob { job, meta, reply, basic_auth, integrity })
+    }
+
+    /// Registers what a CSS `url()`'s request modifiers change about the load `key` names,
+    /// before that load is queued.
+    pub(crate) fn set_override(&self, key: ResourceOverrideKey, value: ResourceFetchOverride) {
+        if !value.is_empty() { self.state.overrides.lock().unwrap().entry(key).or_default().push_back(value); }
     }
 
     /// Queues a document load with the referrer and activation it was asked with.
@@ -509,7 +539,7 @@ impl FetchPool {
             origin: nav.origin, allow_file: nav.allow_file, method: nav.method, headers: nav.headers,
             body: nav.body, mode: RequestMode::Navigate, credentials: CredentialsMode::Include, redirect: RedirectMode::Follow,
         };
-        self.submit_queued(QueuedJob { job, meta, reply: None, basic_auth: None })
+        self.submit_queued(QueuedJob { job, meta, reply: None, basic_auth: None, integrity: None })
     }
 
     /// Queues a beacon; false when no worker can take it.
@@ -562,6 +592,8 @@ impl FetchPool {
     pub fn cancel_before(&self, nav_id: NavId) {
         let mut q = self.state.queue.lock().unwrap();
         q.min_nav_id = q.min_nav_id.max(nav_id.0);
+        // Registered overrides belong to the document being left.
+        self.state.overrides.lock().unwrap().clear();
         let PoolQueue { nav_queue, sub_queue, outstanding, cancelled_fetches, min_nav_id, .. } = &mut *q;
         for queue in [nav_queue, sub_queue] {
             queue.retain(|QueuedJob { job, .. }| {
@@ -617,7 +649,7 @@ impl WorkerFetchClient {
     /// One fetch on the caller's thread around every service worker (a worker script's load).
     pub(crate) fn fetch_bypass_sw(&self, job: FetchJob, destination: RequestDestination) -> Result<DecodedPayload, String> {
         let meta = FetchMetadata { destination, referrer: None, referrer_policy: ReferrerPolicy::default(), user_activated: false };
-        self.client.execute(job, meta, &RuntimeConfig { skip_service_worker: true, ..self.config.clone() }, None, None)
+        self.client.execute(job, meta, &RuntimeConfig { skip_service_worker: true, ..self.config.clone() }, None, None, None)
     }
     /// This client as the service worker registry keeps it: no registry of its own (no cycle), no wake.
     pub(crate) fn for_service_worker(&self) -> Self {
@@ -685,7 +717,7 @@ pub(crate) fn decode_picture(bytes: Vec<u8>, content_type: Option<&str>, fragmen
     if Some(rgba.len()) != width.checked_mul(height).and_then(|n| n.checked_mul(4)) {
         return Err("the picture is incomplete".to_string());
     }
-    Ok(DecodedPayload::ImageRgba { width: width as u32, height: height as u32, rgba, exif_orientation })
+    Ok(DecodedPayload::ImageRgba { width: width as u32, height: height as u32, rgba, exif_orientation, opaque: false })
 }
 
 /// The natural size of an SVG document, or why it is not one.
@@ -699,50 +731,12 @@ pub(crate) fn measure_svg_with_intrinsic(source: &str) -> Result<(f32, f32, crat
     }
     let doc = parse_svg_with(source, &SvgParseOptions::web()).map_err(|_| "not an SVG document".to_string())?;
     let intr = crate::svg_embed_props::svg_intrinsic_from_doc(&doc);
-    // A document of `<defs>` alone is still one: its `<mask>`, `<clipPath>` or `<filter>`
-    // can be named from outside (`mask-image: url(doc.svg#m)`).
-    // A root painted only by its own `background` is a picture too.
-    if doc.nodes.is_empty()
-        && doc.root.is_empty()
-        && doc.root_background.is_none()
-        && doc.defs.masks.is_empty()
-        && doc.defs.clip_paths.is_empty()
-        && doc.defs.filter_defs.is_empty()
-        && doc.viewbox.is_none()
-        && doc.width_len.is_none()
-        && doc.height_len.is_none()
-        && intr.abs_w.is_none()
-        && intr.abs_h.is_none()
-        && !intr.has_viewbox
-    {
-        return Err("the SVG document is empty".to_string());
-    }
-    let vb = doc.viewbox.as_ref().filter(|v| v.width > 0.0 && v.height > 0.0);
-    let (width, height) = match (intr.abs_w, intr.abs_h) {
-        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w, h),
-        (Some(w), Some(h)) if w > 0.0 && h == 0.0 => match vb {
-            Some(v) => (w, w * v.height / v.width),
-            None => (w, 0.0),
-        },
-        (Some(w), Some(h)) if w == 0.0 && h > 0.0 => match vb {
-            Some(v) => (h * v.width / v.height, h),
-            None => (0.0, h),
-        },
-        (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (w, vb.map_or(150.0, |v| w * v.height / v.width)),
-        (None, Some(h)) => (vb.map_or(300.0, |v| h * v.width / v.height), h),
-        (None, None) => vb.map_or_else(|| doc.logical_size(), |v| (v.width, v.height)),
-    };
-    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
-        // A resource document (`<svg width="0">` holding a `<filter>`, `<mask>` or
-        // `<clipPath>` named from outside) is still one: as a picture it draws nothing.
-        let resources = !doc.defs.masks.is_empty() || !doc.defs.clip_paths.is_empty() || !doc.defs.filter_defs.is_empty();
-        if resources && width.is_finite() && height.is_finite() {
-            return Ok((width.max(0.0), height.max(0.0), intr));
-        }
+    let viewbox = doc.viewbox.map_or(makepad_web_types::Size::ZERO, |v| makepad_web_types::Size::new(v.width, v.height));
+    let size = intr.natural().legacy_size(viewbox);
+    if !size.width.is_finite() || !size.height.is_finite() {
         return Err("the SVG document has no usable size".to_string());
     }
-    Ok((width, height, intr))
+    Ok((size.width, size.height, intr))
 }
 
 /// Percent-escapes as bytes; `None` when the result is not a file name.

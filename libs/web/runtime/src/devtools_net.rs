@@ -3,7 +3,9 @@
 //!
 //! Cost: a worker fills a [`FetchTelemetry`] beside each answer (header copies and at most
 //! 64 KiB of preview, off the page's thread); the session keeps the newest 512 entries of
-//! the shown navigation, or of all of them while the log is preserved.
+//! the shown navigation, or of all of them while the log is preserved. Until the Network
+//! panel first reads the log, the previews it keeps hold at most 512 KiB together; a later
+//! preview past that is left out (and marked cut), so a tab nobody inspects stays small.
 #![forbid(unsafe_code)]
 
 use crate::fetch_worker::{DecodedPayload, FetchCompleted, NavId, ResourceKind};
@@ -18,6 +20,8 @@ use std::time::Instant;
 pub(crate) const MAX_DEVTOOLS_NET: usize = 512;
 /// Bytes of a text answer its preview keeps.
 pub(crate) const MAX_PREVIEW_BYTES: usize = 64 * 1024;
+/// Bytes all kept previews hold together until the log was first read.
+pub(crate) const MAX_UNINSPECTED_PREVIEW_BYTES: usize = 512 * 1024;
 /// Bytes of one script the Sources panel keeps whole.
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -161,6 +165,10 @@ pub(crate) struct DevToolsNetLog {
     preserve: bool,
     /// The navigation the offsets count from, and when it began.
     epoch: Option<(u64, Instant)>,
+    /// Bytes of the previews the entries hold now.
+    preview_bytes: usize,
+    /// The Network panel has read the log: from then on every preview is kept.
+    inspected: std::cell::Cell<bool>,
 }
 
 impl DevToolsNetLog {
@@ -177,8 +185,24 @@ impl DevToolsNetLog {
             }
         } else {
             self.entries.clear();
+            self.preview_bytes = 0;
         }
         self.revision += 1;
+    }
+
+    /// Keeps `preview` on `entry` unless the log was never read and the kept previews would
+    /// pass [`MAX_UNINSPECTED_PREVIEW_BYTES`]; then it is dropped and the entry says it was cut.
+    fn keep_preview(&mut self, index: usize, preview: Option<String>, truncated: bool) {
+        let entry = &mut self.entries[index];
+        let old = entry.response_preview.take().map_or(0, |p| p.len());
+        self.preview_bytes = self.preview_bytes.saturating_sub(old);
+        let len = preview.as_ref().map_or(0, String::len);
+        if !self.inspected.get() && self.preview_bytes + len > MAX_UNINSPECTED_PREVIEW_BYTES {
+            (entry.response_preview, entry.preview_truncated) = (None, true);
+            return;
+        }
+        self.preview_bytes += len;
+        (entry.response_preview, entry.preview_truncated) = (preview, truncated);
     }
 
     fn offset_ms(&self, at: Instant) -> f64 {
@@ -193,6 +217,7 @@ impl DevToolsNetLog {
                     let gone = self.entries.remove(0);
                     self.asked.remove(&gone.id);
                     self.sources.remove(&gone.id);
+                    self.preview_bytes = self.preview_bytes.saturating_sub(gone.response_preview.map_or(0, |p| p.len()));
                 }
                 let (resource_kind, category) = kind_names(kind);
                 self.entries.push(DevToolsNetEntry {
@@ -259,15 +284,19 @@ impl PageSession {
         let asked = log.asked.remove(&done.fetch_id.0).unwrap_or(seen.started);
         if let Some(source) = seen.source { log.sources.insert(done.fetch_id.0, source); }
         let entry = log.slot(done.fetch_id.0, nav, done.kind, &done.requested_url, asked);
+        let id = entry.id;
         (entry.method, entry.mime) = (seen.method, seen.mime);
         (entry.status, entry.protocol, entry.timing, entry.redirect_count) = (seen.status, seen.timing.protocol, seen.timing, seen.redirect_count);
         (entry.transfer_bytes, entry.decoded_bytes) = (seen.timing.transfer_bytes, seen.decoded_bytes);
         entry.duration_ms = seen.finished.saturating_duration_since(asked).as_secs_f64() * 1000.0;
         (entry.request_headers, entry.response_headers) = (seen.request_headers, seen.response_headers);
-        (entry.response_preview, entry.preview_truncated) = (seen.preview, seen.preview_truncated);
         match &done.result {
             Ok(_) => entry.state = DevToolsNetState::Finished,
             Err(error) => (entry.state, entry.error) = (DevToolsNetState::Failed, Some(error.clone())),
+        }
+        // `slot` just found or made the entry, so it is the last one with this id.
+        if let Some(index) = log.entries.iter().rposition(|e| e.id == id) {
+            log.keep_preview(index, seen.preview, seen.preview_truncated);
         }
     }
 
@@ -276,13 +305,20 @@ impl PageSession {
         self.devtools.net.revision
     }
 
-    /// The log, oldest request first: at most 512 entries.
+    /// The log, oldest request first: at most 512 entries. The first read marks the log as
+    /// inspected, so the answers that follow keep their whole previews.
     pub fn devtools_network_entries(&self) -> &[DevToolsNetEntry] {
+        self.devtools.net.inspected.set(true);
         &self.devtools.net.entries
     }
 
     pub fn devtools_network_entry(&self, id: u64) -> Option<&DevToolsNetEntry> {
         self.devtools_network_entries().iter().find(|entry| entry.id == id)
+    }
+
+    /// The log as the Sources panel reads it: no mark as inspected.
+    pub(crate) fn devtools_network_log(&self) -> &[DevToolsNetEntry] {
+        &self.devtools.net.entries
     }
 
     /// Whether the entries of earlier navigations stay when another one begins.
@@ -295,6 +331,7 @@ impl PageSession {
         log.entries.clear();
         log.asked.clear();
         log.sources.clear();
+        log.preview_bytes = 0;
         log.revision += 1;
     }
 }

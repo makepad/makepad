@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The software rasterizer's coordinate space, clips and group layers.
 
 use super::{fit_radii, has_radii, rounded_rect_sdf, Px};
@@ -11,6 +12,9 @@ pub(super) struct Space {
     pub(super) inv: [f32; 6],
     /// Device pixels per local unit.
     pub(super) scale: f32,
+    /// The most device pixels any local unit length stretches to, in any direction: the
+    /// linear part's largest singular value. A local error `e` lands within `e * max_scale`.
+    pub(super) max_scale: f32,
     /// Rectangles stay rectangles: a scale, a flip or a quarter turn, and no skew.
     pub(super) axis: bool,
 }
@@ -57,7 +61,8 @@ impl Space {
             }
         }
         let inv = invert_affine(m)?;
-        Some(Self { m, inv, scale: (m[0] * m[3] - m[1] * m[2]).abs().sqrt(), axis })
+        let max_scale = crate::software_glyf::max_stretch(m);
+        Some(Self { m, inv, scale: (m[0] * m[3] - m[1] * m[2]).abs().sqrt(), max_scale, axis })
     }
 
     pub(super) fn local(&self, cx: f32, cy: f32) -> Point {

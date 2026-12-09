@@ -34,6 +34,7 @@ impl Compiler<'_> {
                 let env_slot = self.temp()?;
                 self.emit(Op::SetLocal(env_slot));
                 self.emit(Op::Pop);
+                self.f().dynamic = true;
                 self.chain.set_dynamic_env(env_slot, true);
                 self.reset_completion();
                 if labels.is_empty() {

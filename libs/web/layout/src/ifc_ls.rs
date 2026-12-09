@@ -119,6 +119,7 @@ pub(crate) fn boundary_ls_adjustments(
                         }
                     } else if let PieceKind::Text { start: ps, end: pe, font: pf, .. } = pieces[pi].kind {
                         if pieces[pi].split != SPLIT_TAB && ends_with_spacing_cluster(&segs.buf[ps..pe]) {
+                            let lca_ls = crate::text_transform::boundary_tracking(lca_ls, &segs.buf[ps..pe], &segs.buf[start..end]);
                             let own_ls = segs.fonts[pf].font.letter_spacing;
                             let ck = close_to_lca(pieces[pi].owner, lca, pi, idx);
                             let after = last_empty_inline_close(pieces, ck.unwrap_or(pi), idx).or(ck);
@@ -197,7 +198,7 @@ pub(crate) fn pair_ls_adj(boxes: &[InlineBox], segs: &Segs, prev: &Piece, next: 
             let lca = box_lca(boxes, prev.owner, next.owner);
             let lca_ls = segs.fonts[boxes[lca].font].font.letter_spacing;
             let own_ls = segs.fonts[pf].font.letter_spacing;
-            lca_ls - own_ls
+            crate::text_transform::boundary_tracking(lca_ls, &segs.buf[ps..pe], &segs.buf[start..end]) - own_ls
         }
         (PieceKind::Text { start: ps, end: pe, font: pf, .. }, PieceKind::Atomic { .. })
             if ps < pe && prev.split != SPLIT_TAB && ends_with_spacing_cluster(&segs.buf[ps..pe]) =>

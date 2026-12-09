@@ -853,6 +853,92 @@ pub fn vma_reserve_anon(hint: u64, len: u64, prot: PageFlags, fixed: bool, norep
     result
 }
 
+impl makepad_os_core::paging::copy_tables::Tables for KernelPtMem {
+    unsafe fn child(&self, parent: u64, slot: usize) -> Result<Option<u64>, HalError> {
+        use makepad_os_core::paging::{PTE_ADDR_MASK, PTE_HUGE, PTE_PRESENT};
+        let entry = unsafe { self.table_ref(PhysAddr(parent))[slot] };
+        if entry == 0 { Ok(None) } else if entry & (PTE_PRESENT | PTE_HUGE) == PTE_PRESENT {
+            Ok(Some(entry & PTE_ADDR_MASK))
+        } else { Err(HalError::AlreadyMapped) }
+    }
+    fn alloc_zeroed(&mut self) -> Option<u64> { self.alloc_zeroed_pt_frame().map(|p| p.0) }
+    fn free(&mut self, pa: u64) { self.free_pt_frame(PhysAddr(pa)); }
+    unsafe fn link(&mut self, parent: u64, slot: usize, child: u64) {
+        use makepad_os_core::paging::{PTE_PRESENT, PTE_WRITABLE};
+        unsafe { self.table_mut(PhysAddr(parent))[slot] = child | PTE_PRESENT | PTE_WRITABLE; }
+    }
+}
+
+/// Publish privately populated frames into the anonymous mapping window or at a fixed
+/// address. All validation and table allocation precede the first displaced leaf.
+pub fn vma_map_copy(hint: u64, len: u64, prot: PageFlags, fixed: bool, noreplace: bool,
+    frames: &mut makepad_os_core::paging::copy_tables::Frames) -> Result<u64, HalError> {
+    use makepad_os_core::paging::copy_tables::Plan;
+    let mut plan = Plan::new(len, PAGE_SIZE)?;
+    if prot.contains(PageFlags::READ) { X64PageTable::encode_flags(prot)?; }
+    let (base, retired, alias) = with_vmm(|v| {
+        let base = if fixed {
+            hint
+        } else if hint >= VA_MMAP_BASE && v.vmas.find_gap(hint, VA_MMAP_END, len) == Some(hint) {
+            hint
+        } else {
+            v.vmas.find_gap(v.mmap_cursor, VA_MMAP_END, len).or_else(|| v.vmas.find_gap(VA_MMAP_BASE, VA_MMAP_END, len)).ok_or(HalError::OutOfMemory)?
+        };
+        let end = base.checked_add(len).filter(|&end| end <= VA_LOW_END).ok_or(HalError::InvalidArg)?;
+        if !page_aligned(base) || base < VA_NULL_GUARD_END { return Err(HalError::InvalidArg); }
+        // Stacks and the kernel's demand-paged heap live in the lower half too.
+        // In particular they can contain the frames list and page-table journal in use here.
+        if base < VA_MMAP_BASE && end > VA_STACK_BASE { return Err(HalError::InvalidArg); }
+        let first = v.vmas.lower_bound(base);
+        let last = v.vmas.vmas[..v.vmas.count].partition_point(|r| r.base < end);
+        let overlap = &v.vmas.vmas[first..last];
+        if (!fixed || noreplace) && !overlap.is_empty() { return Err(HalError::AlreadyMapped); }
+        if overlap.iter().any(|r| !matches!(r.kind, VmaKind::AnonRw | VmaKind::JitCode { .. })) { return Err(HalError::InvalidArg); }
+        let left = overlap.first().copied().filter(|r| r.base < base);
+        let right = overlap.last().copied().filter(|r| r.base + r.len > end);
+        if v.vmas.count - overlap.len() + 1 + usize::from(left.is_some()) + usize::from(right.is_some()) > MAX_VMAS {
+            return Err(HalError::OutOfMemory);
+        }
+        let mut at = base;
+        while let Some((leaf, size)) = unsafe { v.pt.next_mapped(&KernelPtMem, VirtAddr(at), VirtAddr(end)) } {
+            // A present leaf outside these reservations belongs to another mapping.
+            if size != PAGE_SIZE || v.vmas.find(leaf.0).is_none() { return Err(HalError::AlreadyMapped); }
+            at = leaf.0 + size;
+        }
+        unsafe { plan.prepare(&mut KernelPtMem, v.pt.pml4_phys().0, base, end)?; }
+        let mut alias = false;
+        let retired = frames.exchange(|i, pa| unsafe {
+            let va = VirtAddr(base + i as u64 * PAGE_SIZE);
+            let old = if v.vmas.find(va.0).is_some_and(|j| matches!(v.vmas.vmas[j].kind, VmaKind::JitCode { .. })) {
+                alias = true;
+                v.pt.unmap_wx_page(&mut KernelPtMem, va)
+            } else {
+                v.pt.unmap_page(&mut KernelPtMem, va)
+            };
+            if prot.contains(PageFlags::READ) {
+                v.pt.map_page(&mut KernelPtMem, va, PhysAddr(pa), prot)
+            } else {
+                v.pt.map_held_page(&mut KernelPtMem, va, PhysAddr(pa))
+            }.expect("prepared 4K leaf");
+            old.ok().map(|(old, _)| old.0)
+        });
+        v.vmas.vmas.copy_within(last..v.vmas.count, first);
+        v.vmas.count -= last - first;
+        if let Some(r) = left { v.vmas.insert(Vma { len: base - r.base, ..r }).unwrap(); }
+        if let Some(r) = right { v.vmas.insert(Vma { base: end, len: r.base + r.len - end, ..r }).unwrap(); }
+        v.vmas.insert(Vma { base, len, prot, kind: VmaKind::AnonRw }).unwrap();
+        if !fixed { v.mmap_cursor = end; }
+        DEMAND_FRAMES.fetch_add(len / PAGE_SIZE - retired as u64, Ordering::Relaxed);
+        Ok((base, retired, alias))
+    })?;
+    // The displaced frames still belong to the caller until both shootdowns complete.
+    if retired != 0 {
+        flush_tlb_range_non_rt(base, len);
+        if alias { flush_tlb_range_non_rt(base + WX_ALIAS_DELTA, len); }
+    }
+    Ok(base)
+}
+
 /// Takes the anonymous and code reservations in `[va, va + len)` out of use, whole or in part
 /// (a reservation that sticks out is cut at the boundary), with their frames. Addresses in
 /// the range that nothing reserves are skipped. With `retire` the range stays reserved for
@@ -956,9 +1042,8 @@ pub fn vma_decommit_range(va: u64, len: u64) -> Result<u64, HalError> {
 
 /// Changes the protection of the anonymous memory in `[va, va + len)`, which must be reserved
 /// from end to end. Pages that are there change now; pages that come later get the new
-/// protection. Without `READ` the range holds nothing any more: its frames are taken back, a
-/// touch is a fault for its owner, and a later protection that allows reading starts from
-/// zeroed pages.
+/// protection. Without `READ` a resident frame stays in a non-present leaf until unmap,
+/// decommit, or a protection change that makes its original contents accessible again.
 ///
 /// Cost: O(pages present in the range) and one TLB shootdown round.
 pub fn vma_protect(va: u64, len: u64, prot: PageFlags) -> Result<(), HalError> {
@@ -995,15 +1080,16 @@ pub fn vma_protect(va: u64, len: u64, prot: PageFlags) -> Result<(), HalError> {
             v.vmas.merge_around(i, joins);
             i = if v.vmas.count == before { i + 1 } else { i.saturating_sub(1) };
         }
-        if !prot.contains(PageFlags::READ) {
-            return Ok(false);
-        }
         let mut changed = false;
         let mut cursor = va;
         while let Some((at, size)) = unsafe { v.pt.next_mapped(&KernelPtMem, VirtAddr(cursor), VirtAddr(end)) } {
             let leaf = at.0 & !(size - 1);
-            let _ = unsafe { v.pt.protect_page(&mut KernelPtMem, VirtAddr(leaf), prot) };
-            changed = true;
+            if prot.contains(PageFlags::READ) {
+                unsafe { v.pt.protect_page(&mut KernelPtMem, VirtAddr(leaf), prot)?; }
+                changed = true;
+            } else {
+                changed |= unsafe { v.pt.hold_page(&mut KernelPtMem, VirtAddr(leaf))? };
+            }
             cursor = leaf + size;
         }
         Ok(changed)
@@ -1013,9 +1099,7 @@ pub fn vma_protect(va: u64, len: u64, prot: PageFlags) -> Result<(), HalError> {
             table_full(va, len);
         }
     })?;
-    if !prot.contains(PageFlags::READ) {
-        decommit(false, va, end);
-    } else if changed {
+    if changed {
         flush_tlb_range_non_rt(va, len);
     }
     Ok(())

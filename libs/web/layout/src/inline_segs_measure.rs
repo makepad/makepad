@@ -8,6 +8,7 @@ use makepad_web_css::ComputedStyle;
 use makepad_web_types::FontSpec;
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub(crate) struct FontInfo {
     /// Shared with the layout's [`crate::font_cache::FontSpecCache`]; `font_id` is its id.
     pub(crate) font: Arc<FontSpec>,
@@ -32,6 +33,49 @@ pub(crate) fn font_info(ctx: &mut Ctx, style: &ComputedStyle) -> FontInfo {
 }
 
 impl SegBuilder {
+    /// When a non-wrapping continuation preserves the remaining spaces, an
+    /// inline's collapsed space in the middle of the sequence cannot end it.
+    pub(crate) fn continue_preserved_spaces(&mut self) {
+        for seg in self.out.segs.iter_mut().rev() {
+            match seg.kind {
+                SegKind::Space if !seg.after_zwsp => {
+                    if !seg.preserved { seg.break_after = false; }
+                }
+                SegKind::Open | SegKind::Close | SegKind::Bidi => {}
+                _ => break,
+            }
+        }
+    }
+
+    /// Only relax keep-all for paragraphs without an ordinary internal wrap
+    /// opportunity. Otherwise even a narrow measure retains the word boundaries.
+    pub(crate) fn resolve_keep_all_breaks(&mut self) {
+        if self.keep_all_breaks.is_empty() { return; }
+        let mut start = 0;
+        let mut candidates = self.keep_all_breaks.iter().copied().peekable();
+        for paragraph in self.out.segs.split_mut(|s| s.kind == SegKind::Break) {
+            let end = start + paragraph.len();
+            let last = paragraph.iter().rposition(|s| matches!(s.kind, SegKind::Word | SegKind::Atomic));
+            let allow = last.is_some_and(|last| !paragraph[..last].iter().any(|s| s.break_after)
+                && !paragraph[..=last].iter().any(|s| s.break_before));
+            while let Some(i) = candidates.next_if(|&i| i < end) {
+                if allow { paragraph[i - start].keep_all_fallback_after = true; }
+            }
+            start = end + 1;
+        }
+    }
+
+    /// Keep a cursive run in the same face with its connections intact.
+    pub(crate) fn untracked_font(&mut self, ctx: &mut Ctx, source: usize) -> usize {
+        let mut info = self.out.fonts[source].clone();
+        let f = &info.font;
+        info.font_id = ctx.fonts.intern_parts(&f.families, f.size_px, f.weight, f.italic, 0.0, f.word_spacing);
+        info.font = ctx.fonts.arc(info.font_id);
+        let id = self.out.fonts.len();
+        self.out.fonts.push(info);
+        id
+    }
+
     pub(crate) fn end_word(
         &mut self,
         ctx: &mut Ctx,
@@ -48,6 +92,7 @@ impl SegBuilder {
         let width = ctx.measurer.measure_width(&self.out.fonts[font].font, &self.out.buf[start..end]);
         self.line_x += width;
         self.out.segs.push(Seg {
+            after_first_line: self.after_first_line,
             kind: SegKind::Word,
             item,
             start,
@@ -57,6 +102,7 @@ impl SegBuilder {
             break_before: false,
             break_after,
             ov_break_depth: 0,
+            keep_all_fallback_after: false,
             overflow_min_break_after: false,
             preserved: false,
             hang_uncond: false,
@@ -64,8 +110,8 @@ impl SegBuilder {
             after_zwsp: false,
             split,
             tab_stop: 0.0,
-            hyphen_end: 0,
-            seg_break: false,
+            hyphen_start: 0, hyphen_end: 0,
+            seg_break: false, continues_bidi_paragraph: false,
             expanded: false,
             intrinsic_hang: 0.0,
             autospace_before: 0.0,
@@ -78,6 +124,7 @@ impl SegBuilder {
         self.drop_edge_separators();
         self.drop_terminal_hyphen();
         let mut s = Seg::marker(SegKind::Break, item, font);
+        s.after_first_line = self.after_first_line;
         s.seg_break = seg_break;
         self.out.segs.push(s);
         (self.prev_space, self.line_x, self.prev, self.prev_char, self.prev_was_zwsp, self.pending_seg_break, self.capitalize, self.prev_hyphen) =
@@ -132,6 +179,7 @@ impl SegBuilder {
                     && last.hang_cond == hang_cond
                     && !last.hang_uncond
                     && !last.after_zwsp
+                    && last.font == font
                     && last.item == item
                     && last.end == at
                     && last.split == SPLIT_NONE
@@ -143,6 +191,7 @@ impl SegBuilder {
             }
         }
         self.out.segs.push(Seg {
+            after_first_line: self.after_first_line,
             kind: SegKind::Space,
             item,
             start: at,
@@ -152,6 +201,7 @@ impl SegBuilder {
             break_before: false,
             break_after: wraps,
             ov_break_depth: 0,
+            keep_all_fallback_after: false,
             overflow_min_break_after: false,
             preserved,
             hang_uncond: false,
@@ -159,8 +209,8 @@ impl SegBuilder {
             after_zwsp,
             split,
             tab_stop,
-            hyphen_end: 0,
-            seg_break: false,
+            hyphen_start: 0, hyphen_end: 0,
+            seg_break: false, continues_bidi_paragraph: false,
             expanded: false,
             intrinsic_hang: 0.0,
             autospace_before: 0.0,
@@ -187,6 +237,7 @@ impl SegBuilder {
         self.prev = None;
         self.prev_hyphen = false;
         self.out.segs.push(Seg {
+            after_first_line: self.after_first_line,
             kind: SegKind::Space,
             item,
             start: at,
@@ -196,6 +247,7 @@ impl SegBuilder {
             break_before: false,
             break_after: wraps,
             ov_break_depth: 0,
+            keep_all_fallback_after: false,
             overflow_min_break_after: false,
             preserved,
             hang_uncond: false,
@@ -203,8 +255,8 @@ impl SegBuilder {
             after_zwsp,
             split: SPLIT_NONE,
             tab_stop: 0.0,
-            hyphen_end: 0,
-            seg_break: false,
+            hyphen_start: 0, hyphen_end: 0,
+            seg_break: false, continues_bidi_paragraph: false,
             expanded: false,
             intrinsic_hang: 0.0,
             autospace_before: 0.0,

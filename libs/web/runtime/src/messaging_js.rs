@@ -18,7 +18,7 @@ use crate::structured_wire::{deserialize_wire, serialize_with_transfer, PortId, 
 use crate::WakeFn;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, GcTracer, HostClassId, JsContext, JsValue, NativeCallback, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, GcTracer, HostClassId, JsContext, JsValue, NativeCallback, ObjId, PropFlags};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -251,7 +251,7 @@ pub(crate) fn illegal(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult
 /// are, and copied into the windows of frames made later.
 pub(crate) fn define_interface(vm: &mut Vm, h: &mut WebHost, name: &'static str, parent: &str, ctor: NativeCallback) -> ObjId {
     let base = h.protos.get(parent).copied().unwrap_or(vm.realm.object_proto);
-    let proto = vm.alloc_object(Some(base), ObjectKind::Ordinary);
+    let proto = vm.alloc_ordinary(Some(base));
     h.protos.insert(name, proto);
     let ctor_fn = vm.new_native_fn(name, 0, ctor, true);
     vm.define_value(ctor_fn, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
@@ -270,10 +270,8 @@ pub(crate) fn define_interface(vm: &mut Vm, h: &mut WebHost, name: &'static str,
 
 /// The `data_id` of `v` when it is a host object of the lane class `class`.
 pub(crate) fn dyn_id(vm: &Vm, v: JsValue, class: HostClassId) -> Option<u64> {
-    match v.as_obj().map(|o| &vm.heap.obj(o).kind) {
-        Some(ObjectKind::Host { class_id, data_id, .. }) if *class_id == class && class != NO_CLASS => Some(*data_id),
-        _ => None,
-    }
+    let (class_id, data_id) = vm.host_data(v.as_obj()?)?;
+    (class_id == class && class != NO_CLASS).then_some(data_id)
 }
 
 /// `new` was used: the prototype for the object, honouring subclassing.
@@ -290,7 +288,7 @@ pub(crate) fn new_token(vm: &mut Vm, h: &mut WebHost, owner: Owner) -> JsValue {
     let id = h.fresh_id();
     h.sub.wiz.msg.tokens.insert(id, owner);
     let class_id = h.sub.wiz.msg.class_token;
-    JsValue::from_obj(vm.alloc_object(None, ObjectKind::Host { class_id, data_id: id, internal: vec![] }))
+    JsValue::from_obj(vm.alloc_host_object(None, class_id, id, vec![]))
 }
 
 /// An `EventTarget` wrapper with prototype `proto` that keeps `token` alive.
@@ -374,7 +372,7 @@ fn message_channel(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<Js
         let Some(hub) = h.sub.wiz.msg.hub.clone() else { return Err(vm.type_error("MessageChannel is unavailable")) };
         let wake = h.sub.wiz.msg.wake.clone();
         let (a, b) = hub.create_entangled_pair(wake.clone(), wake);
-        let obj = vm.alloc_object(Some(proto), ObjectKind::Ordinary);
+        let obj = vm.alloc_ordinary(Some(proto));
         vm.temp_roots.push(JsValue::from_obj(obj));
         for (key, id) in [("port1", a), ("port2", b)] {
             let port = new_port(vm, h, id, false);

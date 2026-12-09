@@ -1,6 +1,6 @@
+#![forbid(unsafe_code)]
 //! CSS Values 4/5 specified-value calculation tree simplification and canonical
 //! serialization (`calc()`, `min()`, `max()`, `clamp()`, trig/exp/step/sign/progress).
-#![forbid(unsafe_code)]
 
 use crate::calc::{angle_degrees_f64, is_math_function, resolution_dppx_f64, time_seconds_f64, RoundStrategy};
 pub(crate) use crate::calc_simplify::Parser;
@@ -10,6 +10,7 @@ use crate::calc_simplify::simplify_sum;
 mod calc_size_ser;
 pub(crate) use calc_size_ser::{
     calc_size_css, canonicalize_math_in_tokens, canonicalize_math_in_tokens_with_idents, serialize_math_fn,
+    weighted_size_sum,
 };
 
 pub(crate) const MAX_DEPTH: usize = 32;

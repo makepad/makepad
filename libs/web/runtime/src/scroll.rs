@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSSOM scrolling samples only the boxes with a pending smooth scroll.
 use crate::js_host::WebHost;
 use crate::session::{Events, PageSession};
@@ -40,16 +41,21 @@ pub(crate) struct SmoothScrolls {
     pending_scroll: Vec<ScrollPort>,
     /// Ports with a pending `"scrollend"` event for the next frame.
     pending_scrollend: Vec<ScrollPort>,
+    /// A wheel-scrolled frame's targets (its document or a box in it) and whether the
+    /// event bubbles: their `"scrollend"` for the next frame, fired in their own realm.
+    pending_frame_scrollend: Vec<(makepad_web_dom::NodeId, bool)>,
 }
 
 impl SmoothScrolls {
     pub fn is_active(&self) -> bool {
         !self.motions.is_empty() || !self.pending_scroll.is_empty() || !self.pending_scrollend.is_empty()
+            || !self.pending_frame_scrollend.is_empty()
     }
     pub fn clear(&mut self) {
         self.motions.clear();
         self.pending_scroll.clear();
         self.pending_scrollend.clear();
+        self.pending_frame_scrollend.clear();
     }
     fn queue(&mut self, port: ScrollPort, scroll: bool, end: bool) {
         if scroll && !self.pending_scroll.contains(&port) {
@@ -93,8 +99,13 @@ impl WebHost {
             if port.is_some() {
                 self.paint_cache.invalidate_inner_scroll();
             }
+            crate::interaction::carousel_active::on_scroll(self);
+            // A script that scrolls may add its listeners right after the call
+            // (`scrollTo(x, y)`, then wait for `scrollend`): with scripts the events wait
+            // for the next frame whether or not anyone listens yet.
             if queue_scroll || queue_end {
-                self.queue_scroll_events_for(port, queue_scroll, queue_end);
+                let require_listener = !self.config.enable_js;
+                self.queue_scroll_events_for(port, queue_scroll, queue_end, require_listener);
             }
         }
     }
@@ -125,16 +136,18 @@ impl WebHost {
     /// each only when a listener can hear it. During a scroll gesture the `scrollend`
     /// waits for the gesture's end.
     pub(crate) fn queue_scroll_events(&mut self, port: ScrollPort, end: bool) {
-        self.queue_scroll_events_for(port, true, end);
+        self.queue_scroll_events_for(port, true, end, true);
     }
 
-    fn queue_scroll_events_for(&mut self, port: ScrollPort, scroll: bool, end: bool) {
-        let scroll = scroll && self.has_scroll_listener(port, "scroll");
+    /// [`Self::queue_scroll_events`]; without `require_listener` the events are queued even
+    /// with no listener yet, and the next frame fires them to whoever listens by then.
+    fn queue_scroll_events_for(&mut self, port: ScrollPort, scroll: bool, end: bool, require_listener: bool) {
+        let scroll = scroll && (!require_listener || self.has_scroll_listener(port, "scroll"));
         let gesture = end && self.input.scroll_gesture_active;
         if gesture && !self.input.gesture_scrolled_ports.contains(&port) {
             self.input.gesture_scrolled_ports.push(port);
         }
-        let end = end && !gesture && self.has_scroll_listener(port, "scrollend");
+        let end = end && !gesture && (!require_listener || self.has_scroll_listener(port, "scrollend"));
         self.smooth_scrolls.queue(port, scroll, end);
     }
 }
@@ -142,8 +155,28 @@ impl WebHost {
 impl PageSession {
     /// After the user moved `port` (a wheel tick, the host's scroll bar): its one `scroll`
     /// event now, its `scrollend` next frame or, during a gesture, at the gesture's end.
+    /// After a wheel tick moved `port` of the frame `iframe` holds (`None`: its viewport):
+    /// the `scroll` at its document or box now, in the frame's realm, and its `scrollend`
+    /// next frame, each only when a listener can hear it.
+    pub(crate) fn frame_scrolled(&mut self, iframe: makepad_web_dom::NodeId, port: ScrollPort, events: &mut Events) {
+        let frame = self.host.frames.by_iframe.get(&iframe);
+        let Some(target) = frame.and_then(|f| match port {
+            Some(id) => crate::tree_build::dom_node(id, &f.render.owners),
+            None => Some(f.doc),
+        }) else { return };
+        let bubbles = port.is_none();
+        let dom = &self.host.page.dom;
+        if self.host.events.has_any_listener(dom, target, "scrollend") {
+            let pending = &mut self.host.smooth_scrolls.pending_frame_scrollend;
+            if !pending.contains(&(target, bubbles)) { pending.push((target, bubbles)); }
+        }
+        if self.host.events.has_any_listener(&self.host.page.dom, target, "scroll") {
+            self.fire_node(target, "scroll", "Event", bubbles, false, Default::default(), events);
+        }
+    }
+
     pub(crate) fn user_scrolled(&mut self, port: ScrollPort, events: &mut Events) {
-        self.host.queue_scroll_events_for(port, false, true);
+        self.host.queue_scroll_events_for(port, false, true, true);
         if self.host.has_scroll_listener(port, "scroll") {
             if let Some(node) = self.host.scroll_target(port) {
                 self.fire(Some(node), "scroll", "Event", port.is_none(), false, Default::default(), events);
@@ -176,6 +209,7 @@ impl PageSession {
         let host = &mut self.host;
         let mut changed = Vec::new();
         let mut ended = Vec::new();
+        let mut moved = false;
         let resolve = |port: ScrollPort| -> Option<makepad_web_dom::NodeId> {
             match port {
                 Some(id) => crate::tree_build::dom_node(id, &host.owners),
@@ -183,11 +217,12 @@ impl PageSession {
             }
         };
         for port in std::mem::take(&mut host.smooth_scrolls.pending_scroll) {
-            if let Some(node) = resolve(port) { changed.push((node, port.is_none())); }
+            if let Some(node) = resolve(port) { changed.push((node, port)); }
         }
         for port in std::mem::take(&mut host.smooth_scrolls.pending_scrollend) {
-            if let Some(node) = resolve(port) { ended.push((node, port.is_none())); }
+            if let Some(node) = resolve(port) { ended.push((node, port)); }
         }
+        let frame_ended = std::mem::take(&mut host.smooth_scrolls.pending_frame_scrollend);
         host.smooth_scrolls.motions.retain(|&port, motion| {
             let Some(old) = offset(&host.paint_tree, port) else { return false };
             // A quarter-second ease-in-out, with exact endpoints.
@@ -197,34 +232,46 @@ impl PageSession {
                 motion.from.x + (motion.to.x - motion.from.x) * k,
                 motion.from.y + (motion.to.y - motion.from.y) * k,
             ) };
-            if set_offset(&mut host.paint_tree, port, p) != Some(old) {
+            let stepped = set_offset(&mut host.paint_tree, port, p) != Some(old);
+            if stepped {
                 host.dirty.paint = true;
+                moved = true;
                 if port.is_some() {
                     host.paint_cache.invalidate_inner_scroll();
                 }
-                if let Some(node) = resolve(port) {
-                    if !changed.contains(&(node, port.is_none())) {
-                        changed.push((node, port.is_none()));
-                    }
-                    if progress >= 1. && !ended.contains(&(node, port.is_none())) {
-                        ended.push((node, port.is_none()));
-                    }
+            }
+            // The motion moved (it starts only when its ends differ), so its end fires
+            // `scrollend` even when its last tick lands where the one before it did.
+            if let Some(node) = resolve(port) {
+                if stepped && !changed.contains(&(node, port)) {
+                    changed.push((node, port));
+                }
+                if progress >= 1. && !ended.contains(&(node, port)) {
+                    ended.push((node, port));
                 }
             }
             progress < 1.
         });
+        if moved {
+            crate::interaction::carousel_active::on_scroll(host);
+        }
         let nav = self.nav_id;
-        for (node, bubbles) in changed {
+        // The viewport's listeners include `<body>`'s `onscroll`/`onscrollend` attributes.
+        for (node, port) in changed {
             if self.nav_id != nav { break; }
-            if self.host.events.has_any_listener(&self.host.page.dom, node, "scroll") {
-                self.fire(Some(node), "scroll", "Event", bubbles, false, Default::default(), events);
+            if self.host.has_scroll_listener(port, "scroll") {
+                self.fire(Some(node), "scroll", "Event", port.is_none(), false, Default::default(), events);
             }
         }
-        for (node, bubbles) in ended {
+        for (node, port) in ended {
             if self.nav_id != nav { break; }
-            if self.host.events.has_any_listener(&self.host.page.dom, node, "scrollend") {
-                self.fire(Some(node), "scrollend", "Event", bubbles, false, Default::default(), events);
+            if self.host.has_scroll_listener(port, "scrollend") {
+                self.fire(Some(node), "scrollend", "Event", port.is_none(), false, Default::default(), events);
             }
+        }
+        for (node, bubbles) in frame_ended {
+            if self.nav_id != nav { break; }
+            self.fire_node(node, "scrollend", "Event", bubbles, false, Default::default(), events);
         }
     }
 }
@@ -276,6 +323,11 @@ mod tests {
         input(&mut p, wheel(-40.));
         p.advance_time(std::time::Duration::from_millis(16), true, &mut FixedTextMeasurer);
         assert_eq!(eval(&mut p, "n"), "2", "a tick at the scroll limit moves nothing and fires nothing");
+        // `scrollTo(x, y)`, then a `scrollend` listener added after the call: the instant
+        // move's events wait for the next frame, so the late listener still hears its end.
+        eval(&mut p, "var late=0;scrollTo(0,120);document.addEventListener('scrollend',()=>late++)");
+        p.advance_time(std::time::Duration::from_millis(16), true, &mut FixedTextMeasurer);
+        assert_eq!(eval(&mut p, "late"), "1", "a scrollend listener added after scrollTo() hears it");
     }
 
     #[test]

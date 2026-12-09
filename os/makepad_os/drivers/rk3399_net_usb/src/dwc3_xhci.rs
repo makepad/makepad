@@ -84,6 +84,12 @@ pub struct HostInfo {
     pub max_ports: u8,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostInitOptions {
+    /// Keep the SuperSpeed PIPE suspended when the SoC routes the port through its USB2 PHY.
+    pub keep_u3_susphy: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsbSpeed {
     Full,
@@ -132,6 +138,10 @@ impl<M: Mmio> Dwc3<M> {
 
     /// DWC3 core in host mode, xHCI halted and reset, every port powered.
     pub fn init_host(&mut self, clock: &impl Clock) -> Result<HostInfo, UsbError> {
+        self.init_host_with(clock, HostInitOptions::default())
+    }
+
+    pub fn init_host_with(&mut self, clock: &impl Clock, opts: HostInitOptions) -> Result<HostInfo, UsbError> {
         let id = self.m.r32(g::GSNPSID);
         if id >> 16 != SNPSID_USB3 {
             return Err(UsbError::NotDwc3 { snpsid: id });
@@ -146,9 +156,9 @@ impl<M: Mmio> Dwc3<M> {
         clock.wait(100 * MS);
         self.rmw(g::GCTL, |v| v & !bits::GCTL_CORESOFTRESET);
 
-        // UTMI+ 16 bit, no PHY suspend, no L1 sleep; PIPE without suspend.
+        // UTMI+ 16 bit, no USB2 PHY suspend or L1 sleep.
         self.rmw(g::GUSB2PHYCFG, |v| (v & !(bits::GUSB2_SUSPHY | bits::GUSB2_ENBLSLPM | bits::GUSB2_USBTRDTIM_MASK)) | bits::GUSB2_PHYIF_16 | bits::GUSB2_USBTRDTIM_16);
-        self.rmw(g::GUSB3PIPECTL, |v| v & !bits::GUSB3_SUSPHY);
+        self.rmw(g::GUSB3PIPECTL, |v| if opts.keep_u3_susphy { v | bits::GUSB3_SUSPHY } else { v & !bits::GUSB3_SUSPHY });
         self.rmw(g::GCTL, |v| (v & !(bits::GCTL_PRTCAPDIR_MASK | bits::GCTL_DSBLCLKGTNG)) | bits::GCTL_PRTCAP_HOST);
         self.configure_axi_bursts();
 
@@ -299,6 +309,22 @@ mod tests {
         assert!(s.writes().contains(&(CAPLEN + op::USBCMD, CMD_HCRST)), "xHCI reset");
         assert_eq!((s.get(d.portsc_reg(0)) & PORT_PP, s.get(d.portsc_reg(1)) & PORT_PP), (PORT_PP, PORT_PP), "ports powered");
         assert!(clock.now.get() >= 220 * MS);
+    }
+
+    #[test]
+    fn host_mode_bring_up_keep_u3_susphy_preserves_pipe_suspend() {
+        let s = dwc3();
+        let mut d = Dwc3::new(s.clone());
+        let info = d.init_host_with(&FakeClock::default(), HostInitOptions { keep_u3_susphy: true }).unwrap();
+        assert_ne!(s.get(g::GUSB3PIPECTL) & bits::GUSB3_SUSPHY, 0);
+        assert_eq!(s.get(g::GCTL) & (bits::GCTL_PRTCAPDIR_MASK | bits::GCTL_CORESOFTRESET), bits::GCTL_PRTCAP_HOST);
+        assert!(s.writes().contains(&(CAPLEN + op::USBCMD, CMD_HCRST)));
+        assert_eq!(s.get(CAPLEN + op::USBCMD) & CMD_HCRST, 0);
+        assert_eq!(s.get(g::GSBUSCFG0) & bits::GSBUSCFG0_INCR_MASK, bits::GSBUSCFG0_INCR4_8_16);
+        assert_eq!(info.max_ports, 2);
+        for port in 0..info.max_ports {
+            assert_ne!(s.get(d.portsc_reg(port)) & PORT_PP, 0);
+        }
     }
 
     #[test]

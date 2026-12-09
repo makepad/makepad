@@ -8,8 +8,9 @@
 //! ```
 //!
 //! All integers are little-endian. `stream_id` multiplexes independent
-//! conversations over the one transport: [`STREAM_CONTROL`] for pings, one id
-//! per agent PTY, one id per proxied connection.
+//! conversations over the one transport: [`STREAM_CONTROL`] for pings and the
+//! session's resume handshake, one id per agent PTY, one id per proxied
+//! connection, one id per accelerated tool run.
 //!
 //! Both ends treat the other as untrusted input: a frame with a wrong magic,
 //! an unknown version, a payload above [`MAX_PAYLOAD`] or a malformed body is
@@ -34,6 +35,13 @@ pub const VERSION: u16 = 1;
 pub const HEADER_LEN: usize = 16;
 /// The largest payload a frame may carry (16 MiB).
 pub const MAX_PAYLOAD: usize = 16 << 20;
+/// Most arguments one `AccelOpen` may carry (the accel engine's ingress cap).
+pub const MAX_ACCEL_ARGS: usize = 4_096;
+/// Most targets one `AccelOpen` may carry.
+pub const MAX_ACCEL_TARGETS: usize = 4_096;
+/// Most bytes of argument and target display text one `AccelOpen` may carry,
+/// together.
+pub const MAX_ACCEL_ARG_BYTES: usize = 256 * 1024;
 
 /// The stream pings and pongs travel on.
 pub const STREAM_CONTROL: u32 = 0;
@@ -41,8 +49,10 @@ pub const STREAM_CONTROL: u32 = 0;
 pub const STREAM_PTY: u32 = 1;
 /// The stream guest surfaces arrive on.
 pub const STREAM_SURFACE: u32 = 2;
-/// Proxied connections take ids from here upward.
+/// Proxied connections take ids from here upward, below [`STREAM_ACCEL_BASE`].
 pub const STREAM_PROXY_BASE: u32 = 0x100;
+/// Accelerated tool runs (`softvm.accel`) take ids from here upward.
+pub const STREAM_ACCEL_BASE: u32 = 0x1000_0000;
 
 /// The vsock port the guest init connects to on the host.
 pub const VSOCK_PORT: u32 = 5000;
@@ -104,6 +114,64 @@ mod msg_type {
     pub const PROXY_DATA: u16 = 11;
     pub const PROXY_CLOSE: u16 = 12;
     pub const SURFACE_FRAME: u16 = 13;
+    pub const TEMPLATE_READY: u16 = 14;
+    pub const RESUME_SEED: u16 = 15;
+    pub const RESUME_ACK: u16 = 16;
+    pub const CLOCK_SYNC: u16 = 17;
+    pub const MOUNT_WORKSPACE: u16 = 18;
+    pub const MOUNT_ACK: u16 = 19;
+    pub const ACCEL_OPEN: u16 = 20;
+    pub const ACCEL_CREDIT: u16 = 21;
+    pub const ACCEL_CANCEL: u16 = 22;
+    pub const ACCEL_EVENT: u16 = 23;
+}
+
+/// `AccelEventKind` subtags on the wire.
+mod accel_subtag {
+    pub const STDOUT: u8 = 0;
+    pub const STDERR: u8 = 1;
+    pub const DONE: u8 = 2;
+    pub const FALLBACK: u8 = 3;
+}
+
+/// A path operand of an accelerated tool run: the inode the guest shim's
+/// `stat` (or `lstat` for `find`) gave, and the operand as typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccelTarget {
+    pub ino: u64,
+    pub display: String,
+}
+
+/// A guest shim's request to run a tool through `softvm.accel`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccelOpen {
+    /// 1 `rg`, 2 `grep`, 3 `find`.
+    pub tool: u8,
+    /// The working directory's inode, 0 when it is off the workspace.
+    pub cwd_ino: u64,
+    /// `argv[1..]`.
+    pub args: Vec<String>,
+    pub targets: Vec<AccelTarget>,
+    pub stdin_is_tty: bool,
+    pub stdout_is_tty: bool,
+    pub stdin_is_pipe_or_file: bool,
+    pub locale: String,
+    pub has_external_ignore_cfg: bool,
+    pub initial_credit: u32,
+}
+
+/// What the host reports on an accelerated tool run's stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccelEventKind {
+    /// Bytes for the tool's standard output; they use up credit.
+    Stdout(Vec<u8>),
+    /// Bytes for the tool's standard error.
+    Stderr(Vec<u8>),
+    /// The run ended with this exit code.
+    Done(i32),
+    /// The host cannot reproduce this run exactly: the shim runs the real
+    /// tool. Only ever sent before the first output byte.
+    Fallback,
 }
 
 /// What a frame says.
@@ -146,6 +214,28 @@ pub enum Message {
         format: u32,
         pixels: Vec<u8>,
     },
+    /// Guest to host: PID 1 is idle before any workspace mount, with its
+    /// queues drained; the host may take a template snapshot now.
+    TemplateReady,
+    /// Host to guest, frame #1 of a cloned session: fresh entropy for the
+    /// guest kernel's CSPRNG and the host's wall clock.
+    ResumeSeed { entropy: [u8; 64], epoch_ns: u64, generation: u64 },
+    /// Guest to host: what applying the `ResumeSeed` of `generation` did.
+    ResumeAck { generation: u64, clock_ok: bool, rng_ok: bool },
+    /// Host to guest: the wall clock, to be moved forward only.
+    ClockSync { epoch_ns: u64 },
+    /// Host to guest: mount the virtio-fs `tag` at `target`.
+    MountWorkspace { tag: String, target: String, read_only: bool },
+    /// Guest to host: the answer to a `MountWorkspace`.
+    MountAck { ok: bool, reason: String },
+    /// Guest to host: run a read-only search tool through `softvm.accel`.
+    AccelOpen(AccelOpen),
+    /// Guest to host: the shim wrote this many more stdout bytes.
+    AccelCredit { bytes: u32 },
+    /// Guest to host: the tool's reader is gone; stop the run.
+    AccelCancel,
+    /// Host to guest: output, the exit code, or a fallback.
+    AccelEvent(AccelEventKind),
 }
 
 /// One decoded frame.
@@ -174,6 +264,10 @@ pub enum ProtoError {
     BadUtf8,
     /// A boolean field is neither 0 nor 1.
     BadBool(u8),
+    /// A tagged field holds a tag this version does not know.
+    BadSubtag(u8),
+    /// A list or its text is above its limit (`MAX_ACCEL_*`).
+    LimitExceeded(&'static str),
 }
 
 impl fmt::Display for ProtoError {
@@ -189,6 +283,8 @@ impl fmt::Display for ProtoError {
             ProtoError::TrailingBytes(n) => write!(f, "{n} bytes left after the message"),
             ProtoError::BadUtf8 => write!(f, "a string field is not UTF-8"),
             ProtoError::BadBool(b) => write!(f, "a boolean field holds {b}"),
+            ProtoError::BadSubtag(t) => write!(f, "unknown subtag {t}"),
+            ProtoError::LimitExceeded(what) => write!(f, "{what} above its limit"),
         }
     }
 }
@@ -279,6 +375,25 @@ impl<'a> Reader<'a> {
         }
         Ok(count)
     }
+    /// An element count also capped at `max`, checked before any allocation.
+    fn count_at_most(&mut self, min_size: usize, max: usize, what: &'static str) -> Result<usize, ProtoError> {
+        let count = self.count(min_size)?;
+        if count > max {
+            return Err(ProtoError::LimitExceeded(what));
+        }
+        Ok(count)
+    }
+    /// A string whose length comes out of `budget`, checked before it is
+    /// copied.
+    fn string_within(&mut self, budget: &mut usize) -> Result<String, ProtoError> {
+        let len = self.u32()? as usize;
+        if len > *budget {
+            return Err(ProtoError::LimitExceeded("accel argument bytes"));
+        }
+        *budget -= len;
+        let bytes = self.take(len)?;
+        core::str::from_utf8(bytes).map(String::from).map_err(|_| ProtoError::BadUtf8)
+    }
     fn finish(self) -> Result<(), ProtoError> {
         if self.buf.is_empty() {
             Ok(())
@@ -305,6 +420,16 @@ impl Message {
             Message::ProxyData { .. } => msg_type::PROXY_DATA,
             Message::ProxyClose => msg_type::PROXY_CLOSE,
             Message::SurfaceFrame { .. } => msg_type::SURFACE_FRAME,
+            Message::TemplateReady => msg_type::TEMPLATE_READY,
+            Message::ResumeSeed { .. } => msg_type::RESUME_SEED,
+            Message::ResumeAck { .. } => msg_type::RESUME_ACK,
+            Message::ClockSync { .. } => msg_type::CLOCK_SYNC,
+            Message::MountWorkspace { .. } => msg_type::MOUNT_WORKSPACE,
+            Message::MountAck { .. } => msg_type::MOUNT_ACK,
+            Message::AccelOpen(_) => msg_type::ACCEL_OPEN,
+            Message::AccelCredit { .. } => msg_type::ACCEL_CREDIT,
+            Message::AccelCancel => msg_type::ACCEL_CANCEL,
+            Message::AccelEvent(_) => msg_type::ACCEL_EVENT,
         }
     }
 
@@ -359,11 +484,83 @@ impl Message {
                 put_u32(out, *format);
                 put_bytes(out, pixels);
             }
+            Message::TemplateReady | Message::AccelCancel => {}
+            Message::ResumeSeed { entropy, epoch_ns, generation } => {
+                out.extend_from_slice(entropy);
+                put_u64(out, *epoch_ns);
+                put_u64(out, *generation);
+            }
+            Message::ResumeAck { generation, clock_ok, rng_ok } => {
+                put_u64(out, *generation);
+                out.push(u8::from(*clock_ok));
+                out.push(u8::from(*rng_ok));
+            }
+            Message::ClockSync { epoch_ns } => put_u64(out, *epoch_ns),
+            Message::MountWorkspace { tag, target, read_only } => {
+                put_str(out, tag);
+                put_str(out, target);
+                out.push(u8::from(*read_only));
+            }
+            Message::MountAck { ok, reason } => {
+                out.push(u8::from(*ok));
+                put_str(out, reason);
+            }
+            Message::AccelOpen(AccelOpen {
+                tool,
+                cwd_ino,
+                args,
+                targets,
+                stdin_is_tty,
+                stdout_is_tty,
+                stdin_is_pipe_or_file,
+                locale,
+                has_external_ignore_cfg,
+                initial_credit,
+            }) => {
+                out.push(*tool);
+                put_u64(out, *cwd_ino);
+                put_u32(out, u32::try_from(args.len()).unwrap_or(u32::MAX));
+                for arg in args {
+                    put_str(out, arg);
+                }
+                put_u32(out, u32::try_from(targets.len()).unwrap_or(u32::MAX));
+                for target in targets {
+                    put_u64(out, target.ino);
+                    put_str(out, &target.display);
+                }
+                out.push(u8::from(*stdin_is_tty));
+                out.push(u8::from(*stdout_is_tty));
+                out.push(u8::from(*stdin_is_pipe_or_file));
+                put_str(out, locale);
+                out.push(u8::from(*has_external_ignore_cfg));
+                put_u32(out, *initial_credit);
+            }
+            Message::AccelCredit { bytes } => put_u32(out, *bytes),
+            Message::AccelEvent(kind) => match kind {
+                AccelEventKind::Stdout(data) => {
+                    out.push(accel_subtag::STDOUT);
+                    put_bytes(out, data);
+                }
+                AccelEventKind::Stderr(data) => {
+                    out.push(accel_subtag::STDERR);
+                    put_bytes(out, data);
+                }
+                AccelEventKind::Done(code) => {
+                    out.push(accel_subtag::DONE);
+                    put_i32(out, *code);
+                }
+                AccelEventKind::Fallback => out.push(accel_subtag::FALLBACK),
+            },
         }
     }
 
-    /// Decodes the payload of a frame of type `msg_type`.
+    /// Decodes the payload of a frame of type `msg_type`. A payload above
+    /// [`MAX_PAYLOAD`], and an `AccelOpen` above the `MAX_ACCEL_*` limits,
+    /// is refused before anything is allocated for it.
     pub fn decode_payload(msg_type: u16, payload: &[u8]) -> Result<Message, ProtoError> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(ProtoError::Oversized(payload.len() as u64));
+        }
         let mut r = Reader { buf: payload };
         let message = match msg_type {
             msg_type::CONTROL_PING => Message::ControlPing { seq: r.u64()? },
@@ -403,6 +600,56 @@ impl Message {
                 format: r.u32()?,
                 pixels: r.bytes()?,
             },
+            msg_type::TEMPLATE_READY => Message::TemplateReady,
+            msg_type::RESUME_SEED => Message::ResumeSeed {
+                entropy: r.array()?,
+                epoch_ns: r.u64()?,
+                generation: r.u64()?,
+            },
+            msg_type::RESUME_ACK => {
+                Message::ResumeAck { generation: r.u64()?, clock_ok: r.bool()?, rng_ok: r.bool()? }
+            }
+            msg_type::CLOCK_SYNC => Message::ClockSync { epoch_ns: r.u64()? },
+            msg_type::MOUNT_WORKSPACE => {
+                Message::MountWorkspace { tag: r.string()?, target: r.string()?, read_only: r.bool()? }
+            }
+            msg_type::MOUNT_ACK => Message::MountAck { ok: r.bool()?, reason: r.string()? },
+            msg_type::ACCEL_OPEN => {
+                let tool = r.u8()?;
+                let cwd_ino = r.u64()?;
+                let mut budget = MAX_ACCEL_ARG_BYTES;
+                let arg_count = r.count_at_most(4, MAX_ACCEL_ARGS, "accel arguments")?;
+                let mut args = Vec::with_capacity(arg_count);
+                for _ in 0..arg_count {
+                    args.push(r.string_within(&mut budget)?);
+                }
+                let target_count = r.count_at_most(12, MAX_ACCEL_TARGETS, "accel targets")?;
+                let mut targets = Vec::with_capacity(target_count);
+                for _ in 0..target_count {
+                    targets.push(AccelTarget { ino: r.u64()?, display: r.string_within(&mut budget)? });
+                }
+                Message::AccelOpen(AccelOpen {
+                    tool,
+                    cwd_ino,
+                    args,
+                    targets,
+                    stdin_is_tty: r.bool()?,
+                    stdout_is_tty: r.bool()?,
+                    stdin_is_pipe_or_file: r.bool()?,
+                    locale: r.string()?,
+                    has_external_ignore_cfg: r.bool()?,
+                    initial_credit: r.u32()?,
+                })
+            }
+            msg_type::ACCEL_CREDIT => Message::AccelCredit { bytes: r.u32()? },
+            msg_type::ACCEL_CANCEL => Message::AccelCancel,
+            msg_type::ACCEL_EVENT => Message::AccelEvent(match r.u8()? {
+                accel_subtag::STDOUT => AccelEventKind::Stdout(r.bytes()?),
+                accel_subtag::STDERR => AccelEventKind::Stderr(r.bytes()?),
+                accel_subtag::DONE => AccelEventKind::Done(r.i32()?),
+                accel_subtag::FALLBACK => AccelEventKind::Fallback,
+                other => return Err(ProtoError::BadSubtag(other)),
+            }),
             other => return Err(ProtoError::UnknownType(other)),
         };
         r.finish()?;
@@ -440,8 +687,8 @@ pub fn encode_frame(stream_id: u32, message: &Message) -> Result<Vec<u8>, ProtoE
     Ok(out)
 }
 
-/// The most bytes of `data` one `PtyIn`, `PtyOut` or `ProxyData` frame takes;
-/// senders split longer runs.
+/// The most bytes of `data` one `PtyIn`, `PtyOut`, `ProxyData` or accel
+/// output frame takes; senders split longer runs.
 pub const MAX_DATA_CHUNK: usize = 64 * 1024;
 
 /// A frame header as read off the wire.
@@ -600,272 +847,4 @@ pub mod io {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::string::ToString;
-    use alloc::vec;
-
-    /// One of every message variant, with empty and non-empty fields.
-    fn every_message() -> Vec<Message> {
-        vec![
-            Message::ControlPing { seq: 7 },
-            Message::ControlPong { seq: u64::MAX, uptime_ms: 123_456 },
-            Message::SpawnAgent {
-                bin: "codex".to_string(),
-                args: vec!["exec".to_string(), "--flag".to_string(), String::new()],
-                env: vec![
-                    ("HTTP_PROXY".to_string(), "http://127.0.0.1:8080".to_string()),
-                    ("EMPTY".to_string(), String::new()),
-                ],
-                cwd: "/workspace".to_string(),
-                cols: 120,
-                rows: 40,
-            },
-            Message::SpawnAgent {
-                bin: String::new(),
-                args: Vec::new(),
-                env: Vec::new(),
-                cwd: String::new(),
-                cols: 0,
-                rows: 0,
-            },
-            Message::PtyIn { data: b"ls -la\r".to_vec() },
-            Message::PtyOut { data: vec![0, 27, b'[', b'1', b'm', 255] },
-            Message::PtyOut { data: Vec::new() },
-            Message::Resize { cols: 80, rows: 24 },
-            Message::Signal { signum: SIGINT },
-            Message::Signal { signum: SIGKILL },
-            Message::ExitStatus { code: 0, signal: 0 },
-            Message::ExitStatus { code: -1, signal: SIGTERM },
-            Message::ProxyConnect { host: "api.example.com".to_string(), port: 443 },
-            Message::ProxyConnectAck { ok: true, reason: String::new() },
-            Message::ProxyConnectAck { ok: false, reason: "host not on the allow-list".to_string() },
-            Message::ProxyData { data: (0..=255u8).collect() },
-            Message::ProxyClose,
-            Message::SurfaceFrame {
-                width: 2,
-                height: 2,
-                stride: 8,
-                format: SURFACE_FORMAT_XRGB8888,
-                pixels: (0..16u8).collect(),
-            },
-        ]
-    }
-
-    fn decode_all(decoder: &mut FrameDecoder) -> Vec<Frame> {
-        let mut frames = Vec::new();
-        while let Some(frame) = decoder.next_frame().expect("valid stream") {
-            frames.push(frame);
-        }
-        frames
-    }
-
-    #[test]
-    fn round_trip_every_message_variant() {
-        for (index, message) in every_message().into_iter().enumerate() {
-            let stream_id = 0x1000 + index as u32;
-            let bytes = encode_frame(stream_id, &message).expect("encodes");
-            assert_eq!(&bytes[..4], b"MAVM", "magic of {message:?}");
-            assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), VERSION);
-            assert_eq!(
-                u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize,
-                bytes.len() - HEADER_LEN,
-                "payload length of {message:?}"
-            );
-            let mut decoder = FrameDecoder::new();
-            decoder.push(&bytes);
-            let frame = decoder.next_frame().expect("decodes").expect("one frame");
-            assert_eq!(frame, Frame { stream_id, message });
-            assert_eq!(decoder.next_frame(), Ok(None));
-            assert_eq!(decoder.pending(), 0);
-        }
-    }
-
-    #[test]
-    fn partial_one_byte_chunked_decode() {
-        let messages = every_message();
-        let mut wire = Vec::new();
-        for (index, message) in messages.iter().enumerate() {
-            encode_frame_into(&mut wire, index as u32, message).expect("encodes");
-        }
-        let mut decoder = FrameDecoder::new();
-        let mut frames = Vec::new();
-        for byte in &wire {
-            decoder.push(core::slice::from_ref(byte));
-            frames.extend(decode_all(&mut decoder));
-        }
-        assert_eq!(frames.len(), messages.len());
-        for (index, (frame, message)) in frames.iter().zip(&messages).enumerate() {
-            assert_eq!(frame.stream_id, index as u32);
-            assert_eq!(&frame.message, message);
-        }
-        assert_eq!(decoder.pending(), 0);
-    }
-
-    #[test]
-    fn coalesced_multi_frame_decode() {
-        let messages = every_message();
-        let mut wire = Vec::new();
-        for message in &messages {
-            encode_frame_into(&mut wire, 9, message).expect("encodes");
-        }
-        // Everything in one push, then again split at an odd place inside a
-        // header, so one push ends mid-frame and the next finishes it.
-        let mut decoder = FrameDecoder::new();
-        decoder.push(&wire);
-        let frames = decode_all(&mut decoder);
-        assert_eq!(frames.iter().map(|f| f.message.clone()).collect::<Vec<_>>(), messages);
-
-        let split = wire.len() / 2 + 3;
-        let mut decoder = FrameDecoder::new();
-        decoder.push(&wire[..split]);
-        let mut frames = decode_all(&mut decoder);
-        assert!(frames.len() < messages.len());
-        decoder.push(&wire[split..]);
-        frames.extend(decode_all(&mut decoder));
-        assert_eq!(frames.iter().map(|f| f.message.clone()).collect::<Vec<_>>(), messages);
-    }
-
-    #[test]
-    fn oversized_payload_rejection() {
-        // Decoder: the header alone is enough to refuse, no payload buffered.
-        let mut header = Vec::new();
-        header.extend_from_slice(&MAGIC);
-        header.extend_from_slice(&VERSION.to_le_bytes());
-        header.extend_from_slice(&msg_type::PTY_OUT.to_le_bytes());
-        header.extend_from_slice(&1u32.to_le_bytes());
-        header.extend_from_slice(&((MAX_PAYLOAD as u32) + 1).to_le_bytes());
-        let mut decoder = FrameDecoder::new();
-        decoder.push(&header);
-        assert_eq!(decoder.next_frame(), Err(ProtoError::Oversized(MAX_PAYLOAD as u64 + 1)));
-        // The stream is out of sync from here: later bytes change nothing.
-        decoder.push(&encode_frame(0, &Message::ProxyClose).unwrap());
-        assert_eq!(decoder.next_frame(), Err(ProtoError::Oversized(MAX_PAYLOAD as u64 + 1)));
-        assert_eq!(decoder.pending(), 0);
-
-        // Exactly the limit is a valid length.
-        let mut header_at_limit = header.clone();
-        header_at_limit[12..16].copy_from_slice(&(MAX_PAYLOAD as u32).to_le_bytes());
-        let mut decoder = FrameDecoder::new();
-        decoder.push(&header_at_limit);
-        assert_eq!(decoder.next_frame(), Ok(None));
-
-        // Encoder: refuses, and leaves the output as it was.
-        let too_big = Message::PtyOut { data: vec![0u8; MAX_PAYLOAD] };
-        let mut out = vec![1, 2, 3];
-        assert_eq!(
-            encode_frame_into(&mut out, 1, &too_big),
-            Err(ProtoError::Oversized(MAX_PAYLOAD as u64 + 4))
-        );
-        assert_eq!(out, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn bad_magic_and_version_rejection() {
-        let good = encode_frame(3, &Message::ControlPing { seq: 1 }).unwrap();
-
-        let mut bad_magic = good.clone();
-        bad_magic[0] = b'X';
-        let mut decoder = FrameDecoder::new();
-        decoder.push(&bad_magic);
-        assert_eq!(decoder.next_frame(), Err(ProtoError::BadMagic(*b"XAVM")));
-        assert_eq!(decoder.next_frame(), Err(ProtoError::BadMagic(*b"XAVM")));
-
-        let mut bad_version = good.clone();
-        bad_version[4..6].copy_from_slice(&2u16.to_le_bytes());
-        let mut decoder = FrameDecoder::new();
-        decoder.push(&bad_version);
-        assert_eq!(decoder.next_frame(), Err(ProtoError::BadVersion(2)));
-
-        // Plain text on the wire (an HTTP client on the wrong port).
-        let mut decoder = FrameDecoder::new();
-        decoder.push(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
-        assert_eq!(decoder.next_frame(), Err(ProtoError::BadMagic(*b"GET ")));
-    }
-
-    #[test]
-    fn malformed_payload_rejection() {
-        fn frame_with(msg_type: u16, payload: &[u8]) -> Vec<u8> {
-            let mut out = Vec::new();
-            out.extend_from_slice(&MAGIC);
-            out.extend_from_slice(&VERSION.to_le_bytes());
-            out.extend_from_slice(&msg_type.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            out.extend_from_slice(payload);
-            out
-        }
-        fn decode(bytes: &[u8]) -> Result<Option<Frame>, ProtoError> {
-            let mut decoder = FrameDecoder::new();
-            decoder.push(bytes);
-            decoder.next_frame()
-        }
-
-        assert_eq!(decode(&frame_with(999, &[])), Err(ProtoError::UnknownType(999)));
-        // A ping needs 8 bytes.
-        assert_eq!(decode(&frame_with(msg_type::CONTROL_PING, &[1, 2, 3])), Err(ProtoError::Truncated));
-        // A ping followed by junk.
-        assert_eq!(
-            decode(&frame_with(msg_type::CONTROL_PING, &[0; 9])),
-            Err(ProtoError::TrailingBytes(1))
-        );
-        // A byte run that claims more than the payload holds.
-        let mut lying = Vec::new();
-        lying.extend_from_slice(&1000u32.to_le_bytes());
-        lying.extend_from_slice(b"abc");
-        assert_eq!(decode(&frame_with(msg_type::PTY_OUT, &lying)), Err(ProtoError::Truncated));
-        // An argument count far above what the payload could hold: refused
-        // without allocating for it.
-        let mut spawn = Vec::new();
-        spawn.extend_from_slice(&0u32.to_le_bytes());
-        spawn.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(decode(&frame_with(msg_type::SPAWN_AGENT, &spawn)), Err(ProtoError::Truncated));
-        // A host name that is not UTF-8.
-        let mut connect = Vec::new();
-        connect.extend_from_slice(&2u32.to_le_bytes());
-        connect.extend_from_slice(&[0xff, 0xfe]);
-        connect.extend_from_slice(&443u16.to_le_bytes());
-        assert_eq!(decode(&frame_with(msg_type::PROXY_CONNECT, &connect)), Err(ProtoError::BadUtf8));
-        // A boolean that is neither 0 nor 1.
-        let mut ack = vec![2u8];
-        ack.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(decode(&frame_with(msg_type::PROXY_CONNECT_ACK, &ack)), Err(ProtoError::BadBool(2)));
-    }
-
-    #[test]
-    fn surface_geometry_is_checked() {
-        let xrgb = SURFACE_FORMAT_XRGB8888;
-        assert_eq!(check_surface(2, 2, 8, xrgb, 16), Ok(()));
-        // A padded stride: the last row may stop at its last pixel.
-        assert_eq!(check_surface(2, 2, 12, SURFACE_FORMAT_RGBA8888, 20), Ok(()));
-        assert!(check_surface(2, 2, 12, xrgb, 19).is_err(), "one byte short");
-        assert!(check_surface(2, 2, 7, xrgb, 16).is_err(), "stride below a row");
-        assert!(check_surface(0, 2, 8, xrgb, 16).is_err(), "no width");
-        assert!(check_surface(2, 2, 8, 7, 16).is_err(), "unknown format");
-        assert!(check_surface(MAX_SURFACE_DIM + 1, 1, u32::MAX, xrgb, usize::MAX).is_err());
-        // Numbers whose product overflows 32 bits are still judged right.
-        assert!(check_surface(MAX_SURFACE_DIM, MAX_SURFACE_DIM, u32::MAX, xrgb, 1 << 20).is_err());
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn io_helpers_read_frames_and_report_a_cut_stream() {
-        let mut wire = Vec::new();
-        io::write_frame(&mut wire, 1, &Message::Resize { cols: 100, rows: 30 }).unwrap();
-        io::write_frame(&mut wire, 1, &Message::PtyIn { data: b"x".to_vec() }).unwrap();
-
-        let mut decoder = FrameDecoder::new();
-        let mut reader = std::io::Cursor::new(wire.clone());
-        let first = io::read_frame(&mut reader, &mut decoder).unwrap().unwrap();
-        assert_eq!(first.message, Message::Resize { cols: 100, rows: 30 });
-        let second = io::read_frame(&mut reader, &mut decoder).unwrap().unwrap();
-        assert_eq!(second.message, Message::PtyIn { data: b"x".to_vec() });
-        assert!(io::read_frame(&mut reader, &mut decoder).unwrap().is_none(), "clean end");
-
-        let mut decoder = FrameDecoder::new();
-        let mut cut = std::io::Cursor::new(wire[..wire.len() - 1].to_vec());
-        io::read_frame(&mut cut, &mut decoder).unwrap().unwrap();
-        let err = io::read_frame(&mut cut, &mut decoder).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
-    }
-}
+mod tests;

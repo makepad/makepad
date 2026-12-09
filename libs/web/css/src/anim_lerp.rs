@@ -117,26 +117,47 @@ fn line_height(a: crate::LineHeight, b: crate::LineHeight, p: f32) -> crate::Lin
 // The dispatch table is shared by change detection and sampling, so both operate on exactly one longhand.
 
 macro_rules! put {
-    ($out:ident, inherited, [$($f:tt)*], $v:expr) => {Arc::make_mut(&mut $out.inherited).$($f)* = $v};
-    ($out:ident, box_style, [$($f:tt)*], $v:expr) => {$out.box_style.$($f)* = $v};
+    ($out:ident, $id:ident, box_style, [border_width_computed.$side:ident], $v:expr) => {{
+        let bx = &mut $out.box_style;
+        let i = $id as usize - P::BorderTopWidth as usize;
+        bx.border_width_computed.$side = $v;
+        bx.border_width.$side = match bx.border_style[i] {
+            makepad_web_types::BorderStyle::None | makepad_web_types::BorderStyle::Hidden => 0.0,
+            _ => $v,
+        };
+    }};
+    ($out:ident, $id:ident, box_style, [border_color[$i:literal]], $v:expr) => {{
+        $out.box_style.border_color[$i] = $v;
+        $out.box_style.border_color_current &= !(1 << $i);
+        if let Some(ext) = $out.box_style.ext.as_mut() {
+            ext.set_computed_color($id, None);
+            ext.set_deferred_color($id, None);
+        }
+    }};
+    ($out:ident, $id:ident, inherited, [$($f:tt)*], $v:expr) => {Arc::make_mut(&mut $out.inherited).$($f)* = $v};
+    ($out:ident, $id:ident, box_style, [$($f:tt)*], $v:expr) => {$out.box_style.$($f)* = $v};
 }
 fn mix<T>(a: &T, b: &T, p: f32, f: fn(&T, &T, f32) -> T) -> T {
     f(a, b, p)
 }
 macro_rules! animatable {
     ($($id:ident: $group:ident [$($f:tt)*] => $mix:expr;)*) => {
-        pub fn animatable_props()->&'static [P] { &[$(P::$id,)* P::TextDecorationColor] }
-        pub fn is_animatable(p:P)->bool {matches!(p,$(P::$id|)* P::TextDecorationColor)}
+        pub fn animatable_props()->&'static [P] { &[$(P::$id,)* P::TextDecorationColor, P::FontWeight] }
+        pub fn is_animatable(p:P)->bool {matches!(p,$(P::$id|)* P::TextDecorationColor|P::FontWeight)}
         pub fn prop_differs(p:P,a:&ComputedStyle,b:&ComputedStyle)->bool {
             match p {$(P::$id=>a.$group.$($f)* != b.$group.$($f)*,)*
+                P::FontWeight=>a.inherited.computed_font_weight()!=b.inherited.computed_font_weight(),
                 P::TextDecorationColor=>decoration(a)!=decoration(b),_=>false}
         }
         pub fn interpolate_property(id:P,a:&ComputedStyle,b:&ComputedStyle,p:f32,out:&mut ComputedStyle) {
             match id {$(P::$id=>{
                 let (x,y)=(&a.$group.$($f)*,&b.$group.$($f)*);
                 let value=if p==0.{x.clone()}else if p==1.{y.clone()}else{mix(x,y,p,$mix)};
-                put!(out,$group,[$($f)*],value);
-            },)* P::TextDecorationColor=>out.box_style.text_decoration_color=Some(color(decoration(a),decoration(b),p)),_=>{}}
+                put!(out,id,$group,[$($f)*],value);
+            },)* P::FontWeight=>{
+                let w = lerp(a.inherited.computed_font_weight(), b.inherited.computed_font_weight(), p);
+                Arc::make_mut(&mut out.inherited).set_computed_font_weight(w.clamp(1., 1000.));
+            }, P::TextDecorationColor=>out.box_style.text_decoration_color=Some(color(decoration(a),decoration(b),p)),_=>{}}
         }
     };
 }
@@ -149,7 +170,6 @@ fn integer(a: &i32, b: &i32, p: f32) -> i32 {
 animatable! {
     Color: inherited [color] => |a,b,p|color(*a,*b,p);
     FontSize: inherited [font_size] => |a,b,p|positive(*a,*b,p);
-    FontWeight: inherited [font_weight] => |a,b,p|lerp(*a as f32,*b as f32,p).round().clamp(1.,1000.) as u16;
     LineHeight: inherited [line_height] => |a,b,p|line_height(*a,*b,p);
     LetterSpacing: inherited [letter_spacing] => |a,b,p|lerp(*a,*b,p);
     WordSpacing: inherited [word_spacing] => |a,b,p|lerp(*a,*b,p);
@@ -167,22 +187,22 @@ animatable! {
     MarginTop: box_style [margin.top] => |a,b,p|size(a,b,p,false);
     Top: box_style [inset.top] => |a,b,p|size(a,b,p,false);
     PaddingTop: box_style [padding.top] => |a,b,p|length(a,b,p,true);
-    BorderTopWidth: box_style [border_width.top] => |a,b,p|positive(*a,*b,p);
+    BorderTopWidth: box_style [border_width_computed.top] => |a,b,p|positive(*a,*b,p);
     BorderTopColor: box_style [border_color[0]] => |a,b,p|color(*a,*b,p);
     MarginRight: box_style [margin.right] => |a,b,p|size(a,b,p,false);
     Right: box_style [inset.right] => |a,b,p|size(a,b,p,false);
     PaddingRight: box_style [padding.right] => |a,b,p|length(a,b,p,true);
-    BorderRightWidth: box_style [border_width.right] => |a,b,p|positive(*a,*b,p);
+    BorderRightWidth: box_style [border_width_computed.right] => |a,b,p|positive(*a,*b,p);
     BorderRightColor: box_style [border_color[1]] => |a,b,p|color(*a,*b,p);
     MarginBottom: box_style [margin.bottom] => |a,b,p|size(a,b,p,false);
     Bottom: box_style [inset.bottom] => |a,b,p|size(a,b,p,false);
     PaddingBottom: box_style [padding.bottom] => |a,b,p|length(a,b,p,true);
-    BorderBottomWidth: box_style [border_width.bottom] => |a,b,p|positive(*a,*b,p);
+    BorderBottomWidth: box_style [border_width_computed.bottom] => |a,b,p|positive(*a,*b,p);
     BorderBottomColor: box_style [border_color[2]] => |a,b,p|color(*a,*b,p);
     MarginLeft: box_style [margin.left] => |a,b,p|size(a,b,p,false);
     Left: box_style [inset.left] => |a,b,p|size(a,b,p,false);
     PaddingLeft: box_style [padding.left] => |a,b,p|length(a,b,p,true);
-    BorderLeftWidth: box_style [border_width.left] => |a,b,p|positive(*a,*b,p);
+    BorderLeftWidth: box_style [border_width_computed.left] => |a,b,p|positive(*a,*b,p);
     BorderLeftColor: box_style [border_color[3]] => |a,b,p|color(*a,*b,p);
     BorderTopLeftRadius: box_style [border_radius[0]] => |a,b,p|length(a,b,p,true);
     BorderTopRightRadius: box_style [border_radius[1]] => |a,b,p|length(a,b,p,true);

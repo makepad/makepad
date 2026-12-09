@@ -272,6 +272,10 @@ pub trait KMutexBackend: 'static {
     fn wake_one(word: &AtomicU32);
     #[inline(always)]
     fn assert_not_rt(_rank: u8) {}
+    #[inline(always)]
+    fn note_locked(_rank: u8) {}
+    #[inline(always)]
+    fn note_unlocked(_rank: u8) {}
 }
 
 const FREE: u32 = 0;
@@ -310,6 +314,7 @@ impl<T, B: KMutexBackend, const RANK: u8> KMutex<T, B, RANK> {
             }
         }
         lockdep::enter_mutex::<B::Arch>(RANK);
+        B::note_locked(RANK);
         KMutexGuard { lock: self, _not_send: PhantomData }
     }
 
@@ -319,6 +324,7 @@ impl<T, B: KMutexBackend, const RANK: u8> KMutex<T, B, RANK> {
         lockdep::check_mutex_acquire::<B::Arch>(RANK);
         self.state.compare_exchange(FREE, HELD, Ordering::Acquire, Ordering::Relaxed).ok()?;
         lockdep::enter_mutex::<B::Arch>(RANK);
+        B::note_locked(RANK);
         Some(KMutexGuard { lock: self, _not_send: PhantomData })
     }
 
@@ -345,6 +351,7 @@ impl<T, B: KMutexBackend, const R: u8> DerefMut for KMutexGuard<'_, T, B, R> {
 }
 impl<T, B: KMutexBackend, const R: u8> Drop for KMutexGuard<'_, T, B, R> {
     fn drop(&mut self) {
+        B::note_unlocked(R);
         lockdep::exit_mutex::<B::Arch>(R);
         if self.lock.state.swap(FREE, Ordering::Release) == CONTENDED {
             B::wake_one(&self.lock.state);
@@ -827,6 +834,34 @@ mod ranked_tests {
     }
 
     type Mutex<const R: u8> = KMutex<u32, MockBackend, R>;
+
+    #[test]
+    fn kmutex_backend_note_locked_unlocked() {
+        struct Backend;
+        static EVENTS: std::sync::Mutex<std::vec::Vec<(u8, bool)>> = std::sync::Mutex::new(std::vec::Vec::new());
+        fn record(rank: u8, locked: bool) {
+            let mask = TestCpu::current().state.held_mutex_mask.load(Ordering::Relaxed);
+            assert_ne!(mask & (1 << (rank - rank::KMUTEX_MIN)), 0, "hook runs while lockdep holds the rank");
+            EVENTS.lock().unwrap().push((rank, locked));
+        }
+        impl KMutexBackend for Backend {
+            type Arch = MockArch;
+            fn wait(_: &AtomicU32, _: u32) { unreachable!() }
+            fn wake_one(_: &AtomicU32) { unreachable!() }
+            fn note_locked(rank: u8) { record(rank, true); }
+            fn note_unlocked(rank: u8) { record(rank, false); }
+        }
+        let [owner, contender] = test_cpus!(2);
+        let high = KMutex::<_, Backend, 130>::new(());
+        let low = KMutex::<_, Backend, 120>::new(());
+        let guard = high.lock();
+        contender.select();
+        assert!(high.try_lock().is_none());
+        owner.select();
+        drop(low.try_lock().unwrap());
+        drop(guard);
+        assert_eq!(*EVENTS.lock().unwrap(), [(130, true), (120, true), (120, false), (130, false)]);
+    }
 
     #[test]
     fn test_kmutex_contention_sleeps_and_wakes() {

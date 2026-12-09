@@ -1,7 +1,7 @@
+#![forbid(unsafe_code)]
 //! Finishing one inline line box: its height from the strut, inline boxes and atomics
 //! (with top/bottom-aligned subtrees, CSS 2.1 §10.8.1), float avoidance, alignment and
 //! the emission of its text runs and inline-box fragments.
-#![forbid(unsafe_code)]
 
 use crate::bfc::{Ctx, EPS};
 use crate::box_tree::InlineItem;
@@ -83,6 +83,17 @@ impl<'a, 's> Lines<'a, 's> {
             return;
         }
 
+        if self.first_line && end != LineEnd::Last {
+            if let Some(split) = self.first_break {
+                let (index, offset) = pieces.last().map_or((0, 0), |p| (p.seg_idx, match p.kind {
+                    PieceKind::Text { end, .. } => end, _ => 0,
+                }));
+                let hyphenated = pieces.iter().rev().find(|p| !matches!(p.kind, PieceKind::Close(_)))
+                    .is_some_and(|p| matches!(p.kind, PieceKind::Text { start, .. }
+                        if self.segs.segs[p.seg_idx].hyphen_end != 0 && start == self.segs.segs[p.seg_idx].hyphen_start));
+                split.set(Some(crate::ifc::first_line::Break { end, segment: index, offset, hyphenated }));
+            }
+        }
         self.consecutive_hyphens = 0;
         let indent = if self.line_indented { self.indent } else { 0.0 };
         let available = self.avail - indent + trailing_ls_of(self.segs, &pieces, false);
@@ -95,7 +106,7 @@ impl<'a, 's> Lines<'a, 's> {
         // inline boxes form independent subtrees (CSS 2.1 §10.8.1).
         let segs = self.segs;
         let fonts = &segs.fonts;
-        let (mut up, mut down) = (fonts[0].above, fonts[0].below);
+        let (mut up, mut down) = (fonts[self.boxes[0].font].above, fonts[self.boxes[0].font].below);
         let mut sub_bounds = std::mem::take(&mut self.sub_bounds);
         sub_bounds.clear();
         let has_subtrees = self.has_inline_subtrees;
@@ -154,6 +165,15 @@ impl<'a, 's> Lines<'a, 's> {
                 _ => {}
             }
         }
+        let natural = (up, down);
+        let align_first = self.first_style.filter(|_| self.first_line).map(|fl| fl.pseudo.box_style.vertical_align);
+        let mut baseline_delta = 0.0;
+        if let Some(makepad_web_css::VerticalAlign::Length(value)) = align_first {
+            let outer = crate::inline_segs::font_info(ctx, &self.b.style);
+            up = outer.above.max(up + value);
+            down = outer.below.max(down - value);
+            baseline_delta = -value;
+        }
         if has_subtrees {
             for &(root, s_up, s_down) in &sub_bounds {
                 let h = s_up + s_down;
@@ -202,7 +222,11 @@ impl<'a, 's> Lines<'a, 's> {
             }
         }
         let line_y = self.y;
-        let baseline = line_y + up;
+        let baseline = line_y + match align_first {
+            Some(makepad_web_css::VerticalAlign::Top) => natural.0,
+            Some(makepad_web_css::VerticalAlign::Bottom) => line_height - natural.1,
+            _ => up + baseline_delta,
+        };
         let box_shift = |boxes: &[InlineBox], idx: usize| -> f32 {
             let ib = &boxes[idx];
             if ib.subtree == 0 || !has_subtrees {
@@ -220,6 +244,9 @@ impl<'a, 's> Lines<'a, 's> {
         };
 
         self.align_line(ctx, &pieces, &mut width, end);
+        // A block ellipsis can justify even a line ending in a preserved newline.
+        // Leave word separators independently positionable for that second alignment.
+        let clamp_justify = ctx.clamp.split_spaces && self.b.style.inherited.text_align == makepad_web_css::TextAlign::Justify;
         let justify = self.align == Align::Justify;
         let justifiable = if justify { self.justification(ctx, &mut pieces) } else { Vec::new() };
         // A justified line with nothing to expand: text falls back to start alignment,
@@ -230,10 +257,10 @@ impl<'a, 's> Lines<'a, 's> {
                 && matches!(p.kind, PieceKind::Text { start, end, .. } if end > start));
             self.align = if has_text { if self.ltr { Align::Left } else { Align::Right } } else { Align::Center };
         }
-        let (mut items, line_soft_hyphens, non_hung_pen, end_ls, offset) = if let Some(bidi) = self.bidi {
+        let (mut items, line_soft_hyphens, non_hung_pen, end_ls, offset, shaping) = if let Some(bidi) = self.bidi {
             let box_shifts: Vec<f32> = (0..self.boxes.len()).map(|i| box_shift(&self.boxes, i)).collect();
             crate::bidi_line::emit_bidi_line(
-                self, ctx, &pieces, bidi, line_y, baseline, line_height, &box_shifts, width, hung_left, &justifiable,
+                self, ctx, &pieces, bidi, line_y, baseline, line_height, &box_shifts, width, hung_left, &justifiable, clamp_justify,
             )
         } else {
             let (ls_adj, after_close_ls, trimmed_end_ls) = boundary_ls_adjustments(&self.boxes, segs, &pieces);
@@ -270,9 +297,9 @@ impl<'a, 's> Lines<'a, 's> {
                 match p.kind {
                     PieceKind::Text { item, start, end, font, space, .. } => {
                         if start == end {
-                            if p.hyphen_end > end {
+                            if p.hyphen_end > p.hyphen_start {
                                 if let Some((_, t)) = &run {
-                                    if let Some(hch) = segs.buf[end..p.hyphen_end].chars().next() {
+                                    if let Some(hch) = segs.buf[p.hyphen_start..p.hyphen_end].chars().next() {
                                         line_soft_hyphens.push((items.len(), t.text.len(), hch));
                                     }
                                 }
@@ -295,7 +322,7 @@ impl<'a, 's> Lines<'a, 's> {
                         }
                         let text = &segs.buf[start..end];
                         match &mut run {
-                            Some((of, t)) if *of == item => {
+                            Some((of, t)) if *of == item && t.font_id == fonts[font].font_id => {
                                 t.text.push_str(text);
                                 t.rect.width += w;
                             }
@@ -304,6 +331,7 @@ impl<'a, 's> Lines<'a, 's> {
                                     items.push(FragItem::Text(t));
                                 }
                                 if let InlineItem::Text { style, node, decoration, .. } = &self.b.inline[item] {
+                                    let (color, decoration) = self.line_text_paint(style, *decoration);
                                     let f = &fonts[font];
                                     let owner = &self.boxes[p.owner];
                                     let eff = box_shift(&self.boxes, p.owner);
@@ -320,8 +348,8 @@ impl<'a, 's> Lines<'a, 's> {
                                             ),
                                             text: text.to_string(),
                                             font_id: f.font_id,
-                                            color: style.inherited.color,
-                                            decoration: *decoration,
+                                            color,
+                                            decoration,
                                             logical_idx: 0,
                                             rtl_visual: false,
                                         },
@@ -329,9 +357,9 @@ impl<'a, 's> Lines<'a, 's> {
                                 }
                             }
                         }
-                        if p.hyphen_end > end {
+                        if p.hyphen_end > p.hyphen_start {
                             if let Some((_, t)) = &run {
-                                if let Some(hch) = segs.buf[end..p.hyphen_end].chars().next() {
+                                if let Some(hch) = segs.buf[p.hyphen_start..p.hyphen_end].chars().next() {
                                     line_soft_hyphens.push((items.len(), t.text.len(), hch));
                                 }
                             }
@@ -340,7 +368,7 @@ impl<'a, 's> Lines<'a, 's> {
                         if !p.hung {
                             non_hung_pen = pen;
                         }
-                        if stretch > 0.0 || ls_adj[idx] != 0.0 || (space && p.split == SPLIT_TAB) {
+                        if stretch > 0.0 || ls_adj[idx] != 0.0 || (space && (p.split == SPLIT_TAB || clamp_justify)) {
                             if let Some((_, t)) = run.take() {
                                 items.push(FragItem::Text(t));
                             }
@@ -444,27 +472,39 @@ impl<'a, 's> Lines<'a, 's> {
                 self.close_fragment((top.0, top.1, top.2), top.3, false, pen, baseline, eff, &mut items);
                 pen += mr;
             }
-            (items, line_soft_hyphens, non_hung_pen, end_ls, offset)
+            (items, line_soft_hyphens, non_hung_pen, end_ls, offset, None)
         };
+        let marker_font = (self.ellipsize_overflow && self.first_line && self.first_style.is_some())
+            .then(|| crate::inline_segs::font_info(ctx, &self.b.style));
+        // What `text-overflow` cuts, it cuts at a visual edge: the records learn which.
+        let mut shaping = shaping;
+        let before = if self.ellipsize_overflow { crate::paintable::before_cuts(&items, shaping.as_deref()) } else { Vec::new() };
         apply_line_ellipsis(
             ctx,
             &self.b.style,
             self.ltr,
             self.ellipsize_overflow,
+            self.b.style.inherited.color,
+            0.0,
             (self.left, self.avail, offset + self.left_hang, non_hung_pen - self.right_hang, end_ls),
             baseline,
-            &self.segs.fonts[0],
+            marker_font.as_ref().unwrap_or(&self.segs.fonts[self.boxes[0].font]),
             &mut items,
             &self.inner.children,
             &mut self.boxes,
             &mut self.closed,
         );
+        if self.ellipsize_overflow {
+            crate::paintable::rerecord_cuts(ctx, &mut shaping, &before, &items, &self.b.style, !self.ltr);
+        }
         self.inner.lines.push(FragLine {
             rect: Rect::new(self.left, self.y, self.avail.max(non_hung_pen - self.left), line_height),
             avail: self.avail,
             baseline,
             items,
             soft_hyphens: line_soft_hyphens,
+            shaping,
+            projection: None,
         });
         if let Some(c) = self.para_lines.last_mut() {
             *c += 1;

@@ -9,7 +9,7 @@ impl<'a> Grid<'a> {
         let mut ctx = Ctx {
             measurer: &mut makepad_web_types::FixedTextMeasurer,
             viewport: makepad_web_types::Size::ZERO,
-            in_line_clamp: false,
+            clamp: Default::default(),
             fonts: Default::default(),
         };
         Self::new_bounded(&mut ctx, b, width, height, (0.0, f32::INFINITY), (0.0, f32::INFINITY))
@@ -200,7 +200,7 @@ fn context(measurer: &mut makepad_web_types::FixedTextMeasurer) -> Ctx<'_> {
     Ctx {
         measurer,
         viewport: makepad_web_types::Size::new(300.0, 300.0),
-        in_line_clamp: false,
+        clamp: Default::default(),
         fonts: Default::default(),
     }
 }

@@ -1,8 +1,20 @@
 pub mod decode;
 mod exec_atomic;
+mod exec_fp;
 mod exec_int;
+mod exec_simd_fp;
+mod exec_simd_int;
+mod exec_simd_int_wide;
+mod exec_simd_mem;
 mod exec_sys;
 pub mod insn;
+pub mod mmu;
+pub mod softfloat;
+pub mod softfloat_ext;
+#[cfg(test)]
+mod s3_tests;
+#[cfg(test)]
+mod s3_simd_tests;
 
 use crate::{StepOutcome, RAM_BASE};
 
@@ -111,6 +123,12 @@ impl Cpu {
         }
     }
 
+    #[inline]
+    pub fn fp_trapped(&self) -> bool {
+        let fpen = (self.cpacr_el1 >> 20) & 3;
+        if self.el == 0 { fpen != 3 } else { (fpen & 1) == 0 }
+    }
+
     pub fn bump_tlb_gen(&mut self) {
         self.tlb_gen = self.tlb_gen.wrapping_add(1).max(1);
     }
@@ -126,6 +144,16 @@ impl Cpu {
     pub fn set_active_sp(&mut self, value: u64) {
         self.regs[REG_SP as usize] = value;
         *self.active_sp_bank() = value;
+    }
+
+    pub(crate) fn snapshot_registers(&self) -> Self {
+        let mut state = self.clone();
+        *state.active_sp_bank() = self.x(REG_SP);
+        state.regs[REG_SINK as usize..].fill(0);
+        if !state.exclusive.active {
+            state.exclusive = ExclusiveMonitor::default();
+        }
+        state
     }
 
     pub fn switch_el_sp(&mut self, new_el: u8, new_sp_sel: u8) {
@@ -157,7 +185,12 @@ impl Cpu {
             }
             return Err(StepOutcome::Trapped { ec, iss, pc: faulting_pc });
         }
+        Ok(self.enter_el1h(0))
+    }
 
+    /// Saves PSTATE in SPSR_EL1, switches to EL1h with DAIF masked and
+    /// returns the vector for the current mode plus `kind` (0 sync, 0x80 IRQ).
+    fn enter_el1h(&mut self, kind: u64) -> u64 {
         let (mode, offset) = match (self.el, self.sp_sel) {
             (0, _) => (0, 0x400),
             (_, 0) => (4, 0),
@@ -170,7 +203,15 @@ impl Cpu {
         self.switch_el_sp(1, 1);
         self.daif = 0x3c0;
         self.pstate_il = false;
-        Ok((self.vbar_el1 & !0x7ff).wrapping_add(offset))
+        self.branch_target((self.vbar_el1 & !0x7ff).wrapping_add(offset + kind))
+    }
+
+    /// Takes an IRQ exception at the current PC to a nonzero VBAR_EL1 and
+    /// returns its vector. ESR_EL1 and FAR_EL1 are left unchanged.
+    pub fn take_irq(&mut self) -> u64 {
+        self.exclusive.active = false;
+        self.elr_el1 = self.pc;
+        self.enter_el1h(0x80)
     }
 
     fn eret(&mut self, pc: u64) -> exec_int::Flow {
@@ -189,7 +230,22 @@ impl Cpu {
             5 => self.switch_el_sp(1, 1),
             _ => self.pstate_il = true,
         }
-        Flow::JumpOut { target: self.elr_el1, retired_insn: true }
+        Flow::JumpOut { target: self.branch_target(self.elr_el1), retired_insn: true }
+    }
+
+    /// Every architectural PC write (branches, `ERET`, exception vectors)
+    /// with the MMU on: when TBI applies to the target's half, bits 63:56
+    /// become copies of bit 55, so the committed PC (and any later ELR) carries
+    /// no tag. A canonical target, the usual case, costs one compare.
+    #[inline]
+    pub fn branch_target(&self, target: u64) -> u64 {
+        let canonical = (((target << 8) as i64) >> 8) as u64;
+        let tbi = if target & (1 << 55) == 0 { 1 << 37 } else { 1 << 38 };
+        if canonical != target && self.sctlr_el1 & 1 != 0 && self.tcr_el1 & tbi != 0 {
+            canonical
+        } else {
+            target
+        }
     }
 
     pub fn recompute_asid(&mut self) {

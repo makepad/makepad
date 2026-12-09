@@ -7,7 +7,7 @@ use makepad_js::bigint::JsBigInt;
 use makepad_js::error::JsResult;
 use makepad_js::object::{SlotValue, TypedArrayKind};
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, JsContext, JsValue, NativeCallback, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, JsContext, JsValue, NativeCallback, ObjId, ObjectClass, PropFlags};
 use makepad_web_wasm::{compile, CompiledModule, ExternType, ExternVal, GlobalType, Limits, TableType, Val, ValType, WasmError, PAGE_SIZE};
 use std::sync::Arc;
 
@@ -34,7 +34,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     for &(kind, callback) in table {
         let is_error = kind.ends_with("Error");
         let parent = if is_error { vm.realm.error_protos[0] } else { vm.realm.object_proto };
-        let proto = vm.alloc_object(Some(parent), ObjectKind::Ordinary);
+        let proto = vm.alloc_ordinary(Some(parent));
         let ctor = vm.new_native_fn(kind, 1, callback, true);
         let name = vm.new_string(kind);
         if is_error {
@@ -92,8 +92,8 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     w.intrinsics.insert("invoke", vm.new_native_fn("", 0, invoke, false));
     w.intrinsics.insert("linkInstance", vm.new_native_fn("", 0, |cx, source, a| {
         let m = module(cx, source)?;
-        let ObjectKind::Array { elements, .. } = &cx.vm.heap.obj(a[0].as_obj().unwrap()).kind else { unreachable!() };
-        link(cx, m, elements.clone())
+        let elements = cx.vm.array_elements(a[0].as_obj().unwrap()).unwrap().to_vec();
+        link(cx, m, elements)
     }, false));
     w.intrinsics.insert("instantiatePair", vm.new_native_fn("", 0, |cx, source, a| instance_pair(cx, source, a[0]), false));
     w.intrinsics.insert("responseBytes", vm.new_native_fn("", 1, response_bytes, false));
@@ -133,10 +133,16 @@ fn decode(cx: &mut JsContext, v: JsValue) -> JsResult<Result<CompiledModule, Was
     // Shared blocks keep their bytes outside the ArrayBuffer object's data vector. Snapshot
     // through the VM's intrinsic byte-array constructor so other agents can keep writing.
     let shared = v.as_obj().and_then(|obj| {
-        let (buffer, offset, getter) = match cx.vm.heap.obj(obj).kind {
-            ObjectKind::ArrayBuffer { .. } => (obj, 0, None),
-            ObjectKind::TypedArray { buffer, byte_offset, .. } => (buffer, byte_offset, Some("typedLength")),
-            ObjectKind::DataView { buffer, byte_offset, .. } => (buffer, byte_offset, Some("viewLength")),
+        let (buffer, offset, getter) = match cx.vm.object_class(obj) {
+            ObjectClass::ArrayBuffer => (obj, 0, None),
+            ObjectClass::TypedArray => {
+                let view = cx.vm.typed_array_info(obj)?;
+                (view.buffer, view.byte_offset, Some("typedLength"))
+            }
+            ObjectClass::DataView => {
+                let view = cx.vm.data_view_info(obj)?;
+                (view.buffer, view.byte_offset, Some("viewLength"))
+            }
             _ => return None,
         };
         Some((buffer, offset, getter, cx.vm.shared_block(buffer)?.byte_len()))
@@ -150,8 +156,7 @@ fn decode(cx: &mut JsContext, v: JsValue) -> JsResult<Result<CompiledModule, Was
             return Ok(Err(WasmError::CompileError("module byte limit")));
         }
         let kind = TypedArrayKind::Uint8;
-        let view = cx.vm.alloc_object(Some(cx.vm.realm.typed_protos[kind as usize]),
-            ObjectKind::TypedArray { kind, buffer, byte_offset, len });
+        let view = cx.vm.alloc_typed_array(kind, buffer, byte_offset, len);
         let ctor = intrinsic(cx, "Uint8Array")?;
         cx.construct(ctor, &[JsValue::from_obj(view)], ctor)?
     } else { v };
@@ -226,7 +231,7 @@ pub(crate) fn from_js(cx: &mut JsContext, v: JsValue, ty: ValType) -> JsResult<V
         ValType::ExternRef if v.is_null() => Val::ExternRef(None),
         ValType::ExternRef => {
             // Trace every JS value (including primitives with a heap allocation) through one slot.
-            let cell = cx.vm.alloc_object(None, ObjectKind::BoxedPrimitive(v));
+            let cell = cx.vm.alloc_boxed_primitive(None, v);
             cx.root(JsValue::from_obj(cell));
             Val::ExternRef(Some(cell.0))
         }
@@ -241,8 +246,7 @@ pub(crate) fn to_js(cx: &mut JsContext, v: Val) -> JsResult<JsValue> {
         Val::FuncRef(None) | Val::ExternRef(None) => JsValue::NULL,
         Val::FuncRef(Some(f)) => host(cx, |vm, w| Ok(JsValue::from_obj(w.external(vm, ExternVal::Func(f)))))?,
         Val::ExternRef(Some(i)) => {
-            let ObjectKind::BoxedPrimitive(value) = cx.vm.heap.obj(ObjId(i)).kind else { unreachable!() };
-            value
+            cx.vm.boxed_primitive(ObjId(i)).unwrap()
         }
     })
 }

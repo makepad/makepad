@@ -92,6 +92,59 @@ impl PalProbes {
 }
 
 static LIVE_PAL: OnceLock<&'static KernelPalTable> = OnceLock::new();
+
+// All marks use the PAL monotonic clock, including the GPU worker's PalClock.
+static BOOT_T0_NS: OnceLock<u64> = OnceLock::new();
+static APP_MAIN_ENTER_NS: AtomicU64 = AtomicU64::new(0);
+static MALI_OPEN_BEGIN_NS: AtomicU64 = AtomicU64::new(0);
+static MALI_OPEN_END_NS: AtomicU64 = AtomicU64::new(0);
+static MALI_DISPLAY_CFG_NS: AtomicU64 = AtomicU64::new(0);
+static FIRST_SUBMIT_NS: AtomicU64 = AtomicU64::new(0);
+static FIRST_PRESENT_CB_NS: AtomicU64 = AtomicU64::new(0);
+static SHADER_HITS: AtomicU64 = AtomicU64::new(0);
+static SHADER_MISSES: AtomicU64 = AtomicU64::new(0);
+static SHADER_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
+
+pub fn begin_boot_prof(pal: &KernelPalTable) {
+    BOOT_T0_NS.get_or_init(|| (pal.monotonic_ns)());
+}
+
+fn boot_mark(stamp: &AtomicU64, now: impl FnOnce() -> u64) {
+    if stamp.load(Ordering::Relaxed) == 0 && BOOT_T0_NS.get().is_some() {
+        let _ = stamp.compare_exchange(0, now(), Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+pub fn boot_app_enter(pal: &KernelPalTable) {
+    boot_mark(&APP_MAIN_ENTER_NS, || (pal.monotonic_ns)());
+}
+
+pub(super) fn profiling_shaders() -> bool {
+    BOOT_T0_NS.get().is_some() && FIRST_PRESENT_CB_NS.load(Ordering::Relaxed) == 0
+}
+
+pub(super) fn note_boot_shader(hit: bool, start: std::time::Instant) {
+    if !profiling_shaders() { return; }
+    if hit {
+        SHADER_HITS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        SHADER_MISSES.fetch_add(1, Ordering::Relaxed);
+        SHADER_COMPILE_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+pub fn boot_prof_summary() -> String {
+    let t0 = BOOT_T0_NS.get().copied().unwrap_or(0);
+    let elapsed = |stamp: &AtomicU64| match stamp.load(Ordering::Relaxed) {
+        0 => "-".to_owned(),
+        ns => ns.saturating_sub(t0).to_string(),
+    };
+    format!("[boot-prof] hal-mali: app_main_enter_ns={} mali_open_begin_ns={} mali_open_end_ns={} mali_display_cfg_ns={} shader_hits={} shader_misses={} shader_compile_ms={:.2} first_submit_ns={} first_present_cb_ns={}",
+        elapsed(&APP_MAIN_ENTER_NS), elapsed(&MALI_OPEN_BEGIN_NS), elapsed(&MALI_OPEN_END_NS), elapsed(&MALI_DISPLAY_CFG_NS),
+        SHADER_HITS.load(Ordering::Relaxed), SHADER_MISSES.load(Ordering::Relaxed), SHADER_COMPILE_NS.load(Ordering::Relaxed) as f64 / 1e6,
+        elapsed(&FIRST_SUBMIT_NS), elapsed(&FIRST_PRESENT_CB_NS))
+}
+
 static TELEMETRY: OnceLock<TelemetryHooks> = OnceLock::new();
 static HUD_PROBE: AtomicUsize = AtomicUsize::new(0);
 static HUD_MODE: AtomicU32 = AtomicU32::new(HudMode::AutoHide as u32);
@@ -424,6 +477,7 @@ impl BootHandoff {
             // SAFETY: `app_first_frame_cb` only ever stores valid `fn(u64)` pointers set by
             // `set_app_first_frame_callback`.
             let f: fn(u64) = unsafe { core::mem::transmute(cb) };
+            boot_mark(&FIRST_PRESENT_CB_NS, || now_ns);
             f(now_ns);
         }
     }
@@ -1214,6 +1268,7 @@ impl<M: Mmio, A: GpuAlloc, C: Clock, P: DisplayPresenter<C>> GpuWorker<M, A, C, 
                 blend: p.blend,
                 viewport: Some(p.viewport),
             });
+            if !self.has_app_frame { boot_mark(&FIRST_SUBMIT_NS, || self.clock.now_ns()); }
             dev.submit_frame_iter(
                 &self.clock,
                 fb.buf.pa,
@@ -1553,6 +1608,7 @@ impl LiveMaliBackend {
     /// Initialize Mali-T860 MP4 hardware from `KernelPalTable` (soft reset, power on L2/Tiler/4
     /// shader cores, activate AS0 4-level LPAE MMU, identity-map the 1024x600 scanout framebuffer).
     pub fn open_live(pal: &'static KernelPalTable, sessions: Option<SessionNotify>, cache: Option<Arc<MidgardShaderCache>>) -> Result<Self, String> {
+        boot_mark(&MALI_OPEN_BEGIN_NS, || (pal.monotonic_ns)());
         let _ = LIVE_PAL.set(pal);
         let probes = PalProbes { monotonic_ns: pal.monotonic_ns, thread_current_cpu: pal.thread_current_cpu,
             thread_cpu_ns: pal.thread_cpu_ns, free_mib: pal_free_mib };
@@ -1613,11 +1669,13 @@ impl LiveMaliBackend {
             }
         };
 
-        Self::from_device_inner(dev, clock, PalInput::new(pal), fb, |buses| {
+        let backend = Self::from_device_inner(dev, clock, PalInput::new(pal), fb, |buses| {
             LiveVopPresenter::new(PalMmio::from_pa(VOPL_BASE), buses)
         }, sessions, cache, HandoffRef::Global, HudSource::Global, TELEMETRY.get().copied(), Some(probes), Some(Box::new(move || {
             let _ = (pal.thread_set_sched)(SCHED_CLASS_INTERACTIVE, CORE_PREF_PREFER_BIG);
-        })))
+        })))?;
+        boot_mark(&MALI_OPEN_END_NS, || (pal.monotonic_ns)());
+        Ok(backend)
     }
 
     /// Register `MaliBackend` under `backend_id::MALI` on `hal`.
@@ -1730,6 +1788,7 @@ impl<A: GpuAlloc + Send, I: InputPoller> MaliBackend<A, I> {
                 dev.ensure_fb_mapped(target.buf.pa, bytes).map_err(|e| format!("scanout map: {e:?}"))?;
             }
             let presenter = presenter(buses).map_err(|e| format!("VOP swapchain: {e:?}"))?;
+            boot_mark(&MALI_DISPLAY_CFG_NS, || clock.now_ns());
             let dummy = dev.alloc.alloc_gpu(PAGE_SIZE, PAGE_SIZE).ok_or("dummy texture allocation failed")?;
             allocated.push(dummy);
             dev.map_identity_and_flush(&clock, dummy.pa, dummy.len, MapFlags::GPU_CACHED_RO)

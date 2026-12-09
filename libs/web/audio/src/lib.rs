@@ -19,7 +19,10 @@ pub mod engine;
 pub mod fft;
 pub mod graph;
 pub mod graph_node;
+mod graph_topology;
+pub mod nodes_buffer_source;
 pub mod nodes_convolver;
+pub mod nodes_delay;
 pub mod nodes_filter;
 pub mod nodes_fx;
 pub mod nodes_media;
@@ -27,6 +30,7 @@ pub mod nodes_source;
 pub mod nodes_spatial;
 pub mod offline;
 pub mod param;
+mod sched;
 pub mod spsc;
 pub mod worklet_pipeline;
 pub mod worklet_thread;
@@ -38,12 +42,14 @@ use std::fmt;
 pub const RENDER_QUANTUM_FRAMES: usize = 128;
 /// Maximum channel count supported by the engine (W3C §1.6 minimum requirement is 32).
 pub const MAX_CHANNELS: usize = 32;
+/// W3C `DelayNode.maxDelayTime` must be less than three minutes.
+pub const MAX_DELAY_TIME_SECS: f64 = 180.0;
 /// Default hardware/context sample rate in Hz.
 pub const DEFAULT_SAMPLE_RATE: f32 = 48_000.0;
-/// Minimum valid `BaseAudioContext` / `AudioBuffer` sample rate in Hz.
-pub const MIN_SAMPLE_RATE: f32 = 8_000.0;
-/// Maximum valid `BaseAudioContext` / `AudioBuffer` sample rate in Hz.
-pub const MAX_SAMPLE_RATE: f32 = 192_000.0;
+/// Minimum valid `BaseAudioContext` / `AudioBuffer` sample rate in Hz (W3C nominal range).
+pub const MIN_SAMPLE_RATE: f32 = 3_000.0;
+/// Maximum valid `BaseAudioContext` / `AudioBuffer` sample rate in Hz (W3C nominal range).
+pub const MAX_SAMPLE_RATE: f32 = 768_000.0;
 
 /// Strict opt-in policy controlling whether WebAudio (`AudioContext` / `OfflineAudioContext`)
 /// is exposed to pages. Defaults to `Disabled`.
@@ -122,11 +128,11 @@ pub struct AudioLimits {
 impl Default for AudioLimits {
     fn default() -> Self {
         Self {
-            max_nodes_per_context: 512,
-            max_connections_per_context: 2_048,
-            max_contexts_per_origin: 4,
+            max_nodes_per_context: 4_096,
+            max_connections_per_context: 8_192,
+            max_contexts_per_origin: 16,
             max_decoded_buffer_bytes: 64 * 1024 * 1024,
-            max_delay_time_secs: 10.0,
+            max_delay_time_secs: MAX_DELAY_TIME_SECS,
             max_automation_events: 4_096,
             max_convolver_frames: 48_000 * 10,
             max_waveshaper_curve_len: 1_048_576,
@@ -146,6 +152,7 @@ pub enum AudioError {
     InvalidAccess(String),
     QuotaExceeded(String),
     Range(String),
+    Type(String),
     Encoding(String),
     DataClone(String),
 }
@@ -160,6 +167,7 @@ impl AudioError {
             Self::InvalidAccess(_) => "InvalidAccessError",
             Self::QuotaExceeded(_) => "QuotaExceededError",
             Self::Range(_) => "RangeError",
+            Self::Type(_) => "TypeError",
             Self::Encoding(_) => "EncodingError",
             Self::DataClone(_) => "DataCloneError",
         }
@@ -175,6 +183,7 @@ impl fmt::Display for AudioError {
             | Self::InvalidAccess(m)
             | Self::QuotaExceeded(m)
             | Self::Range(m)
+            | Self::Type(m)
             | Self::Encoding(m)
             | Self::DataClone(m) => write!(f, "{}: {}", self.dom_name(), m),
         }

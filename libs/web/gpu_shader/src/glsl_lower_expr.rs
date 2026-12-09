@@ -355,6 +355,9 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
             return Ok(self.f.expr(ExprKind::Construct(ir_args), ty));
         }
 
+        if let Some(call) = self.lower_sampler_fn_call(callee, args)? {
+            return Ok(call);
+        }
         let candidates: Vec<FnSig> = self
             .fn_sigs
             .iter()

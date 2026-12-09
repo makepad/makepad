@@ -14,7 +14,7 @@ use crate::{PortEnvelope, PortHub};
 use makepad_js::error::JsResult;
 use makepad_js::object::SlotValue;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId, ObjectKind};
+use makepad_js::{GcTracer, HostClassId, JsContext, JsException, JsValue, ObjId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Arc};
 
@@ -29,6 +29,8 @@ pub(super) enum Entry {
 pub(super) enum Output {
     Media(Vec<Media>, Option<Config>),
     Picture(Picture),
+    /// The first frame of an encoded image, for `createImageBitmap(blob)`.
+    Bitmap(Frame),
 }
 pub(super) type ResultData = Result<Output, String>;
 type Job = Box<dyn FnOnce() -> ResultData + Send>;
@@ -40,6 +42,8 @@ pub(super) enum Notice {
     Flush(Capability),
     Unsupported,
     Image,
+    /// A `createImageBitmap(blob)` decode; its promise settles when the worker is done.
+    Bitmap(Capability),
 }
 
 struct Pending {
@@ -115,6 +119,8 @@ pub(crate) struct CodecsHost {
     immutable_getter: Option<ObjId>,
     pub(super) reader_methods: Option<[ObjId; 4]>,
     pub(super) entries: HashMap<u64, Entry>,
+    /// The `ImageBitmap`s the page may not read (taken from a cross-origin picture).
+    tainted: std::collections::HashSet<u64>,
     worker: Option<Worker>,
     dequeues: Vec<JsValue>,
 }
@@ -129,10 +135,12 @@ impl CodecsHost {
     }
     pub(crate) fn finalize(&mut self, id: u64) {
         self.entries.remove(&id);
+        self.tainted.remove(&id);
     }
     pub(crate) fn shutdown(&mut self) {
         self.worker.take();
         self.entries.clear();
+        self.tainted.clear();
         self.dequeues.clear();
     }
     pub(crate) fn mark_roots(&self, tr: &mut GcTracer) {
@@ -156,7 +164,7 @@ impl CodecsHost {
         if let Some(w) = &self.worker {
             for (owner, notice) in w.active.iter().copied().chain(w.waiting.iter().map(|p| (p.owner, p.notice))) {
                 tr.mark_value(owner);
-                if let Notice::Flush(cap) = notice {
+                if let Notice::Flush(cap) | Notice::Bitmap(cap) = notice {
                     cap.trace(tr);
                 }
             }
@@ -203,7 +211,7 @@ pub(super) fn wrap(vm: &mut Vm, h: &mut WebHost, proto: ObjId, value: Entry, slo
         _ => {}
     }
     let class_id = h.sub.codecs.class.unwrap();
-    let obj = vm.alloc_object(Some(proto), ObjectKind::Host { class_id, data_id: id, internal: slots });
+    let obj = vm.alloc_host_object(Some(proto), class_id, id, slots);
     h.sub.codecs.entries.insert(id, value);
     JsValue::from_obj(obj)
 }
@@ -279,11 +287,12 @@ pub(super) fn dest_range(cx: &mut JsContext, dest: JsValue, required: usize) -> 
         return Err(cx.vm.type_error("Destination is too small"));
     }
     let obj = dest.as_obj().unwrap();
-    let (buffer, offset) = match cx.vm.heap.obj(obj).kind {
-        ObjectKind::TypedArray { buffer, byte_offset, .. } | ObjectKind::DataView { buffer, byte_offset, .. } => {
-            (buffer, byte_offset)
-        }
-        _ => (obj, 0),
+    let (buffer, offset) = if let Some(view) = cx.vm.typed_array_info(obj) {
+        (view.buffer, view.byte_offset)
+    } else if let Some(view) = cx.vm.data_view_info(obj) {
+        (view.buffer, view.byte_offset)
+    } else {
+        (obj, 0)
     };
     if !cx.vm.is_transferable_array_buffer(buffer) {
         let getter = with_host(cx, |_, h| Ok(h.sub.codecs.immutable_getter))?;
@@ -296,7 +305,11 @@ pub(super) fn dest_range(cx: &mut JsContext, dest: JsValue, required: usize) -> 
     Ok((buffer, offset))
 }
 pub(super) fn dest_bytes(vm: &mut Vm, (id, offset): (ObjId, usize), len: usize) -> &mut [u8] {
-    let ObjectKind::ArrayBuffer { data, .. } = &mut vm.heap.obj_mut(id).kind else { unreachable!() };
+    let data = if vm.is_array_buffer(id) {
+        vm.array_buffer_bytes_mut(id).expect("checked destination")
+    } else {
+        vm.shared_buffer_placeholder_mut(id).expect("shared destination").as_mut_slice()
+    };
     &mut data[offset..offset + len]
 }
 
@@ -407,11 +420,12 @@ fn complete(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> 
     })?;
     let delivered = if let Some((owner, notice, result)) = task {
         cx.root(owner);
-        if let Notice::Flush(cap) = notice {
+        if let Notice::Flush(cap) | Notice::Bitmap(cap) = notice {
             cap.root(cx);
         }
         match notice {
             Notice::Image => image::completed(cx, owner, result),
+            Notice::Bitmap(cap) => bitmap_decoded(cx, cap, result),
             _ => codecs::completed(cx, owner, notice, result),
         }
         .or_else(|e| match e {
@@ -457,7 +471,9 @@ pub(super) fn install_pixel_sources(vm: &mut Vm, h: &mut WebHost) {
             let n = h.page.dom.create_element(makepad_web_dom::Namespace::Html, "canvas");
             h.page.dom.set_attr(n, "width", &w.to_string());
             h.page.dom.set_attr(n, "height", &height.to_string());
-            h.set_owner(n, h.page.doc);
+            // The calling script's document (a frame's own) owns it: its origin decides.
+            let doc = crate::frames_nav::caller_doc(vm, h).unwrap_or(h.page.doc);
+            h.set_owner(n, doc);
             h.detached_roots.insert(n);
             let surface = h.wrap_node(vm, n);
             Ok(wrap(vm, h, proto, Entry::Offscreen, vec![surface]))
@@ -484,15 +500,16 @@ pub(super) fn install_pixel_sources(vm: &mut Vm, h: &mut WebHost) {
     });
     method(vm, p, "transferToImageBitmap", 0, |cx, t, _| {
         let canvas = offscreen(cx, t)?;
-        let frame = canvas_frame(cx, canvas)?;
+        let (frame, clean) = canvas_frame(cx, canvas)?;
         with_host(cx, |vm, h| {
             let n = h.node(vm, canvas, HostClass::Node)?;
             let Some(surface) = h.canvases.get_mut(&n) else {
                 return Err(h.dom_exception(vm, "InvalidStateError", "Transferring requires a 2D context"));
             };
+            // The bitmap takes the pixels and their taint; the cleared canvas starts clean.
             surface.rgba.fill(0);
-            surface.dirty = true;
-            Ok(wrap(vm, h, h.protos["ImageBitmap"], Entry::Bitmap(Some(frame)), vec![]))
+            (surface.dirty, surface.origin_clean) = (true, true);
+            Ok(new_bitmap(vm, h, frame, clean))
         })
     });
     let b = define_interface(vm, h, "ImageBitmap", "", crate::messaging_js::illegal);
@@ -512,6 +529,11 @@ pub(super) fn install_pixel_sources(vm: &mut Vm, h: &mut WebHost) {
     });
     method(vm, vm.global, "createImageBitmap", 1, |cx, _, a| {
         let src = arg(a, 0);
+        // An encoded Blob decodes on the codec worker; the promise settles when it is done.
+        let blob = with_host(cx, |vm, h| Ok(h.try_id(vm, src, HostClass::Blob).and_then(|id| h.host_blobs.get(&id).cloned())))?;
+        if let Some(blob) = blob {
+            return decode_blob(cx, blob);
+        }
         let result = with_host(cx, |vm, h| {
             let Some(o) = src.as_obj().filter(|&o| vm.object_proto(o) == Some(h.protos["ImageData"])) else {
                 return Ok(None);
@@ -525,15 +547,92 @@ pub(super) fn install_pixel_sources(vm: &mut Vm, h: &mut WebHost) {
             else {
                 return Err(vm.type_error("Invalid ImageData storage"));
             };
-            Ok(Some(Frame::rgba(w, height, Arc::new(bytes.to_vec()), 0., None)))
+            Ok(Some((Frame::rgba(w, height, Arc::new(bytes.to_vec()), 0., None), true)))
         })
         .and_then(|frame| match frame {
             Some(f) => Ok(f),
-            None => bitmap_source(cx, src),
+            None => match image_element(cx, src)? {
+                Some(f) => Ok(f),
+                None => bitmap_source(cx, src),
+            },
         })
-        .and_then(|frame| with_host(cx, |vm, h| Ok(wrap(vm, h, h.protos["ImageBitmap"], Entry::Bitmap(Some(frame)), vec![]))));
+        .and_then(|(frame, clean)| with_host(cx, |vm, h| Ok(new_bitmap(vm, h, frame, clean))));
         promise(cx, result)
     });
+}
+
+/// A new `ImageBitmap` of `frame`; one taken from a cross-origin picture is not origin-clean.
+fn new_bitmap(vm: &mut Vm, h: &mut WebHost, frame: Frame, clean: bool) -> JsValue {
+    let bitmap = wrap(vm, h, h.protos["ImageBitmap"], Entry::Bitmap(Some(frame)), vec![]);
+    if let (false, Some(id)) = (clean, resource_id(vm, h, bitmap)) {
+        h.sub.codecs.tainted.insert(id);
+    }
+    bitmap
+}
+
+/// The decoded picture of an `<img>` as a frame, and whether its page may read it; `None` when
+/// `source` is no `<img>`. A picture not decoded (yet, or broken) is an `InvalidStateError`.
+fn image_element(cx: &mut JsContext, source: JsValue) -> JsResult<Option<(Frame, bool)>> {
+    with_host(cx, |vm, h| {
+        let node = h.try_id(vm, source, HostClass::Node).and_then(|id| std::num::NonZeroU32::new(id as u32)).map(makepad_web_dom::NodeId);
+        let Some(n) = node.filter(|&n| h.page.dom.element_data(n).is_some_and(|e| e.is_html("img"))) else { return Ok(None) };
+        let idx = h.page.pictures.images.get(&n).copied().or_else(|| h.media.node_image.get(&n).copied());
+        let pixels = idx.and_then(|i| h.page.pictures.raster_rgba.get(&i)).filter(|(w, ht, _)| *w > 0 && *ht > 0);
+        let (Some(idx), Some((w, ht, px))) = (idx, pixels.cloned()) else {
+            return Err(h.dom_exception(vm, "InvalidStateError", "The image is not decoded"));
+        };
+        let clean = crate::gpu_bridge::picture_clean(h, h.owner_document(n), n, idx);
+        Ok(Some((Frame::rgba(w as usize, ht as usize, Arc::new(px), 0., None), clean)))
+    })
+}
+
+/// `createImageBitmap(blob)`: the image (PNG, JPEG, WebP, GIF, ...) decodes off the page's thread
+/// within the page's image limits and the realm's heap budget; a corrupt, unknown or oversized
+/// one rejects with `InvalidStateError`.
+fn decode_blob(cx: &mut JsContext, blob: crate::blob_js::BlobData) -> JsResult<JsValue> {
+    if blob.slice_bytes().len() > crate::fetch_worker::IMAGE_LIMITS.max_decoded_bytes {
+        let too_big = error(cx, "InvalidStateError", "The source image is too large");
+        return promise(cx, too_big);
+    }
+    // The capability stays rooted until the worker queue (traced) holds it.
+    let mark = cx.root_mark();
+    let queued = Capability::new(cx).and_then(|cap| queue_blob_decode(cx, cap, blob).map(|()| cap.promise()));
+    cx.root_reset(mark);
+    Ok(JsValue::from_obj(queued?))
+}
+
+fn queue_blob_decode(cx: &mut JsContext, cap: Capability, blob: crate::blob_js::BlobData) -> JsResult<()> {
+    // The browser's own picture limits, and never more than the realm's heap budget.
+    let page = crate::fetch_worker::IMAGE_LIMITS;
+    let limits = makepad_image_decode::Limits { max_decoded_bytes: cx.vm.budget.max_heap_bytes.min(page.max_decoded_bytes), ..page };
+    submit(cx, JsValue::from_obj(cap.promise()), Notice::Bitmap(cap), move || {
+        let data = blob.slice_bytes();
+        makepad_image_decode::detect_image_format(data).ok_or("The source image could not be decoded")?;
+        let pic = makepad_image_decode::decode_with(std::path::Path::new(""), data, &limits).map_err(|e| e.to_string())?;
+        let (w, h) = (pic.width, pic.height);
+        let rgba_len = w.checked_mul(h).and_then(|n| n.checked_mul(4));
+        let first = pic.frames.into_iter().next().filter(|f| w > 0 && h > 0 && rgba_len == Some(f.len())).ok_or("The image has no frame")?;
+        Ok(Output::Bitmap(Frame::rgba(w, h, Arc::new(first), 0., None)))
+    })
+}
+
+fn bitmap_decoded(cx: &mut JsContext, cap: Capability, result: ResultData) -> JsResult<()> {
+    let settled = match result {
+        Ok(Output::Bitmap(frame)) => with_host(cx, |vm, h| Ok(new_bitmap(vm, h, frame, true))),
+        Ok(_) => error(cx, "InvalidStateError", "The source image could not be decoded"),
+        Err(msg) => error(cx, "InvalidStateError", &msg),
+    };
+    if let Ok(v) = &settled { cx.root(*v); }
+    cap.settle(cx, settled).map(|_| ())
+}
+
+/// The RGBA pixels of an `ImageBitmap` or `VideoFrame` (top row first) and whether the page may
+/// read them, for WebGL/WebGPU uploads; `None` for any other value or a closed one.
+pub(crate) fn bitmap_rgba(vm: &Vm, h: &WebHost, v: JsValue) -> Option<(u32, u32, Vec<u8>, bool)> {
+    let id = resource_id(vm, h, v)?;
+    let (Entry::Bitmap(Some(f)) | Entry::Media(Media::Video(f))) = h.sub.codecs.entries.get(&id)? else { return None };
+    let px = f.visible_rgba(vm.budget.max_heap_bytes).ok()?;
+    Some((f.visible.w as u32, f.visible.h as u32, px, !h.sub.codecs.tainted.contains(&id)))
 }
 fn canvas_dimension(cx: &mut JsContext, v: JsValue) -> JsResult<u32> {
     let n = cx.to_number(v)?;
@@ -569,13 +668,15 @@ fn bitmap_side(cx: &mut JsContext, t: JsValue, width: bool) -> JsResult<JsValue>
         _ => Err(vm.type_error("Expected ImageBitmap")),
     })
 }
-pub(super) fn bitmap_source(cx: &mut JsContext, source: JsValue) -> JsResult<Frame> {
-    let (frame, canvas) = with_host(cx, |vm, h| match resource_id(vm, h, source).and_then(|id| h.sub.codecs.entries.get(&id)) {
-        Some(Entry::Media(Media::Video(f))) | Some(Entry::Bitmap(Some(f))) => Ok((Some(f.clone()), source)),
-        Some(Entry::Media(Media::Closed(..))) | Some(Entry::Bitmap(None)) => {
+/// The pixels of an `ImageBitmap`, `VideoFrame`, `OffscreenCanvas` or `<canvas>`, and whether
+/// the page may read them.
+pub(super) fn bitmap_source(cx: &mut JsContext, source: JsValue) -> JsResult<(Frame, bool)> {
+    let (frame, canvas) = with_host(cx, |vm, h| match resource_id(vm, h, source).and_then(|id| h.sub.codecs.entries.get(&id).map(|e| (id, e))) {
+        Some((id, Entry::Media(Media::Video(f)) | Entry::Bitmap(Some(f)))) => Ok((Some((f.clone(), !h.sub.codecs.tainted.contains(&id))), source)),
+        Some((_, Entry::Media(Media::Closed(..)) | Entry::Bitmap(None))) => {
             Err(h.dom_exception(vm, "InvalidStateError", "Image source is closed"))
         }
-        Some(Entry::Offscreen) => Ok((None, internal(vm, source, 0))),
+        Some((_, Entry::Offscreen)) => Ok((None, internal(vm, source, 0))),
         _ => Ok((None, source)),
     })?;
     match frame {
@@ -584,7 +685,8 @@ pub(super) fn bitmap_source(cx: &mut JsContext, source: JsValue) -> JsResult<Fra
     }
 }
 
-fn canvas_frame(cx: &mut JsContext, source: JsValue) -> JsResult<Frame> {
+/// A canvas's pixels and whether they are origin-clean (a tainted WebGL canvas refuses).
+fn canvas_frame(cx: &mut JsContext, source: JsValue) -> JsResult<(Frame, bool)> {
     let (node, w, height, gpu) = with_host(cx, |vm, h| {
         let n = h.node(vm, source, HostClass::Node)?;
         let data =
@@ -628,7 +730,7 @@ fn canvas_frame(cx: &mut JsContext, source: JsValue) -> JsResult<Frame> {
         } else {
             (w, height, vec![0; w as usize * height as usize * 4])
         };
-        Ok(Frame::rgba(w as usize, height as usize, Arc::new(pixels), 0., None))
+        Ok((Frame::rgba(w as usize, height as usize, Arc::new(pixels), 0., None), crate::gpu_bridge::canvas_origin_clean(h, node)))
     })
 }
 

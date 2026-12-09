@@ -15,7 +15,7 @@
 #![forbid(unsafe_code)]
 use crate::timing::{micros, ConnectTiming};
 use makepad_network::os_random;
-use makepad_os_net::tls13::{TlsClientConfig, TlsHelloProfile, TlsStream};
+use makepad_os_net::tls13::{TlsClientConfig, TlsHelloProfile, TlsSessionCache, TlsSessionKey, TlsStream};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -66,10 +66,23 @@ pub(crate) fn apply_browser_tls_compress(cfg: &mut TlsClientConfig) {
     }
 }
 
-/// The inspector pin applies to a local origin reached over a local route.
-/// Check both before reading process configuration. An invalid pin grants no trust.
+pub(crate) fn tls_hello_profile(profile: crate::H2Profile) -> TlsHelloProfile {
+    match profile {
+        crate::H2Profile::Safari => TlsHelloProfile::Safari,
+        crate::H2Profile::Chromium => TlsHelloProfile::Chromium,
+    }
+}
+
 pub(crate) fn default_tls_config(host: &str, local_route: bool) -> TlsClientConfig {
+    default_tls_config_for_profile(host, local_route, TlsHelloProfile::Safari)
+}
+
+/// The inspector pin applies to a local origin reached over a local route.
+pub(crate) fn default_tls_config_for_profile(
+    host: &str, local_route: bool, hello_profile: TlsHelloProfile,
+) -> TlsClientConfig {
     let mut cfg = config_with_pin(host, local_route, || std::env::var("MAKEPAD_NATIVE_LOOPBACK_PIN_SHA256").ok());
+    cfg.hello_profile = hello_profile;
     apply_browser_tls_compress(&mut cfg);
     cfg
 }
@@ -87,15 +100,20 @@ fn config_with_pin(host: &str, local_route: bool, read_pin: impl FnOnce() -> Opt
     TlsClientConfig::webpki(host)
 }
 
+fn tcp_session_cache() -> &'static TlsSessionCache {
+    static CACHE: std::sync::OnceLock<TlsSessionCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(TlsSessionCache::new)
+}
+
 pub(crate) enum BrowserStream {
     Plain(TcpStream),
-    PureTls13(TlsStream<TcpStream>),
+    PureTls13(TlsStream<TcpStream>, Option<TlsSessionKey>),
 }
 
 impl BrowserStream {
     pub(crate) fn tls_info(&self) -> (u16, u16) {
         match self {
-            Self::PureTls13(tls) => tls.conn().cipher_suite().map_or((0, 0), |s| (0x0304, s as u16)),
+            Self::PureTls13(tls, _) => tls.conn().cipher_suite().map_or((0, 0), |s| (0x0304, s as u16)),
             Self::Plain(_) => (0, 0),
         }
     }
@@ -109,9 +127,19 @@ impl BrowserStream {
     pub(crate) fn connect_https_timed(
         host: &str, port: u16, protocols: &[&[u8]], timeout: Duration, timing: Option<&mut ConnectTiming>,
     ) -> io::Result<Self> {
+        Self::connect_https_profiled_timed(host, port, protocols, TlsHelloProfile::Safari, timeout, timing)
+    }
+
+    pub(crate) fn connect_https_profiled_timed(
+        host: &str, port: u16, protocols: &[&[u8]], hello_profile: TlsHelloProfile,
+        timeout: Duration, timing: Option<&mut ConnectTiming>,
+    ) -> io::Result<Self> {
         Self::connect_tls_with(host, port, timeout, timing, |tcp| {
             let local = is_loopback_host(host) && tcp.peer_addr()?.ip().is_loopback();
-            let mut cfg = default_tls_config(host, local);
+            let mut cfg = match hello_profile {
+                TlsHelloProfile::Safari => default_tls_config(host, local),
+                TlsHelloProfile::Chromium => default_tls_config_for_profile(host, local, hello_profile),
+            };
             cfg.alpn = protocols.iter().map(|p| p.to_vec()).collect();
             Ok(cfg)
         })
@@ -135,7 +163,9 @@ impl BrowserStream {
         config: impl FnOnce(&TcpStream) -> io::Result<TlsClientConfig>,
     ) -> io::Result<Self> {
         let tcp = connect_tcp_timed(host, port, timeout, timing.as_deref_mut())?;
-        let cfg = config(&tcp)?;
+        let mut cfg = config(&tcp)?;
+        let key = cfg.resumption_ticket.is_none().then(|| TlsSessionKey::for_config(host, port, &cfg)).flatten();
+        if let Some(key) = &key { cfg.resumption_ticket = tcp_session_cache().take(key); }
         tcp.set_read_timeout(Some(timeout))?;
         tcp.set_write_timeout(Some(timeout))?;
         let mut random = [0u8; 96];
@@ -145,7 +175,7 @@ impl BrowserStream {
         if let (Some(timing), Some(started)) = (timing, started) {
             timing.tls_us = micros(started.elapsed());
         }
-        Ok(Self::PureTls13(tls))
+        Ok(Self::PureTls13(tls, key))
     }
 
     pub(crate) fn connect_plain(host: &str, port: u16, timeout: Duration) -> io::Result<Self> {
@@ -162,7 +192,7 @@ impl BrowserStream {
     pub(crate) fn negotiated_alpn(&self) -> Option<&[u8]> {
         match self {
             Self::Plain(_) => None,
-            Self::PureTls13(tls) => tls.conn().negotiated_alpn(),
+            Self::PureTls13(tls, _) => tls.conn().negotiated_alpn(),
         }
     }
 
@@ -175,7 +205,7 @@ impl BrowserStream {
     pub(crate) fn buffered(&self) -> usize {
         match self {
             Self::Plain(_) => 0,
-            Self::PureTls13(tls) => tls.buffered(),
+            Self::PureTls13(tls, _) => tls.buffered(),
         }
     }
 
@@ -187,9 +217,17 @@ impl BrowserStream {
         self.tcp().set_write_timeout(t)
     }
 
+    fn store_tickets(tls: &mut TlsStream<TcpStream>, key: &Option<TlsSessionKey>) {
+        let tickets = tls.take_session_tickets();
+        if let Some(key) = key {
+            for ticket in tickets { tcp_session_cache().put(key.clone(), ticket); }
+        }
+    }
+
     /// Sends close_notify when it can within `CLOSE_WAIT`, then shuts the socket both ways.
     pub(crate) fn shutdown(&mut self) {
-        if let Self::PureTls13(tls) = self {
+        if let Self::PureTls13(tls, key) = self {
+            Self::store_tickets(tls, key);
             let _ = tls.get_ref().set_write_timeout(Some(CLOSE_WAIT));
             let _ = tls.close();
         }
@@ -199,7 +237,7 @@ impl BrowserStream {
     fn tcp(&self) -> &TcpStream {
         match self {
             Self::Plain(tcp) => tcp,
-            Self::PureTls13(tls) => tls.get_ref(),
+            Self::PureTls13(tls, _) => tls.get_ref(),
         }
     }
 }
@@ -208,7 +246,11 @@ impl Read for BrowserStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Plain(tcp) => tcp.read(buf),
-            Self::PureTls13(tls) => tls.read(buf),
+            Self::PureTls13(tls, key) => {
+                let read = tls.read(buf);
+                Self::store_tickets(tls, key);
+                read
+            }
         }
     }
 }
@@ -217,14 +259,14 @@ impl Write for BrowserStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Plain(tcp) => tcp.write(buf),
-            Self::PureTls13(tls) => tls.write(buf),
+            Self::PureTls13(tls, _) => tls.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Plain(tcp) => tcp.flush(),
-            Self::PureTls13(tls) => tls.flush(),
+            Self::PureTls13(tls, _) => tls.flush(),
         }
     }
 }

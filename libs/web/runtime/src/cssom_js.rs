@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSSOM bindings: `window.CSS`, the CSSOM View offset geometry, the
 //! camelCase property accessors of style declarations, `getComputedStyle`
 //! values and `document.styleSheets` / `HTMLStyleElement.sheet`.
@@ -12,15 +13,18 @@
 //! Cost: a property access is one inline style parse; a rule access is one
 //! tokenize of the sheet text. `getComputedStyle` on an unstyled element
 //! (inside `display: none`) cascades its ancestor chain once per read.
-#![forbid(unsafe_code)]
 #[path = "cssom_resolved.rs"]
 mod resolved;
-pub(crate) use resolved::{computed_property, element_style, format_css_px};
+#[path = "typed_om.rs"] mod typed_om;
+#[path = "cssom_at_rules.rs"] mod at_rules;
+#[cfg(test)]
+#[path = "b2d_tests.rs"]
+mod b2d_tests;
+pub(crate) use resolved::{computed_property, element_style, format_css_px, trimmed_margin, used_grid, with_engine};
 use crate::js_host::{accessor, arg, field, internal, method, own, with_host, HostClass, WebHost};
 use crate::tree_build::layout_id;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::object::ObjectKind;
 use makepad_js::{Atom, JsContext, JsValue, NativeCallback, PropFlags};
 pub(crate) use makepad_web_css::parser::CssomRule as TopRule;
 use makepad_web_css::parser::{cssom_rules, cssom_selector, RuleContext, RuleKind};
@@ -93,7 +97,9 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
         Ok(cx.vm.new_string(&css_escape(&ident)))
     });
     field(vm, vm.global, "CSS", JsValue::from_obj(css));
+    crate::cssom_extra::install_get_computed_style(vm);
     let el = h.protos["Element"];
+    typed_om::install_typed_om(vm, h, el);
     accessor(vm, el, "offsetParent", Some(|cx, t, _| geometry(cx, t, "offsetParent")), None);
     accessor(vm, el, "offsetLeft", Some(|cx, t, _| geometry(cx, t, "offsetLeft")), None);
     accessor(vm, el, "offsetTop", Some(|cx, t, _| geometry(cx, t, "offsetTop")), None);
@@ -101,11 +107,14 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     accessor(vm, el, "clientTop", Some(|cx, t, _| geometry(cx, t, "clientTop")), None);
     let (decl, computed) = (h.protos["CSSStyleDeclaration"], h.protos["ComputedCSSStyleDeclaration"]);
     for (i, (camel, name)) in CSS_PROP_TABLE.iter().enumerate() {
-        for key in [*camel, *name].iter().take(if camel == name { 1 } else { 2 }) {
+        let keys = [Some(*camel), (camel != name).then_some(*name),
+            (*name == "overflow-wrap").then_some("wordWrap"), (*name == "overflow-wrap").then_some("word-wrap")];
+        for key in keys.into_iter().flatten() {
             accessor(vm, decl, key, Some(DECL_GET[i]), Some(DECL_SET[i]));
             accessor(vm, computed, key, Some(COMPUTED_GET[i]), Some(readonly));
         }
     }
+    at_rules::install_declared_only(vm, decl);
     method(vm, decl, "setProperty", 2, |cx, t, a| {
         let name = cx.to_string(arg(a, 0))?;
         let value = arg(a, 1);
@@ -133,11 +142,11 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     accessor(vm, h.protos["Document"], "styleSheets", Some(style_sheets), None);
     accessor(vm, h.protos["HTMLStyleElement"], "sheet", Some(|cx, t, _| with_host(cx, |vm, h| {
         let n = h.node(vm, t, HostClass::Node)?;
-        Ok(if h.page.dom.is_connected(h.page.doc, n) { sheet_obj(vm, h, n) } else { JsValue::NULL })
+        Ok(if in_any_document(&h.page.dom, n) { sheet_obj(vm, h, n) } else { JsValue::NULL })
     })), None);
     accessor(vm, h.protos["HTMLLinkElement"], "sheet", Some(|cx, t, _| with_host(cx, |vm, h| {
         let n = h.node(vm, t, HostClass::Node)?;
-        let ok = h.page.dom.is_connected(h.page.doc, n)
+        let ok = in_any_document(&h.page.dom, n)
             && h.page.dom.get_attr(n, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("stylesheet")))
             && h.page.dom.get_attr(n, "href").is_some_and(|u| !u.trim().is_empty());
         Ok(if ok { sheet_obj(vm, h, n) } else { JsValue::NULL })
@@ -161,8 +170,11 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     }
     lazy_interfaces!("CSSStyleRule", "CSSGroupingRule", "CSSConditionRule", "CSSScopeRule",
         "CSSLayerBlockRule", "CSSLayerStatementRule", "CSSImportRule", "CSSMediaRule",
-        "CSSSupportsRule", "CSSFontFaceRule", "CSSNestedDeclarations");
+        "CSSSupportsRule", "CSSFontFaceRule", "CSSNestedDeclarations", "CSSPageRule", "CSSCounterStyleRule",
+        "CSSFontPaletteValuesRule", "CSSFontFeatureValuesRule");
     let list = h.protos["CSSRuleList"];
+    // CSSOM §6.4.1: `CSSRuleList` is an indexed, iterable list.
+    vm.define_value(list, Atom::SYM_ITERATOR, JsValue::from_obj(vm.realm.array_values), PropFlags::HIDDEN);
     accessor(vm, list, "length", Some(|cx, t, _| with_host(cx, |vm, h| {
         h.receiver_id(vm, t, HostClass::CssRuleList)?;
         let parent = internal(vm, t, 0);
@@ -191,12 +203,13 @@ fn install_rule_interfaces(vm: &mut Vm, h: &mut WebHost) {
     accessor(vm, base, "type", Some(|cx, t, _| rule_prop(cx, t, "type")), None);
     accessor(vm, base, "parentRule", Some(|cx, t, _| rule_prop(cx, t, "parentRule")), None);
     accessor(vm, base, "parentStyleSheet", Some(|cx, t, _| rule_prop(cx, t, "parentStyleSheet")), None);
-    for (name, parent) in [("CSSGroupingRule", ""), ("CSSConditionRule", "CSSGroupingRule"),
+    for (name, parent) in [("CSSKeyframesRule", ""), ("CSSKeyframeRule", ""), ("CSSGroupingRule", ""), ("CSSConditionRule", "CSSGroupingRule"),
         ("CSSScopeRule", "CSSGroupingRule"), ("CSSLayerBlockRule", "CSSGroupingRule"),
         ("CSSLayerStatementRule", ""), ("CSSImportRule", ""), ("CSSFontFaceRule", ""), ("CSSNestedDeclarations", ""), ("CSSMediaRule", "CSSConditionRule"),
-        ("CSSSupportsRule", "CSSConditionRule")] {
+        ("CSSSupportsRule", "CSSConditionRule"), (at_rules::INTERFACES[0], ""), (at_rules::INTERFACES[1], ""),
+        (at_rules::INTERFACES[2], ""), (at_rules::INTERFACES[3], ""), (at_rules::INTERFACES[4], "")] {
         let base = h.protos.get(parent).copied().unwrap_or(base);
-        let proto = vm.alloc_object(Some(base), ObjectKind::Ordinary);
+        let proto = vm.alloc_ordinary(Some(base));
         let ctor = vm.new_native_fn(name, 0, |cx, _, _| Err(cx.vm.type_error("Illegal constructor")), true);
         vm.define_value(ctor, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
         vm.define_value(proto, Atom::CONSTRUCTOR, JsValue::from_obj(ctor), PropFlags::HIDDEN);
@@ -225,6 +238,8 @@ fn install_rule_interfaces(vm: &mut Vm, h: &mut WebHost) {
     prop!(h.protos["CSSMediaRule"], "media");
     prop!(h.protos["CSSFontFaceRule"], "style");
     prop!(h.protos["CSSNestedDeclarations"], "style");
+    at_rules::install(vm, h);
+    keyframes::install(vm, h);
     let style = h.protos["CSSStyleRule"];
     vm.set_object_proto(style, Some(group));
     let ctor = own(vm, style, "constructor");
@@ -293,13 +308,15 @@ fn register_property(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<
 
 /// CSSOM View §7: the nearest positioned (or transformed) ancestor, the body,
 /// or for a static element the nearest table cell or table.
+/// A frame document's element is measured in the frame's own layout.
 fn offset_parent(h: &WebHost, n: NodeId) -> Option<NodeId> {
     let dom = &h.page.dom;
     let e = dom.element_data(n)?;
-    if e.is_html("html") || e.is_html("body") || h.paint_tree.find(layout_id(n)).is_none() {
+    let (tree, styles) = (h.holder_tree(n)?, h.holder_styles(n)?);
+    if e.is_html("html") || e.is_html("body") || tree.find(layout_id(n)).is_none() {
         return None;
     }
-    let position = h.styles.elements.get(&n)?.box_style.position;
+    let position = styles.elements.get(&n)?.box_style.position;
     if position == Position::Fixed {
         return None;
     }
@@ -308,7 +325,7 @@ fn offset_parent(h: &WebHost, n: NodeId) -> Option<NodeId> {
         if ae.is_html("body") {
             return Some(a);
         }
-        if h.styles.elements.get(&a).is_some_and(|s| s.is_positioned() || s.box_style.establishes_abs_cb())
+        if styles.elements.get(&a).is_some_and(|s| s.is_positioned() || s.box_style.establishes_abs_cb())
             || crate::cssom_runtime::has_preserve_3d_or_perspective(dom, a)
         {
             return Some(a);
@@ -328,12 +345,12 @@ fn geometry(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
         if key == "offsetParent" {
             return Ok(parent.map_or(JsValue::NULL, |p| h.wrap_node(vm, p)));
         }
-        let Some(idx) = h.paint_tree.index_of(layout_id(n)) else { return Ok(JsValue::number(0.0)) };
-        let node = &h.paint_tree.nodes[idx];
-        let sticky = h.paint_tree.sticky_offset(idx);
+        let Some((tree, idx)) = h.holder_tree(n).and_then(|t| Some((t, t.index_of(layout_id(n))?))) else { return Ok(JsValue::number(0.0)) };
+        let node = &tree.nodes[idx];
+        let sticky = tree.sticky_offset(idx);
         let origin = parent
             .filter(|&p| !h.page.dom.element_data(p).is_some_and(|e| e.is_html("body")))
-            .and_then(|p| h.paint_tree.find(layout_id(p)))
+            .and_then(|p| tree.find(layout_id(p)))
             .map_or(Point::ZERO, |p| Point::new(p.padding_box.x, p.padding_box.y));
         let inline = node.style.box_style.display == Display::Inline;
         let border = node.style.box_style.border_width;
@@ -355,7 +372,7 @@ pub(crate) enum SheetOwner { Element(NodeId), Constructed(u64) }
 #[derive(Clone)]
 pub(crate) enum DeclOwner {
     Inline(NodeId),
-    Rule(SheetOwner, Vec<usize>),
+    Rule(SheetOwner, Vec<usize>, bool),
 }
 
 /// The declaration text behind an `el.style` or a `CSSStyleRule.style`.
@@ -363,19 +380,39 @@ pub(crate) fn decl_text(vm: &mut Vm, h: &WebHost, t: JsValue) -> JsResult<(DeclO
     if h.try_id(vm, t, HostClass::CssStyleRule).is_some_and(|id| id & RULE_STYLE != 0) {
         let target = h.unwrap_proxy_target(vm, t, HostClass::CssStyleRule);
         let (n, path) = rule_location(vm, h, internal(vm, target, 0))?;
-        let body = rule_at(&sheet_rules(h, n), &path).and_then(|r| r.body.clone()).unwrap_or_default();
-        return Ok((DeclOwner::Rule(n, path), body));
+        let rules = sheet_rules(h, n);
+        let rule = rule_at(&rules, &path);
+        let keyframe = rule.is_some_and(|r| matches!(r.kind, RuleKind::Keyframe));
+        return Ok((DeclOwner::Rule(n, path, keyframe), rule.map(at_rules::declaration_text).unwrap_or_default()));
     }
     let n = h.node(vm, t, HostClass::CssStyleDecl)?;
     Ok((DeclOwner::Inline(n), h.page.dom.get_attr(n, "style").unwrap_or("").to_owned()))
 }
 
+/// `getPropertyValue("src")` of a `@font-face` rule's style: `src` is a descriptor, not a
+/// style property, so it is read here. Its declared text when some source parses (CSS Fonts 4
+/// §4.3, request URL modifiers included), else empty. `None` for any other declaration.
+pub(crate) fn font_face_src(vm: &mut Vm, h: &WebHost, t: JsValue, key: &str) -> JsResult<Option<String>> {
+    if !key.eq_ignore_ascii_case("src") || !h.try_id(vm, t, HostClass::CssStyleRule).is_some_and(|id| id & RULE_STYLE != 0) {
+        return Ok(None);
+    }
+    let target = h.unwrap_proxy_target(vm, t, HostClass::CssStyleRule);
+    let (n, path) = rule_location(vm, h, internal(vm, target, 0))?;
+    let rules = sheet_rules(h, n);
+    let Some(rule) = rule_at(&rules, &path).filter(|r| matches!(r.kind, RuleKind::FontFace)) else { return Ok(None) };
+    let decls = makepad_web_css::parse_inline_style(rule.body.as_deref().unwrap_or_default());
+    let src = decls.iter().rev().find(|d| d.name.eq_ignore_ascii_case("src"));
+    Ok(Some(src.filter(|d| !makepad_web_css::parse_font_src_requests(&d.value).is_empty())
+        .map(|d| d.declaration_value_text().trim().to_owned()).unwrap_or_default()))
+}
+
 pub(crate) fn write_decl_text(h: &mut WebHost, owner: DeclOwner, text: &str) {
     match owner {
         DeclOwner::Inline(n) => crate::custom_elements_js::set_attr(h, n, "style", Some(text)),
-        DeclOwner::Rule(n, path) => {
+        DeclOwner::Rule(n, path, keyframe) => {
             let mut rules = sheet_rules(h, n);
-            if edit_rule(&mut rules, &path, &mut |r| r.body = Some(text.to_owned())).is_some() {
+            let body = if keyframe { makepad_web_css::parser::keyframe_style_text(text) } else { text.to_owned() };
+            if edit_rule(&mut rules, &path, &mut |r| r.body = Some(body.clone())).is_some() {
                 write_sheet(h, n, &rules);
             }
         }
@@ -498,11 +535,17 @@ fn sheet_obj(vm: &mut Vm, h: &mut WebHost, n: NodeId) -> JsValue {
     sheet
 }
 
-fn style_sheets(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
+fn in_any_document(dom: &makepad_web_dom::Dom, node: NodeId) -> bool {
+    dom.node(node).is_some()
+        && matches!(dom.node(dom.composed_root(node)).map(|n| &n.data), Some(makepad_web_dom::NodeData::Document { .. }))
+}
+
+fn style_sheets(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     with_host(cx, |vm, h| {
+        let doc = h.node(vm, t, HostClass::Node).unwrap_or(h.page.doc);
         let dom = &h.page.dom;
         let styles: Vec<NodeId> =
-            dom.descendants(h.page.doc).filter(|&n| dom.element_data(n).is_some_and(|e| e.is_html("style"))).collect();
+            dom.descendants(doc).filter(|&n| dom.element_data(n).is_some_and(|e| e.is_html("style"))).collect();
         let sheets: Vec<JsValue> = styles.into_iter().map(|n| sheet_obj(vm, h, n)).collect();
         Ok(JsValue::from_obj(vm.new_array(sheets)))
     })
@@ -518,7 +561,7 @@ fn rule_list(cx: &mut JsContext, t: JsValue, _: &[JsValue]) -> JsResult<JsValue>
             Some(list) => list,
             None => {
                 let list = h.alloc(vm, HostClass::CssRuleList, 0, vec![t]).as_obj().expect("rule list");
-                if let ObjectKind::Host { internal, .. } = &mut vm.heap.obj_mut(t.as_obj().expect("sheet")).kind {
+                if let Some(internal) = vm.host_internal_mut(t.as_obj().expect("sheet")) {
                     if internal.is_empty() { internal.push(JsValue::NULL); }
                     internal.push(JsValue::from_obj(list));
                 }
@@ -539,9 +582,7 @@ fn shift_rule_list(vm: &mut Vm, container: JsValue, index: usize, len: usize, in
         let Some((makepad_js::object::SlotValue::Data(rule), flags)) = vm.get_own(list, key) else { return };
         vm.delete_own(list, key);
         if let Some(obj) = rule.as_obj() {
-            if let ObjectKind::Host { data_id, .. } = &mut vm.heap.obj_mut(obj).kind {
-                *data_id = (to.unwrap_or(i32::MAX as usize) as u64) << 32;
-            }
+            vm.set_host_data_id(obj, (to.unwrap_or(i32::MAX as usize) as u64) << 32);
         }
         if let Some(key) = to.and_then(|i| Atom::from_index(i as u32)) {
             vm.define_value(list, key, rule, flags);
@@ -564,7 +605,7 @@ fn sync_rule_list(vm: &mut Vm, h: &WebHost, sheet: JsValue, rules: &[TopRule]) {
         let Some(key) = Atom::from_index(i) else { break };
         let present = vm.own_flags(list, key).is_some();
         if i < count {
-            let proto = h.protos[rules[i as usize].kind.interface()];
+            let proto = h.protos[at_rules::interface(&rules[i as usize])];
             if present && vm.get_own(list, key).is_some_and(|(slot, _)| {
                 matches!(slot, makepad_js::object::SlotValue::Data(v) if v.as_obj().is_some_and(|o| vm.object_proto(o) == Some(proto)))
             }) { continue; }
@@ -599,7 +640,7 @@ fn rule_prop(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
                     .map_or(JsValue::NULL, |s| vm.new_string(s)),
                 _ => JsValue::NULL,
             },
-            "name" => match &rule.kind { RuleKind::LayerBlock(s) => vm.new_string(s), _ => JsValue::NULL },
+            "name" => match &rule.kind { RuleKind::LayerBlock(s) | RuleKind::Keyframes(s) => vm.new_string(s), _ => JsValue::NULL },
             "nameList" => match &rule.kind { RuleKind::LayerStatement(v) => strings(vm, v), _ => JsValue::NULL },
             "layerName" => match &rule.kind {
                 RuleKind::Import { layer: Some(s), .. } => vm.new_string(s), _ => JsValue::NULL,
@@ -626,21 +667,15 @@ fn rule_prop(cx: &mut JsContext, t: JsValue, key: &str) -> JsResult<JsValue> {
                 let style = h.protos["CSSStyleDeclaration"];
                 let target = h.alloc_with_proto(vm, HostClass::CssStyleRule, style, id | RULE_STYLE, vec![t]);
                 vm.temp_roots.push(target);
-                vm.has_proxies = true;
-                let proxy = vm.alloc_object(None, ObjectKind::Proxy {
-                    target: target.as_obj(),
-                    handler: Some(h.intrinsics.unwrap().style_handler),
-                    callable: false,
-                    constructable: false,
-                });
+                let proxy = vm.alloc_proxy(target.as_obj(), Some(h.intrinsics.unwrap().style_handler), false, false);
                 vm.temp_roots.pop();
                 JsValue::from_obj(proxy)
             }
             "type" => JsValue::number(match rule.kind {
                 RuleKind::Style => 1., RuleKind::Import { .. } => 3., RuleKind::Media => 4.,
-                RuleKind::FontFace => 5., RuleKind::Supports => 12., _ => 0.,
+                RuleKind::FontFace => 5., RuleKind::Keyframes(_) => 7., RuleKind::Keyframe => 8., RuleKind::Supports => 12., _ => 0.,
             }),
-            "selectorText" => vm.new_string(&rule.prelude),
+            "selectorText" | "keyText" => vm.new_string(&rule.prelude),
             _ => vm.new_string(&rule.text),
         })
     })
@@ -650,8 +685,8 @@ fn set_rule_prop(cx: &mut JsContext, t: JsValue, key: &str, v: JsValue) -> JsRes
     let val = cx.to_string(v)?.to_string();
     let result = with_host(cx, |vm, h| {
         let (n, path) = rule_location(vm, h, t)?;
-        if key == "style" {
-            write_decl_text(h, DeclOwner::Rule(n, path), &val);
+        if key == "style" || key == "keyframeStyle" {
+            write_decl_text(h, DeclOwner::Rule(n, path, key == "keyframeStyle"), &val);
         } else if let Some((_, parent)) = path.split_last() {
             let mut rules = sheet_rules(h, n);
             let ctx = rule_at(&rules, parent).map_or(RuleContext::Sheet, |r| r.child_context);
@@ -712,3 +747,6 @@ fn delete_rule(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValu
     })?;
     crate::observers_js::mutated(cx, result)
 }
+
+#[path = "cssom_keyframes.rs"]
+mod keyframes;

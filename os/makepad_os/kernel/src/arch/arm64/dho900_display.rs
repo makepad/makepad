@@ -178,8 +178,8 @@ fn enable_display_clocks_and_power() {
     let io = soc_mmio();
     power_up_and_unidle(PD_VIO_VO, IDLE_VIO_VOPB_VOPL);
 
-    // PMUCRU: ungate pclk_gpio1 (CON1 bit 4) and pclk_rkpwm_pmu (CON1 bit 7).
-    io.write32(PMUCRU_BASE + PMUCRU_CLKGATE_CON0 + 4, hiword((1 << 4) | (1 << 7), 0));
+    // PMUCRU: ungate pclk_gpio1 (CON1 bit 4) and pclk_rkpwm_pmu (CON1 bit 10).
+    io.write32(PMUCRU_BASE + PMUCRU_CLKGATE_CON0 + 4, hiword((1 << 4) | (1 << 10), 0));
 
     // CRU: ungate VOPL (CON10 bits 0..15 including dclk_vop1_div/dclk_vop1 at bits 12..14;
     // CON28 bits 0..7), VOPB and HDMI (CON11: clk_hdmi_sfr bit 0, clk_hdmi_cec bit 1,
@@ -221,7 +221,7 @@ fn enable_display_clocks_and_power() {
     let cpll0 = io.read32(CRU_BASE + 0x60);
     let gpll0 = io.read32(CRU_BASE + 0x80);
     let vpll0 = io.read32(CRU_BASE + 0xC0);
-    io.write32(CRU_BASE + CRU_CLKSEL_CON0 + 50 * 4, hiword(0x83ff, 1 << 8));
+    io.write32(CRU_BASE + CRU_CLKSEL_CON0 + 50 * 4, hiword(0x8bff, 1 << 8));
     let con50_after = io.read32(CRU_BASE + CRU_CLKSEL_CON0 + 50 * 4);
     let g10 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 10 * 4);
     let g11 = io.read32(CRU_BASE + CRU_CLKGATE_CON0 + 11 * 4);

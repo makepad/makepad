@@ -37,6 +37,9 @@ pub(crate) enum Op {
     PushMask(usize),
     /// A sliced mask for one fragment of a multi-line inline box (`box-decoration-break: slice`).
     PushInlineMask { node: usize, origin_box: Rect, clip_box: Rect },
+    /// Adds another fragment's slice to the mask the `PushInlineMask` right before opened: the
+    /// mask then covers content in every fragment it names (one mask over a whole group).
+    ExtendInlineMask { node: usize, origin_box: Rect, clip_box: Rect },
     /// The compositing group of a box that blends with what is under it.
     PushBlend(usize),
     /// The isolated group of a stacking context that holds a blending box or backdrop root.

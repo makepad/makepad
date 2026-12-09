@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! CSS Syntax Level 3 tokenizer.
 //!
 //! [`tokenize`] turns a style sheet (or a declaration list, selector or value)
@@ -66,12 +67,32 @@ impl Token {
 /// Tokenizes `input`. Never fails: malformed input yields `BadString`,
 /// `BadUrl` and `Delim` tokens, as the specification asks.
 pub fn tokenize(input: &str) -> Vec<Token> {
-    let mut chars: Vec<char> = Vec::with_capacity(input.len());
-    let mut it = input.chars().peekable();
-    while let Some(c) = it.next() {
+    tokenize_impl::<false, false>(input, None).0
+}
+
+/// Token starts in the original UTF-8 input, followed by its byte length.
+pub fn tokenize_with_offsets(input: &str) -> (Vec<Token>, Vec<u32>) {
+    tokenize_impl::<true, false>(input, None)
+}
+
+pub(crate) fn tokenize_custom_value(input: &str) -> Vec<Token> {
+    tokenize_impl::<false, true>(input, None).0
+}
+
+/// The optional end positions exclude comments skipped between adjacent tokens.
+pub(crate) fn tokenize_spans(input: &str, ends: &mut Vec<u32>) -> (Vec<Token>, Vec<u32>) {
+    tokenize_impl::<true, false>(input, Some(ends))
+}
+
+fn tokenize_impl<const OFFSETS: bool, const EACH_SPACE: bool>(input: &str, mut ends: Option<&mut Vec<u32>>) -> (Vec<Token>, Vec<u32>) {
+    let mut chars = Vec::with_capacity(input.len());
+    let mut byte_offsets = Vec::new();
+    let mut it = input.char_indices().peekable();
+    while let Some((byte, c)) = it.next() {
+        if OFFSETS { byte_offsets.push(byte as u32); }
         match c {
             '\r' => {
-                if it.peek() == Some(&'\n') {
+                if matches!(it.peek(), Some((_, '\n'))) {
                     it.next();
                 }
                 chars.push('\n');
@@ -84,7 +105,17 @@ pub fn tokenize(input: &str) -> Vec<Token> {
     let mut t = Tokenizer { chars, pos: 0, ranges: false };
     let mut out = Vec::new();
     let mut descriptor = false;
-    while let Some(tok) = t.next_token() {
+    let mut offsets = Vec::new();
+    loop {
+        t.skip_comments();
+        let start = t.pos;
+        let Some(tok) = t.next_token(EACH_SPACE) else { break };
+        if OFFSETS {
+            offsets.push(byte_offsets[start]);
+            if let Some(ends) = ends.as_mut() {
+                ends.push(byte_offsets.get(t.pos).copied().unwrap_or(input.len() as u32));
+            }
+        }
         match &tok {
             Token::Whitespace => {}
             Token::Colon => { t.ranges = descriptor; descriptor = false; }
@@ -97,7 +128,8 @@ pub fn tokenize(input: &str) -> Vec<Token> {
         }
         out.push(tok);
     }
-    out
+    if OFFSETS { offsets.push(input.len() as u32); }
+    (out, offsets)
 }
 
 fn matching_close(t: &Token) -> Option<Token> {
@@ -338,8 +370,7 @@ impl Tokenizer {
         }
     }
 
-    fn next_token(&mut self) -> Option<Token> {
-        self.skip_comments();
+    fn next_token(&mut self, each_space: bool) -> Option<Token> {
         if self.eof() {
             return None;
         }
@@ -347,7 +378,8 @@ impl Tokenizer {
         let (c1, c2, c3) = (self.at(1), self.at(2), self.at(3));
         let tok = match c {
             c if is_whitespace(c) => {
-                while is_whitespace(self.at(0)) {
+                self.pos += 1;
+                while !each_space && is_whitespace(self.at(0)) {
                     self.pos += 1;
                 }
                 Token::Whitespace

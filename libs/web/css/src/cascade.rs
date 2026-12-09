@@ -1,10 +1,10 @@
+#![forbid(unsafe_code)]
 //! The cascade: rule buckets, declaration ordering, custom property
 //! resolution and the computation of [`ComputedStyle`].
 //!
 //! Cost per element: the rules in the buckets of its id, classes and tag
 //! plus the universal bucket are matched; every declaration of the matching
 //! rules is applied once, in ascending cascade order (see `scoping`).
-#![forbid(unsafe_code)]
 
 use crate::shorthand::*;
 use crate::style::*;
@@ -21,7 +21,7 @@ pub use crate::engine::{RuleSet, StyleEngine};
 
 /// A non-negative property's value: a `calc()` that came out negative
 /// clamps to zero (Values 4 §10.12) instead of being rejected.
-fn non_negative(lp: LengthPercentage) -> LengthPercentage {
+pub(crate) fn non_negative(lp: LengthPercentage) -> LengthPercentage {
     match lp {
         LengthPercentage::Px(v) => LengthPercentage::Px(v.max(0.0)),
         LengthPercentage::Percent(p) => LengthPercentage::Percent(p.max(0.0)),
@@ -31,7 +31,7 @@ fn non_negative(lp: LengthPercentage) -> LengthPercentage {
     }
 }
 
-fn non_negative_size(s: LengthOrAuto) -> LengthOrAuto {
+pub(crate) fn non_negative_size(s: LengthOrAuto) -> LengthOrAuto {
     match s {
         LengthOrAuto::Length(l) => LengthOrAuto::Length(non_negative(l)),
         LengthOrAuto::FitContent(Some(l)) => LengthOrAuto::FitContent(Some(non_negative(l))),
@@ -102,110 +102,15 @@ impl BoxStyle {
     }
 }
 
-// Fold nested affine functions without duplicating their basis. Each node is
-// visited once even when an outer calculation refers to size more than once.
-fn affine_size(node: &CalcNode, size: [f32; 3], references: &mut usize) -> Option<[f32; 3]> {
-    match node {
-        CalcNode::Size => { *references += 1; Some(size) }
-        CalcNode::Value { px, percent } => Some([*px, *percent, 0.0]),
-        CalcNode::Scale(node, scale) => Some(affine_size(node, size, references)?.map(|v| v * scale)),
-        CalcNode::Sum(terms) => terms.iter().try_fold([0.0; 3], |a, term| {
-            let b = affine_size(term, size, references)?;
-            Some(std::array::from_fn(|i| a[i] + b[i]))
-        }),
-        _ => None,
-    }
-}
-
-fn nested_size(calc: &crate::CalcSizeExpr) -> Option<(String, [f32; 3], usize)> {
-    use crate::CalcSizeBasis as B;
-    let (basis, input, basis_terms) = match &calc.basis {
-        B::Nested(inner) => nested_size(inner)?,
-        B::Length(LengthPercentage::Calc(node)) => {
-            let [px, pct, _] = affine_size(node, [0.0; 3], &mut 0)?;
-            if pct == 0.0 { ("any".into(), [px, 0., 0.], 1) } else { ("100%".into(), [px, 0., pct / 100.], 1) }
-        }
-        B::Any => ("any".into(), [0.0; 3], 1),
-        basis => {
-            let key = match basis {
-                B::Auto => "auto", B::MinContent => "min-content", B::MaxContent => "max-content",
-                B::FitContent => "fit-content", B::Stretch => "stretch", B::Content => "content",
-                _ => return None,
-            };
-            (key.into(), [0., 0., 1.], 1)
-        }
-    };
-    let mut references = 0;
-    let value = affine_size(&calc.expr, input, &mut references)?;
-    // CSS Values 5 defines a discrete fallback for excessive size substitution.
-    // Count expanded occurrences symbolically using the existing substitution limit.
-    let terms = basis_terms.saturating_mul(references).max(1);
-    (terms <= crate::values::MAX_SUBSTITUTED_TOKENS).then_some((basis, value, terms))
-}
+#[path = "calc_size_interp.rs"]
+mod calc_size_interp;
 
 impl ComputedStyle {
     /// Two sizing functions can share a basis if one uses "any" or both use the same
-    /// intrinsic size. Plain lengths retain the fast numeric interpolation path.
+    /// intrinsic size, after nested bases are expanded or, against a plain length, kept.
     pub fn interpolate_size_css(&self, id: PropId, b: &ComputedStyle,
         allow_keywords: bool, p: f32) -> Option<String> {
-        use crate::{serialize_computed_property, values::{comp_function, split_commas}};
-        let endpoint = |style: &ComputedStyle| {
-            let css = serialize_computed_property(style, None, None, Default::default(), id.name());
-            let tokens = crate::tokenize(&css);
-            if let Some(("calc-size", args)) = comp_function(&tokens) {
-                let parts = split_commas(args);
-                let [basis, sum] = parts.as_slice() else { return None };
-                let basis = crate::tokenizer::serialize(basis).trim().to_owned();
-                if basis.starts_with("calc-size(") {
-                    if let Some((base, [px, pct, scale], _)) = style.box_style.calc_size_expression(id)
-                        .and_then(|calc| nested_size(&calc)) {
-                        let mut terms = Vec::new();
-                        if px != 0.0 { terms.push(format!("{px}px")); }
-                        if pct != 0.0 { terms.push(format!("{pct}%")); }
-                        if scale != 0.0 { terms.push(format!("(size * {scale})")); }
-                        if terms.is_empty() { terms.push("0px".into()); }
-                        return Some((base, terms.join(" + "), false));
-                    }
-                }
-                // Canonicalize simple numeric bases. A percentage in a basis
-                // resolves differently from a percentage in the calculation
-                // when the containing size is indefinite, so keep its 100% basis.
-                let (canonical, substitute) = match crate::shorthand::trim(parts[0]) {
-                    [Token::Percentage(n)] => ("100%".to_owned(), Some(format!("(size * {})", n / 100.0))),
-                    [Token::Dimension { .. }] => ("any".to_owned(), Some(basis)),
-                    _ => (basis, None),
-                };
-                let expr = if let Some(value) = substitute {
-                    let replacement = crate::tokenize(&value);
-                    let mut expr = Vec::new();
-                    for t in *sum {
-                        if matches!(t, Token::Ident(s) if s == "size") { expr.extend_from_slice(&replacement); }
-                        else { expr.push(t.clone()); }
-                    }
-                    crate::tokenizer::serialize(&expr)
-                } else { crate::tokenizer::serialize(sum) };
-                Some((canonical, expr.trim().to_owned(), false))
-            } else if matches!(css.as_str(), "none" | "normal") {
-                None
-            } else if matches!(css.as_str(), "auto" | "content" | "fit-content" | "min-content"
-                | "max-content" | "stretch" | "-webkit-fill-available") || css.starts_with("fit-content(") {
-                Some((css, "size".to_owned(), true))
-            } else {
-                parse_length_percentage(&tokens, &Default::default())?;
-                Some(("any".to_owned(), css, false))
-            }
-        };
-        let (a_basis, x, a_keyword) = endpoint(self)?;
-        let (b_basis, y, b_keyword) = endpoint(b)?;
-        let a_calc = self.box_style.ext.as_ref().and_then(|e| e.extra(id)).is_some();
-        let b_calc = b.box_style.ext.as_ref().and_then(|e| e.extra(id)).is_some();
-        if a_keyword && b_keyword || !allow_keywords && (a_keyword || b_keyword) && !(a_calc || b_calc) {
-            return None;
-        }
-        let basis = if a_basis == "any" { b_basis }
-            else if b_basis == "any" || a_basis == b_basis { a_basis }
-            else { return None };
-        Some(format!("calc-size({basis}, ({x}) * {} + ({y}) * {p})", 1.0 - p))
+        calc_size_interp::interpolate(self, b, id, allow_keywords, p)
     }
 }
 
@@ -252,6 +157,21 @@ impl Builder<'_> {
         let _ = self.apply_checked(id, v);
     }
 
+    /// A CSS-wide keyword: copies `id` from the parent (`inherit`) or the initial style.
+    pub(crate) fn apply_css_wide_from(&mut self, id: PropId, inherit: bool) {
+        use PropId as P;
+        let src = if inherit { self.parent } else { self.initial };
+        if id == P::BoxShadow {
+            let css = src.box_style.ext.as_ref().and_then(|e| e.computed_color(id)).map(str::to_owned);
+            if css.is_some() || self.bx.ext.is_some() {
+                self.bx.ext.get_or_insert_with(Default::default).set_computed_color(id, css);
+            }
+        }
+        if matches!(id, P::TransitionBehavior | P::AnimationComposition) {
+            self.copy_anim(id, &src.box_style);
+        } else { self.copy_from(id, src, inherit); }
+    }
+
     /// Returns whether the value was accepted, even when it equals the current value.
     pub(crate) fn apply_checked(&mut self, id: PropId, v: &[Token]) -> bool {
         use PropId as P;
@@ -269,16 +189,7 @@ impl Builder<'_> {
                 None
             };
             if let Some(inherit) = inherit {
-                let src = if inherit { self.parent } else { self.initial };
-                if id == P::BoxShadow {
-                    let css = src.box_style.ext.as_ref().and_then(|e| e.computed_color(id)).map(str::to_owned);
-                    if css.is_some() || self.bx.ext.is_some() {
-                        self.bx.ext.get_or_insert_with(Default::default).set_computed_color(id, css);
-                    }
-                }
-                if matches!(id, P::TransitionBehavior | P::AnimationComposition) {
-                    self.copy_anim(id, &src.box_style);
-                } else { self.copy_from(id, src, inherit); }
+                self.apply_css_wide_from(id, inherit);
                 return true;
             }
         }
@@ -502,6 +413,10 @@ impl Builder<'_> {
                 let is_y = id == P::BackgroundPositionY;
                 let Some(l) = parse_background_axis(v, &ctx, is_y) else { return false };
                 self.bx.set_bg_position_axis(is_y, l);
+                let logical = if is_y { ["y-start", "y-end"] } else { ["x-start", "x-end"] };
+                if let Some(kw) = comp_ident(v).and_then(|w| logical.into_iter().find(|k| w.eq_ignore_ascii_case(k))) {
+                    self.bx.ext.get_or_insert_with(Default::default).set_extra(id, Some(kw.to_owned()));
+                }
             }
             P::BackgroundRepeat => {
                 let Some(l) = parse_background_repeats(v) else { return false };
@@ -620,7 +535,7 @@ impl Builder<'_> {
                 self.bx.outline_offset = o;
             }
             P::BoxShadow => {
-                let Some(s) = parse_box_shadow(v, &ctx, current) else { return false };
+                let Some(s) = parse_box_shadow(v, &ctx, ColorCtx { current, dark_mode: self.dark_mode }) else { return false };
                 let mut modern = false;
                 let colors: Vec<_> = crate::values::split_commas(v).iter().zip(&s).map(|(layer, shadow)| {
                     let parsed = split_components(layer).iter().find_map(|c| self.parse_color_origin(c, false))
@@ -668,7 +583,8 @@ impl Builder<'_> {
                 self.bx.order = n;
             }
             P::RowGap | P::ColumnGap => {
-                let g = if ident_in(v, &["normal"]) {
+                let normal = ident_in(v, &["normal"]);
+                let g = if normal {
                     Some(LengthPercentage::ZERO)
                 } else {
                     parse_lp(v, &ctx).map(non_negative)
@@ -676,8 +592,10 @@ impl Builder<'_> {
                 let Some(g) = g else { return false };
                 if id == P::RowGap {
                     self.bx.row_gap = g;
+                    self.bx.row_gap_normal = normal;
                 } else {
                     self.bx.column_gap = g;
+                    self.bx.column_gap_normal = normal;
                 }
             }
             P::VerticalAlign | P::TextDecorationLine | P::TextDecorationColor => return self.apply_text(id, v),
@@ -763,17 +681,7 @@ impl Builder<'_> {
                 });
             }
         }
-        if matches!(self.bx.display, Display::Grid | Display::InlineGrid)
-            && !matches!(self.parent.box_style.display, Display::Grid | Display::InlineGrid)
-        {
-            if let Some(ext) = self.bx.ext.as_mut() {
-                for id in [PropId::GridTemplateColumns, PropId::GridTemplateRows] {
-                    if ext.extra(id).is_some_and(|s| s.starts_with("subgrid")) {
-                        ext.set_extra(id, None);
-                    }
-                }
-            }
-        }
+        crate::grid_shorthand::finish_subgrid(&mut self.bx, self.parent, &self.inherited, out_of_flow);
         if out_of_flow {
             // CSS 2.1 §9.7: an absolutely positioned box does not float.
             self.bx.float = Float::None;
@@ -798,15 +706,20 @@ impl Builder<'_> {
             _ => false,
         };
         let color = self.inherited.color;
+        self.bx.border_color_current = 0;
         for i in 0..4 {
+            *edge_mut(&mut self.bx.border_width_computed, i) = self.border_width[i];
+            self.bx.border_color_current |= u8::from(self.border_color[i].is_none()) << i;
             let drawn = !matches!(self.bx.border_style[i], BorderStyle::None | BorderStyle::Hidden);
             *edge_mut(&mut self.bx.border_width, i) = if drawn { self.border_width[i] } else { 0.0 };
             self.bx.border_color[i] = self.border_color[i].unwrap_or(color);
         }
+        self.bx.outline_width_computed = self.outline_width;
         let outlined = self.bx.outline_style != BorderStyle::None;
         self.bx.outline_width = if outlined { self.outline_width } else { 0.0 };
         self.bx.outline_color = self.outline_color.unwrap_or(color);
         crate::clip_shape::resolve_half_border_box(&mut self.bx);
+        crate::sizing_ext::cv_auto_gains_auto(&mut self.bx);
         // Overflow 3 §3.1: next to a scrolling axis (`hidden`, `scroll`,
         // `auto`), `visible` computes to `auto`. `clip` stays `clip` beside a
         // scroller (CSSWG #5572), so one axis can clip while the other scrolls.
@@ -824,4 +737,18 @@ impl Builder<'_> {
         }
         ComputedStyle { inherited: self.inherited, box_style: self.bx, custom_properties }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn column_gap_normal_bit_tracks_cascade_and_inherit() {
+    let engine = StyleEngine::new();
+    let style = |css: &str, parent: Option<&ComputedStyle>| engine.compute_style(crate::ua::tests::El("div"),
+        parent, &crate::parse_inline_style(css), Default::default());
+    for (css, normal) in [("", true), ("column-gap:normal", true), ("column-gap:0", false), ("column-gap:10px", false)] {
+        assert_eq!(style(css, None).box_style.column_gap_is_normal(), normal, "{css}");
+    }
+    let parent = style("gap:10px;gap:normal", None);
+    assert!(style("gap:inherit", Some(&parent)).box_style.column_gap_is_normal());
+    assert!(!style("gap:inherit", Some(&style("gap:0", None))).box_style.column_gap_is_normal());
 }

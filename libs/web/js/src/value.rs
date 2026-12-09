@@ -15,17 +15,17 @@ pub use value_conv::{f64_to_int32, is_js_whitespace, number_to_radix_string, num
 #[repr(transparent)]
 pub struct JsValue(u64);
 
-const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
-const TAG_BASE: u64 = 0xFFF8_0000_0000_0000;
-const TAG_FULL: u64 = 0xFFFF_0000_0000_0000;
+pub const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
+pub const TAG_BASE: u64 = 0xFFF8_0000_0000_0000;
+pub const TAG_FULL: u64 = 0xFFFF_0000_0000_0000;
 
-const TAG_INT32: u64 = 0xFFF9_0000_0000_0000;
-const TAG_SPECIAL: u64 = 0xFFFA_0000_0000_0000;
-const TAG_STR: u64 = 0xFFFB_0000_0000_0000;
-const TAG_SYM: u64 = 0xFFFC_0000_0000_0000;
-const TAG_BIGINT: u64 = 0xFFFD_0000_0000_0000;
-const TAG_OBJ: u64 = 0xFFFE_0000_0000_0000;
-const TAG_CATCH: u64 = 0xFFFF_0000_0000_0000;
+pub const TAG_INT32: u64 = 0xFFF9_0000_0000_0000;
+pub const TAG_SPECIAL: u64 = 0xFFFA_0000_0000_0000;
+pub const TAG_STR: u64 = 0xFFFB_0000_0000_0000;
+pub const TAG_SYM: u64 = 0xFFFC_0000_0000_0000;
+pub const TAG_BIGINT: u64 = 0xFFFD_0000_0000_0000;
+pub const TAG_OBJ: u64 = 0xFFFE_0000_0000_0000;
+pub const TAG_CATCH: u64 = 0xFFFF_0000_0000_0000;
 
 const CATCH_SUBTAG_MASK: u64 = 0xFFFF_0000_0000;
 const CATCH_SUBTAG_CATCH: u64 = 0;
@@ -512,7 +512,7 @@ impl JsContext<'_> {
     /// `ToString`
     pub fn to_string(&mut self, v: JsValue) -> JsResult<Rc<str>> {
         if let Some(s) = v.as_str_id() {
-            Ok(self.vm.heap.str(s).clone())
+            Ok(self.vm.heap.str_rc(s))
         } else if let Some(n) = v.as_number() {
             Ok(Rc::from(number_to_string(n)))
         } else if v.is_undefined() {
@@ -588,7 +588,7 @@ impl JsContext<'_> {
             let vm = &mut *self.vm;
             return Ok(match vm.heap.ill_formed.get(&s.0) {
                 Some(u) => vm.atoms.intern_utf16(u),
-                None => vm.atoms.intern_rc(vm.heap.str(s)),
+                None => vm.atoms.intern(vm.heap.str(s)),
             });
         }
         if let Some(sym) = v.as_sym() {
@@ -723,9 +723,9 @@ impl JsContext<'_> {
     pub fn ordinary_has_instance(&mut self, ctor: JsValue, v: JsValue) -> JsResult<bool> {
         let Some(mut c) = ctor.as_obj() else { return Ok(false) };
         if !self.vm.is_callable(ctor) { return Ok(false); }
-        while let ObjectKind::BoundFn { target, .. } = self.vm.heap.obj(c).kind {
+        while let ObjectKind::BoundFn(b) = &self.vm.heap.obj(c).kind {
+            c = b.target;
             self.vm.tick()?;
-            c = target;
             let target = JsValue::from_obj(c);
             let method = self.get_prop(c, Atom::SYM_HAS_INSTANCE, target)?;
             if !method.is_nullish() {

@@ -11,7 +11,7 @@ use super::{arg, immutable, methods};
 use crate::atom::Atom;
 use crate::bigint::JsBigInt;
 use crate::error::JsResult;
-use crate::object::{ObjectKind, PropFlags};
+use crate::object::{PropFlags, TypedArrayInfo};
 use crate::value::{f64_to_int32, JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 use std::time::Instant;
@@ -33,7 +33,7 @@ fn validate_integer_typed_array(
     let Some(o) = v.as_obj() else {
         return Err(cx.vm.type_error("Atomics target must be an integer TypedArray"));
     };
-    let ObjectKind::TypedArray { kind, buffer, byte_offset, len } = cx.vm.heap.obj(o).kind else {
+    let Some(TypedArrayInfo { kind, buffer, byte_offset, len }) = cx.vm.heap.obj(o).kind.typed_array() else {
         return Err(cx.vm.type_error("Atomics target must be an integer TypedArray"));
     };
     let ok = if waitable { is_waitable_kind(kind) } else { is_integer_kind(kind) };
@@ -49,7 +49,7 @@ fn validate_integer_typed_array(
 
 fn validate_atomic_access(cx: &mut JsContext, ta: ObjId, req_idx: JsValue) -> JsResult<(usize, usize)> {
     // ECMA-262 §25.4.3.2: read length before ToIndex, then compare.
-    let ObjectKind::TypedArray { kind, buffer, byte_offset, len } = cx.vm.heap.obj(ta).kind else { unreachable!() };
+    let Some(TypedArrayInfo { kind, buffer, byte_offset, len }) = cx.vm.heap.obj(ta).kind.typed_array() else { unreachable!() };
     let eff_len = cx.vm.typed_effective_len(ta, kind, buffer, byte_offset, len);
     let access_index = index(cx, req_idx)?;
     if access_index >= eff_len {
@@ -59,7 +59,7 @@ fn validate_atomic_access(cx: &mut JsContext, ta: ObjId, req_idx: JsValue) -> Js
 }
 
 fn recheck_in_bounds(cx: &mut JsContext, ta: ObjId, access_index: usize) -> JsResult<(TypedArrayKind, ObjId, usize)> {
-    let ObjectKind::TypedArray { kind, buffer, byte_offset, len } = cx.vm.heap.obj(ta).kind else { unreachable!() };
+    let Some(TypedArrayInfo { kind, buffer, byte_offset, len }) = cx.vm.heap.obj(ta).kind.typed_array() else { unreachable!() };
     if cx.vm.buffer_len(buffer).is_none() || (len == 0 && cx.vm.heap.out_of_bounds(buffer, ta)) {
         return Err(cx.vm.type_error("The TypedArray buffer is detached or out of bounds"));
     }

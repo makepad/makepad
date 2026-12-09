@@ -5,6 +5,7 @@ use super::json_stringify::stringify;
 use super::{arg, methods};
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsResult};
+use crate::js_string::len_u32;
 use crate::object::PropFlags;
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
@@ -113,7 +114,8 @@ impl<'b> JsonParser<'_, 'b, '_> {
                     } else if s.len() == 1 {
                         Ok(JsValue::from_str_id(self.cx.vm.ascii_chars[s.as_bytes()[0] as usize]))
                     } else {
-                        let id = self.cx.vm.heap.alloc_string_meta(std::rc::Rc::from(s), s.len() as u32, true);
+                        let len = len_u32(s.len());
+                        let id = self.cx.vm.heap.alloc_str_meta(s, len, true);
                         Ok(JsValue::from_str_id(id))
                     }
                 }

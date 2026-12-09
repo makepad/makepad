@@ -29,3 +29,43 @@ fn bfc_vertical_grid_and_fieldset_do_not_stretch_to_horizontal_cb() {
         }
     }
 }
+
+#[test]
+fn calc_size_stretch_height_evaluates_formula_not_raw_stretch() {
+    for prop in [PropId::Height, PropId::MinHeight, PropId::MaxHeight] {
+        let mut style = ComputedStyle::default().anonymous_block();
+        let bs = &mut style.box_style;
+        bs.ext.get_or_insert_with(Default::default).set_extra(prop, Some("calc-size(stretch, size * 0.75)".into()));
+        let stretch = LengthOrAuto::Stretch(None);
+        match prop {
+            PropId::Height => bs.height = stretch,
+            PropId::MinHeight => { bs.height = LengthOrAuto::px(10.); bs.min_height = stretch; }
+            PropId::MaxHeight => { bs.height = LengthOrAuto::px(290.); bs.max_height = stretch; }
+            _ => unreachable!(),
+        }
+        let mut child = ComputedStyle::default().anonymous_block();
+        child.box_style.height = LengthOrAuto::Length(makepad_web_css::LengthPercentage::Percent(50.));
+        let input = LayoutInputNode::element(0, "div", style, vec![LayoutInputNode::element(1, "div", child, vec![])]);
+        let tree = compute_layout(&input, Size::new(300., 300.), &mut FixedTextMeasurer);
+        assert_eq!(tree.root().unwrap().border_box.height, 225., "{prop:?}");
+        assert_eq!(tree.border_box(LayoutNodeId(1)).unwrap().height, 112.5, "{prop:?} percentage basis");
+    }
+}
+
+#[test]
+fn replaced_forced_width_does_not_squash_definite_height_with_intrinsic_min_height() {
+    use crate::bfc::{layout_box, Constraint, Ctx, WidthMode};
+    let mut style = ComputedStyle::default().anonymous_block();
+    style.box_style.height = LengthOrAuto::px(0.);
+    style.box_style.min_height = LengthOrAuto::MaxContent;
+    let mut input = LayoutInputNode::element(0, "img", style, vec![]);
+    if let LayoutInputNode::Element { intrinsic_size, .. } = &mut input {
+        *intrinsic_size = Some(Size::new(50., 50.));
+    }
+    let b = crate::box_tree::build_box_tree(&input).unwrap();
+    let mut ctx = Ctx { measurer: &mut FixedTextMeasurer, viewport: Size::new(300., 200.),
+        clamp: Default::default(), fonts: Default::default() };
+    let c = Constraint { cb_width: 300., cb_height: Some(200.), width: WidthMode::Forced(0.),
+        forced_height: None, independent: true };
+    assert_eq!(layout_box(&mut ctx, &b, &c).size, Size::new(0., 50.));
+}

@@ -4,7 +4,7 @@
 
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, JsContext, JsValue, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, JsContext, JsValue, ObjId, PropFlags};
 use makepad_web_types::GpuLimits;
 
 use crate::helpers::{accessor, arg, method, own, with_state};
@@ -260,10 +260,7 @@ pub(crate) fn install(vm: &mut Vm, state: &mut WebGpuHostState) {
 
 pub(crate) fn build_features_set(cx: &mut JsContext<'_>, features: &[String]) -> JsResult<ObjId> {
     let set_add = with_state(cx, |_, s| Ok(s.intrinsics.set_add))?;
-    let set_obj = cx.vm.alloc_object(
-        Some(cx.vm.realm.collection_protos[1]),
-        ObjectKind::Set(Default::default()),
-    );
+    let set_obj = cx.vm.alloc_set(Some(cx.vm.realm.collection_protos[1]));
     cx.root(JsValue::from_obj(set_obj));
     for f in features {
         let s = cx.vm.new_string(f);
@@ -281,9 +278,9 @@ fn features_backing_set(cx: &mut JsContext<'_>, this: JsValue) -> JsResult<JsVal
     with_state(cx, |vm, s| {
         s.receiver_id(vm, this, HostClass::GpuSupportedFeatures)?;
         let oid = this.as_obj().unwrap();
-        match &vm.heap.obj(oid).kind {
-            ObjectKind::Host { internal, .. } => Ok(internal.first().copied().unwrap_or(JsValue::UNDEFINED)),
-            _ => Err(vm.type_error("Invalid GPUSupportedFeatures")),
+        match vm.host_internal(oid) {
+            Some(internal) => Ok(internal.first().copied().unwrap_or(JsValue::UNDEFINED)),
+            None => Err(vm.type_error("Invalid GPUSupportedFeatures")),
         }
     })
 }

@@ -5,8 +5,66 @@ use crate::custom_elements_js::{is_valid_custom_element_name, mutated, set_attr 
 use crate::js_host::{accessor, arg, field, method, with_host, HostClass, WebHost};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, JsContext, JsValue, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, JsContext, JsValue, ObjId, PropFlags};
 use makepad_web_dom::{ElementData, NodeId};
+
+#[path = "svg_fe_js.rs"]
+mod svg_fe_js;
+
+fn select_option(h: &WebHost, select: NodeId, index: i32) -> Option<NodeId> {
+    let index = usize::try_from(index).ok()?;
+    eval_collection(h, &LiveCollection { root: select, kind: LiveCollectionKind::Options }).get(index).copied()
+}
+
+fn select_add(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let option = arg(a, 0);
+    let before = arg(a, 1);
+    let index = if !before.is_nullish() && before.as_obj().is_none() {
+        Some(cx.to_int32(before)?)
+    } else { None };
+    let placement = with_host(cx, |vm, h| {
+        let select = h.node(vm, t, HostClass::Node)?;
+        let element = h.node(vm, option, HostClass::Node)?;
+        let dom = &h.page.dom;
+        if !dom.element_data(element).is_some_and(|e| e.is_html("option") || e.is_html("optgroup")) {
+            return Err(vm.type_error("Expected an option or optgroup"));
+        }
+        if dom.contains(element, select) {
+            return Err(h.dom_exception(vm, "HierarchyRequestError", "Option contains the select"));
+        }
+        let reference = if let Some(i) = index {
+            select_option(h, select, i)
+        } else if before.is_nullish() {
+            None
+        } else {
+            let node = h.node(vm, before, HostClass::Node)?;
+            if dom.element_data(node).is_none() { return Err(vm.type_error("Expected an element")); }
+            if node == select || !dom.contains(select, node) {
+                return Err(h.dom_exception(vm, "NotFoundError", "Reference is outside the select"));
+            }
+            Some(node)
+        };
+        if reference == Some(element) { return Ok(None); }
+        let parent = reference.and_then(|n| dom.parent(n)).unwrap_or(select);
+        let before = reference.map_or(JsValue::NULL, |n| h.wrap_node(vm, n));
+        Ok(Some((h.wrap_node(vm, parent), before)))
+    })?;
+    if let Some((parent, before)) = placement {
+        crate::dom_bindings::mutate(cx, parent, &[option, before], "insert")?;
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn select_remove(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
+    let Some(&v) = a.first() else { return crate::dom_bindings::mutate(cx, t, &[], "remove") };
+    let i = cx.to_int32(v)?;
+    let option = with_host(cx, |vm, h| {
+        let select = h.node(vm, t, HostClass::Node)?;
+        Ok(select_option(h, select, i).map(|n| h.wrap_node(vm, n)))
+    })?;
+    if let Some(option) = option { crate::dom_bindings::mutate(cx, option, &[], "remove")?; }
+    Ok(JsValue::UNDEFINED)
+}
 
 pub(crate) const ELEMENT_INTERFACES: &[(&str, &str)] = &[
     ("HTMLAnchorElement", "HTMLElement"),
@@ -73,6 +131,8 @@ pub(crate) const ELEMENT_INTERFACES: &[(&str, &str)] = &[
     ("HTMLUnknownElement", "HTMLElement"),
     ("SVGElement", "Element"),
     ("SVGAElement", "SVGElement"),
+    ("SVGFEBlendElement", "SVGElement"),
+    ("SVGAnimatedEnumeration", ""),
     ("MathMLElement", "Element"),
     ("NamedNodeMap", ""),
     ("HTMLCollection", ""),
@@ -82,7 +142,11 @@ pub(crate) const ELEMENT_INTERFACES: &[(&str, &str)] = &[
 pub(crate) fn element_proto_name(h: &WebHost, n: NodeId, el: &ElementData) -> &'static str {
     let ns = h.element_namespace(n, el.ns).0;
     if ns == "http://www.w3.org/2000/svg" {
-        return if el.tag == "a" { "SVGAElement" } else { "SVGElement" };
+        return match el.tag.as_str() {
+            "a" => "SVGAElement",
+            "feBlend" => "SVGFEBlendElement",
+            _ => "SVGElement",
+        };
     }
     if ns == "http://www.w3.org/1998/Math/MathML" {
         return "MathMLElement";
@@ -197,11 +261,8 @@ pub(crate) fn wrap_token_list(vm: &mut Vm, h: &mut WebHost, n: NodeId, attr: &st
     let internal = if attr == "class" { vec![] } else { vec![vm.new_string(attr)] };
     let target = h.alloc(vm, HostClass::DomTokenList, u64::from(n.0.get()), internal);
     vm.temp_roots.push(target);
-    vm.has_proxies = true;
     let handler = h.intrinsics.unwrap().tokenlist_handler;
-    let proxy = vm.alloc_object(None, ObjectKind::Proxy {
-        target: target.as_obj(), handler: Some(handler), callable: false, constructable: false,
-    });
+    let proxy = vm.alloc_proxy(target.as_obj(), Some(handler), false, false);
     vm.temp_roots.pop();
     if attr == "class" {
         h.classlist_to_obj.insert(n, proxy);
@@ -210,7 +271,7 @@ pub(crate) fn wrap_token_list(vm: &mut Vm, h: &mut WebHost, n: NodeId, attr: &st
 }
 
 pub(crate) fn build_token_list_handler(vm: &mut Vm) -> ObjId {
-    let handler = vm.alloc_object(None, ObjectKind::Ordinary);
+    let handler = vm.alloc_ordinary(None);
     method(vm, handler, "get", 3, |cx, _, a| {
         let target = a[0].as_obj().unwrap();
         let key = cx.to_property_key(a[1])?;
@@ -452,6 +513,7 @@ fn token_list(cx: &mut JsContext<'_>, t: JsValue, a: &[JsValue], op: &str) -> Js
 }
 
 pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
+    svg_fe_js::install(vm, h);
     let tokens = h.protos["DOMTokenList"];
     macro_rules! token_methods { ($($key:literal),+) => { $(method(vm, tokens, $key, 1, |cx, t, a| token_list(cx, t, a, $key));)+ }; }
     token_methods!("toggle", "contains", "item", "supports");
@@ -483,6 +545,12 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
         accessor(vm, h.protos[iface], "blocking",
             Some(|cx, t, _| token_list_for(cx, t, "blocking")),
             Some(|cx, t, a| set_attr_val(cx, t, "blocking", arg(a, 0))));
+    }
+    for iface in ["HTMLLinkElement", "HTMLStyleElement"] {
+        accessor(vm, h.protos[iface], "media", Some(|cx, t, _| with_host(cx, |vm, h| {
+            let n = h.node(vm, t, HostClass::Node)?;
+            Ok(vm.new_string(h.page.dom.get_attr(n, "media").unwrap_or("")))
+        })), Some(|cx, t, a| set_attr_val(cx, t, "media", arg(a, 0))));
     }
     accessor(vm, h.protos["MathMLElement"], "relList",
         Some(|cx, t, _| {
@@ -529,6 +597,8 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
             Ok(wrap_collection(vm, h, LiveCollection { root: n, kind: LiveCollectionKind::Options }))
         })),
         None);
+    method(vm, h.protos["HTMLSelectElement"], "add", 1, select_add);
+    method(vm, h.protos["HTMLSelectElement"], "remove", 0, select_remove);
     accessor(vm, h.protos["HTMLSelectElement"], "selectedIndex",
         Some(|cx, t, _| with_host(cx, |vm, h| {
             let n = h.node(vm, t, HostClass::Node)?;
@@ -563,7 +633,7 @@ fn child_iframes(h: &WebHost, doc: NodeId) -> Vec<NodeId> {
 
 pub(crate) fn make_frame_window_proto(vm: &mut Vm, h: &WebHost, doc: NodeId) -> ObjId {
     let mark = vm.temp_roots.len();
-    let target = vm.alloc_object(Some(h.protos["Window"]), ObjectKind::Ordinary);
+    let target = vm.alloc_ordinary(Some(h.protos["Window"]));
     vm.temp_roots.push(JsValue::from_obj(target));
     let handler = vm.new_object();
     vm.temp_roots.push(JsValue::from_obj(handler));
@@ -595,7 +665,7 @@ pub(crate) fn make_frame_window_proto(vm: &mut Vm, h: &WebHost, doc: NodeId) -> 
         }
         cx.mop_has(target_obj, key).map(JsValue::from_bool)
     });
-    let proxy = vm.alloc_object(None, ObjectKind::Proxy { target: Some(target), handler: Some(handler), callable: false, constructable: false });
+    let proxy = vm.alloc_proxy(Some(target), Some(handler), false, false);
     vm.temp_roots.truncate(mark);
     proxy
 }
@@ -615,7 +685,7 @@ fn install_window_properties(vm: &mut Vm, h: &WebHost) {
         let count = window_doc_for(vm, h, t).map_or(0, |doc| child_iframes(h, doc).len());
         Ok(JsValue::number(count as f64))
     })), None);
-    let target = vm.alloc_object(Some(h.protos["EventTarget"]), ObjectKind::Ordinary);
+    let target = vm.alloc_ordinary(Some(h.protos["EventTarget"]));
     let handler = vm.new_object();
     method(vm, handler, "has", 2, |cx, _, a| {
         let target_obj = a[0].as_obj().unwrap();
@@ -665,10 +735,7 @@ fn install_window_properties(vm: &mut Vm, h: &WebHost) {
             }
         })
     });
-    vm.has_proxies = true;
-    let proxy = vm.alloc_object(None, ObjectKind::Proxy {
-        target: Some(target), handler: Some(handler), callable: false, constructable: false,
-    });
+    let proxy = vm.alloc_proxy(Some(target), Some(handler), false, false);
     vm.set_object_proto(win_proto, Some(proxy));
 }
 

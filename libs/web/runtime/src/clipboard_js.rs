@@ -17,7 +17,7 @@ use crate::ranges::LiveRange;
 use crate::session::{Events, PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, GcTracer, HostClassId, JsContext, JsValue, NativeCallback, ObjId, ObjectKind, PropFlags};
+use makepad_js::{Atom, GcTracer, HostClassId, JsContext, JsValue, NativeCallback, ObjId, PropFlags};
 use makepad_web_dom::{Dom, NodeId};
 use makepad_web_types::{ClipboardPayload, ClipboardReadPolicy};
 use std::collections::HashMap;
@@ -68,13 +68,11 @@ impl ClipboardState {
 
 fn classes(h: &WebHost) -> Classes { h.sub.edit.clip.classes.expect("clipboard classes installed") }
 fn dyn_id(vm: &Vm, v: JsValue, class: HostClassId) -> Option<u64> {
-    match &vm.heap.obj(v.as_obj()?).kind {
-        ObjectKind::Host { class_id, data_id, .. } if *class_id == class => Some(*data_id),
-        _ => None,
-    }
+    let (class_id, data_id) = vm.host_data(v.as_obj()?)?;
+    (class_id == class).then_some(data_id)
 }
 fn alloc(vm: &mut Vm, h: &WebHost, class: HostClassId, proto: &str, id: u64, internal: Vec<JsValue>) -> JsValue {
-    JsValue::from_obj(vm.alloc_object(Some(h.protos[proto]), ObjectKind::Host { class_id: class, data_id: id, internal }))
+    JsValue::from_obj(vm.alloc_host_object(Some(h.protos[proto]), class, id, internal))
 }
 fn strings(vm: &mut Vm, list: &[&str]) -> JsValue {
     let values = list.iter().map(|s| vm.new_string(s)).collect();
@@ -85,7 +83,7 @@ fn illegal(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
 /// An interface object on the global: its prototype under `parent`'s, and its constructor.
 fn interface(vm: &mut Vm, h: &mut WebHost, name: &'static str, parent: &str, ctor: NativeCallback) -> ObjId {
     let base = h.protos.get(parent).copied().unwrap_or(vm.realm.object_proto);
-    let proto = vm.alloc_object(Some(base), ObjectKind::Ordinary);
+    let proto = vm.alloc_ordinary(Some(base));
     h.protos.insert(name, proto);
     let f = vm.new_native_fn(name, 0, ctor, true);
     vm.define_value(f, Atom::PROTOTYPE, JsValue::from_obj(proto), PropFlags::NONE);
@@ -451,7 +449,7 @@ pub(crate) fn install(vm: &mut Vm, h: &mut WebHost) {
     method(vm, cp, "write", 1, |cx, _, a| { let p = payload_of_items(cx, arg(a, 0)); clipboard_write(cx, p) });
     method(vm, cp, "readText", 0, |cx, _, _| clipboard_read(cx, false));
     method(vm, cp, "read", 0, |cx, _, _| clipboard_read(cx, true));
-    let clipboard = vm.alloc_object(Some(cp), ObjectKind::Ordinary);
+    let clipboard = vm.alloc_ordinary(Some(cp));
     crate::navigator_js::navigator_getter(vm, h, "clipboard", JsValue::from_obj(clipboard));
 }
 

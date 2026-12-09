@@ -22,8 +22,13 @@ pub mod conformance;
 pub mod error;
 pub(crate) mod fast_hash;
 pub mod gc;
+pub(crate) mod gc_pacing;
 pub(crate) mod gc_sweep;
 pub(crate) mod ic;
+#[cfg(test)]
+mod dod_mem_tests;
+#[cfg(test)]
+mod lazy_diff_tests;
 #[cfg(test)]
 mod ic_tests;
 #[cfg(test)]
@@ -31,6 +36,14 @@ mod perf_tests;
 #[cfg(test)]
 mod perf_tests_s6_s7;
 pub(crate) mod js_string;
+pub(crate) mod paged_arena;
+mod object_api;
+mod object_class;
+mod object_data;
+#[cfg(test)]
+mod paged_mem_tests;
+pub mod jit;
+pub mod lazy;
 pub mod lexer;
 pub mod module;
 pub(crate) mod module_defer;
@@ -54,7 +67,8 @@ pub use builtins::shared_buffer::SharedBlock;
 pub use bytecode::JsBudget;
 pub use error::{ErrorKind, JsException};
 pub use gc::{GcTracer, HeapStats, HostTraceHook};
-pub use object::{HostClassDef, HostClassId, ObjectKind, PropFlags};
+pub use object::{DataViewInfo, HostClassDef, HostClassId, ObjectKind, PropFlags, ProxyInfo, TypedArrayInfo};
+pub use object_class::ObjectClass;
 pub use value::{JsValue, ObjId, StrId, SymId};
 pub use vm::snapshot::VmTemplate;
 pub use vm::{ClockHook, CompileStringsHook, ConsoleHook, GlobalLexTable, JsContext, NativeCallback};
@@ -90,7 +104,7 @@ pub(crate) fn compile_script_closure(vm: &mut Vm, source: &str, filename: &str) 
     };
     Ok(vm.alloc_object(
         Some(vm.realm.function_proto),
-        ObjectKind::Closure { func, upvalues: Vec::new(), home_object: None, field_init: None, is_arrow: false },
+        ObjectKind::Closure { func, extra: object::ClosureId::NONE, is_arrow: false },
     ))
 }
 
@@ -118,15 +132,11 @@ pub(crate) fn detach_buffer(vm: &mut Vm, obj: ObjId) -> bool {
     if vm.heap.is_immutable(obj) || vm.heap.is_shared(obj) || vm.heap.has_detach_key(obj) {
         return false;
     }
-    match &mut vm.heap.obj_mut(obj).kind {
-        ObjectKind::ArrayBuffer { data, detached } => {
-            *data = Vec::new();
-            *detached = true;
-            if let Some(state) = vm.heap.resizable.get_mut(&obj.0) { state.views = Vec::new(); }
-            true
-        }
-        _ => false,
-    }
+    let Some(b) = vm.heap.obj_mut(obj).kind.buffer_mut() else { return false };
+    b.data = Vec::new();
+    b.detached = true;
+    if let Some(state) = vm.heap.resizable.get_mut(&obj.0) { state.views = Vec::new(); }
+    true
 }
 
 impl Vm {
@@ -146,9 +156,8 @@ impl Vm {
     /// Exchanges the backing allocation with its owner without copying bytes.
     pub fn swap_array_buffer_with_key(&mut self, obj: ObjId, key: u64, other: &mut Vec<u8>) -> bool {
         if self.heap.detach_key(obj) != Some(key) { return false; }
-        let ObjectKind::ArrayBuffer { data, detached: false } = &mut self.heap.obj_mut(obj).kind else {
-            return false;
-        };
+        assert!(other.len() <= crate::error::MAX_BUFFER_BYTES, "ArrayBuffer longer than MAX_BUFFER_BYTES");
+        let Some(data) = self.heap.obj_mut(obj).kind.attached_bytes_mut() else { return false };
         std::mem::swap(data, other);
         true
     }
@@ -163,7 +172,7 @@ impl Vm {
 
     /// Whether this buffer can be transferred by ECMAScript, HTML, or Streams.
     pub fn is_transferable_array_buffer(&self, obj: ObjId) -> bool {
-        matches!(self.heap.obj(obj).kind, ObjectKind::ArrayBuffer { detached: false, .. })
+        self.heap.obj(obj).kind.attached_bytes().is_some()
             && !self.heap.is_shared(obj) && !self.heap.is_immutable(obj) && !self.heap.has_detach_key(obj)
     }
 
@@ -174,10 +183,9 @@ impl Vm {
     }
 
     fn take_attached_buffer(&mut self, obj: ObjId) -> Option<Vec<u8>> {
-        let ObjectKind::ArrayBuffer { data, detached } = &mut self.heap.obj_mut(obj).kind else { return None; };
-        if *detached { return None; }
-        *detached = true;
-        let bytes = std::mem::take(data);
+        let b = self.heap.obj_mut(obj).kind.buffer_mut().filter(|b| !b.detached)?;
+        b.detached = true;
+        let bytes = std::mem::take(&mut b.data);
         if let Some(state) = self.heap.resizable.get_mut(&obj.0) { state.views = Vec::new(); }
         Some(bytes)
     }
@@ -200,6 +208,19 @@ impl Default for JsRuntime {
 }
 
 impl JsRuntime {
+    pub fn set_jit_backend(&mut self, backend: Option<std::sync::Arc<dyn jit::JsJitBackend>>) {
+        self.vm.set_jit_backend(backend);
+    }
+
+    pub fn jit_backend(&self) -> Option<&std::sync::Arc<dyn jit::JsJitBackend>> {
+        self.vm.jit_backend()
+    }
+
+    /// Retained capacities of the optional per-function dispatch and inline-cache tables.
+    pub fn jit_table_bytes(&self) -> usize {
+        self.vm.jit_table_bytes()
+    }
+
     pub fn new() -> Self {
         Self::with_budget(JsBudget::default())
     }
@@ -256,6 +277,8 @@ impl JsRuntime {
         filename: &str,
         host: Option<&mut dyn HostTraceHook>,
     ) -> Result<JsValue, (EvalPhase, JsException)> {
+        let mut host = host;
+        self.collect_at_boundary(host.as_mut().map(|h| &mut **h));
         let vm = &mut self.vm;
         vm.fuel = vm.budget.ops_remaining;
         let script = compile_script_closure(vm, source, filename).map_err(|e| (EvalPhase::Parse, e))?;
@@ -439,7 +462,19 @@ impl JsRuntime {
 
     /// Drains the FIFO job queue, sharing one execution budget across the checkpoint.
     pub fn run_microtasks(&mut self, host: Option<&mut dyn HostTraceHook>) -> Result<usize,JsException> {
+        let mut host = host;
+        self.collect_at_boundary(host.as_mut().map(|h| &mut **h));
         self.enter(host, |cx| cx.drain_jobs())
+    }
+
+    /// Between host turns (no frame running), the last turn's garbage goes
+    /// before the next turn allocates, when the pacing says so
+    /// (`gc_pacing.rs`). Queued jobs are roots, so a checkpoint about to
+    /// run them is such a boundary too.
+    fn collect_at_boundary(&mut self, host: Option<&mut (dyn HostTraceHook + '_)>) {
+        if self.vm.frames.is_empty() && self.vm.heap.wants_boundary_collection() {
+            JsContext::new(&mut self.vm, host).collect_garbage();
+        }
     }
 
     pub fn has_pending_microtasks(&self) -> bool { !self.vm.microtasks.is_empty() }
@@ -467,6 +502,8 @@ impl JsRuntime {
         host: Option<&mut dyn HostTraceHook>,
         on_throw: impl FnMut(&mut JsContext<'_>, JsValue) -> Result<(), JsException>,
     ) -> Result<usize, JsException> {
+        let mut host = host;
+        self.collect_at_boundary(host.as_mut().map(|h| &mut **h));
         self.enter(host, |cx| cx.drain_jobs_bounded(max_jobs, on_throw))
     }
 
@@ -515,7 +552,7 @@ impl JsRuntime {
     /// collector reports its tracing and its death to the `HostTraceHook`.
     pub fn create_host_object(&mut self, class_id: HostClassId, data_id: u64, proto: Option<ObjId>) -> ObjId {
         let proto = proto.unwrap_or(self.vm.realm.object_proto);
-        self.vm.alloc_object(Some(proto), ObjectKind::Host { class_id, data_id, internal: Vec::new() })
+        self.vm.alloc_object(Some(proto), ObjectKind::Host { class_id, data_id })
     }
 
     pub fn set_global(&mut self, name: &str, val: JsValue) {
@@ -546,7 +583,8 @@ impl JsRuntime {
     }
 
     /// A string value. Like every unrooted value, it lives until the next
-    /// collection unless script or the host hook holds it.
+    /// collection unless script or the host hook holds it. Panics when `s`
+    /// is 4 GiB or longer: string lengths are `u32`.
     pub fn new_string(&mut self, s: &str) -> JsValue {
         self.vm.new_string(s)
     }
@@ -576,6 +614,33 @@ impl JsRuntime {
 
     pub fn heap_stats(&self) -> HeapStats {
         self.vm.heap.stats()
+    }
+
+    /// Function counts: all, stubs not yet compiled, stubs compiled on
+    /// their first call (`lazy.rs`).
+    pub fn lazy_func_stats(&self) -> lazy::LazyFuncStats {
+        self.vm.heap.lazy_func_stats()
+    }
+
+    /// Whether code compiled from now on keeps inner functions as stubs
+    /// until their first call (on by default).
+    pub fn set_lazy_functions(&mut self, on: bool) {
+        self.vm.heap.lazy_functions = on;
+    }
+
+    /// A collection at a moment the host chooses (an idle frame, the end of
+    /// a task), so the next one is less likely to fall inside a busy frame.
+    /// Collects when a collection is due or at least `min_garbage_bytes`
+    /// were allocated since the last one, and only between turns: never
+    /// while script runs (a native callback's locals are not roots). The
+    /// host's unrooted values die as at any collection. True if it collected.
+    pub fn maybe_collect_idle(&mut self, host: Option<&mut dyn HostTraceHook>, min_garbage_bytes: usize) -> bool {
+        let heap = &self.vm.heap;
+        if !self.vm.frames.is_empty() || (!heap.gc_needed && heap.allocated_since_gc() < min_garbage_bytes) {
+            return false;
+        }
+        self.collect_garbage(host);
+        true
     }
 
     pub fn budget(&self) -> JsBudget {

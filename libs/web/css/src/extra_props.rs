@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Wave 3 extended CSS properties (`background-attachment`, CSS Text 4
 //! `white-space-collapse`/`text-wrap-mode`/`text-wrap-style`/`white-space-trim`,
 //! `reading-flow`, `perspective-origin`, `text-justify`, `transform-box`,
@@ -5,7 +6,6 @@
 //! `color-interpolation-filters`, `image-rendering`), stored cleanly on
 //! `StyleExt` / `InheritedExt` to keep `BoxStyle` / `InheritedStyle` lean and
 //! 100% API-compatible.
-#![forbid(unsafe_code)]
 
 use crate::bg_parse::{layer_list, parse_position, BackgroundPosition};
 use crate::color::ColorCtx;
@@ -258,6 +258,18 @@ fn parse_kw<'a>(v: &[Token], allowed: &'a [&'a str]) -> Option<&'a str> {
 }
 
 impl Builder<'_> {
+    /// `white-space-collapse` or `text-wrap-mode` set to its lowercase keyword `w`; the
+    /// property's `initial` keyword is stored as no extra.
+    pub(crate) fn set_white_space_keyword(&mut self, id: PropId, w: &str, initial: &str) {
+        let val = (w != initial).then(|| w.to_owned());
+        if val.is_some() || self.inherited.ext.as_ref().is_some_and(|e| e.extra(id).is_some()) {
+            let mut e = self.inherited.ext.as_deref().cloned().unwrap_or_default();
+            e.set_extra(id, val);
+            Arc::make_mut(&mut self.inherited).ext = Some(Arc::new(e));
+        }
+        sync_white_space_fields(&mut self.inherited);
+    }
+
     pub(crate) fn apply_extra_prop(&mut self, id: PropId, v: &[Token]) -> bool {
         use PropId as P;
         let set_box_extra = |bx: &mut BoxStyle, val: Option<String>| {
@@ -283,13 +295,11 @@ impl Builder<'_> {
             }
             P::WhiteSpaceCollapse => {
                 let Some(w) = parse_kw(v, &["collapse", "discard", "preserve", "preserve-breaks", "break-spaces"]) else { return false };
-                set_inh_extra(&mut self.inherited, (w != "collapse").then(|| w.to_owned()));
-                sync_white_space_fields(&mut self.inherited);
+                self.set_white_space_keyword(id, w, "collapse");
             }
             P::TextWrapMode => {
                 let Some(w) = parse_kw(v, &["wrap", "nowrap"]) else { return false };
-                set_inh_extra(&mut self.inherited, (w != "wrap").then(|| w.to_owned()));
-                sync_white_space_fields(&mut self.inherited);
+                self.set_white_space_keyword(id, w, "wrap");
             }
             P::TextWrapStyle => {
                 let Some(w) = parse_kw(v, &["auto", "balance", "stable", "pretty"]) else { return false };
@@ -346,7 +356,8 @@ impl Builder<'_> {
             }
             _ => {
                 let Some(d) = crate::props_ext::def(id) else { return false };
-                let Some(val) = crate::props_ext::parse(d, v, &self.ctx) else { return false };
+                let cc = ColorCtx { current: self.inherited.color, dark_mode: self.dark_mode };
+                let Some(val) = crate::props_ext::parse_computed(d, v, &self.ctx, cc) else { return false };
                 let keep = (val.comp != d.initial || id == P::TextAutospace).then_some(val.comp);
                 if id.is_inherited() { set_inh_extra(&mut self.inherited, keep) } else { set_box_extra(&mut self.bx, keep) }
             }
@@ -542,8 +553,9 @@ fn fmt_res(v: f32) -> String {
 }
 
 /// Serializes `image-set(...)` / `-webkit-image-set(...)` in either specified (`computed = false`)
-/// or computed (`computed = true`) CSSOM form (CSS Images 4 §2.2).
-pub(crate) fn serialize_image_set(args: &[Token], ctx: &LengthCtx, cc: ColorCtx, computed: bool) -> Option<String> {
+/// or computed (`computed = true`) CSSOM form (CSS Images 4 §2.2). `keep_current`: see
+/// [`crate::gradient_serialize::image_color`].
+pub(crate) fn serialize_image_set(args: &[Token], ctx: &LengthCtx, cc: ColorCtx, computed: bool, keep_current: bool) -> Option<String> {
     let parts = split_commas(args);
     let mut items = Vec::with_capacity(parts.len());
     for part in parts {
@@ -551,10 +563,10 @@ pub(crate) fn serialize_image_set(args: &[Token], ctx: &LengthCtx, cc: ColorCtx,
         let (first, rest) = comps.split_first()?;
         let img_str = if let [Token::String(s)] = *first {
             format!("url({})", serialize(&[Token::String(s.clone())]))
-        } else if let Some(u) = crate::bg_parse::url_value(first) {
-            format!("url({})", serialize(&[Token::String(u.to_owned())]))
+        } else if let Some(request) = crate::url_mod::parse_url_request(first) {
+            request.css()
         } else if computed {
-            serialize_image_layer_computed(first, ctx, cc, false)?
+            serialize_image_layer_computed(first, ctx, cc, false, keep_current)?
         } else {
             crate::cssom_specified::serialize_specified_property("background-image", first)
                 .unwrap_or_else(|| serialize(first).trim().to_owned())
@@ -589,13 +601,27 @@ pub(crate) fn serialize_image_set(args: &[Token], ctx: &LengthCtx, cc: ColorCtx,
 }
 
 pub(crate) fn serialize_image_set_specified(args: &[Token]) -> Option<String> {
-    serialize_image_set(args, &LengthCtx::default(), ColorCtx { current: Color::BLACK, dark_mode: false }, false)
+    serialize_image_set(args, &LengthCtx::default(), ColorCtx { current: Color::BLACK, dark_mode: false }, false, false)
 }
 
 /// Returns a computed CSS string for `background-image` / `mask-image` when any layer uses
 /// `image-set()`, `image()`, `light-dark()`, `cross-fade()`, or a gradient (preserving exact
 /// CSS Images 4 `<color-interpolation-method>`, wide-gamut stops, and corner keywords).
 pub(crate) fn serialize_bg_images_computed(v: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Option<String> {
+    images_computed(v, ctx, cc, false, false)
+}
+
+/// The computed text of an image value with any of the functions above, even
+/// where it matches the typed `background-image` serialization: for longhands
+/// that store only text (`list-style-image`, `border-image-source`). With
+/// `keep_current`, each color whose picked scheme branch keeps a `currentcolor`
+/// stays specified in it, for the element that reads the image to resolve
+/// with this function again, its own color and a default length context.
+pub(crate) fn serialize_images_computed(v: &[Token], ctx: &LengthCtx, cc: ColorCtx, keep_current: bool) -> Option<String> {
+    images_computed(v, ctx, cc, true, keep_current)
+}
+
+fn images_computed(v: &[Token], ctx: &LengthCtx, cc: ColorCtx, force: bool, keep_current: bool) -> Option<String> {
     let has_special = v.iter().any(|t| {
         matches!(t, Token::Function(n) if {
             let ln = n.to_ascii_lowercase();
@@ -611,15 +637,15 @@ pub(crate) fn serialize_bg_images_computed(v: &[Token], ctx: &LengthCtx, cc: Col
     let mut needs_override = false;
     let mut out = Vec::new();
     for layer in split_commas(v) {
-        let (s, overridden) = serialize_image_layer_computed_flag(trim(layer), ctx, cc, false)?;
+        let (s, overridden) = serialize_image_layer_computed_flag(trim(layer), ctx, cc, false, keep_current)?;
         needs_override |= overridden;
         out.push(s);
     }
-    needs_override.then(|| out.join(", "))
+    (needs_override || force).then(|| out.join(", "))
 }
 
-fn serialize_image_layer_computed(lt: &[Token], ctx: &LengthCtx, cc: ColorCtx, in_light_dark: bool) -> Option<String> {
-    serialize_image_layer_computed_flag(lt, ctx, cc, in_light_dark).map(|(s, _)| s)
+pub(crate) fn serialize_image_layer_computed(lt: &[Token], ctx: &LengthCtx, cc: ColorCtx, in_light_dark: bool, keep_current: bool) -> Option<String> {
+    serialize_image_layer_computed_flag(lt, ctx, cc, in_light_dark, keep_current).map(|(s, _)| s)
 }
 
 fn serialize_image_layer_computed_flag(
@@ -627,6 +653,7 @@ fn serialize_image_layer_computed_flag(
     ctx: &LengthCtx,
     cc: ColorCtx,
     in_light_dark: bool,
+    keep_current: bool,
 ) -> Option<(String, bool)> {
     if in_light_dark && crate::shorthand::ident_in(lt, &["none"]) {
         return Some(("image(rgba(0, 0, 0, 0))".to_owned(), true));
@@ -640,29 +667,29 @@ fn serialize_image_layer_computed_flag(
             let ([l], [d]) = (lc.as_slice(), dc.as_slice()) else { return None };
             crate::bg_parse::parse_image(lt, ctx, cc)?;
             let chosen = if cc.dark_mode { d } else { l };
-            return serialize_image_layer_computed_flag(chosen, ctx, cc, true).map(|(s, _)| (s, true));
+            return serialize_image_layer_computed_flag(chosen, ctx, cc, true, keep_current).map(|(s, _)| (s, true));
         }
         if matches!(ln.as_str(), "image-set" | "-webkit-image-set") {
-            return serialize_image_set(args, ctx, cc, true).map(|s| (s, true));
+            return serialize_image_set(args, ctx, cc, true, keep_current).map(|s| (s, true));
         }
         if ln == "image" {
-            return serialize_image_fn_computed(args, ctx, cc).map(|s| (s, true));
+            return serialize_image_fn_computed(args, ctx, cc, keep_current).map(|s| (s, true));
         }
         if ln == "cross-fade" {
-            return crate::gradient_serialize::serialize_cross_fade(args, ctx, cc, None, true).map(|s| (s, true));
+            return crate::gradient_serialize::serialize_cross_fade(args, ctx, cc, None, true, keep_current).map(|s| (s, true));
         }
         if ln == "filter" {
             crate::bg_parse::parse_image(lt, ctx, cc)?;
             let (inner, (list, with_url)) = crate::bg_parse::filter_image_parts(args, ctx, cc.current)?;
             let image = match inner {
                 [Token::String(_)] => serialize(inner),
-                other => serialize_image_layer_computed(other, ctx, cc, false)?,
+                other => serialize_image_layer_computed(other, ctx, cc, false, keep_current)?,
             };
             let list = with_url.unwrap_or_else(|| crate::cssom_serialize_fx::filters(&list));
             return Some((format!("filter({image}, {list})"), true));
         }
         if ln.ends_with("-gradient") {
-            let s = crate::gradient_serialize::serialize_gradient_computed(&ln, args, ctx, cc, None)?;
+            let s = crate::gradient_serialize::serialize_gradient_computed(&ln, args, ctx, cc, None, keep_current)?;
             let fallback = crate::bg_parse::parse_image(lt, ctx, cc).map(|img| crate::cssom_serialize::image(&img));
             let overridden = fallback.as_deref() != Some(s.as_str());
             return Some((s, overridden));
@@ -675,7 +702,7 @@ fn serialize_image_layer_computed_flag(
     Some((crate::cssom_serialize::image(&img), false))
 }
 
-pub(crate) fn serialize_image_fn_computed(args: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Option<String> {
+pub(crate) fn serialize_image_fn_computed(args: &[Token], ctx: &LengthCtx, cc: ColorCtx, keep_current: bool) -> Option<String> {
     let parts = split_commas(args);
     let mut items = Vec::with_capacity(parts.len());
     for (idx, part) in parts.iter().enumerate() {
@@ -683,13 +710,13 @@ pub(crate) fn serialize_image_fn_computed(args: &[Token], ctx: &LengthCtx, cc: C
         let last = idx + 1 == parts.len();
         match comps.as_slice() {
             [one] if last && parse_parsed_color(one, cc).is_some() => {
-                items.push(parse_parsed_color(one, cc)?.serialize_computed());
+                items.push(crate::gradient_serialize::image_color(one, cc, None, keep_current)?.0);
             }
             [[Token::String(s)]] => {
                 items.push(format!("url({})", serialize(&[Token::String(s.clone())])));
             }
             [one] => {
-                items.push(serialize_image_layer_computed(one, ctx, cc, false)?);
+                items.push(serialize_image_layer_computed(one, ctx, cc, false, keep_current)?);
             }
             _ => return None,
         }
@@ -697,18 +724,28 @@ pub(crate) fn serialize_image_fn_computed(args: &[Token], ctx: &LengthCtx, cc: C
     Some(format!("image({})", items.join(", ")))
 }
 
-/// Validates and computes `content: image-set(...)` or `content: light-dark(...)`.
+/// Compute a single replacement image. A URL may carry a string-only alternative.
 pub(crate) fn parse_content_image_set(v: &[Token], ctx: &LengthCtx, cc: ColorCtx) -> Option<String> {
-    let c = single(v)?;
+    let parts = split_components(v);
+    let (&c, alt) = parts.split_first()?;
+    if matches!(c, [Token::Url(_)]) || comp_function(c).is_some_and(|(name, args)|
+        (name.eq_ignore_ascii_case("url") || name.eq_ignore_ascii_case("src")) && matches!(trim(args), [Token::String(_)])) {
+        if alt.is_empty() || matches!(alt, [[Token::Delim('/')], strings @ ..] if !strings.is_empty()
+            && strings.iter().all(|s| matches!(*s, [Token::String(_)]))) {
+            return serialize_image_layer_computed(c, ctx, cc, false, false);
+        }
+        return None;
+    }
+    if !alt.is_empty() { return None; }
     let (name, args) = comp_function(c)?;
     if name.eq_ignore_ascii_case("light-dark") {
-        return serialize_image_layer_computed(c, ctx, cc, false);
+        return serialize_image_layer_computed(c, ctx, cc, false, false);
     }
     if !matches!(name.to_ascii_lowercase().as_str(), "image-set" | "-webkit-image-set") {
         return None;
     }
     crate::bg_parse::parse_image(c, ctx, cc)?;
-    serialize_image_set(args, ctx, cc, true)
+    serialize_image_set(args, ctx, cc, true, false)
 }
 
 fn split_layer_strings(s: &str) -> Vec<String> {
@@ -781,4 +818,24 @@ pub(crate) fn rebuild_background(values: &[String]) -> String {
         layers.push(parts.join(" "));
     }
     layers.join(", ")
+}
+
+#[cfg(test)]
+#[test]
+fn content_url_parses_as_replacement() {
+    let computed = |value: &str| {
+        let css = crate::parse_inline_style(&format!("content:{value}"));
+        let style = crate::StyleEngine::new().compute_style(crate::ua::tests::El("div"), None, &css, Default::default());
+        crate::ua::tests::read(&style, "content")
+    };
+    for css in ["url(a.png)", r#"url(a.png) / "alt""#, r#"src("a.png") / "one" "two""#] {
+        assert_eq!(computed(css), r#"url("a.png")"#, "{css}");
+    }
+    for css in [r#""x" url(a.png)"#, "url(a.png) /", "url(a.png) / 42px", "url(a.png) / counter(i)"] {
+        assert_eq!(computed(css), "normal", "{css}");
+    }
+    assert_eq!(computed(r#"image-set("a.png" 1x)"#), r#"image-set(url("a.png") 1dppx)"#);
+    let attr = "url(a.png) / attr(x)";
+    let cc = ColorCtx { current: makepad_web_types::Color::BLACK, dark_mode: false };
+    assert!(parse_content_image_set(&tokenize(attr), &Default::default(), cc).is_none());
 }

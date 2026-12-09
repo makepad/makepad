@@ -13,3 +13,4 @@ test-asm = []
 
 [dependencies]
 makepad-os-core = { path = "../core" }
+makepad-os-arm64-softvm-accel = { path = "../arm64_softvm_accel" }

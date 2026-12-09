@@ -4,7 +4,7 @@ use crate::dom_bindings::reserve;
 use crate::js_host::{accessor, arg, method, with_host, HostClass, WebHost};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsValue, ObjectKind};
+use makepad_js::{JsContext, JsValue};
 use makepad_web_dom::{Namespace, NodeData, NodeId};
 use makepad_web_net::{Origin, Url};
 use std::collections::{HashMap, HashSet};
@@ -28,7 +28,7 @@ pub(crate) struct Documents {
     pub instructions: HashMap<NodeId, String>,
     pub cdata: HashSet<NodeId>,
     pub names: HashMap<NodeId, (String, Option<String>)>,
-    owners: HashMap<NodeId, NodeId>,
+    pub(crate) owners: HashMap<NodeId, NodeId>,
     pub template_docs: HashMap<NodeId, NodeId>,
     pub open_parsers: HashMap<NodeId, makepad_web_dom::HtmlParser>,
     /// Exact UTF-16 code units for CharacterData nodes containing unpaired surrogates.
@@ -196,11 +196,13 @@ impl WebHost {
                 self.documents.types.insert(inert, mime);
             }
             self.detached_roots.insert(inert);
+            self.bump_reap_epoch();
         }
         Ok(())
     }
     pub(crate) fn set_owner_explicit(&mut self, n: NodeId, doc: NodeId) {
         self.documents.owners.insert(n, doc);
+        self.bump_reap_epoch();
     }
     pub(crate) fn set_owner(&mut self, n: NodeId, doc: NodeId) {
         if doc == self.page.doc || n == doc {
@@ -208,6 +210,7 @@ impl WebHost {
         } else {
             self.documents.owners.insert(n, doc);
         }
+        self.bump_reap_epoch();
     }
     pub(crate) fn document_receiver(&self, vm: &mut Vm, t: JsValue) -> JsResult<NodeId> {
         let n = self.node(vm, t, HostClass::Node)?;
@@ -336,8 +339,7 @@ pub(crate) fn install(vm: &mut Vm, h: &WebHost) {
                     u64::from(doc.0.get()),
                     vec![t],
                 );
-                if let ObjectKind::Host { internal, .. } =
-                    &mut vm.heap.obj_mut(t.as_obj().unwrap()).kind
+                if let Some(internal) = vm.host_internal_mut(t.as_obj().unwrap())
                 {
                     internal.push(value);
                 }

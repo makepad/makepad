@@ -1,8 +1,8 @@
+#![forbid(unsafe_code)]
 //! Line-wrapping helpers for [`crate::ifc::Lines`]: chunk accumulation,
 //! soft-hyphen breaking, `overflow-wrap` / `word-break: break-word` splitting,
 //! and tab-stop recomputation. CSS Text 3 §8.2 letter-spacing boundary
 //! adjustments live in the `ls` submodule (`ifc_ls.rs`).
-#![forbid(unsafe_code)]
 
 use crate::bfc::{Ctx, EPS};
 use crate::box_tree::BoxNode;
@@ -30,6 +30,16 @@ pub(crate) fn union_opt(a: Option<Rect>, b: Rect) -> Rect {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
     Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+}
+
+/// A lam-alef the chunk joined across two pieces: their indices, and the width each gave up
+/// for half the pair's single query.
+#[derive(Clone, Copy)]
+pub(crate) struct SplitPair {
+    lam: usize,
+    alef: usize,
+    lam_gave: f32,
+    alef_gave: f32,
 }
 
 #[derive(Default)]
@@ -80,7 +90,7 @@ impl<'a> Chunk<'a> {
 
 impl<'a, 's> Lines<'a, 's> {
     pub(crate) fn sync_band(&mut self, need: f32) {
-        let font = &self.segs.fonts[0];
+        let font = &self.segs.fonts[self.boxes[0].font];
         (self.left, self.avail) = self.floats.fit(self.origin, &mut self.y, font.above + font.below, self.full_width, need);
     }
 
@@ -119,9 +129,83 @@ impl<'a, 's> Lines<'a, 's> {
         if let PieceKind::Text { item, font, space, collapsible, hang_uncond, hang_cond, start: original_start, .. } = like.kind {
             if start != original_start { p.autospace_before = 0.0; }
             p.kind = PieceKind::Text { item, start, end, font, space, collapsible, hang_uncond, hang_cond };
-            p.width = ctx.measurer.measure_width(&self.segs.fonts[font].font, &self.segs.buf[start..end]);
+            // In its joining context: a cut keeps both sides' contextual forms.
+            p.width = crate::inline_segs::measure_range(ctx.measurer, &self.segs.fonts[font].font, self.segs, start..end, &self.segs.joining);
         }
         p
+    }
+
+    /// [`join_split_pair`] for text pieces `lam` and `alef`.
+    fn split_pair(&self, ctx: &mut Ctx, lam: &Piece, alef: &Piece) -> Option<(f32, f32)> {
+        let (PieceKind::Text { start, end: cut, font, .. }, PieceKind::Text { start: at, end, font: next_font, .. }) =
+            (lam.kind, alef.kind) else { return None };
+        join_split_pair(ctx.measurer, self.segs, (start, cut, font, lam.width), (at, end, next_font, alef.width))
+    }
+
+    /// The next text piece of `pieces` from `from`, across inline box edges, empty text and
+    /// zero-width out-of-flow placeholders; `None` at an atomic inline or a placeholder with width.
+    fn next_text(pieces: &[Piece], from: usize) -> Option<usize> {
+        for (i, p) in pieces.iter().enumerate().skip(from) {
+            match p.kind {
+                PieceKind::Text { start, end, .. } if start < end => return Some(i),
+                PieceKind::Text { .. } | PieceKind::Open(_) | PieceKind::Close(_) => {}
+                PieceKind::OutOfFlow(_) if p.width == 0.0 => {}
+                PieceKind::OutOfFlow(_) | PieceKind::Atomic { .. } => return None,
+            }
+        }
+        None
+    }
+
+    /// Gives both pieces of each split lam-alef in `pieces` half of the pair's query, and moves
+    /// the widths of the soft-hyphen and overflow breaks after each pair along by the changes
+    /// before them. Returns the change in the pieces' total width, and per pair its lam and alef
+    /// pieces and what each gave up (see [`Self::unjoin_at`]). Cost: one pass over the pieces,
+    /// and a binary search per break.
+    fn join_split_pairs(&self, ctx: &mut Ctx, pieces: &mut [Piece], soft: &mut [(usize, f32)], ov: &mut [(usize, f32, u8)]) -> (f32, Vec<SplitPair>) {
+        // Per joined pair: its alef's piece, and the total change up to and including it.
+        let mut shifts: Vec<(usize, f32)> = Vec::new();
+        let mut pairs = Vec::new();
+        let mut total = 0.0;
+        // Each text piece tries the next one; a barrier between them ends only that try.
+        let mut lam = 0;
+        while lam < pieces.len() {
+            let next = matches!(pieces[lam].kind, PieceKind::Text { .. }).then(|| Self::next_text(pieces, lam + 1)).flatten();
+            let Some((alef, (lam_w, alef_w))) = next.and_then(|a| self.split_pair(ctx, &pieces[lam], &pieces[a]).map(|w| (a, w))) else {
+                lam += 1;
+                continue;
+            };
+            total += lam_w + alef_w - pieces[lam].width - pieces[alef].width;
+            pairs.push(SplitPair { lam, alef, lam_gave: pieces[lam].width - lam_w, alef_gave: pieces[alef].width - alef_w });
+            (pieces[lam].width, pieces[alef].width) = (lam_w, alef_w);
+            shifts.push((alef, total));
+            // The alef's piece may hold the lam of the next pair (`ل&shy;ال&shy;ا`): it tries next.
+            lam = alef;
+        }
+        if !shifts.is_empty() {
+            let before = |piece: usize| shifts[..shifts.partition_point(|s| s.0 < piece)].last().map_or(0.0, |s| s.1);
+            soft.iter_mut().for_each(|b| b.1 += before(b.0));
+            ov.iter_mut().for_each(|b| b.1 += before(b.0));
+        }
+        (total, pairs)
+    }
+
+    /// Before the chunk breaks at piece `n`: a joined pair the break separates draws no ligature,
+    /// so its lam and alef take back their own contextual widths. The rest of the chunk
+    /// (`needed`, once the line's prefix is taken off) and the later breaks grow by that change;
+    /// a break's own prefix width already holds its lam's own width. Then drops the pairs before
+    /// the break and counts the others' pieces from `shift`, where the rest starts.
+    fn unjoin_at(pieces: &mut [Piece], pairs: &mut Vec<SplitPair>, n: usize, shift: usize, soft: &mut [(usize, f32)],
+        ov: &mut [(usize, f32, u8)], needed: &mut f32) {
+        for p in pairs.iter().filter(|p| p.lam < n && n <= p.alef) {
+            pieces[p.lam].width += p.lam_gave;
+            pieces[p.alef].width += p.alef_gave;
+            let change = p.lam_gave + p.alef_gave;
+            *needed += change;
+            soft.iter_mut().filter(|b| b.0 > p.alef).for_each(|b| b.1 += change);
+            ov.iter_mut().filter(|b| b.0 > p.alef).for_each(|b| b.1 += change);
+        }
+        pairs.retain(|p| p.lam >= shift);
+        pairs.iter_mut().for_each(|p| (p.lam, p.alef) = (p.lam - shift, p.alef - shift));
     }
 
     pub(crate) fn inline_stacking_parent(&self, mut owner: usize) -> Option<u32> {
@@ -236,11 +320,15 @@ impl<'a, 's> Lines<'a, 's> {
         items[slot] = FragItem::InlineBox { child: paint_child, rect };
     }
 
+    pub(crate) fn tab_origin(&self) -> f32 {
+        if self.ltr { self.left } else { self.full_width - self.left - self.avail }
+    }
+
     pub(crate) fn recompute_tabs(&self, ctx: &mut Ctx, pieces: &mut [Piece]) -> f32 {
-        let mut x = self.left + self.width;
+        let mut x = self.tab_origin() + self.width;
         let mut total = 0.0;
         let mut trailing = 0.0;
-        let half_ch = ctx.measurer.measure_width(&self.segs.fonts[0].font, "0") / 2.0;
+        let half_ch = ctx.measurer.measure_width(&self.segs.fonts[self.boxes[0].font].font, "0") / 2.0;
         for p in pieces.iter_mut() {
             if p.split == SPLIT_TAB && p.tab_stop > 0.0 {
                 p.width = tab_advance(x, p.tab_stop, half_ch);
@@ -322,11 +410,37 @@ impl<'a, 's> Lines<'a, 's> {
                 }
             };
             loop {
-                let rest = self.text_piece(&p, start, end, ctx);
+                let mut rest = self.text_piece(&p, start, end, ctx);
                 let ls_adj = self.ls_adj_with(std::slice::from_ref(&rest));
                 let room = self.room() - self.width - ls_adj;
                 let rest_ls = trailing_letter_spacing(&self.segs.fonts[font].font, &self.segs.buf[start..end]);
-                if rest.width - rest_ls <= room + EPS {
+                // A lam whose alef follows first tries the intact pair: one ligature, half each.
+                let ahead = Self::next_text(&pieces, idx).and_then(|a| self.split_pair(ctx, &rest, &pieces[a]).map(|w| (a, w)));
+                let pair_end = |a: usize| match pieces[a].kind { PieceKind::Text { end, .. } => end, _ => end };
+                if let Some((a, (lam_w, alef_w))) = ahead.filter(|&(a, (lam_w, alef_w))| {
+                    lam_w + alef_w - trailing_letter_spacing(&self.segs.fonts[font].font, &self.segs.buf[start..pair_end(a)]) <= room + EPS
+                }) {
+                    rest.width = lam_w;
+                    self.push_piece(rest);
+                    for q in &pieces[idx..a] {
+                        self.push_piece(*q);
+                    }
+                    let mut alef = pieces[a];
+                    alef.width = alef_w;
+                    self.push_piece(alef);
+                    idx = a + 1;
+                    break;
+                }
+                // The alef of a split lam-alef placed before adds what the pair's ligature leaves of the lam.
+                let last = (0..self.pieces.len()).rev().take_while(|&i| matches!(self.pieces[i].kind, PieceKind::Text { .. } | PieceKind::Open(_) | PieceKind::Close(_))
+                        || (matches!(self.pieces[i].kind, PieceKind::OutOfFlow(_)) && self.pieces[i].width == 0.0))
+                    .find(|&i| matches!(self.pieces[i].kind, PieceKind::Text { .. }));
+                let pair = last.and_then(|i| self.split_pair(ctx, &self.pieces[i], &rest).map(|w| (w, i)));
+                if pair.map_or(rest.width, |((lam_w, alef_w), i)| lam_w + alef_w - self.pieces[i].width) - rest_ls <= room + EPS {
+                    if let Some(((lam_w, alef_w), i)) = pair {
+                        self.width += lam_w - self.pieces[i].width;
+                        (self.pieces[i].width, rest.width) = (lam_w, alef_w);
+                    }
                     self.push_piece(rest);
                     break;
                 }
@@ -342,9 +456,14 @@ impl<'a, 's> Lines<'a, 's> {
                 }
                 let mut cut = 0;
                 for &(_, c1) in &clusters {
-                    let w = ctx.measurer.measure_width(font_spec, &text[..c1]);
+                    let w = crate::inline_segs::measure_range(ctx.measurer, font_spec, segs, start..start + c1, &segs.joining);
                     let ls = trailing_letter_spacing(font_spec, &text[..c1]);
                     if w - ls > room + EPS {
+                        // A prefix that parts a lam from its alef may not fit where the one
+                        // ligature of the longer prefix does.
+                        if c1 < text.len() && crate::inline_segs::join_at(text, c1).1 {
+                            continue;
+                        }
                         break;
                     }
                     cut = c1;
@@ -372,7 +491,7 @@ impl<'a, 's> Lines<'a, 's> {
     }
 
     pub(crate) fn place_inline_float_now(&mut self, ctx: &mut Ctx, child: &'a BoxNode<'a>, owner: usize) {
-        let font = &self.segs.fonts[0];
+        let font = &self.segs.fonts[self.boxes[0].font];
         let mut line_h = font.above + font.below;
         for p in &self.pieces {
             if let PieceKind::Atomic { height, .. } = p.kind {
@@ -406,11 +525,12 @@ impl<'a, 's> Lines<'a, 's> {
         if chunk.pieces.is_empty() && chunk.floats.is_empty() {
             return;
         }
-        let pieces = std::mem::take(&mut chunk.pieces);
-        let soft = std::mem::take(&mut chunk.soft);
-        let ov_breaks = std::mem::take(&mut chunk.ov_breaks);
+        let mut pieces = std::mem::take(&mut chunk.pieces);
+        let mut soft = std::mem::take(&mut chunk.soft);
+        let mut ov_breaks = std::mem::take(&mut chunk.ov_breaks);
         let deferred_floats = std::mem::take(&mut chunk.floats);
-        let needed = chunk.width - chunk.trailing;
+        let (joined, pairs) = self.join_split_pairs(ctx, &mut pieces, &mut soft, &mut ov_breaks);
+        let needed = chunk.width - chunk.trailing + joined;
         (chunk.width, chunk.trailing) = (0.0, 0.0);
         if !pieces.is_empty() {
             let tail_ls = trailing_ls_of(self.segs, &pieces, false);
@@ -438,7 +558,7 @@ impl<'a, 's> Lines<'a, 's> {
                     self.sync_band(min_need + self.width);
                 }
             }
-            self.place_hyphenated(ctx, pieces, soft, ov_breaks, needed, end);
+            self.place_hyphenated(ctx, pieces, soft, ov_breaks, pairs, needed, end);
         }
         for (child, owner) in deferred_floats {
             self.place_inline_float_now(ctx, child, owner);
@@ -451,8 +571,8 @@ impl<'a, 's> Lines<'a, 's> {
 
     /// The hyphen shown when the line breaks after `like`.
     pub(crate) fn hyphen(&self, like: &Piece, ctx: &mut Ctx) -> Piece {
-        let PieceKind::Text { end, .. } = like.kind else { return *like };
-        Piece { hyphen_end: 0, ..self.text_piece(like, end, like.hyphen_end, ctx) }
+        let PieceKind::Text { .. } = like.kind else { return *like };
+        Piece { hyphen_end: 0, ..self.text_piece(like, like.hyphen_start, like.hyphen_end, ctx) }
     }
 
     /// The hyphen and any inline boxes closing immediately after it remain
@@ -473,6 +593,7 @@ impl<'a, 's> Lines<'a, 's> {
         mut pieces: Vec<Piece>,
         mut soft: Vec<(usize, f32)>,
         mut ov_breaks: Vec<(usize, f32, u8)>,
+        mut pairs: Vec<SplitPair>,
         mut needed: f32,
         end: LineEnd,
     ) {
@@ -502,9 +623,10 @@ impl<'a, 's> Lines<'a, 's> {
                 None => 0,
             };
             let (n, w) = soft[pick];
+            let close_count = pieces[n..].iter().take_while(|p| matches!(p.kind, PieceKind::Close(_))).count();
+            Self::unjoin_at(&mut pieces, &mut pairs, n, n + close_count, &mut soft, &mut ov_breaks, &mut needed);
             let mut rest = pieces.split_off(n);
             let hyphen = self.hyphen(&pieces[n - 1], ctx);
-            let close_count = rest.iter().take_while(|p| matches!(p.kind, PieceKind::Close(_))).count();
             let w = w + rest[..close_count].iter().map(|p| p.width).sum::<f32>();
             for p in pieces.into_iter().chain([hyphen]).chain(rest.drain(..close_count)) {
                 self.push_piece(p);
@@ -530,7 +652,21 @@ impl<'a, 's> Lines<'a, 's> {
             PieceKind::Text { start, end, space: false, .. } => start < end,
             _ => false,
         });
-        if (needed > 0.0 || has_non_space) && self.width + needed + ls_adj - tail_ls > self.room() + EPS {
+        // A collapsible word separator can provide the break before a run of
+        // preserved Unicode spaces. Once that separator itself overflows, the
+        // spaces start on the next line, where any trailing advance may hang.
+        let after_word_space = !has_non_space && self.width > self.room() + EPS
+            && pieces.iter().any(|p| matches!(p.kind, PieceKind::Text { space: true, hang_uncond: true, .. }))
+            && {
+                let mut tail = self.pieces.iter().rev().filter(|p| !p.dropped && match p.kind {
+                    PieceKind::Text { start, end, .. } => start < end,
+                    PieceKind::Atomic { .. } => true,
+                    _ => false,
+                });
+                matches!(tail.next().map(|p| p.kind), Some(PieceKind::Text { space: true, collapsible: true, .. }))
+                    && matches!(tail.next().map(|p| p.kind), Some(PieceKind::Text { space: false, .. } | PieceKind::Atomic { .. }))
+            };
+        if (needed > 0.0 || has_non_space || after_word_space) && self.width + needed + ls_adj - tail_ls > self.room() + EPS {
             if self.has_content {
                 self.finish_line(ctx, LineEnd::Wrap);
                 if pieces.iter().any(|p| p.split == SPLIT_TAB) {
@@ -559,6 +695,7 @@ impl<'a, 's> Lines<'a, 's> {
                     None => 0,
                 };
                 let (n, w, _) = ov_breaks[pick];
+                Self::unjoin_at(&mut pieces, &mut pairs, n, n, &mut soft, &mut ov_breaks, &mut needed);
                 let rest = pieces.split_off(n);
                 for p in pieces {
                     self.push_piece(p);
@@ -581,4 +718,25 @@ impl<'a, 's> Lines<'a, 's> {
             self.push_piece(p);
         }
     }
+}
+
+/// The widths text ranges `start..cut` (font `font`, `lam_w` wide on its own) and `at..end`
+/// (`next_font`, `alef_w`) take on one line, where a lam-alef the line may still split draws one
+/// ligature: the first ends with the pair's lam side and the second starts with its alef side,
+/// in one font (a word `overflow-wrap` split into graphemes, or two items an overflow-only or
+/// hyphenation opportunity separates). Each takes half the pair's single query, plus what it
+/// holds outside the pair at its own contextual width (`ل&shy;اب`: 3.5 and 3.5 + 10). Line
+/// breaking and max-content sizing both measure the pair here.
+pub(crate) fn join_split_pair(measurer: &mut dyn makepad_web_types::TextMeasurer, segs: &crate::inline_segs::Segs,
+    (start, cut, font, lam_w): (usize, usize, usize, f32), (at, end, next_font, alef_w): (usize, usize, usize, f32)) -> Option<(f32, f32)> {
+    let plan = &segs.joining;
+    // Two items may intern equal fonts in slots of their own.
+    let fonts = &segs.fonts;
+    let l = plan.ligature_at(at).filter(|l| !l.shared && fonts[font].font == fonts[next_font].font
+        && start <= l.lam.start && cut == l.alef.start && at == l.alef.start && l.alef.end <= end)?;
+    let mut measure = |r: std::ops::Range<usize>| crate::inline_segs::measure_range(measurer, &fonts[font].font, segs, r, plan);
+    let half = measure(l.lam.start..l.alef.end) / 2.0;
+    let lam_w = if start < l.lam.start { lam_w - measure(l.lam.clone()) + half } else { half };
+    let alef_w = if l.alef.end < end { alef_w - measure(l.alef.clone()) + half } else { half };
+    Some((lam_w, alef_w))
 }

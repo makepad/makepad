@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! ARMv8-A encodings the arm64 kernel and its offline tools share: translation-table
 //! descriptors (4 KiB granule, 48-bit VA), `MAIR_EL1`/`TCR_EL1`, GICv3 affinity routing and SGI
 //! encoding, generic-timer conversions, PSCI function ids, and the arm64 Linux `Image` header.
@@ -411,12 +412,14 @@ pub struct BootNetwork {
     pub ipv4: crate::abi::NetBootCfg,
     pub mac: [u8; 6],
     pub ota_key: Option<[u8; 32]>,
+    pub net_timeout_ns: u64,
 }
 
 impl fmt::Debug for BootNetwork {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BootNetwork")
             .field("ipv4", &self.ipv4)
+            .field("net_timeout_ns", &self.net_timeout_ns)
             .field("mac", &self.mac)
             .field("ota_key", &self.ota_key.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -428,6 +431,7 @@ impl BootNetwork {
         ipv4: crate::abi::NetBootCfg { ip: crate::abi::NET_GUEST_IP, prefix: 24, ..crate::abi::NetBootCfg::ABSENT },
         mac: crate::abi::NET_GUEST_MAC,
         ota_key: None,
+        net_timeout_ns: 0,
     };
 
     pub fn parse(args: &str) -> Option<Self> {
@@ -446,6 +450,10 @@ impl BootNetwork {
                     return None;
                 }
                 network.ota_key = Some(parse_ota_key(value)?);
+            } else if let Some(value) = token.strip_prefix("net_timeout=") {
+                network.net_timeout_ns = if value.bytes().all(|b| b.is_ascii_digit()) {
+                    value.parse::<u64>().unwrap_or(0).saturating_mul(1_000_000_000)
+                } else { 0 };
             } else if let Some(value) = token.strip_prefix("mac=") {
                 if have_mac || value.len() != 17 {
                     return None;
@@ -571,7 +579,7 @@ pub fn authorize_ota_header(key: Option<&[u8; 32]>, header: &OtaHeader) -> Resul
     match header.push_kind() {
         Some(PushKind::Ping) => Ok(()),
         Some(PushKind::KernelKexec) if header.flags & OTA_FLAG_DRY_RUN != 0 => Ok(()),
-        Some(PushKind::KernelKexec | PushKind::Reboot | PushKind::ReadPstore) => Err(OtaStatus::BadSignature),
+        Some(PushKind::KernelKexec | PushKind::Reboot | PushKind::ReadPstore | PushKind::RebootStock) => Err(OtaStatus::BadSignature),
         _ => Err(OtaStatus::UnsupportedKind),
     }
 }
@@ -694,6 +702,17 @@ impl GmacDesc {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bootargs_net_timeout_defaults_to_zero_and_parses_seconds() {
+        for (args, ns) in [("", 0), ("mkp_net_timeout=120", 120_000_000_000), ("mkp_net_timeout=0", 0),
+            ("mkp_net_timeout=abc", 0), ("mkp_net_timeout=", 0), ("mkp_net_timeout=-5", 0),
+            ("mkp_net_timeout=18446744073709551615", u64::MAX)] {
+            assert_eq!(BootNetwork::from_bootargs(args).map(|cfg| cfg.net_timeout_ns), Some(ns), "{args}");
+        }
+        let header = OtaHeader::for_payload(PushKind::RebootStock, 0, 1, crate::ota::REBOOT_STOCK_PAYLOAD);
+        assert_eq!(authorize_ota_header(None, &header), Err(OtaStatus::BadSignature));
+    }
+
     use super::*;
 
     #[test]

@@ -1,6 +1,6 @@
 //! Single-owner polled responder. A retransmitted last upload chunk repeats the verdict.
 //! The final verdict is enqueued before DMA, timers or other cores are stopped.
-use super::{gmac_safe::Gmac, kexec, psci, pstore_console, rk3399_boot::PhysMmio, timer};
+use super::{gmac_safe::Gmac, jit_image_load, kexec, pstore_console, rk3399_boot::PhysMmio, timer};
 use alloc::vec::Vec;
 use makepad_os_core::{
     abi::NET_SAFE_UDP_PORT,
@@ -10,6 +10,21 @@ use makepad_os_core::{
     ota::{self, OtaAck, OtaHeader, OtaStatus, PushKind, OTA_FLAG_DRY_RUN, OTA_HEADER_LEN},
 };
 use makepad_os_rk3399_soc::tsadc_pwm_wdt::Watchdog;
+use makepad_os_rk3399_soc::{boot_control::{self, BootReason}, dwmmc::{DwMmc, ParmTable}, SocError, SocResult};
+use super::rk3399_boot::{chirp, store_is_persistent, store_stage2_src, try_with_sd_boot_control, with_sd_boot_control_kicking, Stage2Policy};
+
+fn with_installed_stage1<T>(f: impl FnOnce(&mut DwMmc<PhysMmio>, &ParmTable) -> SocResult<T>) -> SocResult<T> {
+    // Refuse a stock card before flushing. Check again under the lock held for the mutation.
+    if !with_sd_boot_control_kicking(false, boot_control::stage1_installed)? {
+        return Err(SocError::NoDevice);
+    }
+    with_sd_boot_control_kicking(true, |mmc, table| {
+        if !boot_control::stage1_installed(mmc, table)? {
+            return Err(SocError::NoDevice);
+        }
+        f(mmc, table)
+    })
+}
 
 struct Link {
     nic: Gmac,
@@ -19,6 +34,11 @@ struct Link {
 }
 
 impl Link {
+    fn exec_image(&mut self, plan: kexec::Prepared<'_>) -> ! {
+        jit_image_load::abort_preload();
+        kexec::exec_arm64_image(&mut self.nic, plan)
+    }
+
     fn send(&mut self, peer: Endpoint, datagram: &[u8]) -> bool {
         let mut frame = [0; ETH_MAX_FRAME];
         self.ident = self.ident.wrapping_add(1);
@@ -46,6 +66,8 @@ struct Board<'a> {
     booted: Option<UpdateHandoff>,
     epoch: u64,
     pending: Option<Pending>,
+    // A verified selector write survives a failed TX enqueue. Reuse its counter on a retry.
+    stock_receipt: Option<(Endpoint, u32, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -55,16 +77,18 @@ struct Verdict {
 }
 
 impl Board<'_> {
-    fn dispatch(&self, link: &mut Link, peer: Endpoint, frame: &[u8]) -> (u32, Verdict) {
+    fn dispatch(&mut self, link: &mut Link, peer: Endpoint, frame: &[u8]) -> (u32, Verdict) {
         let seq = frame.get(12..16).map_or(0, |v| u32::from_le_bytes(v.try_into().unwrap()));
         let mut verdict = Verdict { status: OtaStatus::Ok, detail: 0 };
         let mut snapshot = Vec::new();
         let mut next = None;
         let mut reboot = false;
+        let mut reboot_stock = false;
         let result = ota::verify_frame(frame).and_then(|(header, payload)| {
             authorize_ota_header(self.ota_key.as_ref(), &header)?;
             if (AUTO_LOADING.load(Ordering::Acquire) || self.pending.as_ref().is_some_and(|p| p.receipt.result().is_none()))
-                && matches!(header.push_kind(), Some(PushKind::CommitSlot | PushKind::Reboot | PushKind::KernelKexec)) {
+                && matches!(header.push_kind(), Some(PushKind::CommitSlot | PushKind::Reboot | PushKind::RebootStock | PushKind::KernelKexec))
+                && !(pstore_console::faulted() && header.push_kind() == Some(PushKind::KernelKexec)) {
                 return Err(OtaStatus::InternalError);
             }
             match header.push_kind() {
@@ -93,6 +117,22 @@ impl Board<'_> {
                 Some(PushKind::CommitSlot) if payload.is_empty() && header.flags & OTA_FLAG_DRY_RUN == 0 => {
                     verdict.detail = self.commit()?;
                 }
+                Some(PushKind::RebootStock) if payload == ota::REBOOT_STOCK_PAYLOAD && header.flags & OTA_FLAG_DRY_RUN == 0 => {
+                    verdict.detail = match self.stock_receipt {
+                        Some((from, seq, total)) if from == peer && seq == header.seq => total,
+                        _ => {
+                            let report = with_installed_stage1(|mmc, table| boot_control::revert_to_stock_android(
+                                mmc, table, BootReason::OtaRequestedRevert, pal_arm64::wall_clock_secs_kernel(),
+                            )).map_err(|e| match e {
+                                SocError::NoDevice => OtaStatus::UnsupportedKind,
+                                _ => OtaStatus::InternalError,
+                            })?;
+                            self.stock_receipt = Some((peer, header.seq, report.reverts_total));
+                            report.reverts_total
+                        }
+                    };
+                    reboot_stock = true;
+                }
                 Some(PushKind::Reboot) if payload.is_empty() && header.flags & OTA_FLAG_DRY_RUN == 0 => {
                     let key = self.ota_key.as_ref().ok_or(OtaStatus::BadSignature)?;
                     let pending_receipt = |s: &mut Store<'_, StoreDev>| {
@@ -100,13 +140,14 @@ impl Board<'_> {
                     };
                     match select_boot(key, pending_receipt)? {
                         BootTarget::Factory(r) => {
-                            if let Some(r) = r { persist(&r, key)?; }
+                            if let Some(r) = r { persist(UpdateCaller::Responder, &r, key)?; }
+                            let _ = with_store_kicking(|s| s.flush());
                             reboot = true;
                         }
                         BootTarget::Image(n) => next = Some(n),
                     }
                 }
-                Some(PushKind::Ping | PushKind::Reboot | PushKind::CommitSlot) => return Err(OtaStatus::BadPayload),
+                Some(PushKind::Ping | PushKind::Reboot | PushKind::RebootStock | PushKind::CommitSlot) => return Err(OtaStatus::BadPayload),
                 _ => return Err(OtaStatus::UnsupportedKind),
             }
             Ok(())
@@ -125,12 +166,13 @@ impl Board<'_> {
         }
         if result.is_ok() {
             if let Some(plan) = handoff {
-                kexec::exec_arm64_image(&mut link.nic, plan);
+                link.exec_image(plan);
             }
-            if reboot {
-                link.nic.drain_and_stop();
-                psci::system_reset();
+            if reboot_stock {
+                timer::delay_us(50_000);
+                stock_chirps();
             }
+            if reboot || reboot_stock { kexec::quiesce_and_reset(&mut link.nic); }
             let mut datagram = [0; CHUNK_HDR_LEN + CHUNK_MAX_DATA];
             for (i, piece) in snapshot.chunks(CHUNK_MAX_DATA).enumerate() {
                 let h = ChunkHeader { seq: i as u32, offset: (i * CHUNK_MAX_DATA) as u32, total_len: snapshot.len() as u32 };
@@ -229,14 +271,83 @@ impl Upload {
     }
 }
 
-const NO_PEER_RECOVERY_NS: u64 = 120_000_000_000;
+const fn boot_health(no_app: bool, no_elf: bool, frame: bool, verified: bool, failed: bool) -> bool {
+    // Safe-mode boots can still launch the staged ELF. Only explicit no-app and
+    // a confirmed absent ELF boot the diagnostic UI without application notifications.
+    makepad_os_core::abi::boot_can_commit_stable(!no_app && !no_elf, frame, verified, failed)
+}
 
-pub fn serve(network: BootNetwork, epoch: u64, slots: &[DtbMemRegion], dtb: DtbMemRegion, wdt: Watchdog<PhysMmio>, boot_ms: u64, cpu_mc: Option<i32>) -> ! {
-    let booted = with_store(|s| {
+fn boot_healthy(policy: Stage2Policy) -> bool {
+    boot_health(policy.no_app, NO_BOOT_ELF.load(Ordering::Acquire),
+        pal_arm64::app_first_frame_seen(), pal_arm64::app_verified(),
+        pal_arm64::app_unhealthy() || pstore_console::faulted())
+}
+
+// The kernel lib target builds the USB host on the development machine. Exercise
+// the board's policy adapter when each bare-metal kernel is compiled as well.
+const _: () = {
+    assert!(!boot_health(false, false, true, false, false));
+    assert!(!boot_health(false, false, false, true, false));
+    assert!(boot_health(false, false, true, true, false));
+    assert!(!boot_health(false, false, true, true, true));
+    assert!(boot_health(true, false, false, false, false));
+    assert!(boot_health(false, true, false, false, false));
+    assert!(!boot_health(false, true, false, false, true));
+};
+
+fn stock_chirps() {
+    chirp(40);
+    timer::delay_us(60_000);
+    chirp(40);
+    timer::delay_us(60_000);
+    chirp(40);
+}
+
+fn chain_store_kernel(board: &Board<'_>, link: &mut Link) -> Result<(), &'static str> {
+    use makepad_os_core::{arm64::parse_ota_key, dtb::patch_chosen_bootargs};
+    let img = with_store_kicking(|s| pal_arm64::read_store_value(s, b"/boot/kernel.Image")).map_err(|_| "kernel image unavailable")?;
+    let digest = with_store_kicking(|s| pal_arm64::read_store_value(s, b"/boot/kernel.sha256")).map_err(|_| "kernel digest unavailable")?;
+    let expected = core::str::from_utf8(&digest).ok().and_then(|s| parse_ota_key(s.trim_ascii())).ok_or("invalid kernel digest")?;
+    if Sha256::digest(&img) != expected || kexec_image_size(&img).is_none() { return Err("invalid store kernel"); }
+    let trampoline = board.trampoline.as_ref().ok_or("no kexec trampoline")?;
+    // SAFETY: the boot memory map reserves the input DTB; its direct mapping survives alias release.
+    let blob = unsafe { core::slice::from_raw_parts(mmu::phys_to_virt(board.dtb.base) as *const u8, board.dtb.size as usize) };
+    let patched = patch_chosen_bootargs(blob, true, |args| {
+        let mut text = alloc::string::String::new();
+        text.try_reserve_exact(args.len().checked_add(16)?).ok()?;
+        let mut quoted = false;
+        for token in args.split(|c: char| {
+            if c == '"' { quoted = !quoted; }
+            !quoted && c.is_ascii_whitespace()
+        }).filter(|s| !s.is_empty() && !s.starts_with("mkp_chained=")) {
+            text.push_str(token);
+            text.push(' ');
+        }
+        text.push_str("mkp_chained=1");
+        Some(text)
+    }).ok_or("cannot rewrite boot DTB")?;
+    if patched.len() > 2 << 20 { return Err("patched DTB exceeds boot window"); }
+    let order = mm_heap::order_for(patched.len(), 4096);
+    let pa = mm_heap::alloc_frames_below(order, 1 << 32).ok_or("no low memory for patched DTB")?;
+    // SAFETY: fresh contiguous frames hold the entire blob and the HHDM maps them writable.
+    unsafe { core::ptr::copy_nonoverlapping(patched.as_ptr(), mmu::phys_to_virt(pa) as *mut u8, patched.len()) };
+    let dtb = DtbMemRegion { base: pa, size: patched.len() as u64 };
+    let Some(plan) = kexec::Prepared::new(trampoline, &img, board.slots, dtb) else {
+        mm_heap::free_frames(pa, order);
+        return Err("no disjoint kexec destination");
+    };
+    let _ = with_store_kicking(|s| s.flush());
+    kprintln!("[boot] chaining into store /boot/kernel.Image");
+    link.exec_image(plan)
+}
+
+pub fn serve(network: BootNetwork, policy: Stage2Policy, epoch: u64, slots: &[DtbMemRegion], dtb: DtbMemRegion, wdt: Watchdog<PhysMmio>, boot_ms: u64, cpu_mc: Option<i32>) -> ! {
+    let booted = with_store_kicking(|s| {
         let t = boot_ticket(s, epoch, mmu::kernel_pa(), network.ota_key.as_ref());
         if let Some(proof) = t {
             use makepad_os_core::abi::{BOOT_FLAG_AB_CONFIG, BOOT_FLAG_KEXEC, BOOT_FLAG_ROLLED_BACK, BOOT_FLAG_TRIAL_BOOT};
             let mut flags = BOOT_FLAG_KEXEC;
+            if policy.safe_mode { flags |= makepad_os_core::abi::BOOT_FLAG_SAFE_MODE; }
             if let Some(key) = network.ota_key.as_ref().filter(|_| proof.slot < 2) {
                 let r = SelfUpdateRecord::read_authenticated(s, key)?;
                 if proof.generation != r.generation() { return Err(HalError::Corrupt); }
@@ -254,7 +365,9 @@ pub fn serve(network: BootNetwork, epoch: u64, slots: &[DtbMemRegion], dtb: DtbM
     }).ok().flatten();
     *SELF_UPDATE_KEY_MATERIAL.lock() = network.ota_key;
     *BOOTED.lock() = booted;
-    let mut board = Board { trampoline: kexec::Trampoline::new(), slots, dtb, ota_key: network.ota_key, booted, epoch, pending: None };
+    let mut board = Board { trampoline: kexec::Trampoline::new(), slots, dtb, ota_key: network.ota_key, booted, epoch, pending: None, stock_receipt: None };
+    super::rk3399_boot::release_boot_aliases();
+    let early_app = (!policy.safe_mode && !policy.no_app && store_is_persistent()).then(|| prepare_boot_app(policy));
     let nic = match Gmac::start(network.mac) {
         Ok(nic) => nic,
         Err(e) => super::uart8250::fatal(|w| {
@@ -264,19 +377,21 @@ pub fn serve(network: BootNetwork, epoch: u64, slots: &[DtbMemRegion], dtb: DtbM
     let me = Endpoint::new(network.mac, network.ipv4.ip, NET_SAFE_UDP_PORT);
     kprintln!("[net] polling {}.{}.{}.{}:{}", me.ip[0], me.ip[1], me.ip[2], me.ip[3], me.port);
     let mut link = Link { nic, me, ident: 0, epoch: epoch as u32 };
-    super::rk3399_boot::release_boot_aliases();
-    if let Some(key) = board.ota_key.as_ref().filter(|_| board.booted.is_none()) {
+    if let Some(key) = board.ota_key.as_ref().filter(|_| !policy.safe_mode && board.booted.is_none()) {
         match select_boot(key, |_| None) {
             Ok(BootTarget::Image(n)) => match board.prepare_handoff(&n) {
-                Ok(plan) => kexec::exec_arm64_image(&mut link.nic, plan),
+                Ok(plan) => link.exec_image(plan),
                 Err(e) => kprintln!("[ota] cannot boot journal image: {:?}", e),
             },
             Ok(BootTarget::Factory(Some(r))) => {
-                if let Err(e) = persist(&r, key) { kprintln!("[ota] rollback journal: {:?}", e); }
+                if let Err(e) = persist(UpdateCaller::Responder, &r, key) { kprintln!("[ota] rollback journal: {:?}", e); }
             }
             Err(e) => kprintln!("[ota] boot journal: {:?}", e),
             _ => {}
         }
+    }
+    if !policy.safe_mode && !policy.chained && board.booted.is_none() && store_is_persistent() {
+        if let Err(e) = chain_store_kernel(&board, &mut link) { kprintln!("[boot] continuing factory boot: {}", e); }
     }
     let mut rx = [0; ETH_MAX_FRAME];
     let mut reply = [0; ETH_MAX_FRAME];
@@ -287,12 +402,24 @@ pub fn serve(network: BootNetwork, epoch: u64, slots: &[DtbMemRegion], dtb: DtbM
     let mut tx = [0; ETH_MAX_FRAME];
     let mut tx_len = None;
     let mut rx_overruns = 0u64;
-    let periph_args = Box::into_raw(Box::new(PeriphBoot { epoch, boot_ms, cpu_mc, dtb })).cast::<u8>();
+    let (launch_app, preload) = early_app.unwrap_or_else(|| prepare_boot_app(policy));
+    let periph_args = Box::into_raw(Box::new(PeriphBoot { epoch, boot_ms, cpu_mc, dtb, policy, launch_app, preload })).cast::<u8>();
     if sched_arm64::spawn_kernel_thread(boot_peripherals_and_jit, periph_args, worker_core()).is_none() {
+        jit_image_load::abort_preload();
         unsafe { drop(Box::from_raw(periph_args.cast::<PeriphBoot>())) };
+        AUTO_LOADING.store(false, Ordering::Release);
         super::dho900_display::init(epoch, boot_ms, cpu_mc);
         super::dho900_hw::init();
         super::dho900_display::refresh_chrome();
+    }
+    let mut stability_committed = policy.strikes == 0 && !policy.strike_test;
+    let mut commit_retries = 0;
+    let mut next_commit_ns = boot_control::STABILITY_COMMIT_NS;
+    if policy.strike_test && policy.strikes == 0 {
+        let outcome = with_sd_boot_control_kicking(false, |mmc, table| boot_control::begin_boot_attempt(
+            mmc, table, pal_arm64::wall_clock_secs_kernel(),
+        ));
+        kprintln!("[boot-ctrl] strike test: {:?}", outcome);
     }
     loop {
         sched_arm64::yield_if_requested();
@@ -313,10 +440,33 @@ pub fn serve(network: BootNetwork, epoch: u64, slots: &[DtbMemRegion], dtb: DtbM
         if deadline != 0 && timer::monotonic_ns() > deadline {
             // The trial never committed: reset, and the next boot rolls it back.
             kprintln!("[self-update] the trial boot did not commit in time; resetting");
-            link.nic.drain_and_stop();
-            psci::system_reset();
+            kexec::quiesce_and_reset(&mut link.nic);
         }
-        if heard_peer || timer::monotonic_ns().saturating_sub(serve_start_ns) < NO_PEER_RECOVERY_NS {
+        poll_reboot_request(&mut link);
+        let now = timer::monotonic_ns();
+        if !stability_committed && commit_retries < 3 && now >= next_commit_ns && boot_healthy(policy) {
+            // A background cache write may hold STORE across many SD transfers.
+            let src = store_stage2_src();
+            let result = try_with_sd_boot_control(true, |mmc, table| {
+                // A slow store flush may have overlapped an application exit or fault.
+                if !boot_healthy(policy) { return Ok(None); }
+                boot_control::commit_boot_stable(mmc, table, (timer::monotonic_ns() / 1_000_000) as u32,
+                    src, 0, pal_arm64::wall_clock_secs_kernel()).map(Some)
+            });
+            match result {
+                None | Some(Ok(None)) => {}
+                Some(Ok(Some(seq))) => {
+                    stability_committed = true;
+                    kprintln!("[boot-ctrl] committed stable (strikes=0, seq={seq})");
+                }
+                Some(Err(e)) => {
+                    commit_retries += 1;
+                    next_commit_ns = timer::monotonic_ns().saturating_add(2_000_000_000);
+                    kprintln!("[boot-ctrl] commit_boot_stable err: {e:?}");
+                }
+            }
+        }
+        if network.net_timeout_ns == 0 || heard_peer || now.saturating_sub(serve_start_ns) < network.net_timeout_ns {
             wdt.kick();
         } else {
             let dbg = link.nic.debug_summary();
@@ -447,16 +597,20 @@ pub extern "C" fn net_rx_frame(out: *mut u8, cap: usize, timeout_ns: i64) -> i64
     }
 }
 
+static NO_BOOT_ELF: AtomicBool = AtomicBool::new(false);
 static AUTO_LOADING: AtomicBool = AtomicBool::new(false);
 
 struct PeriphBoot {
+    launch_app: bool,
+    preload: Option<jit_image_load::Preload>,
+    policy: Stage2Policy,
     epoch: u64,
     boot_ms: u64,
     cpu_mc: Option<i32>,
     dtb: DtbMemRegion,
 }
 
-/// The USB host controllers, only once `Gmac::start` serves Ethernet; their threads never run
+/// Start enabled controllers the boot store did not need. Their threads never run
 /// on core 0 (`dwc3_usb::init`).
 pub(super) fn start_usb_after_net(dtb: DtbMemRegion) {
     // SAFETY: the loader's device tree, kept out of the allocator, in the direct map; read-only.
@@ -481,21 +635,57 @@ extern "C" fn boot_app_hw_async(_: *mut u8) {
     super::dho900_hw::init_for_app();
 }
 
+fn show_safe_mode_notice(strikes: u8) {
+    use makepad_os_core::{abi::PixelFormat, boot_splash::{pack_pixel, SplashLayout}, font8x16::{glyph, GLYPH_HEIGHT, GLYPH_WIDTH}};
+    let (info, va) = super::dho900_display::fb_info();
+    let Some(layout) = SplashLayout::compute(info.width, info.height) else { return };
+    let msg = alloc::format!("Strike {strikes}/3 — turn off again to revert to Stock Rigol");
+    let width = msg.chars().count() * GLYPH_WIDTH;
+    // Below the JIT progress line so a bar update does not erase the warning.
+    let y = (layout.text_y + layout.text_h + 8) as usize;
+    if va == 0 || width > info.width as usize || y + GLYPH_HEIGHT > info.height as usize { return; }
+    let x = (info.width as usize - width) / 2;
+    let amber = pack_pixel(PixelFormat::from_u32(info.format), [0xff, 0xbf, 0x40]);
+    // SAFETY: the boot thread owns the initialized framebuffer until it launches the JIT.
+    let fb = unsafe { core::slice::from_raw_parts_mut(va as *mut u32, (info.size / 4) as usize) };
+    for (i, ch) in msg.chars().enumerate() {
+        let bitmap = glyph(if ch == '—' { b'-' } else { ch as u8 });
+        for (row, bits) in bitmap.iter().enumerate() {
+            let at = (y + row) * info.stride_pixels as usize + x + i * GLYPH_WIDTH;
+            for col in 0..GLYPH_WIDTH {
+                if bits & (0x80 >> col) != 0 { fb[at + col] = amber; }
+            }
+        }
+    }
+    // SAFETY: publish Normal-NC pixel writes to scanout.
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
+fn prepare_boot_app(policy: Stage2Policy) -> (bool, Option<jit_image_load::Preload>) {
+    let boot_elf = with_store_kicking(|s| s.stat_kv(ota::DEFAULT_JIT_KEY.as_bytes()));
+    NO_BOOT_ELF.store(matches!(boot_elf, Ok(None)), Ordering::Release);
+    let launch_app = !policy.no_app && matches!(boot_elf, Ok(Some(_)));
+    let preload = if launch_app {
+        sched_arm64::enable_big_cores_for_os(true);
+        AUTO_LOADING.store(true, Ordering::Release);
+        jit_image_load::spawn_preload(ota::DEFAULT_JIT_KEY.as_bytes())
+    } else { None };
+    (launch_app, preload)
+}
+
 extern "C" fn boot_peripherals_and_jit(arg: *mut u8) {
-    let PeriphBoot { epoch, boot_ms, cpu_mc, dtb } = *unsafe { Box::from_raw(arg.cast::<PeriphBoot>()) };
+    let PeriphBoot { epoch, boot_ms, cpu_mc, dtb, policy, launch_app, preload } = *unsafe { Box::from_raw(arg.cast::<PeriphBoot>()) };
     start_usb_after_net(dtb);
-    let has_boot_elf = with_store(|s| s.stat_kv(ota::DEFAULT_JIT_KEY.as_bytes()).map(|v| v.is_some())).unwrap_or(false);
-    if has_boot_elf {
-        // Direct-to-app instant boot:
-        // 1. Hand off display & HW immediately so the legacy kernel test UI NEVER renders a pixel,
-        //    and enable the two Cortex-A72 BIG cores for the resident UI/HAL workload!
+    super::boot_prof::mark("usb_started");
+    if launch_app {
         super::dho900_display::release_to_userspace();
         super::dho900_hw::release_to_userspace();
-        sched_arm64::enable_big_cores_for_os(true);
-        // 2. Allocate and bind the boot splash framebuffer and power on Mali PD_GPU (<1 ms).
+        // Allocate and bind the boot splash framebuffer and power on Mali PD_GPU (<1 ms).
         let fb_ok = super::dho900_display::init_fb_early(epoch, boot_ms, cpu_mc);
-        super::dho900_hw::init_gpu_power_only();
-        // 3. Run 360 ms MIPI-DSI panel_on() AND touch/PCIe init IN PARALLEL while loading makepad-dso!
+        if !super::dho900_hw::init_gpu_power_only() {
+            kprintln!("[gpu] PD_GPU power-up failed");
+        }
+        // Run 360 ms MIPI-DSI panel_on() AND touch/PCIe init IN PARALLEL while loading makepad-dso!
         if fb_ok {
             if sched_arm64::spawn_kernel_thread(boot_panel_async, core::ptr::null_mut(), worker_core()).is_none() {
                 super::dho900_display::finish_panel_on();
@@ -506,9 +696,13 @@ extern "C" fn boot_peripherals_and_jit(arg: *mut u8) {
         }
         if fb_ok {
             super::dho900_display::update_boot_splash(140, "Loading JIT runtime...", false);
+            if policy.safe_mode { show_safe_mode_notice(policy.strikes); }
         }
-        AUTO_LOADING.store(true, Ordering::Release);
-        match super::pal_arm64::start_jit_host_from_store(ota::DEFAULT_JIT_KEY.as_bytes()) {
+        let launch = match preload {
+            Some(preload) => preload.finish().and_then(|elf| pal_arm64::start_jit_host_from_bytes(&elf, ota::DEFAULT_JIT_KEY)),
+            None => pal_arm64::start_jit_host_from_store(ota::DEFAULT_JIT_KEY.as_bytes()),
+        };
+        match launch {
             Ok(_) | Err("JIT image absent") => {}
             Err(e) => {
                 kprintln!("[jit] boot image: {}", e);
@@ -542,7 +736,7 @@ extern "C" fn boot_peripherals_and_jit(arg: *mut u8) {
 }
 
 use alloc::{borrow::Cow, boxed::Box, sync::Arc};
-use super::{mmu, pal_arm64, rk3399_boot::{with_store, StoreDev}};
+use super::{mm_heap, mmu, pal_arm64, rk3399_boot::{with_store, with_store_kicking, with_store_kicking_unless_faulted, StoreDev}};
 use makepad_os_core::{
     arm64::kexec_image_size, hal::HalError,
     ota::Sha256, self_update::{BootDecision, SelfUpdateRecord, UpdateHandoff, UpdatePhase, JOURNAL_TAG, SELF_UPDATE_KEY, TICKET_KEY},
@@ -562,8 +756,21 @@ pub(super) fn boot_ticket<D: BlockDevice>(s: &mut Store<'_, D>, epoch: u64, pa: 
     UpdateHandoff::decode(&b, key?, epoch, pa)
 }
 
-fn persist(r: &SelfUpdateRecord, key: &[u8; 32]) -> Result<(), OtaStatus> {
-    with_store(|s| { r.stage_authenticated(s, key)?; s.commit() }).map_err(storage_error)
+// The responder shares journal operations with OTA workers and PAL callers.
+// Only the responder may service the watchdog while waiting for STORE.
+enum UpdateCaller { Responder, Background }
+
+impl UpdateCaller {
+    fn with_store<T>(self, f: impl FnOnce(&mut Store<'static, StoreDev>) -> Result<T, HalError>) -> Result<T, HalError> {
+        match self {
+            Self::Responder => with_store_kicking(f),
+            Self::Background => with_store(f),
+        }
+    }
+}
+
+fn persist(caller: UpdateCaller, r: &SelfUpdateRecord, key: &[u8; 32]) -> Result<(), OtaStatus> {
+    caller.with_store(|s| { r.stage_authenticated(s, key)?; s.commit() }).map_err(storage_error)
 }
 
 fn storage_error(e: HalError) -> OtaStatus {
@@ -580,7 +787,7 @@ fn stage(header: &OtaHeader, payload: &[u8], epoch: u64, device_key: &[u8; 32]) 
     if kexec_image_size(payload).is_none() { return Err(OtaStatus::BadPayload); }
     let slot = header.target_slot;
     let mut record = with_store(|s| {
-        if !matches!(s.device(), StoreDev::Ram(_)) { return Err(HalError::Unsupported); }
+        if !s.device().is_ota_writable() { return Err(HalError::Unsupported); }
         match SelfUpdateRecord::read_authenticated(s, device_key) {
             Ok(r) => Ok(r), Err(HalError::NotFound) => Ok(SelfUpdateRecord::default()), Err(e) => Err(e),
         }
@@ -591,7 +798,7 @@ fn stage(header: &OtaHeader, payload: &[u8], epoch: u64, device_key: &[u8; 32]) 
     }
     stage_verified(&mut record, slot, header.sha256, payload, epoch, device_key, &[])?;
     record.arm_trial(header.pending_tries).map_err(|_| OtaStatus::BadPayload)?;
-    persist(&record, device_key)?;
+    persist(UpdateCaller::Background, &record, device_key)?;
     Ok(u32::from(slot))
 }
 
@@ -601,16 +808,23 @@ fn stage_verified(record: &mut SelfUpdateRecord, slot: u8, sha256: [u8; 32], pay
     let key = *SLOTS.get(slot as usize).ok_or(OtaStatus::BadPayload)?;
     let next = epoch.max(record.active_epoch()).checked_add(1).ok_or(OtaStatus::InternalError)?;
     record.begin_stage(slot, sha256, payload.len() as u64, next).map_err(|_| OtaStatus::BadPayload)?;
-    persist(record, device_key)?;
-    with_store(|s| s.put_kv(key, payload)).map_err(storage_error)?;
-    let actual = pal_arm64::read_store_value(key).map_err(storage_error)?;
+    persist(UpdateCaller::Background, record, device_key)?;
+    let actual = with_store(|s| {
+        s.put_kv(key, payload)?;
+        if s.device().is_persistent() { s.flush()?; }
+        s.device().invalidate_cache();
+        s.forget_index();
+        pal_arm64::read_store_value(s, key)
+    }).map_err(storage_error)?;
     record.mark_verified(Sha256::digest(&actual)).map_err(|_| OtaStatus::BadDigest)?;
     with_store(|s| {
         record.stage_authenticated(s, device_key)?;
         for (k, v) in with {
             s.stage_put_kv(k, v)?;
         }
-        s.commit()
+        s.commit()?;
+        if s.device().is_persistent() { s.flush()?; }
+        Ok(())
     })
     .map_err(storage_error)
 }
@@ -627,13 +841,13 @@ enum BootTarget {
 }
 
 fn slot_image(slot: u8, digest: [u8; 32]) -> Result<Vec<u8>, OtaStatus> {
-    let bytes = pal_arm64::read_store_value(SLOTS[slot as usize]).map_err(storage_error)?;
+    let bytes = with_store_kicking(|s| pal_arm64::read_store_value(s, SLOTS[slot as usize])).map_err(storage_error)?;
     if Sha256::digest(&bytes) != digest { return Err(OtaStatus::BadDigest); }
     Ok(bytes)
 }
 
 fn select_boot(key: &[u8; 32], prepared: impl FnOnce(&mut Store<'_, StoreDev>) -> Option<UpdateHandoff>) -> Result<BootTarget, OtaStatus> {
-    let (mut r, prepared) = match with_store(|s| Ok((SelfUpdateRecord::read_authenticated(s, key)?, prepared(s)))) {
+    let (mut r, prepared) = match with_store_kicking(|s| Ok((SelfUpdateRecord::read_authenticated(s, key)?, prepared(s)))) {
         Ok(pair) => pair,
         Err(HalError::NotFound) => return Ok(BootTarget::Factory(None)),
         Err(e) => return Err(storage_error(e)),
@@ -702,7 +916,7 @@ extern "C" fn do_work(arg: *mut u8) {
                     padded.extend_from_slice(data);
                     padded.resize(padded_len, 0);
                     with_store(|s| {
-                        if !matches!(s.device(), StoreDev::Ram(_)) { return Err(HalError::Unsupported); }
+                        if !s.device().is_ota_writable() { return Err(HalError::Unsupported); }
                         let ext = match s.find_extent(STORE_EXTENT_ID_STD_BUNDLE)? {
                             Some(e) if e.byte_len == data.len() as u64 => e,
                             _ => s.alloc_extent(STORE_EXTENT_ID_STD_BUNDLE, data.len() as u64, false, EXTENT_KIND_STD_BUNDLE)?,
@@ -724,7 +938,7 @@ extern "C" fn do_work(arg: *mut u8) {
                     let full_blocks = src.len() / STORE_BLOCK_SIZE;
                     let full_bytes = full_blocks * STORE_BLOCK_SIZE;
                     with_store(|s| {
-                        if !matches!(s.device(), StoreDev::Ram(_)) { return Err(HalError::Unsupported); }
+                        if !s.device().is_ota_writable() { return Err(HalError::Unsupported); }
                         if s.find_extent(id)?.is_some() {
                             s.free_extent(id)?;
                         }
@@ -765,7 +979,7 @@ extern "C" fn do_work(arg: *mut u8) {
                 }
                 if key == "/mali/verify" && data.is_empty() {
                     with_store(|s| {
-                        if !matches!(s.device(), StoreDev::Ram(_)) { return Err(HalError::Unsupported); }
+                        if !s.device().is_ota_writable() { return Err(HalError::Unsupported); }
                         match s.delete_kv(b"/mali/verify") {
                             Ok(()) | Err(HalError::NotFound) => Ok(()),
                             Err(e) => Err(e),
@@ -774,8 +988,10 @@ extern "C" fn do_work(arg: *mut u8) {
                     return Ok(0);
                 }
                 with_store(|s| {
-                    if !matches!(s.device(), StoreDev::Ram(_)) { return Err(HalError::Unsupported); }
-                    s.put_kv(key.as_bytes(), data)
+                    if !s.device().is_ota_writable() { return Err(HalError::Unsupported); }
+                    s.put_kv(key.as_bytes(), data)?;
+                    if s.device().is_persistent() { s.flush()?; }
+                    Ok(())
                 }).map_err(storage_error)?;
                 Ok(data.len() as u32)
             }
@@ -790,12 +1006,8 @@ extern "C" fn do_work(arg: *mut u8) {
 }
 
 fn worker_core() -> Option<usize> {
-    // Let the scheduler place workers on any free OS/JIT core (1..4) rather than pinning to core 1.
-    (1..super::MAX_CPUS)
-        .find(|&c| psci::CPUS[c].online.load(Ordering::Acquire)
-            && psci::role(c) == makepad_os_core::hal::CoreRole::OsJit)
-        .map(|_| None)
-        .flatten()
+    // Leave workers unpinned so the scheduler can honor their core preferences.
+    None
 }
 
 struct Pending { peer: Endpoint, header: OtaHeader, receipt: Receipt, sent: bool }
@@ -859,12 +1071,17 @@ impl Board<'_> {
         let key = self.ota_key.as_ref().ok_or(OtaStatus::BadSignature)?;
         let generation = next.record.as_ref().map_or(0, SelfUpdateRecord::generation);
         let marker = UpdateHandoff { slot: next.slot, generation }.encode(key, self.epoch.wrapping_add(1), dest);
-        let saved = with_store(|s| {
-            if !matches!(s.device(), StoreDev::Ram(_)) { return Err(HalError::Unsupported); }
+        let save_ticket = |s: &mut Store<'static, StoreDev>| {
+            if !s.device().is_ota_writable() { return Err(HalError::Unsupported); }
             if let Some(r) = &next.record { r.stage_authenticated(s, key)?; }
             s.stage_put_kv(TICKET_KEY, &marker)?;
             s.commit()
-        });
+        };
+        let saved = if next.slot == DIRECT {
+            with_store_kicking_unless_faulted(save_ticket).unwrap_or(Err(HalError::NotFound))
+        } else {
+            with_store_kicking(save_ticket)
+        };
         match saved {
             Ok(()) => {}
             Err(HalError::NotFound | HalError::Unsupported) if next.slot == DIRECT => {}
@@ -874,15 +1091,15 @@ impl Board<'_> {
     }
 
     fn commit(&self) -> Result<u32, OtaStatus> {
-        commit_booted(self.booted, self.ota_key.as_ref())
+        commit_booted(UpdateCaller::Responder, self.booted, self.ota_key.as_ref())
     }
 }
 
 /// Confirms this boot's trial (repeating a done commit is harmless) and ends its deadline.
-fn commit_booted(booted: Option<UpdateHandoff>, key: Option<&[u8; 32]>) -> Result<u32, OtaStatus> {
+fn commit_booted(caller: UpdateCaller, booted: Option<UpdateHandoff>, key: Option<&[u8; 32]>) -> Result<u32, OtaStatus> {
     let proof = booted.filter(|t| t.slot < 2).ok_or(OtaStatus::BadPayload)?;
     let key = key.ok_or(OtaStatus::BadSignature)?;
-    let slot = with_store(|s| {
+    let slot = caller.with_store(|s| {
         let mut r = SelfUpdateRecord::read_authenticated(s, key)?;
         let previous = r.generation();
         let slot = proof.confirm(&mut r).map_err(|_| HalError::InvalidArg)?;
@@ -926,6 +1143,43 @@ static TRIAL_DEADLINE_NS: AtomicU64 = AtomicU64::new(0);
 static KEXEC_REQUEST: AtomicU32 = AtomicU32::new(0);
 static KEXEC_REPLY: AtomicU32 = AtomicU32::new(PENDING);
 
+static REBOOT_REQUEST: AtomicU32 = AtomicU32::new(0);
+static REBOOT_REPLY: AtomicU32 = AtomicU32::new(PENDING);
+
+pub(super) fn pal_reboot_mode(mode: u32) -> i32 {
+    if sched_arm64::thread_is_rt() != 0 { return -SU_EPERM; }
+    if mode > makepad_os_core::abi::REBOOT_SAFE_MODE { return -SU_EINVAL; }
+    let _busy = match SelfUpdateBusy::take() { Ok(b) => b, Err(e) => return e };
+    REBOOT_REPLY.store(PENDING, Ordering::Release);
+    // Zero is idle, including when the requested mode is REBOOT_NORMAL (zero).
+    REBOOT_REQUEST.store(mode + 1, Ordering::Release);
+    wait_request(&REBOOT_REQUEST, &REBOOT_REPLY)
+}
+
+fn poll_reboot_request(link: &mut Link) {
+    use makepad_os_core::abi::{REBOOT_NORMAL, REBOOT_SAFE_MODE, REBOOT_STOCK_ANDROID};
+    let Some(mode) = REBOOT_REQUEST.swap(0, Ordering::AcqRel).checked_sub(1) else { return };
+    let wall = pal_arm64::wall_clock_secs_kernel();
+    let result = match mode {
+        REBOOT_NORMAL => {
+            let _ = with_store_kicking(|s| s.flush());
+            Ok(())
+        }
+        REBOOT_STOCK_ANDROID => with_installed_stage1(|mmc, table|
+            boot_control::revert_to_stock_android(mmc, table, BootReason::UserRequestedRevert, wall)).map(|_| stock_chirps()),
+        REBOOT_SAFE_MODE => with_installed_stage1(|mmc, table| boot_control::arm_safe_mode_next(mmc, table, wall)).map(|_| ()),
+        _ => Err(SocError::InvalidArg),
+    };
+    let rc = match result {
+        Ok(()) => kexec::quiesce_and_reset(&mut link.nic),
+        Err(SocError::NoDevice) => -19,
+        Err(SocError::InvalidArg) => -SU_EINVAL,
+        Err(_) => -SU_EIO,
+    };
+    REBOOT_REPLY.store(rc as u32, Ordering::Release);
+    sched_arm64::futex_wake(REBOOT_REPLY.as_ptr(), u32::MAX);
+}
+
 /// The trial budget is bound to the generation of the attempt it was written for, so a later
 /// trial pushed over the network (which writes none) never inherits it.
 fn start_trial_deadline<D: BlockDevice>(s: &mut Store<'_, D>, generation: u64) {
@@ -961,8 +1215,8 @@ fn ota_errno(e: OtaStatus) -> i32 {
     }
 }
 
-fn read_journal(key: &[u8; 32]) -> Result<SelfUpdateRecord, i32> {
-    match with_store(|s| SelfUpdateRecord::read_authenticated(s, key)) {
+fn read_journal(caller: UpdateCaller, key: &[u8; 32]) -> Result<SelfUpdateRecord, i32> {
+    match caller.with_store(|s| SelfUpdateRecord::read_authenticated(s, key)) {
         Ok(r) => Ok(r),
         Err(HalError::NotFound) => Ok(SelfUpdateRecord::default()),
         Err(_) => Err(-SU_EIO),
@@ -989,7 +1243,7 @@ pub extern "C" fn kernel_self_update_stage(img: *const u8, len: usize, expected_
             kprintln!("[self-update] stage refused: {:?}", e);
             e.errno()
         })?;
-        let mut record = read_journal(&key)?;
+        let mut record = read_journal(UpdateCaller::Background, &key)?;
         let running = BOOTED.lock().map(|t| t.slot).filter(|&s| s < 2);
         let slot = record.stage_target(running).map_err(|_| -SU_EBUSY)?;
         let epoch = pal_arm64::boot_epoch();
@@ -1007,23 +1261,27 @@ pub extern "C" fn kernel_self_update_kexec(trial_timeout_ms: u32) -> i32 {
     };
     KEXEC_REPLY.store(PENDING, Ordering::Release);
     KEXEC_REQUEST.store(trial_timeout_ms.max(1), Ordering::Release);
+    wait_request(&KEXEC_REQUEST, &KEXEC_REPLY)
+}
+
+fn wait_request(request: &AtomicU32, reply_word: &AtomicU32) -> i32 {
     let deadline = timer::monotonic_ns().saturating_add(REQUEST_TAKEN_NS);
     loop {
-        let reply = KEXEC_REPLY.load(Ordering::Acquire);
+        let reply = reply_word.load(Ordering::Acquire);
         if reply != PENDING {
             return reply as i32;
         }
         let now = timer::monotonic_ns();
         let wait = if now >= deadline {
             // Not taken in time: withdraw it. Taken: the responder answers or jumps.
-            if KEXEC_REQUEST.swap(0, Ordering::AcqRel) != 0 {
+            if request.swap(0, Ordering::AcqRel) != 0 {
                 return -SU_ETIMEDOUT;
             }
             -1
         } else {
             (deadline - now) as i64
         };
-        sched_arm64::futex_wait(KEXEC_REPLY.as_ptr(), PENDING, wait);
+        sched_arm64::futex_wait(reply_word.as_ptr(), PENDING, wait);
     }
 }
 
@@ -1034,7 +1292,7 @@ pub extern "C" fn kernel_self_update_commit() -> i32 {
     };
     let key = *SELF_UPDATE_KEY_MATERIAL.lock();
     let booted = *BOOTED.lock();
-    match commit_booted(booted, key.as_ref()) {
+    match commit_booted(UpdateCaller::Background, booted, key.as_ref()) {
         Ok(slot) => {
             kprintln!("[self-update] committed slot {}", slot);
             slot as i32
@@ -1048,7 +1306,7 @@ pub extern "C" fn kernel_self_update_status(out: *mut SelfUpdateStatus) -> i32 {
         return -SU_EINVAL;
     }
     let Some(key) = *SELF_UPDATE_KEY_MATERIAL.lock() else { return -SU_EPERM };
-    match read_journal(&key) {
+    match read_journal(UpdateCaller::Background, &key) {
         Ok(r) => {
             unsafe { out.write_unaligned(r.status(TRIAL_DEADLINE_NS.load(Ordering::Acquire) != 0)) };
             0
@@ -1075,7 +1333,7 @@ impl Board<'_> {
             return -SU_EBUSY;
         }
         let Some(key) = self.ota_key.as_ref() else { return -SU_EPERM };
-        let mut r = match read_journal(key) {
+        let mut r = match read_journal(UpdateCaller::Responder, key) {
             Ok(r) if r.phase() == UpdatePhase::Verified => r,
             Ok(_) => return -SU_ENOENT,
             Err(e) => return e,
@@ -1087,14 +1345,14 @@ impl Board<'_> {
         if r.arm_trial(1).is_err() {
             return -SU_EIO;
         }
-        if let Err(e) = persist(&r, key) {
+        if let Err(e) = persist(UpdateCaller::Responder, &r, key) {
             return ota_errno(e);
         }
         // Spends the attempt and reads the slot back against its digest.
         let mut next = match select_boot(key, |_| None) {
             Ok(BootTarget::Image(n)) if n.slot == slot => n,
             Ok(BootTarget::Image(NextImage { record: Some(r), .. }) | BootTarget::Factory(Some(r))) => {
-                let _ = persist(&r, key);
+                let _ = persist(UpdateCaller::Responder, &r, key);
                 kprintln!("[self-update] slot {} could not be read back: rolled back", slot);
                 return -SU_EIO;
             }
@@ -1107,17 +1365,17 @@ impl Board<'_> {
         let mut budget = [0; 12];
         budget[..4].copy_from_slice(&budget_ms.to_le_bytes());
         budget[4..].copy_from_slice(&generation.to_le_bytes());
-        let saved = checked.map_err(|e| e.errno()).and_then(|_| with_store(|s| s.put_kv(TRIAL_TIMEOUT_KEY, &budget)).map_err(|_| -SU_EIO));
+        let saved = checked.map_err(|e| e.errno()).and_then(|_| with_store_kicking(|s| s.put_kv(TRIAL_TIMEOUT_KEY, &budget)).map_err(|_| -SU_EIO));
         let handoff = saved.and_then(|()| self.prepare_handoff(&next).map_err(ota_errno));
         match handoff {
             Ok(plan) => {
                 kprintln!("[self-update] trial kexec into slot {}, {} ms to commit", slot, budget_ms);
-                kexec::exec_arm64_image(&mut link.nic, plan)
+                link.exec_image(plan)
             }
             Err(e) => {
                 if let Some(r) = next.record.as_mut() {
                     let _ = r.reject_trial(SU_EIO as u32);
-                    let _ = persist(r, key);
+                    let _ = persist(UpdateCaller::Responder, r, key);
                 }
                 kprintln!("[self-update] trial kexec into slot {} failed ({}): rolled back", slot, e);
                 e

@@ -520,7 +520,7 @@ pub fn serialize_computed_property_with_grid_range(
         "list-style" => crate::counters::format_list_style(
             &keyword(i.list_style_type),
             crate::props_ext::computed_str(b, i, PropId::ListStylePosition),
-            crate::props_ext::computed_str(b, i, PropId::ListStyleImage),
+            &crate::props_ext::computed_color(b, i, PropId::ListStyleImage),
         ),
         "border-collapse" => keyword(i.border_collapse),
         "table-layout" => keyword(b.table_layout),
@@ -536,7 +536,7 @@ pub fn serialize_computed_property_with_grid_range(
         "appearance" => if b.appearance_none { "none" } else { "auto" }.into(),
         "font-family" => i.font_family.join(", "),
         "font-size" => px(i.font_size),
-        "font-weight" => i.font_weight.to_string(),
+        "font-weight" => i.computed_font_weight().to_string(),
         "font-style" => i.ext.as_ref().and_then(|e| e.extra(PropId::FontStyle)).map(str::to_owned)
             .unwrap_or_else(|| (if i.font_italic { "italic" } else { "normal" }).into()),
         "line-height" => match i.line_height {
@@ -547,7 +547,7 @@ pub fn serialize_computed_property_with_grid_range(
         "font" => format!(
             "{}{} {} / {} {}",
             if i.font_italic { "italic " } else { "" },
-            i.font_weight,
+            i.computed_font_weight(),
             px(i.font_size),
             serialize_computed_property(style, border_box, content_box, cb_size, "line-height"),
             i.font_family.join(", ")
@@ -751,15 +751,14 @@ pub fn serialize_computed_property_with_grid_range(
         }
         "grid-template-columns" | "grid-template-rows" => {
             let cols = key == "grid-template-columns";
-            let prop_id = if cols { PropId::GridTemplateColumns } else { PropId::GridTemplateRows };
-            if let Some(sub) = b.ext.as_ref().and_then(|e| e.extra(prop_id)) {
-                return sub.to_owned();
+            let axis = used_grid.map(|(c, r, ec, er)| if cols { (c, ec) } else { (r, er) });
+            if let Some(sub) = crate::grid_shorthand::resolved_subgrid(b, cols, axis.clone(), content_box.is_some()) {
+                return sub;
             }
             let entries = if cols { &b.grid_template_columns } else { &b.grid_template_rows };
             let rnames = b.ext.as_ref().and_then(|e| {
                 if cols { e.grid_col_repeat_names.as_deref() } else { e.grid_row_repeat_names.as_deref() }
             });
-            let axis = used_grid.map(|(c, r, ec, er)| if cols { (c, ec) } else { (r, er) });
             let laid_out = !entries.is_empty() || axis.as_ref().is_some_and(|(sizes, _)| !sizes.is_empty());
             match content_box {
                 Some(cb) if matches!(b.display, Display::Grid | Display::InlineGrid) && laid_out => match axis {
@@ -768,9 +767,14 @@ pub fn serialize_computed_property_with_grid_range(
                         let end = explicit.end.min(sizes.len());
                         let start = explicit.start.min(end);
                         let mut out: Vec<String> = sizes[..start].iter().map(|v| px(*v)).collect();
-                        let middle = used_tracks(entries, &sizes[start..end], rnames);
-                        if !middle.is_empty() {
-                            out.push(middle);
+                        if entries.is_empty() {
+                            // Explicit tracks made by `grid-template-areas` alone have no entries.
+                            out.extend(sizes[start..end].iter().map(|v| px(*v)));
+                        } else {
+                            let middle = used_tracks(entries, &sizes[start..end], rnames);
+                            if !middle.is_empty() {
+                                out.push(middle);
+                            }
                         }
                         out.extend(sizes[end..].iter().map(|v| px(*v)));
                         out.join(" ")

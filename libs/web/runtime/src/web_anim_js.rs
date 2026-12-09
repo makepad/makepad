@@ -10,7 +10,7 @@ use crate::session::{Events, PageSession};
 use crate::web_anim_engine::{default_web_spec, keyframe_css_prop, parse_keyframes, parse_timing};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, JsContext, JsValue, NativeCallback, ObjId, ObjectKind};
+use makepad_js::{GcTracer, JsContext, JsValue, NativeCallback, ObjId};
 use makepad_web_css::{AnimationDirection, AnimationFillMode, AnimationIterationCount, AnimationSpec};
 use makepad_web_dom::NodeId;
 use std::collections::{HashMap, HashSet};
@@ -191,7 +191,7 @@ fn wrap_effect_for_anim(vm: &mut Vm, h: &mut WebHost, anim_id: u64) -> JsValue {
 fn doc_timeline(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
     with_host(cx, |vm, h| {
         if let Some(obj) = h.web_anim.timeline_obj { return Ok(JsValue::from_obj(obj)); }
-        let obj = vm.alloc_object(Some(h.protos["DocumentTimeline"]), ObjectKind::Ordinary);
+        let obj = vm.alloc_ordinary(Some(h.protos["DocumentTimeline"]));
         h.web_anim.timeline_obj = Some(obj);
         Ok(JsValue::from_obj(obj))
     })
@@ -263,7 +263,7 @@ fn elem_animate(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> JsResult<JsVal
 // ----- Constructors -----
 
 fn new_document_timeline(cx: &mut JsContext, _: JsValue, _: &[JsValue]) -> JsResult<JsValue> {
-    with_host(cx, |vm, h| Ok(JsValue::from_obj(vm.alloc_object(Some(h.protos["DocumentTimeline"]), ObjectKind::Ordinary))))
+    with_host(cx, |vm, h| Ok(JsValue::from_obj(vm.alloc_ordinary(Some(h.protos["DocumentTimeline"])))))
 }
 
 fn new_playback_event(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {

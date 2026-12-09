@@ -18,10 +18,10 @@ use crate::js_host::WebHost;
 use crate::observers_js::mapped_rect;
 use crate::session::PageSession;
 use crate::tree_build::{
-    build_input, compute_styles, dom_node, flat_kids, layout_id, presentational_hints,
+    base_style_engine, build_input, compute_styles, dom_node, flat_kids, layout_id, presentational_hints,
     BuildContext, Pictures, Styles,
 };
-use makepad_web_css::{parse_stylesheet, Display, Overflow, StyleEngine, ViewportCtx, Visibility};
+use makepad_web_css::{parse_stylesheet, Display, Overflow, ViewportCtx, Visibility};
 use makepad_web_dom::{Dom, ElementData, Namespace, NodeData, NodeId, PseudoState};
 use makepad_web_layout::{compute_layout, LayoutNodeId, PaintableTree};
 use makepad_web_net::Url;
@@ -53,8 +53,7 @@ pub(crate) fn layout_iframe_doc(
         .map(|idx| mapped_rect(&host.paint_tree, idx, host.paint_tree.nodes[idx].content_box, None))
         .unwrap_or(iframe_bounds);
     let vp_size = Size::new(content_rect.width.max(1.0), content_rect.height.max(1.0));
-    let mut engine = StyleEngine::new();
-    engine.add_author_stylesheet(presentational_hints(dom, frame_doc));
+    let mut engine = base_style_engine(&presentational_hints(dom, frame_doc));
     for n in dom.descendants(frame_doc) {
         if dom.is_element(n, Namespace::Html, "style") {
             engine.add_author_stylesheet(parse_stylesheet(&dom.text_content(n)));
@@ -853,7 +852,13 @@ impl PageSession {
     }
 
     pub(crate) fn build_snapshot_record(&mut self, filter: &WebA11yFilter, record_refs: bool, measurer: &mut dyn TextMeasurer) -> SnapshotRecord {
-        if self.host.dirty.style || self.host.dirty.layout_pending() || self.host.dirty.engine || self.host.dirty.hints || self.host.dirty.layout_approx {
+        if self.host.dirty.style
+            || self.host.dirty.layout_pending()
+            || self.host.dirty.engine
+            || self.host.dirty.hints
+            || self.host.dirty.has_layout_approx()
+            || self.host.page.generation != Some(self.host.page.dom.generation())
+        {
             self.host.flush_layout(measurer);
         }
         let start_node = filter.root.as_ref().and_then(|loc| self.resolve_locator_target(loc, true, measurer).ok().map(|t| t.dom_node));

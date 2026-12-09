@@ -4,7 +4,7 @@ use makepad_os_core::apple_silicon::{
     l1_index_16k, l2_index_16k, l3_index_16k, l2_block_desc_16k, l3_page_desc_16k,
     BLOCK_SIZE_32M, PAGE_SIZE_16K,
 };
-use makepad_os_core::arm64::{desc_is_wx, PteFlags, DESC_TABLE_OR_PAGE, DESC_VALID};
+use makepad_os_core::arm64::{desc_is_wx, PteFlags, DESC_PXN, DESC_SW_OWNED, DESC_TABLE_OR_PAGE, DESC_VALID};
 use makepad_os_core::dtb::{DtbMemRegion, DTB_MAX_REGIONS};
 use makepad_os_core::hal::HalError;
 
@@ -61,10 +61,40 @@ struct Tables16k<B> {
     jit_offset: u64,
 }
 
+impl<B: TableBacking> makepad_os_core::paging::copy_tables::Tables for Tables16k<B> {
+    unsafe fn child(&self, parent: u64, slot: usize) -> Result<Option<u64>> {
+        let d = self.mem.read((parent, slot));
+        if d == 0 { Ok(None) } else if d & 3 == 3 { Ok(Some(d & DESC_16K_ADDR_MASK)) } else { Err(HalError::AlreadyMapped) }
+    }
+    fn alloc_zeroed(&mut self) -> Option<u64> { self.mem.alloc_zeroed_frame().ok() }
+    fn free(&mut self, pa: u64) { self.mem.free_frame(pa); }
+    unsafe fn link(&mut self, parent: u64, slot: usize, child: u64) {
+        self.mem.dsb_ishst();
+        self.mem.write((parent, slot), child | 3);
+    }
+}
+
 impl<B: TableBacking> Tables16k<B> {
     const fn new(mem: B, low: u64, high: u64) -> Self {
         Self { mem, low, high, usable: [EMPTY; DTB_MAX_REGIONS], usable_len: 0,
             mmio: [(0, 0, PteFlags::DeviceMmio, 0); 64], mmio_count: 0, mmio_next_va: DEVICES, jit_offset: 0 }
+    }
+
+    fn prepare_copy_tables(&mut self, plan: &mut makepad_os_core::paging::copy_tables::Plan, base: u64, end: u64) -> Result<()> {
+        let root = self.root(base)?;
+        if self.root(end - 1)? != root { return Err(HalError::InvalidArg); }
+        unsafe { plan.prepare(self, root, base, end)?; }
+        self.publish();
+        Ok(())
+    }
+
+    fn publish_copy_pages(&mut self, base: u64, frames: &[u64], flags: Option<PteFlags>) {
+        for (i, &pa) in frames.iter().enumerate() {
+            let desc = flags.map_or(pa | DESC_TABLE_OR_PAGE, |f| l3_page_desc_16k(pa, f));
+            let entry = self.leaf(base + i as u64 * PAGE, false).expect("prepared copy table");
+            self.mem.write(entry, desc | DESC_SW_OWNED);
+        }
+        self.publish();
     }
 
     fn root(&self, va: u64) -> Result<u64> {
@@ -100,7 +130,8 @@ impl<B: TableBacking> Tables16k<B> {
 
     fn install(&mut self, entry: Entry, desc: u64) -> Result<()> {
         if desc_is_wx(desc) { return Err(HalError::InvalidArg); }
-        if self.mem.read(entry) & DESC_VALID != 0 { return Err(HalError::AlreadyMapped); }
+        let old = self.mem.read(entry);
+        if old & DESC_VALID != 0 || old & 3 == DESC_TABLE_OR_PAGE { return Err(HalError::AlreadyMapped); }
         self.mem.write(entry, desc);
         Ok(())
     }
@@ -121,25 +152,39 @@ impl<B: TableBacking> Tables16k<B> {
         self.map_raw_desc_checked(va, l3_page_desc_16k(pa, flags))
     }
 
-    fn replace(&mut self, va: u64, flags: Option<PteFlags>) -> Result<u64> {
+    fn replace(&mut self, va: u64, flags: Option<PteFlags>, retain: bool) -> Result<u64> {
         let entry = self.leaf(va, false)?;
         let old = self.mem.read(entry);
-        if old & 3 != 3 { return Err(HalError::NotMapped); }
+        let valid = old & 3 == 3;
+        let retained = old & 3 == DESC_TABLE_OR_PAGE;
+        if !valid && !retained { return Err(HalError::NotMapped); }
         let pa = old & DESC_16K_ADDR_MASK;
-        let new = flags.map(|flags| l3_page_desc_16k(pa, flags));
-        if new.is_some_and(desc_is_wx) { return Err(HalError::InvalidArg); }
-        self.mem.write(entry, 0);
-        self.mem.dsb_ishst();
-        self.mem.invalidate(va);
-        if let Some(desc) = new {
+        let new = match flags {
+            Some(flags) => {
+                let d = l3_page_desc_16k(pa, flags);
+                if desc_is_wx(d) { return Err(HalError::InvalidArg); }
+                Some(d | (old & DESC_SW_OWNED))
+            }
+            None if retain => Some(pa | DESC_TABLE_OR_PAGE | (old & DESC_SW_OWNED)),
+            None => None,
+        };
+        if valid {
+            self.mem.write(entry, if flags.is_none() && retain { new.unwrap() } else { 0 });
+            self.mem.dsb_ishst();
+            self.mem.invalidate(va);
+        } else if flags.is_none() && !retain {
+            self.mem.write(entry, 0);
+        }
+        if let Some(desc) = new.filter(|_| flags.is_some()) {
             self.mem.write(entry, desc);
             self.publish();
         }
         Ok(pa)
     }
 
-    fn unmap_page(&mut self, va: u64) -> Result<u64> { self.replace(va, None) }
-    fn set_flags(&mut self, va: u64, flags: PteFlags) -> Result<()> { self.replace(va, Some(flags)).map(|_| ()) }
+    fn unmap_page(&mut self, va: u64) -> Result<u64> { self.replace(va, None, false) }
+    fn set_flags(&mut self, va: u64, flags: PteFlags) -> Result<()> { self.replace(va, Some(flags), false).map(|_| ()) }
+    fn retain_none(&mut self, va: u64) -> Result<()> { self.replace(va, None, true).map(|_| ()) }
 
     fn translate(&self, va: u64) -> Option<(u64, u64)> {
         let l1 = self.mem.read((self.root(va).ok()?, l1_index_16k(va)));
@@ -275,6 +320,15 @@ impl<B: TableBacking> Tables16k<B> {
         }
     }
 
+    fn ensure_ttbr0_exec_page(&mut self, pa: u64) -> Result<()> {
+        if pa == 0 || pa & (PAGE - 1) != 0 || !va_is_low_47(pa) { return Err(HalError::InvalidArg); }
+        match self.translate(pa) {
+            Some((mapped, desc)) if mapped == pa && !desc_is_wx(desc) && desc & DESC_PXN == 0 => Ok(()),
+            Some(_) => Err(HalError::AlreadyMapped),
+            None => self.map_ttbr0_trampoline(pa),
+        }
+    }
+
     fn map_ttbr0_trampoline(&mut self, pa: u64) -> Result<()> {
         if pa == 0 || pa & (PAGE - 1) != 0 || !va_is_low_47(pa) { return Err(HalError::InvalidArg); }
         self.map_page(pa, pa, PteFlags::KernelRx)
@@ -355,7 +409,7 @@ mod hardware {
         fn invalidate(&mut self, va: u64) {
             unsafe { asm!("tlbi vaae1is, {}", "dsb ish", "isb", in(reg) (va >> 12) & 0xfff_ffff_ffff, options(nostack)) };
         }
-        fn invalidate_all(&mut self) { unsafe { asm!("tlbi vmalle1", "dsb ish", "isb", options(nostack)) }; }
+        fn invalidate_all(&mut self) { unsafe { asm!("tlbi vmalle1is", "dsb ish", "isb", options(nostack)) }; }
         fn isb(&mut self) { unsafe { asm!("isb", options(nostack)) }; }
     }
 
@@ -375,13 +429,22 @@ mod hardware {
     pub fn map_direct_regions(usable: &[DtbMemRegion]) -> core::result::Result<usize, &'static str> {
         LOCK.lock().map_direct_regions(usable)
     }
+    pub fn prepare_copy_tables(plan: &mut makepad_os_core::paging::copy_tables::Plan, base: u64, end: u64) -> Result<()> {
+        LOCK.lock().prepare_copy_tables(plan, base, end)
+    }
+
+    pub fn publish_copy_pages(base: u64, frames: &[u64], flags: Option<PteFlags>) {
+        LOCK.lock().publish_copy_pages(base, frames, flags);
+    }
     pub fn map_page(va: u64, pa: u64, flags: PteFlags) -> Result<()> { LOCK.lock().map_page(va, pa, flags) }
     pub fn unmap_page(va: u64) -> Result<u64> { LOCK.lock().unmap_page(va) }
     pub fn set_flags(va: u64, flags: PteFlags) -> Result<()> { LOCK.lock().set_flags(va, flags) }
+    pub fn retain_none(va: u64) -> Result<()> { LOCK.lock().retain_none(va) }
     pub fn translate(va: u64) -> Option<(u64, u64)> { LOCK.lock().translate(va) }
     pub fn map_mmio_16k(pa: u64, size: u64, flags: PteFlags) -> Option<u64> { LOCK.lock().map_mmio_16k(pa, size, flags) }
     pub fn alloc_jit_rx_rw(pages: usize) -> Result<JitSlab> { LOCK.lock().alloc_jit_rx_rw(pages) }
     pub fn free_jit_rx_rw(slab: JitSlab) { LOCK.lock().free_jit_rx_rw(slab); }
+    pub fn ensure_ttbr0_exec_page(pa: u64) -> Result<()> { LOCK.lock().ensure_ttbr0_exec_page(pa) }
     pub fn map_ttbr0_trampoline(pa: u64) -> Result<()> { LOCK.lock().map_ttbr0_trampoline(pa) }
     pub fn verify_wx_rejected() -> bool {
         LOCK.lock().map_raw_desc_checked(APPLE_JIT_RX_BASE, 3) == Err(HalError::InvalidArg)
@@ -405,7 +468,7 @@ mod hardware {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use makepad_os_core::arm64::{DESC_AP_RO, DESC_PXN};
+    use makepad_os_core::arm64::DESC_AP_RO;
     use std::collections::{BTreeMap, BTreeSet};
 
     #[derive(Debug, PartialEq)]
@@ -441,6 +504,53 @@ mod tests {
     }
 
     #[test]
+    fn m2_apple_mmu_ensure_ttbr0_exec_page_reuses_32m_block_and_maps_16k() {
+        let mut m = Tables16k::new(Mock { next: PAGE * 2, ..Mock::default() }, PAGE, PAGE * 2);
+        let entry = m.level2(PAGE, true).unwrap();
+        m.mem.write(entry, l2_block_desc_16k(0, PteFlags::KernelRx));
+        m.mem.events.clear();
+        assert_eq!(m.ensure_ttbr0_exec_page(PAGE), Ok(()));
+        assert!(m.mem.events.is_empty());
+        assert_eq!(m.ensure_ttbr0_exec_page(BLOCK_SIZE_32M), Ok(()));
+        assert_eq!(m.translate(BLOCK_SIZE_32M), Some((BLOCK_SIZE_32M, l3_page_desc_16k(BLOCK_SIZE_32M, PteFlags::KernelRx))));
+        let rw = BLOCK_SIZE_32M + PAGE;
+        m.map_page(rw, rw, PteFlags::KernelRw).unwrap();
+        assert_eq!(m.ensure_ttbr0_exec_page(rw), Err(HalError::AlreadyMapped));
+        for pa in [0, PAGE + 1, KERNEL] { assert_eq!(m.ensure_ttbr0_exec_page(pa), Err(HalError::InvalidArg)); }
+    }
+
+    #[test]
+    fn copy_table_oom_leaves_fixed_mapping_intact() {
+        let mut m = Tables16k::new(Mock { next: PAGE * 2, ..Mock::default() }, PAGE, PAGE * 2);
+        // Crossing an L1 boundary needs both an L2 and an L3 table on the right.
+        let base = (1 << 36) - PAGE;
+        let old = 1 << 40;
+        m.map_page(base, old, PteFlags::KernelRo).unwrap();
+        let original = m.mem.entries.clone();
+        let mut plan = makepad_os_core::paging::copy_tables::Plan::new(2 * PAGE, PAGE).unwrap();
+        m.mem.fail_frame = Some(1);
+        assert_eq!(m.prepare_copy_tables(&mut plan, base, base + 2 * PAGE), Err(HalError::OutOfMemory));
+        assert_eq!(m.mem.entries, original);
+        assert!(m.mem.frames.is_empty());
+        m.mem.fail_frame = None;
+        m.prepare_copy_tables(&mut plan, base, base + 2 * PAGE).unwrap();
+        assert_eq!(m.unmap_page(base), Ok(old));
+        let fresh = [old + PAGE, old + 2 * PAGE];
+        m.mem.events.clear();
+        m.publish_copy_pages(base, &fresh, None);
+        for (i, pa) in fresh.into_iter().enumerate() {
+            let va = base + i as u64 * PAGE;
+            let leaf = m.leaf(va, false).unwrap();
+            assert!(m.mem.events.contains(&Event::Write(leaf, pa | DESC_SW_OWNED | DESC_TABLE_OR_PAGE)));
+            assert!(!m.mem.events.iter().any(|e| matches!(e, Event::Write(at, d) if *at == leaf && d & DESC_VALID != 0)));
+            assert_eq!(m.translate(va), None);
+            m.set_flags(va, PteFlags::KernelRo).unwrap();
+            assert_eq!(m.translate(va).unwrap().0, pa);
+            assert_eq!(m.unmap_page(va), Ok(pa));
+        }
+    }
+
+    #[test]
     fn m1_apple_mmu_16k_map_unmap_wx_rejection_and_jit_alias() {
         let mut m = Tables16k::new(Mock { next: PAGE * 2, ..Mock::default() }, PAGE, PAGE * 2);
         let pa = 1 << 40;
@@ -452,6 +562,13 @@ mod tests {
         let ro = l3_page_desc_16k(pa, PteFlags::KernelRo);
         assert_eq!(m.mem.events, [Event::Write(leaf, 0), Event::StoreBarrier, Event::Invalidate(KERNEL),
             Event::Write(leaf, ro), Event::StoreBarrier, Event::Isb]);
+        // PROT_NONE retention keeps the physical frame inaccessible until restored or unmapped.
+        m.retain_none(KERNEL).unwrap();
+        assert_eq!(m.translate(KERNEL), None);
+        assert_eq!(m.map_page(KERNEL, pa, PteFlags::KernelRw), Err(HalError::AlreadyMapped));
+        m.set_flags(KERNEL, PteFlags::KernelRo).unwrap();
+        assert_eq!(m.translate(KERNEL + 135).unwrap().0, pa + 135);
+        m.retain_none(KERNEL).unwrap();
         assert_eq!(m.unmap_page(KERNEL), Ok(pa));
         assert_eq!(m.translate(KERNEL), None);
         m.mem.events.clear();

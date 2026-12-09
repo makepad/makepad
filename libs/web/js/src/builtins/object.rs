@@ -425,8 +425,8 @@ pub(crate) fn lock(vm: &mut Vm, obj: ObjId, freeze: bool) {
     }
     vm.heap.obj_mut(obj).set_extensible(false);
     if freeze {
-        if let ObjectKind::Array { length_writable, .. } = &mut vm.heap.obj_mut(obj).kind {
-            *length_writable = false;
+        if let Some(array) = vm.array_data_mut(obj) {
+            array.length_writable = false;
         }
     }
     if is_proto {
@@ -437,11 +437,11 @@ pub(crate) fn lock(vm: &mut Vm, obj: ObjId, freeze: bool) {
 /// Freezing a mapped `arguments` object fixes each index at its
 /// parameter's current value and ends the links.
 fn unmap_arguments(vm: &mut Vm, obj: ObjId) {
-    let ObjectKind::Arguments { map } = &vm.heap.obj(obj).kind else { return };
+    let ObjectKind::Arguments(map) = &vm.heap.obj(obj).kind else { return };
     let keys: Vec<Atom> =
         (0..map.len()).filter(|&i| map[i].is_some()).filter_map(|i| Atom::from_index(i as u32)).collect();
     let live: Vec<_> = keys.iter().map(|&k| (k, vm.get_own(obj, k))).collect();
-    if let ObjectKind::Arguments { map } = &mut vm.heap.obj_mut(obj).kind {
+    if let ObjectKind::Arguments(map) = &mut vm.heap.obj_mut(obj).kind {
         map.clear();
     }
     for (key, prop) in live {
@@ -460,8 +460,8 @@ fn is_locked(vm: &Vm, obj: ObjId, frozen: bool) -> bool {
     if o.extensible() || has_typed_elements(vm, obj) {
         return false;
     }
-    if let ObjectKind::Array { elements, length_writable, .. } = &o.kind {
-        if (frozen && *length_writable) || elements.iter().any(|v| !v.is_hole()) {
+    if let Some(array) = vm.array_data(obj) {
+        if (frozen && array.length_writable) || array.elements.iter().any(|v| !v.is_hole()) {
             return false;
         }
     }
@@ -591,10 +591,10 @@ pub(super) fn to_string(cx: &mut JsContext<'_>, this: JsValue, _args: &[JsValue]
                 _ if is_array => "Array",
                 _ if cx.vm.is_callable(this) => "Function",
                 Some(ObjectKind::Error) => "Error",
-                Some(ObjectKind::Arguments { .. }) => "Arguments",
+                Some(ObjectKind::Arguments(_)) => "Arguments",
                 Some(ObjectKind::RegExp(_)) => "RegExp",
                 Some(ObjectKind::Date(_)) => "Date",
-                Some(ObjectKind::ArrayBuffer{..}) => "ArrayBuffer",
+                Some(ObjectKind::ArrayBuffer(_)) => "ArrayBuffer",
                 Some(ObjectKind::DataView{..}) => "DataView",
                 Some(ObjectKind::TypedArray{kind,..}) => kind.name(),
                 Some(ObjectKind::BoxedPrimitive(p)) if p.is_string() => "String",

@@ -32,7 +32,23 @@ struct RawPcm {
 
 /// Decode an encoded audio file/buffer and resample it to `target_sample_rate`, enforcing
 /// `max_decoded_bytes` both before and after resampling.
+///
+/// W3C `decodeAudioData` rejects with `EncodingError` for data it cannot turn into an
+/// `AudioBuffer`, so a result over the size limit or over `AudioBuffer.length` (an
+/// `unsigned long`) is an `EncodingError` too.
 pub fn decode_audio_data(
+    bytes: &[u8],
+    target_sample_rate: f32,
+    max_decoded_bytes: usize,
+    aac_decoder: Option<&dyn AacPacketDecoder>,
+) -> Result<AudioBufferData, AudioError> {
+    decode_to_buffer(bytes, target_sample_rate, max_decoded_bytes, aac_decoder).map_err(|e| match e {
+        AudioError::QuotaExceeded(m) => AudioError::Encoding(m),
+        e => e,
+    })
+}
+
+fn decode_to_buffer(
     bytes: &[u8],
     target_sample_rate: f32,
     max_decoded_bytes: usize,
@@ -92,6 +108,11 @@ pub fn decode_audio_data(
             / (raw.sample_rate as f64))
             .round()
             .max(1.0) as usize;
+        if dst_frames > u32::MAX as usize {
+            return Err(AudioError::Encoding(format!(
+                "resampled length {dst_frames} exceeds AudioBuffer.length"
+            )));
+        }
         let dst_bytes = dst_frames
             .checked_mul(raw.channels)
             .and_then(|n| n.checked_mul(4))

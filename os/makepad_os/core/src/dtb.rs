@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Flattened device tree (FDT/DTB v17) parser: zero allocation, bounds-checked, big-endian.
 //! Enough for boot discovery on QEMU `virt`, Raspberry Pi 5 (BCM2712) and Apple Silicon (m1n1):
 //! memory, CPUs, the interrupt controller by `compatible`, and a `simple-framebuffer`.
@@ -615,6 +616,226 @@ impl<'a> DtbView<'a> {
     }
 }
 
+#[cfg(any(test, feature = "alloc", feature = "phys-mmio"))]
+pub use patch::patch_chosen_bootargs;
+
+#[cfg(any(test, feature = "alloc", feature = "phys-mmio"))]
+mod patch {
+    // The bare-metal kernel selects phys-mmio and supplies its own global allocator.
+    extern crate alloc;
+    use super::DtbView;
+    use alloc::{string::String, vec::Vec};
+
+    fn overlaps((base, end): (u64, u64), (lo, hi): (u64, u64)) -> bool {
+        lo < hi && base < hi && lo < end
+    }
+
+    fn word(bytes: &[u8], at: usize) -> Option<usize> {
+        Some(u32::from_be_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize)
+    }
+
+    fn cstr(bytes: &[u8], at: usize) -> Option<&[u8]> {
+        let tail = bytes.get(at..)?;
+        tail.get(..tail.iter().position(|&b| b == 0)?)
+    }
+
+    struct Fdt<'a> {
+        bytes: &'a [u8],
+        reservations: &'a [u8],
+        tree: &'a [u8],
+        names: &'a [u8],
+    }
+
+    impl<'a> Fdt<'a> {
+        fn read(bytes: &'a [u8]) -> Option<Self> {
+            let bytes = bytes.get(..word(bytes, 4)?)?;
+            let st = word(bytes, 8)?;
+            let names = word(bytes, 12)?;
+            let reserve = word(bytes, 16)?;
+            let version = word(bytes, 20)?;
+            let (header_len, tree_len) = match version {
+                16 => (36, names.checked_sub(st)?),
+                17 => (40, word(bytes, 36)?),
+                _ => return None,
+            };
+            if word(bytes, 0)? != 0xd00dfeed
+                || word(bytes, 24)? > version
+                || st.min(names).min(reserve) < header_len
+                || st % 4 != 0
+                || reserve % 8 != 0
+            {
+                return None;
+            }
+            let st_end = st.checked_add(tree_len)?;
+            let names_end = names.checked_add(word(bytes, 32)?)?;
+            let mut r_end = reserve;
+            loop {
+                let pair = bytes.get(r_end..r_end.checked_add(16)?)?;
+                r_end += 16;
+                if pair == [0; 16] {
+                    break;
+                }
+            }
+            let r = (reserve as u64, r_end as u64);
+            let t = (st as u64, st_end as u64);
+            let n = (names as u64, names_end as u64);
+            if overlaps(r, t) || overlaps(r, n) || overlaps(t, n) {
+                return None;
+            }
+            Some(Self {
+                bytes,
+                reservations: &bytes[reserve..r_end],
+                tree: bytes.get(st..st_end)?,
+                names: bytes.get(names..names_end)?,
+            })
+        }
+
+        fn output(&self, extra: usize) -> Option<Vec<u8>> {
+            let mut out = Vec::new();
+            let size = 40usize
+                .checked_add(self.reservations.len())?
+                .checked_add(self.tree.len())?
+                .checked_add(self.names.len())?
+                .checked_add(extra)?;
+            out.try_reserve_exact(size).ok()?;
+            out.extend_from_slice(&self.bytes[..36]);
+            out.resize(40, 0);
+            out.extend_from_slice(self.reservations);
+            Some(out)
+        }
+
+        fn finish(&self, mut out: Vec<u8>, add_name: bool) -> Option<Vec<u8>> {
+            let st = 40 + self.reservations.len();
+            let names = out.len();
+            out.extend_from_slice(self.names);
+            if add_name {
+                out.extend_from_slice(b"bootargs\0");
+            }
+            for (off, value) in [
+                (4, out.len()),
+                (8, st),
+                (12, names),
+                (16, 40),
+                (20, 17),
+                (24, 16),
+                (32, out.len() - names),
+                (36, names - st),
+            ] {
+                out[off..off + 4].copy_from_slice(&u32::try_from(value).ok()?.to_be_bytes());
+            }
+            Some(out)
+        }
+    }
+
+    fn emit_word(out: &mut Vec<u8>, n: usize) -> Option<()> {
+        out.extend_from_slice(&u32::try_from(n).ok()?.to_be_bytes());
+        Some(())
+    }
+
+    fn emit_prop(out: &mut Vec<u8>, name: usize, data: &[u8]) -> Option<()> {
+        emit_word(out, 3)?;
+        emit_word(out, data.len() + 1)?;
+        emit_word(out, name)?;
+        out.extend_from_slice(data);
+        out.push(0);
+        out.resize(out.len().next_multiple_of(4), 0);
+        Some(())
+    }
+
+    /// Rewrite the direct /chosen/bootargs property and optionally remove its initrd addresses.
+    pub fn patch_chosen_bootargs(input: &[u8], strip_initrd: bool, rewrite: impl FnOnce(&str) -> Option<String>) -> Option<Vec<u8>> {
+        let f = Fdt::read(input)?;
+        // DtbView consumes a v17 header with the reservation map before the tree.
+        let normalized;
+        let bytes = if word(f.bytes, 20)? == 17 && word(f.bytes, 16)? < word(f.bytes, 8)? && word(f.bytes, 24)? >= 16 {
+            f.bytes
+        } else {
+            let mut out = f.output(0)?;
+            out.extend_from_slice(f.tree);
+            normalized = f.finish(out, false)?;
+            &normalized
+        };
+        let view = DtbView::parse(bytes).ok()?;
+        let old = match view.top_level("chosen").and_then(|n| n.prop("bootargs")) {
+            Some(p) => {
+                let s = p.value.strip_suffix(&[0])?;
+                if s.contains(&0) {
+                    return None;
+                }
+                core::str::from_utf8(s).ok()?
+            }
+            None => "",
+        };
+        let args = rewrite(old)?;
+        if args.as_bytes().contains(&0) { return None; }
+        let name = f.names.windows(9).position(|w| w == b"bootargs\0");
+        let off = name.unwrap_or(f.names.len());
+        let mut out = f.output(args.len().checked_add(48)?)?;
+        let (mut at, mut depth) = (0, 0usize);
+        let (mut chosen, mut seen_chosen, mut closed_root) = (false, false, false);
+        loop {
+            let start = at;
+            let tag = word(f.tree, at)?;
+            at += 4;
+            match tag {
+                1 => {
+                    let node = cstr(f.tree, at)?;
+                    if depth == 0 && (closed_root || !node.is_empty()) {
+                        return None;
+                    }
+                    at = (at + node.len() + 1).next_multiple_of(4);
+                    out.extend_from_slice(f.tree.get(start..at)?);
+                    if depth == 1 && node == b"chosen" {
+                        if seen_chosen {
+                            return None;
+                        }
+                        chosen = true;
+                        seen_chosen = true;
+                        emit_prop(&mut out, off, args.as_bytes())?;
+                    }
+                    depth += 1;
+                }
+                2 => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 1 {
+                        chosen = false;
+                    }
+                    if depth == 0 {
+                        if !seen_chosen {
+                            emit_word(&mut out, 1)?;
+                            out.extend_from_slice(b"chosen\0\0");
+                            emit_prop(&mut out, off, args.as_bytes())?;
+                            emit_word(&mut out, 2)?;
+                        }
+                        closed_root = true;
+                    }
+                    emit_word(&mut out, 2)?;
+                }
+                3 if depth > 0 => {
+                    let len = word(f.tree, at)?;
+                    let prop = cstr(f.names, word(f.tree, at + 4)?)?;
+                    at = at.checked_add(8)?.checked_add(len)?.checked_next_multiple_of(4)?;
+                    let raw = f.tree.get(start..at)?;
+                    if !(chosen && depth == 2 && (prop == b"bootargs" || strip_initrd && matches!(prop, b"linux,initrd-start" | b"linux,initrd-end")))
+                    {
+                        out.extend_from_slice(raw);
+                    }
+                }
+                4 => emit_word(&mut out, 4)?,
+                9 if depth == 0 && closed_root => {
+                    emit_word(&mut out, 9)?;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        let out = f.finish(out, name.is_none())?;
+        let check = DtbView::parse(&out).ok()?;
+        (check.chosen_bootargs() == Some(args.as_str()) && (!strip_initrd || check.chosen_initrd().is_none())).then_some(out)
+    }
+
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,6 +917,34 @@ mod tests {
             out.extend_from_slice(&self.structs);
             out.extend_from_slice(&self.strings);
             out
+        }
+    }
+
+    #[test]
+    fn patch_chosen_preserves_reservations_and_rewrites_bootargs() {
+        for version in [16u32, 17] {
+            for (chosen, bootargs) in [(false, false), (true, false), (true, true)] {
+                let mut b = FdtBuilder::default();
+                b.rsv.push((0x2000, 0x3000));
+                b.begin("");
+                if chosen {
+                    b.begin("chosen").cells("linux,initrd-start", &[0x4000]).cells("linux,initrd-end", &[0x5000]);
+                    if bootargs { b.text("bootargs", "quiet"); }
+                    b.end();
+                }
+                let mut blob = b.end().finish();
+                blob[20..24].copy_from_slice(&version.to_be_bytes());
+                for strip in [true, false] {
+                    let out = patch_chosen_bootargs(&blob, strip, |old| {
+                        assert_eq!(old, if bootargs { "quiet" } else { "" });
+                        Some("mkp_chained=1".into())
+                    }).unwrap();
+                    let view = DtbView::parse(&out).unwrap();
+                    assert_eq!(view.chosen_bootargs(), Some("mkp_chained=1"));
+                    assert_eq!(view.chosen_initrd(), (chosen && !strip).then_some((0x4000, 0x5000)));
+                    assert_eq!(&out[40..72], &blob[40..72], "reservation map");
+                }
+            }
         }
     }
 

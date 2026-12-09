@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Framed over-the-air push protocol, the same over a UART, Ethernet or USB CDC:
 //! a 120-byte `OtaHeader` (CRC-32 protected, carrying the payload's SHA-256), the payload, and a
 //! 24-byte `OtaAck` back. The parser is a zero-allocation state machine that resynchronises on
@@ -151,7 +152,10 @@ pub enum PushKind {
     StorePut = 9,
     /// An empty payload selects the default JIT image. Otherwise the payload is a UTF-8 key.
     StartJit = 10,
+    RebootStock = 11,
 }
+
+pub const REBOOT_STOCK_PAYLOAD: &[u8] = b"REVERT_STOCK_RIGOL\0";
 
 impl PushKind {
     pub const fn from_u16(v: u16) -> Option<Self> {
@@ -166,6 +170,7 @@ impl PushKind {
             8 => Self::ReadPstore,
             9 => Self::StorePut,
             10 => Self::StartJit,
+            11 => Self::RebootStock,
             _ => return None,
         })
     }
@@ -581,18 +586,28 @@ mod tests {
         assert_eq!(PushKind::from_u16(8), Some(PushKind::ReadPstore));
         assert_eq!(PushKind::from_u16(9), Some(PushKind::StorePut));
         assert_eq!(PushKind::from_u16(10), Some(PushKind::StartJit));
-        assert_eq!(PushKind::from_u16(11), None);
+        assert_eq!(PushKind::from_u16(11), Some(PushKind::RebootStock));
+        assert_eq!(PushKind::from_u16(12), None);
         assert_eq!(split_store_put(b"\x02\0\0\0/k\xff"), Some(("/k", &b"\xff"[..])));
         assert_eq!(split_store_put(b"\x02\0\0\0/k"), Some(("/k", &[][..])));
         for invalid in [&b"\x01\0"[..], b"\0\0\0\0x", b"\x03\0\0\0/x", b"\x01\0\0\0\xff"] {
             assert!(split_store_put(invalid).is_none());
         }
-        for kind in [PushKind::StorePut, PushKind::StartJit, PushKind::CommitSlot, PushKind::KernelSlotStage] {
+        for kind in [PushKind::StorePut, PushKind::StartJit, PushKind::CommitSlot, PushKind::KernelSlotStage, PushKind::RebootStock] {
             for flags in [OTA_FLAG_EXPECT_ACK, OTA_FLAG_DRY_RUN] {
                 let unsigned = OtaHeader::for_payload(kind, flags, 1, &[]);
                 assert!(crate::arm64::authorize_ota_header(None, &unsigned).is_err(), "unsigned {kind:?}");
             }
         }
+        let key = [0x2a; 32];
+        let mut stock = OtaHeader::for_payload(PushKind::RebootStock, OTA_FLAG_EXPECT_ACK, 7, REBOOT_STOCK_PAYLOAD);
+        crate::arm64::sign_ota_header(&key, &mut stock);
+        let wire = [&stock.to_bytes()[..], REBOOT_STOCK_PAYLOAD].concat();
+        let (stock, confirm) = verify_frame(&wire).unwrap();
+        assert_eq!(stock.push_kind(), Some(PushKind::RebootStock));
+        assert_eq!(confirm, b"REVERT_STOCK_RIGOL\0");
+        assert_eq!(crate::arm64::authorize_ota_header(Some(&key), &stock), Ok(()));
+        assert_eq!(crate::arm64::authorize_ota_header(Some(&[0; 32]), &stock), Err(OtaStatus::BadSignature));
         assert_eq!(OtaStatus::from_u16(OtaStatus::ChunkAck as u16), OtaStatus::ChunkAck);
         let mut stream = b"\x00garbage MKP MMKPboot noise\n".to_vec();
         stream.extend_from_slice(&header.to_bytes());

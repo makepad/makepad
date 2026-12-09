@@ -61,7 +61,8 @@ impl JsContext<'_> {
         let val = self.get_v(base, atom)?;
         if let Some(entry) = self.build_get_prop_entry(func, ic, atom, base) {
             let (pe, le) = (self.vm.proto_epoch, self.vm.global_lex_epoch);
-            self.vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
+            let grown = self.vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
+            if grown != 0 { self.vm.heap.note_alloc(grown); }
         }
         Ok(val)
     }
@@ -83,7 +84,8 @@ impl JsContext<'_> {
                     let prop = shape.props[slot];
                     if !prop.flags.accessor() && slot <= u16::MAX as usize && !obj.get_slot_raw(slot).is_hole() {
                         if matches!(vm.heap.ic_site(func, ic), IcSite::Megamorphic) {
-                            vm.mega_cache.insert(shape_id, atom, slot as u16, prop.flags.writable());
+                            let grown = vm.mega_cache.insert(shape_id, atom, slot as u16, prop.flags.writable());
+                            if grown != 0 { vm.heap.note_alloc(grown); }
                         }
                         return Some(IcEntry::OwnData { shape: shape_id, slot: slot as u16 });
                     }
@@ -171,17 +173,20 @@ impl JsContext<'_> {
             return Ok(());
         }
         let entry = if new_shape == old_shape {
-            new_s.find(atom).and_then(|slot| {
-                let flags = new_s.props[slot].flags;
+            let found = new_s.find(atom).map(|slot| (slot, new_s.props[slot].flags));
+            if let Some((slot, flags)) = found {
                 if flags.writable() && !flags.accessor() && slot <= u16::MAX as usize {
                     if matches!(vm.heap.ic_site(func, ic), IcSite::Megamorphic) {
-                        vm.mega_cache.insert(new_shape, atom, slot as u16, true);
+                        let grown = vm.mega_cache.insert(new_shape, atom, slot as u16, true);
+                        if grown != 0 { vm.heap.note_alloc(grown); }
                     }
                     Some(IcEntry::SetOwnWritable { shape: new_shape, slot: slot as u16 })
                 } else {
                     None
                 }
-            })
+            } else {
+                None
+            }
         } else if !old_is_dict
             && (old_flags & IC_ADD_MASK) == (old_shape.0 | OBJ_FLAG_EXTENSIBLE)
             && o.proto_raw == old_proto_raw
@@ -204,7 +209,8 @@ impl JsContext<'_> {
         };
         if let Some(entry) = entry {
             let (pe, le) = (vm.proto_epoch, vm.global_lex_epoch);
-            vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
+            let grown = vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
+            if grown != 0 { vm.heap.note_alloc(grown); }
         }
         Ok(())
     }
@@ -257,7 +263,8 @@ impl JsContext<'_> {
         };
         if let Some(entry) = entry {
             let (pe, le) = (vm.proto_epoch, vm.global_lex_epoch);
-            vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
+            let grown = vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
+            if grown != 0 { vm.heap.note_alloc(grown); }
         }
     }
 
@@ -269,7 +276,8 @@ impl JsContext<'_> {
         let entry = build_global_entry(vm, atom, false);
         if let Some(entry) = entry {
             let (pe, le) = (vm.proto_epoch, vm.global_lex_epoch);
-            vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
+            let grown = vm.heap.ic_site_mut(func, ic).insert(entry, pe, le);
+            if grown != 0 { vm.heap.note_alloc(grown); }
         }
         Ok(val)
     }

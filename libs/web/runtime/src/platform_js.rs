@@ -15,7 +15,7 @@ use crate::page::PendingFormSubmit;
 use makepad_web_dom::{Namespace, NodeId};
 use makepad_web_net::{is_potentially_trustworthy, Url};
 use makepad_js::error::JsResult;
-use makepad_js::object::{ObjectKind, PropFlags};
+use makepad_js::object::{ObjectClass, PropFlags};
 use makepad_js::vm::Vm;
 use makepad_js::{Atom, GcTracer, JsContext, JsException, JsValue, ObjId};
 use std::collections::{BTreeMap, HashMap};
@@ -231,7 +231,7 @@ fn install_window_and_document(vm: &mut Vm, h: &mut WebHost) {
     accessor(vm, screen, "orientation", Some(|cx, _, _| with_host(cx, |_, h| {
         Ok(JsValue::from_obj(h.screen_orientation.unwrap()))
     })), None);
-    let screen = vm.alloc_object(Some(screen), ObjectKind::Ordinary);
+    let screen = vm.alloc_ordinary(Some(screen));
     field(vm, vm.global, "screen", JsValue::from_obj(screen));
 
     let global = vm.global;
@@ -631,13 +631,13 @@ impl Serializer {
         cx.root(value);
         cx.vm.check_alloc(128)?;
         let r = &cx.vm.realm;
-        let (proto, kind) = match &cx.vm.heap.obj(src).kind {
-            ObjectKind::Ordinary => (r.object_proto, ObjectKind::Ordinary),
-            ObjectKind::Array { len, .. } => {
-                (r.array_proto, ObjectKind::Array { elements: vec![], len: *len, length_writable: true })
-            }
-            ObjectKind::Date(ms) => (r.date_proto, ObjectKind::Date(*ms)),
-            ObjectKind::BoxedPrimitive(v) => {
+        let class = cx.vm.object_class(src);
+        let dest = match class {
+            ObjectClass::Ordinary => cx.vm.alloc_ordinary(Some(r.object_proto)),
+            ObjectClass::Array => cx.vm.new_array_with_len(cx.vm.array_len(src).unwrap()),
+            ObjectClass::Date => cx.vm.alloc_date(cx.vm.date_value(src).unwrap()),
+            ObjectClass::BoxedPrimitive => {
+                let v = cx.vm.boxed_primitive(src).unwrap();
                 let p = if v.is_bool() {
                     r.boolean_proto
                 } else if v.as_number().is_some() {
@@ -647,10 +647,10 @@ impl Serializer {
                 } else {
                     return clone_error(cx, "Cannot clone boxed symbol");
                 };
-                (p, ObjectKind::BoxedPrimitive(*v))
+                cx.vm.alloc_boxed_primitive(Some(p), v)
             }
-            ObjectKind::RegExp(re) => (r.regexp_proto, ObjectKind::RegExp(re.clone())),
-            ObjectKind::Error => {
+            ObjectClass::RegExp => cx.vm.alloc_regexp(cx.vm.regexp_compiled(src).unwrap().clone()),
+            ObjectClass::Error => {
                 let name = prop(cx, value, "name")?;
                 let name = name.as_str_id().map_or_else(|| "Error".into(), |s| cx.vm.str_of(s).to_string());
                 let message = prop(cx, value, "message")?;
@@ -676,27 +676,37 @@ impl Serializer {
                 }
                 return Ok(out);
             }
-            ObjectKind::ArrayBuffer { data, detached: false } => {
-                let len = data.len();
-                cx.vm.check_alloc(len)?;
-                let ObjectKind::ArrayBuffer { data, .. } = &cx.vm.heap.obj(src).kind else { unreachable!() };
-                let bytes = data.clone();
-                let dest = cx.vm.new_array_buffer(bytes);
-                return Ok(self.remember(cx, src, dest));
+            ObjectClass::ArrayBuffer => {
+                if let Some(block) = cx.vm.shared_block(src) {
+                    cx.vm.check_alloc(block.byte_len())?;
+                    cx.vm.wrap_shared_buffer(block)
+                } else {
+                    let Some(bytes) = cx.vm.array_buffer_bytes(src) else { return clone_error(cx, "Cannot serialize this value") };
+                    let len = bytes.len();
+                    cx.vm.check_alloc(len)?;
+                    let bytes = cx.vm.array_buffer_bytes(src).unwrap().to_vec();
+                    cx.vm.new_array_buffer(bytes)
+                }
             }
-            ObjectKind::DataView { buffer, byte_offset, byte_len } => {
-                let (buffer, byte_offset, byte_len) = (*buffer, *byte_offset, *byte_len);
-                let b = self.copy(cx, JsValue::from_obj(buffer), depth + 1)?.as_obj().unwrap();
-                (cx.vm.realm.data_view_proto, ObjectKind::DataView { buffer: b, byte_offset, byte_len })
+            ObjectClass::DataView => {
+                let view = cx.vm.data_view_info(src).unwrap();
+                let b = self.copy(cx, JsValue::from_obj(view.buffer), depth + 1)?.as_obj().unwrap();
+                match cx.vm.try_alloc_data_view(b, view.byte_offset, view.byte_len) {
+                    Some(o) => o,
+                    None => return clone_error(cx, "Cannot serialize this value"),
+                }
             }
-            ObjectKind::TypedArray { kind, buffer, byte_offset, len } => {
-                let (kind, buffer, byte_offset, len) = (*kind, *buffer, *byte_offset, *len);
-                let b = self.copy(cx, JsValue::from_obj(buffer), depth + 1)?.as_obj().unwrap();
-                (cx.vm.realm.typed_protos[kind as usize], ObjectKind::TypedArray { kind, buffer: b, byte_offset, len })
+            ObjectClass::TypedArray => {
+                let view = cx.vm.typed_array_info(src).unwrap();
+                let b = self.copy(cx, JsValue::from_obj(view.buffer), depth + 1)?.as_obj().unwrap();
+                match cx.vm.try_alloc_typed_array(view.kind, b, view.byte_offset, view.len) {
+                    Some(o) => o,
+                    None => return clone_error(cx, "Cannot serialize this value"),
+                }
             }
-            ObjectKind::Map(_) => (r.collection_protos[0], ObjectKind::Map(Default::default())),
-            ObjectKind::Set(_) => (r.collection_protos[1], ObjectKind::Set(Default::default())),
-            ObjectKind::Host { .. } => {
+            ObjectClass::Map => cx.vm.alloc_map(Some(r.collection_protos[0])),
+            ObjectClass::Set => cx.vm.alloc_set(Some(r.collection_protos[1])),
+            ObjectClass::Host => {
                 let data = with_host(cx, |vm, h| {
                     Ok(h.try_id(vm, value, HostClass::Blob).map(|id| h.host_blobs[&id].clone()))
                 })?;
@@ -706,18 +716,13 @@ impl Serializer {
             }
             _ => return clone_error(cx, "Cannot serialize this value"),
         };
-        let dest = cx.vm.alloc_object(Some(proto), kind);
         let out = self.remember(cx, src, dest);
-        match &cx.vm.heap.obj(src).kind {
-            ObjectKind::RegExp(_) => {
-                cx.vm.define_value(dest, Atom::LAST_INDEX, JsValue::number(0.), PropFlags(PropFlags::WRITABLE))
-            }
-            ObjectKind::Map(d) | ObjectKind::Set(d) => {
-                let size = d.size;
+        match class {
+            ObjectClass::Map | ObjectClass::Set => {
+                let size = cx.vm.collection_size(src).unwrap();
                 cx.vm.check_alloc(size.saturating_mul(16))?;
-                let is_map = matches!(cx.vm.heap.obj(src).kind, ObjectKind::Map(_));
-                let (ObjectKind::Map(d) | ObjectKind::Set(d)) = &cx.vm.heap.obj(src).kind else { unreachable!() };
-                let entries: Vec<_> = d.entries.iter().flatten().copied().collect();
+                let is_map = class == ObjectClass::Map;
+                let entries: Vec<_> = cx.vm.collection_entries(src).unwrap().iter().flatten().copied().collect();
                 for &(k, v) in &entries {
                     cx.root(k);
                     cx.root(v);
@@ -736,7 +741,7 @@ impl Serializer {
                     }
                 }
             }
-            ObjectKind::Ordinary | ObjectKind::Array { .. } => {
+            ObjectClass::Ordinary | ObjectClass::Array => {
                 let keys = cx.vm.own_keys(src);
                 cx.root_atoms(&keys);
                 for key in keys {
@@ -798,8 +803,7 @@ pub(crate) fn structured_clone_value(cx: &mut JsContext, value: JsValue, transfe
         // No fallible work or script calls past this point.
         for (src, dest) in state.transfers {
             let Some(bytes) = cx.vm.take_transferable_array_buffer(src) else { unreachable!() };
-            let ObjectKind::ArrayBuffer { data, .. } = &mut cx.vm.heap.obj_mut(dest).kind else { unreachable!() };
-            *data = bytes;
+            *cx.vm.attached_buffer_vec_mut(dest).expect("fresh transfer destination") = bytes;
         }
         Ok(copy)
     })();

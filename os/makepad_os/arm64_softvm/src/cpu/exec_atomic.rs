@@ -1,10 +1,10 @@
 use super::{
     decode::ones,
-    exec_int::{Access, Flow},
+    exec_int::{Access, Flow, Mem},
     insn::{DecodedInsn, Op},
+    mmu::AccessKind,
     Cpu, ExclusiveMonitor, REG_SP,
 };
-use crate::{GuestRam, MmioBus};
 
 impl Access {
     fn aligned(&self) -> bool {
@@ -18,14 +18,14 @@ impl Access {
         }
     }
 
-    // A single vCPU owns RAM and MMIO for the entire read/compare/write.
-    // None leaves a shared page and its cached instructions untouched.
+    // A single vCPU owns RAM and MMIO for the entire read/compare/write. The
+    // page is translated for writing first, so a failed compare on a read-only
+    // page still faults. None leaves a shared page and its cached code untouched.
     #[inline]
     fn modify(
         &self,
         cpu: &mut Cpu,
-        ram: &mut GuestRam,
-        bus: &mut MmioBus,
+        mem: &mut Mem,
         pc: u64,
         dest: u8,
         update: impl FnOnce(u128) -> Option<u128>,
@@ -33,14 +33,18 @@ impl Access {
         if !self.aligned() {
             return cpu.data_abort(pc, self.addr, true, 0x21);
         }
-        let old = match self.read(ram, bus, true) {
+        let plan = match self.plan(cpu, mem, AccessKind::Write, cpu.el) {
+            Ok(plan) => plan,
+            Err((far, fsc)) => return cpu.data_abort(pc, far, true, fsc),
+        };
+        let old = match self.load(mem, &plan) {
             Ok(value) => value,
-            Err(error) => return cpu.memory_error(pc, self.addr, true, error),
+            Err(va) => return cpu.memory_error(pc, va, true),
         };
         let resample = if let Some(new) = update(old) {
-            match self.write(ram, bus, new) {
+            match self.store(mem, &plan, new) {
                 Ok(wake) => wake,
-                Err(error) => return cpu.memory_error(pc, self.addr, true, error),
+                Err(va) => return cpu.memory_error(pc, va, true),
             }
         } else {
             false
@@ -54,22 +58,25 @@ impl Access {
     }
 }
 
-pub(super) fn fast(cpu: &mut Cpu, ram: &mut GuestRam, bus: &mut MmioBus, d: DecodedInsn, pc: u64) -> Flow {
+pub(super) fn fast(cpu: &mut Cpu, mem: &mut Mem, d: DecodedInsn, pc: u64) -> Flow {
     let access = Access { addr: cpu.x(d.rn), size: 8, pair: false };
+    if d.rn == REG_SP && cpu.sp_misaligned(access.addr) {
+        return cpu.sp_alignment_fault(pc);
+    }
     let arg = cpu.x(d.rm);
     match d.op {
         Op::Cas64 => {
             let new = u128::from(cpu.x(d.rd));
-            access.modify(cpu, ram, bus, pc, d.rm, |old| (old == u128::from(arg)).then_some(new))
+            access.modify(cpu, mem, pc, d.rm, |old| (old == u128::from(arg)).then_some(new))
         }
-        Op::Ldadd64 => access.modify(cpu, ram, bus, pc, d.rd, |old| Some(u128::from((old as u64).wrapping_add(arg)))),
-        Op::Swp64 => access.modify(cpu, ram, bus, pc, d.rd, |_| Some(u128::from(arg))),
+        Op::Ldadd64 => access.modify(cpu, mem, pc, d.rd, |old| Some(u128::from((old as u64).wrapping_add(arg)))),
+        Op::Swp64 => access.modify(cpu, mem, pc, d.rd, |_| Some(u128::from(arg))),
         _ => cpu.fault(pc, 0, 0, None),
     }
 }
 
 #[inline(never)]
-pub(super) fn slow(cpu: &mut Cpu, ram: &mut GuestRam, bus: &mut MmioBus, w: u32, pc: u64) -> Flow {
+pub(super) fn slow(cpu: &mut Cpu, mem: &mut Mem, w: u32, pc: u64) -> Flow {
     if w & 0xffff_f0ff == 0xd503_305f {
         cpu.exclusive.active = false;
         return Flow::Next;
@@ -94,6 +101,9 @@ pub(super) fn slow(cpu: &mut Cpu, ram: &mut GuestRam, bus: &mut MmioBus, w: u32,
     }
 
     let addr = cpu.x(if rn == 31 { REG_SP } else { rn });
+    if rn == 31 && cpu.sp_misaligned(addr) {
+        return cpu.sp_alignment_fault(pc);
+    }
     let size = 1 << (w >> 30);
     let mut access = Access { addr, size, pair: false };
     if w & 0x3f20_0c00 == 0x3820_0000 {
@@ -102,7 +112,7 @@ pub(super) fn slow(cpu: &mut Cpu, ram: &mut GuestRam, bus: &mut MmioBus, w: u32,
         let arg = cpu.x(rs) & ones(bits);
         // Flipping the sign bit maps signed order to unsigned order at this width.
         let sign = 1 << (bits - 1);
-        return access.modify(cpu, ram, bus, pc, rt, |old| {
+        return access.modify(cpu, mem, pc, rt, |old| {
             let old = old as u64;
             let new = match op {
                 0 => old.wrapping_add(arg),
@@ -129,7 +139,7 @@ pub(super) fn slow(cpu: &mut Cpu, ram: &mut GuestRam, bus: &mut MmioBus, w: u32,
         }
         let expected = access.pack(cpu.x(rs), if access.pair { cpu.x(rs + 1) } else { 0 });
         let new = access.pack(cpu.x(rt), if access.pair { cpu.x(rt + 1) } else { 0 });
-        return access.modify(cpu, ram, bus, pc, rs, |old| (old == expected).then_some(new));
+        return access.modify(cpu, mem, pc, rs, |old| (old == expected).then_some(new));
     }
 
     access.pair = pair_bit;
@@ -137,11 +147,17 @@ pub(super) fn slow(cpu: &mut Cpu, ram: &mut GuestRam, bus: &mut MmioBus, w: u32,
     if !access.aligned() {
         return cpu.data_abort(pc, addr, !load, 0x21);
     }
-    let reservation = ExclusiveMonitor { active: true, granule_addr: addr & !63, size: access.len() as u8 };
+    let kind = if load { AccessKind::Read } else { AccessKind::Write };
+    let plan = match access.plan(cpu, mem, kind, cpu.el) {
+        Ok(plan) => plan,
+        Err((far, fsc)) => return cpu.data_abort(pc, far, !load, fsc),
+    };
+    // The monitor tracks the physical granule, whatever VA reaches it.
+    let reservation = ExclusiveMonitor { active: true, granule_addr: plan.pa() & !63, size: access.len() as u8 };
     if load {
-        let value = match access.read(ram, bus, false) {
+        let value = match access.load(mem, &plan) {
             Ok(value) => value,
-            Err(error) => return cpu.memory_error(pc, addr, false, error),
+            Err(va) => return cpu.memory_error(pc, va, false),
         };
         access.set_result(cpu, rt, rt2, value);
         if !ordered {
@@ -154,9 +170,9 @@ pub(super) fn slow(cpu: &mut Cpu, ram: &mut GuestRam, bus: &mut MmioBus, w: u32,
             cpu.set_w(rs, 1);
             return Flow::Next;
         }
-        let resample = match access.write(ram, bus, value) {
+        let resample = match access.store(mem, &plan, value) {
             Ok(wake) => wake,
-            Err(error) => return cpu.memory_error(pc, addr, true, error),
+            Err(va) => return cpu.memory_error(pc, va, true),
         };
         if !ordered {
             cpu.exclusive.active = false;

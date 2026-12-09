@@ -7,7 +7,7 @@
 
 use crate::ast::*;
 use crate::atom::{Atom, AtomTable};
-use crate::bytecode::{ConstEntry, DirectEvalSite, DynamicVar, FnSourceRef, FuncKind, FunctionBytecode, Op};
+use crate::bytecode::{ColdFuncMeta, ConstEntry, DirectEvalSite, DynamicVar, FnSourceRef, FuncKind, FunctionBytecode, Op, RareFuncMeta};
 use crate::gc::GcHeap;
 use crate::scope::{declared_function, lexical_decls, BindingKind, Resolved, ScopeChain};
 use crate::shape::PropFlags;
@@ -65,6 +65,9 @@ pub(crate) enum CompileMode<'a> {
     IndirectEval(Option<crate::module::ModuleId>),
     DirectEval(&'a DirectEvalSite),
     Module(crate::module::ModuleId, &'a [(Atom, BindingKind)]),
+    /// The deferred compile of one function (`lazy.rs`): its root is the
+    /// function itself, never script or module code.
+    Lazy(Option<crate::module::ModuleId>),
 }
 
 struct FnState {
@@ -88,7 +91,15 @@ struct FnState {
     str_consts: HashMap<Rc<str>, u32>,
     children: Vec<FuncId>,
     line_table: Vec<(u32, u32)>,
-    callee_names: Vec<(u32, Rc<str>)>,
+    /// `(pc, start, end)` of each named call's callee (`ColdFuncMeta::callee_spans`).
+    callees: Vec<(u32, u32, u32)>,
+    /// Callee names their source text does not spell as the error does.
+    callee_pool: String,
+    /// The `Ast::sources` entry the source callee spans index, once one does.
+    callee_source: Option<u8>,
+    /// True only when this function already keeps a `FnSource::Span` alive
+    /// (`source: Some(..)`), so `callee_src` never pins an entire module text.
+    has_source_span: bool,
     line: u32,
     control: Vec<Control>,
     /// The slot holding a script's completion value.
@@ -104,6 +115,12 @@ struct FnState {
     /// The resource-list slots of the `using` regions being compiled,
     /// innermost last.
     using: Vec<u16>,
+    /// This function or one inside it binds names dynamically (`with`, an
+    /// eval variable environment, direct `eval`): no stub (`lazy.rs`).
+    dynamic: bool,
+    /// What a deferred compile of this function needs about each function
+    /// it has compiled so far, in order.
+    kids: Vec<lazy::KidInfo>,
 }
 
 pub struct Compiler<'a> {
@@ -120,6 +137,12 @@ pub struct Compiler<'a> {
     /// The heap string of each `Ast::sources` entry, made on first use.
     source_ids: Vec<Option<StrId>>,
     labels: Vec<Atom>,
+    /// Inner functions that qualify are kept as stubs (`lazy.rs`).
+    strip: bool,
+    /// The stub this compile is the deferred compile of.
+    lazy_root: Option<lazy::LazyRoot<'a>>,
+    /// The compiled body of `lazy_root`.
+    lazy_out: Option<FunctionBytecode>,
 }
 
 /// Compiles a parsed script to bytecode; the result is its top-level code.
@@ -153,12 +176,12 @@ fn compile_body(
             CompileMode::DirectEval(site) => site.module_id,
             CompileMode::IndirectEval(id) | CompileMode::DynamicFunction(id) => id,
             CompileMode::Module(id, _) => Some(id),
+            CompileMode::Lazy(id) => id,
             CompileMode::Script => None,
         },
         module_hoisted_fns: Vec::new(),
         ast,
         atoms,
-        heap,
         mode,
         root_script: ast.func(root).kind == FuncKind::Script,
         chain: ScopeChain::default(),
@@ -166,6 +189,10 @@ fn compile_body(
         source_name,
         source_ids: vec![None; ast.sources.len()],
         labels: Vec::new(),
+        strip: heap.lazy_functions && !matches!(mode, CompileMode::DirectEval(_)),
+        lazy_root: None,
+        lazy_out: None,
+        heap,
     };
     Ok((c.function(root, None, false)?, c.module_hoisted_fns))
 }
@@ -372,18 +399,21 @@ impl<'a> Compiler<'a> {
     }
 
     /// The shared text and span `Function.prototype.toString` reads.
+    /// The heap string of `Ast::sources[i]`, made on first use; it shares
+    /// the parse's text.
+    fn source_text_id(&mut self, i: usize) -> Option<StrId> {
+        if let Some(text) = self.source_ids.get(i).copied().flatten() {
+            return Some(text);
+        }
+        let text = self.heap.alloc_string(self.ast.sources.get(i)?.clone());
+        self.source_ids[i] = Some(text);
+        Some(text)
+    }
+
     fn fn_source(&mut self, id: FuncNodeId) -> Option<FnSourceRef> {
         match self.ast.func_source(id)? {
             FnSource::Span { source, start, end } => {
-                let i = source as usize;
-                let text = match self.source_ids.get(i).copied().flatten() {
-                    Some(text) => text,
-                    None => {
-                        let text = self.heap.alloc_string(self.ast.sources.get(i)?.clone());
-                        self.source_ids[i] = Some(text);
-                        text
-                    }
-                };
+                let text = self.source_text_id(source as usize)?;
                 Some(FnSourceRef { text, start, end })
             }
             FnSource::Text(s) => {
@@ -612,6 +642,8 @@ mod expr;
 mod module;
 pub(crate) use module::compile_module;
 mod function;
+mod lazy;
+pub(crate) use lazy::compile_lazy;
 mod pattern;
 mod peephole;
 mod stmt;

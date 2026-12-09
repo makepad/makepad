@@ -38,3 +38,31 @@ impl VmAuditRing {
         event
     }
 }
+
+/// `AuditEvent::VirtioNeedsReset::reason`: why a virtqueue could not be followed.
+pub mod reason {
+    /// A ring or a buffer lies outside guest RAM (or wraps the address space).
+    pub const QUEUE_MEM: u8 = 1;
+    /// A descriptor loop, an index beyond the queue, a readable buffer after a
+    /// writable one, a misaligned ring, or an available index too far ahead.
+    pub const BAD_CHAIN: u8 = 2;
+    /// An indirect descriptor: a feature no device here offers.
+    pub const INDIRECT: u8 = 3;
+    /// The host could not allocate what the chain needed.
+    pub const OUT_OF_MEMORY: u8 = 4;
+}
+
+/// `AuditEvent::FsQuotaHit::kind`: which overlay cap a guest write reached.
+pub mod quota {
+    pub const OVERLAY_BYTES: u8 = 1;
+    pub const OVERLAY_INODES: u8 = 2;
+}
+
+impl VmAuditRing {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}

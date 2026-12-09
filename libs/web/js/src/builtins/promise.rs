@@ -3,7 +3,7 @@ use super::{arg, constructor, getter, methods};
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsException, JsResult};
 use crate::gc::GcTracer;
-use crate::object::{ObjectKind, PropFlags, SlotValue};
+use crate::object::{ObjectKind, PromiseAllElemData, PropFlags, SlotValue};
 use crate::value::{JsValue, ObjId};
 use crate::vm::{JsContext, Vm};
 use std::cell::Cell;
@@ -308,11 +308,7 @@ fn capability(cx: &mut JsContext, c: JsValue) -> JsResult<Capability> {
         cx.root(JsValue::from_obj(state));
         let executor = cx.vm.alloc_object(
             Some(cx.vm.realm.function_proto),
-            ObjectKind::BoundFn {
-                target: cx.vm.realm.capability_executor,
-                bound_this: JsValue::from_obj(state),
-                bound_args: vec![],
-            },
+            ObjectKind::new_bound_fn(cx.vm.realm.capability_executor, JsValue::from_obj(state), vec![]),
         );
         // A GetCapabilitiesExecutor function: `length` 2 and an empty `name`.
         let flags = PropFlags(PropFlags::CONFIGURABLE);
@@ -508,8 +504,10 @@ fn element<const MODE: u8>(cx: &mut JsContext, cap: Capability, state: ObjId, in
         let called = Rc::new(Cell::new(false));
         let n = own(cx.vm, state, Atom::SIZE).as_number().unwrap() + 1.;
         save(cx.vm, state, Atom::SIZE, JsValue::number(n));
-        let mut handler =
-            |mode| cx.vm.helper(ObjectKind::PromiseAllElement { state, index, mode, called: called.clone() }, 1);
+        let mut handler = |mode| {
+            let data = PromiseAllElemData { state, index, mode, called: called.clone() };
+            cx.vm.helper(ObjectKind::PromiseAllElement(Box::new(data)), 1)
+        };
         if MODE == ALL {
             yes = handler(PromiseElemMode::AllFulfill)
         }
@@ -621,11 +619,11 @@ pub(crate) fn invoke_internal(cx: &mut JsContext, t: JsValue, a: &[JsValue]) -> 
             cx.root(JsValue::from_obj(thunk));
             return then_method(cx, p, &[JsValue::from_obj(thunk)]);
         }
-        ObjectKind::PromiseAllElement { state, index, mode, called } => {
-            if called.replace(true) {
+        ObjectKind::PromiseAllElement(data) => {
+            if data.called.replace(true) {
                 return Ok(JsValue::UNDEFINED);
             }
-            let (s, i, m) = (*state, *index, *mode);
+            let (s, i, m) = (data.state, data.index, data.mode);
             let list = own(cx.vm, s, Atom::VALUE).as_obj().unwrap();
             let value = if matches!(m, PromiseElemMode::AllSettledFulfill | PromiseElemMode::AllSettledReject) {
                 let ok = m == PromiseElemMode::AllSettledFulfill;

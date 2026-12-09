@@ -150,6 +150,21 @@ mod tests {
     }
 
     #[test]
+    fn background_position_axes_preserve_single_logical_keywords() {
+        let engine = crate::StyleEngine::new();
+        let style = |decl: &str| engine.compute_style(crate::ua::tests::El("div"), None, &crate::parse_inline_style(decl), Default::default());
+        for (axis, values) in [("x", ["x-start", "x-end", "left", "right"]), ("y", ["y-start", "y-end", "top", "bottom"])] {
+            let prop = format!("background-position-{axis}");
+            let get = |css: &str| crate::serialize_computed_property(&style(css), None, None, Default::default(), &prop);
+            for (value, want) in values.iter().zip([values[0], values[1], "0%", "100%"]).chain([(&"center", "50%")]) {
+                assert_eq!(get(&format!("{prop}:{value}")), want);
+            }
+            assert_eq!(get(&format!("{prop}:1px,{},{}", values[0], values[1])), "1px, 0%, 100%");
+            assert_eq!(get(&format!("{prop}:{};background:none", values[1])), "0%");
+        }
+    }
+
+    #[test]
     fn bg_position_x_y_and_max_lines_shorthand_roundtrip() {
         use crate::cssom::get_inline_property as get;
         // `background-position` splits into one horizontal and one vertical list.

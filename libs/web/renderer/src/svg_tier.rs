@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Two-tier SVG rendering classification and Tier-2 cached software-raster texture pool.
 //!
 //! - `SvgRenderTier::GpuDirect`: crisp GPU vector rendering via `DrawWebSvg` (shapes, paths,
@@ -132,6 +133,13 @@ fn inspect_nodes(
         leaves = (leaves + sub_leaves).min(2);
     }
     leaves
+}
+
+/// Software-rasterizes an SVG source string into `width × height` RGBA8 pixels (for favicons/chrome).
+pub fn rasterize_svg_rgba(source: &str, width: u32, height: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let doc = makepad_svg::parse_svg_with(source, &makepad_svg::SvgParseOptions::web()).ok()?;
+    let fb = makepad_web_paint::rasterize_svg_document(&std::sync::Arc::new(doc), width.clamp(1, 128), height.clamp(1, 128), false);
+    Some((fb.width, fb.height, fb.rgba))
 }
 
 type RasterKey = (wt::SvgHandle, u64, (u32, u32));

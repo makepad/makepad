@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The Elements panel's views of the page: a flat DOM snapshot in document order
 //! (descending into the documents of `<iframe>`s), one element's computed styles with its
 //! box model, the highlight boxes of the element under a point, the rules that matched an
@@ -7,7 +8,6 @@
 //! previews; `devtools_node_styles` serializes a fixed list of properties for one node; a
 //! highlight is one hit test and four property reads; matched rules run one element's
 //! cascade. The readers neither restyle nor lay out: they report the last rendered frame.
-#![forbid(unsafe_code)]
 
 use crate::dom_adapter::ScopedElement;
 use crate::js_host::{with_host, WebHost};
@@ -327,16 +327,20 @@ impl PageSession {
         let manual = dom.parent(node).and_then(|p| dom.shadow_root(p)).is_some_and(|sr| h.shadow.manual_roots.contains(&sr));
         let slot = if manual { h.shadow.manual_assigned_slot(dom, node) } else { dom.assigned_slot(node) };
         let slot_engine = slot.and_then(|slot| h.shadow.shadow_engines.get(&dom.subtree_root(slot)).zip(Some(slot)));
+        let top_layer = h.media.top_layer_set();
         let ctx = ShadowStyleCtx {
-            host_engine: host_engine.map(|e| (e, ScopedElement::shadow_host(dom, node))),
-            slotted_engine: slot_engine.map(|(e, slot)| (e, ScopedElement::new(dom, slot))),
+            parts: &[],
+            host_engine: host_engine.map(|e| (e, ScopedElement::shadow_host(dom, node).with_top_layer(top_layer))),
+            slotted_engine: slot_engine.map(|(e, slot)| (e, ScopedElement::new(dom, slot).with_top_layer(top_layer))),
         };
         // The query containers around the element, nearest last, at their last laid-out size.
         let mut ancestors = Vec::new();
         let mut at = dom.parent(node);
+        let need_tree = engine.has_dynamic_container_queries();
         while let Some(n) = at {
             if let (Some(&size), Some(style)) = (styles.containers.get(&n), styles.elements.get(&n)) {
-                ancestors.push(ContainerEntry { names: style.box_style.container_names.clone(), kind: style.box_style.container_type, size });
+                ancestors.push(ContainerEntry { names: style.box_style.container_names.clone(), kind: style.box_style.container_type, size,
+                    tree: need_tree.then(|| makepad_web_css::TreeCountCtx::for_element(ScopedElement::new(dom, n))) });
             }
             at = dom.parent(n).or_else(|| dom.shadow_host(n));
         }
@@ -344,7 +348,7 @@ impl PageSession {
         let list = list_hint(data);
         let hints = list.as_ref().or(if frame.is_none() { h.page.table_hints.as_ref() } else { None });
         let (inline_decls, mut rules) = engine.inspect_matched_rules(
-            ScopedElement::new(dom, node), &inline, vp, hints, ctx, ContainerScope { ancestors: &ancestors });
+            ScopedElement::new(dom, node).with_top_layer(top_layer), &inline, vp, hints, ctx, ContainerScope { ancestors: &ancestors });
         // A frame's engine was made without sheet names: its sheets are numbered in order.
         if let Some(f) = frame.filter(|_| !in_shadow) {
             use crate::frame_render::FrameSheetSource;

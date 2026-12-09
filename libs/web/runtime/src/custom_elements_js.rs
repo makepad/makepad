@@ -11,7 +11,7 @@ use crate::js_host::{method, with_host, HostClass, WebHost};
 use crate::session::{Events, PageSession};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{Atom, GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId, ObjectKind};
+use makepad_js::{Atom, GcTracer, JsContext, JsException, JsValue, NativeCallback, ObjId};
 use makepad_web_dom::{Dom, Namespace, NodeId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -28,20 +28,6 @@ pub(crate) fn is_valid_custom_element_name(name: &str) -> bool {
         | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
         | '\u{203F}'..='\u{2040}' | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
         | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}'))
-}
-
-/// `IsConstructor(v)`, through bound functions.
-fn is_constructor_val(vm: &Vm, v: JsValue) -> bool {
-    let Some(mut o) = v.as_obj() else { return false };
-    loop {
-        match &vm.heap.obj(o).kind {
-            ObjectKind::Closure { func, .. } => return vm.heap.func(*func).is_constructor(),
-            ObjectKind::NativeFn { is_ctor, .. } => return *is_ctor,
-            ObjectKind::Proxy { constructable, .. } => return *constructable,
-            ObjectKind::BoundFn { target, .. } => o = *target,
-            _ => return false,
-        }
-    }
 }
 
 pub(crate) struct CustomElementDef {
@@ -473,7 +459,7 @@ pub(crate) fn create_defined(cx: &mut JsContext, name: &str) -> JsResult<Option<
 fn define(cx: &mut JsContext, _: JsValue, a: &[JsValue]) -> JsResult<JsValue> {
     let name = cx.to_string(crate::js_host::arg(a, 0))?.to_string();
     let ctor = crate::js_host::arg(a, 1);
-    if !is_constructor_val(cx.vm, ctor) { return Err(cx.vm.type_error("customElements.define: not a constructor")); }
+    if !cx.vm.is_constructor(ctor) { return Err(cx.vm.type_error("customElements.define: not a constructor")); }
     let ctor_obj = ctor.as_obj().unwrap();
     let taken = |h: &WebHost| h.custom_elements.by_name.contains_key(&name) || h.custom_elements.by_ctor.contains_key(&ctor_obj);
     with_host(cx, |vm, h| {

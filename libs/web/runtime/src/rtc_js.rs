@@ -22,7 +22,7 @@ use crate::session::{Events, PageSession};
 use crate::RuntimeEvent;
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId, ObjectKind};
+use makepad_js::{GcTracer, HostClassId, JsContext, JsValue, ObjId};
 use makepad_web_rtc::{
     DataChannelId, DataChannelState, MediaStreamTrack, RtcEngine, RtcError, RtcEvent, TrackId, TrackKind,
     TrackReadyState,
@@ -172,7 +172,7 @@ pub(crate) fn new_token(vm: &mut Vm, h: &mut WebHost, owner: Owner) -> JsValue {
     let r = rtc(h);
     r.tokens.insert(id, owner);
     let class_id = r.classes.expect("rtc installed").token;
-    JsValue::from_obj(vm.alloc_object(None, ObjectKind::Host { class_id, data_id: id, internal: vec![] }))
+    JsValue::from_obj(vm.alloc_host_object(None, class_id, id, vec![]))
 }
 
 /// An `EventTarget` wrapper with prototype `proto` and slots `[token, extra]`.
@@ -190,7 +190,7 @@ pub(crate) fn new_target(vm: &mut Vm, h: &mut WebHost, proto: ObjId, owner: impl
 
 /// Sets a wrapper's `extra` slot.
 pub(crate) fn set_extra(vm: &mut Vm, obj: ObjId, v: JsValue) {
-    if let ObjectKind::Host { internal, .. } = &mut vm.heap.obj_mut(obj).kind {
+    if let Some(internal) = vm.host_internal_mut(obj) {
         if internal.len() > 1 { internal[1] = v; }
     }
 }
@@ -205,7 +205,7 @@ pub(crate) fn target(vm: &Vm, h: &WebHost, t: JsValue, has: impl Fn(&RtcHostStat
 /// A host object of dynamic class `class` with prototype `proto` and VM-traced slots `internal`.
 pub(crate) fn new_plain(vm: &mut Vm, h: &mut WebHost, proto: &str, class: impl Fn(RtcClasses) -> HostClassId, data_id: u64, internal: Vec<JsValue>) -> JsValue {
     let class_id = class(h.sub.rtc.classes.expect("rtc installed"));
-    JsValue::from_obj(vm.alloc_object(Some(h.protos[proto]), ObjectKind::Host { class_id, data_id, internal }))
+    JsValue::from_obj(vm.alloc_host_object(Some(h.protos[proto]), class_id, data_id, internal))
 }
 
 /// A promise settled on the next turn with what `f` gives.

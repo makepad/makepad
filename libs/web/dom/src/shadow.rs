@@ -131,6 +131,7 @@ impl Dom {
         if let Some(el) = self.element_mut(host) {
             el.shadow_root = Some(root);
         }
+        self.mark_dirty(host, crate::DIRTY_SELF);
         self.bump(crate::DomDirtyFlags::FRAME_SHADOW);
         Ok(root)
     }
@@ -266,11 +267,14 @@ impl Dom {
         if !self.is_slot(slot) {
             return;
         }
+        // Every slottable that leaves or joins a slot, and every slot that
+        // loses one, is marked dirty: its assigned nodes changed.
         if let Some(prev) = self.manual_slots.remove(&slot) {
             for n in prev {
                 if self.manual_slot_of.get(&n) == Some(&slot) {
                     self.manual_slot_of.remove(&n);
                 }
+                self.mark_dirty(n, crate::DIRTY_SELF);
             }
         }
         let mut next = Vec::with_capacity(nodes.len());
@@ -286,13 +290,16 @@ impl Dom {
                             self.manual_slots.remove(&old_slot);
                         }
                     }
+                    self.mark_dirty(old_slot, crate::DIRTY_SELF);
                 }
             }
+            self.mark_dirty(n, crate::DIRTY_SELF);
             next.push(n);
         }
         if !next.is_empty() {
             self.manual_slots.insert(slot, next);
         }
+        self.mark_dirty(slot, crate::DIRTY_SELF);
         self.bump(crate::DomDirtyFlags::ATTR);
     }
 
@@ -602,6 +609,7 @@ impl Dom {
         if let Some(data) = self.element_mut(el) {
             if data.custom_defined != defined {
                 data.custom_defined = defined;
+                self.mark_dirty(el, crate::DIRTY_SELF | crate::DIRTY_PSEUDO);
                 self.bump(crate::DomDirtyFlags::ATTR);
             }
         }

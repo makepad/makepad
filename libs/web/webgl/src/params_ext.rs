@@ -3,7 +3,7 @@
 
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsValue, ObjectKind, PropFlags};
+use makepad_js::{JsContext, JsValue, PropFlags};
 
 use crate::vao_attribs::{
     bind_vao_for_ctx, create_vao_for_ctx, delete_vao_for_ctx, is_vao_for_ctx,
@@ -149,7 +149,7 @@ pub(crate) fn gl_get_shader_precision_format(
                 return Ok(JsValue::NULL);
             }
         };
-        let obj = vm.alloc_object(Some(state.protos.shader_precision_format), ObjectKind::Ordinary);
+        let obj = vm.alloc_ordinary(Some(state.protos.shader_precision_format));
         let flags = PropFlags(PropFlags::ENUMERABLE);
         let k1 = vm.atoms.intern("rangeMin");
         let k2 = vm.atoms.intern("rangeMax");
@@ -466,14 +466,7 @@ fn build_extension_object(
     ctx_id: WebGlContextId,
     canon: &'static str,
 ) -> makepad_js::ObjId {
-    let obj = vm.alloc_object(
-        Some(vm.realm.object_proto),
-        ObjectKind::Host {
-            class_id: state.classes.extension,
-            data_id: ctx_id.0,
-            internal: Vec::new(),
-        },
-    );
+    let obj = vm.alloc_host_object(Some(vm.realm.object_proto), state.classes.extension, ctx_id.0, Vec::new());
     match canon {
         "OES_vertex_array_object" => {
             define_const(vm, obj, "VERTEX_ARRAY_BINDING_OES", gl::VERTEX_ARRAY_BINDING);

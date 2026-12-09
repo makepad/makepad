@@ -1,10 +1,10 @@
+#![forbid(unsafe_code)]
 //! Runtime CSSOM & layout-bridge helpers:
 //! - Tree-counting `sibling-index()` / `sibling-count()` substitution in keyframes
 //! - Sticky scrollport axis resolution & unshifted `scrollIntoView` / `focus()` scrolling
 //! - Used auto-margin calculation for `getComputedStyle`
 //! - `::backdrop` pseudo-element computed style (UA defaults + author/slotted rules)
 //! - Canonical transform matrix / inline declaration formatting
-#![forbid(unsafe_code)]
 
 use crate::cssom_js::{element_style, format_css_px, top_rules};
 use crate::js_host::WebHost;
@@ -13,8 +13,8 @@ use crate::selector_query::parse_query_selector;
 use crate::tree_build::layout_id;
 use makepad_web_css::tokenizer::block_end;
 use makepad_web_css::{
-    parse_declaration_list, parse_inline_style, tokenize, ComputedStyle, Declaration, Direction,
-    Display, Float, LengthOrAuto, Overflow, Position, StyleEngine, Token,
+    parse_declaration_list, parse_inline_style, tokenize, ComputedStyle, Declaration,
+    Display, Float, LengthOrAuto, Overflow, Position, PseudoElement, StyleEngine, Token,
 };
 use makepad_web_dom::{Dom, NodeId};
 use makepad_web_layout::{PaintNode, PaintableTree};
@@ -85,6 +85,7 @@ pub(crate) fn resolve_tree_counting_decls(
         decls
             .iter()
             .map(|d| Declaration {
+            raw: None,
                 name: d.name.clone(),
                 value: replace_tree_counting_tokens(&d.value, sib_idx, sib_cnt),
                 important: d.important,
@@ -122,8 +123,9 @@ pub(crate) fn sticky_scroll_cb(tree: &PaintableTree, idx: usize, viewport: Size)
     Size::new(w.unwrap_or(viewport.width), h.unwrap_or(viewport.height))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) enum ScrollAlign {
+    #[default]
     Start,
     End,
     Center,
@@ -142,6 +144,14 @@ impl ScrollAlign {
             Self::Nearest => 0.,
         }
     }
+}
+
+/// Logical block/inline alignments mapped into physical order and direction for a scrollport.
+pub(crate) fn physical_scroll_align(block: ScrollAlign, inline: ScrollAlign, ws: makepad_web_css::WritingSpace)
+    -> [(ScrollAlign, bool); 2] {
+    let b = (block, ws.mode.is_block_rtl());
+    let i = (inline, ws.mode.is_inline_reversed(ws.dir));
+    if ws.inline_is_y() { [b, i] } else { [i, b] }
 }
 
 /// Scrolls `node` into view inside enclosing scroll containers and the viewport.
@@ -174,10 +184,11 @@ pub(crate) fn scroll_node_into_view(
             align.delta(s, e, ps, pe, rtl)
         }
     };
-    let delta = |r: Rect, port: Rect, rtl: bool| {
+    let delta = |r: Rect, port: Rect, ws| {
+        let [(x, rx), (y, ry)] = physical_scroll_align(block, inline, ws);
         Point::new(
-            axis_delta(inline, r.x, r.right(), port.x, port.right(), rtl),
-            axis_delta(block, r.y, r.bottom(), port.y, port.bottom(), false),
+            axis_delta(x, r.x, r.right(), port.x, port.right(), rx),
+            axis_delta(y, r.y, r.bottom(), port.y, port.bottom(), ry),
         )
     };
     let mut moves = Vec::new();
@@ -200,7 +211,7 @@ pub(crate) fn scroll_node_into_view(
         port.x += old.x;
         port.y += old.y;
         let rect = crate::observers_js::mapped_rect_ex(tree, target, bounds, Some(parent), true);
-        let d = delta(rect, port, pn.style.inherited.direction == Direction::Rtl);
+        let d = delta(rect, port, pn.style.inherited.writing_space());
         let scrolls = |v| matches!(v, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
         let offset = Point::new(
             old.x + if scrolls(style.overflow_x) { d.x } else { 0. },
@@ -215,8 +226,7 @@ pub(crate) fn scroll_node_into_view(
     if include_viewport {
         let rect = crate::observers_js::mapped_rect_ex(tree, target, bounds, None, true);
         let port = Rect::new(0., 0., tree.viewport.width, tree.viewport.height);
-        let rtl = tree.nodes[0].style.inherited.direction == Direction::Rtl;
-        let d = delta(rect, port, rtl);
+        let d = delta(rect, port, tree.nodes[0].style.inherited.writing_space());
         let old = tree.viewport_scroll;
         moves.extend(ScrollMove::apply(tree, None, Point::new(old.x + d.x, old.y + d.y)));
     }
@@ -444,6 +454,7 @@ pub(crate) fn backdrop_computed_style(h: &WebHost, n: NodeId) -> Option<Computed
             }
         }
     }
+    let own_rules = decls.len();
     // Check `::slotted(...)::backdrop` in the shadow root of `n`'s parent if `n` is slotted.
     if let Some(parent) = dom.parent(n) {
         if let Some(sr) = dom.shadow_root(parent) {
@@ -465,6 +476,27 @@ pub(crate) fn backdrop_computed_style(h: &WebHost, n: NodeId) -> Option<Computed
     if decls.is_empty() {
         return Some(ua);
     }
+    if own_rules == decls.len() {
+        // The tree's own rules: its engine cascades them like any pseudo-element, with
+        // `attr()` and the faces of `@font-face`; the UA rule then sets what they leave.
+        let generated = crate::cssom_js::with_engine(h, n, |e| {
+            e.compute_pseudo_style(crate::dom_adapter::DomElement::new(dom, n).with_top_layer(h.media.top_layer_set()), PseudoElement::Backdrop, &element, h.media_ctx())
+        });
+        if let Some(mut style) = generated {
+            let sets = |names: &[&str]| decls.iter().any(|d| names.iter().any(|p| d.name.eq_ignore_ascii_case(p)));
+            if !sets(&["position"]) { style.box_style.position = Position::Fixed; }
+            let inset = &mut style.box_style.inset;
+            for (side, names) in [
+                (&mut inset.top, ["top", "inset-block-start", "inset-block"]),
+                (&mut inset.bottom, ["bottom", "inset-block-end", "inset-block"]),
+                (&mut inset.left, ["left", "inset-inline-start", "inset-inline"]),
+                (&mut inset.right, ["right", "inset-inline-end", "inset-inline"]),
+            ] {
+                if !sets(&names) && !sets(&["inset"]) { *side = LengthOrAuto::px(0.0); }
+            }
+            return Some(style);
+        }
+    }
     let engine = if dom.shadow_host(scope).is_some() {
         h.shadow.shadow_engines.get(&scope)
     } else {
@@ -482,42 +514,80 @@ pub(crate) fn backdrop_computed_style(h: &WebHost, n: NodeId) -> Option<Computed
     Some(style)
 }
 
-/// Resolves relative `url("...")` entries inside computed image properties against `base`.
-/// Fragment-only (`#id`) and already-absolute URLs are left unchanged.
+/// Resolves the relative `url("...")` and `src("...")` strings of a computed value that names
+/// URLs against `base` (CSS Values 4 §4.5.1: a computed `<url>` is absolute). Request
+/// modifiers after the string stay as they are; empty and fragment-only (`#id`) URLs, and
+/// absolute ones, are left unchanged; strings outside a URL function are copied untouched.
 pub(crate) fn resolve_computed_urls(key: &str, raw: &str, base: &makepad_web_net::Url) -> String {
-    if !matches!(key, "background-image" | "mask-image" | "list-style-image" | "border-image-source")
-        || !raw.contains("url(\"")
-    {
+    const URL_PROPS: [&str; 10] = ["background-image", "mask-image", "list-style-image", "border-image-source", "filter",
+        "clip-path", "content", "cursor", "mask-border-source", "shape-outside"];
+    let lower = raw.to_ascii_lowercase();
+    if !URL_PROPS.contains(&key) || !(lower.contains("url(") || lower.contains("src(")) {
         return raw.to_owned();
     }
-    let mut out = String::with_capacity(raw.len() + 32);
-    let mut rest = raw;
-    while let Some(pos) = rest.find("url(\"") {
-        out.push_str(&rest[..pos + 5]);
-        rest = &rest[pos + 5..];
-        let Some(end) = rest.find("\")") else {
-            out.push_str(rest);
-            return out;
-        };
-        let inner = &rest[..end];
-        let trimmed = inner.trim();
-        let has_scheme = trimmed.find(':').is_some_and(|c| {
-            c > 0 && trimmed[..c].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        });
-        if !trimmed.is_empty() && !trimmed.starts_with('#') && !has_scheme {
-            if let Ok(resolved) = makepad_web_net::Url::parse_with_base(trimmed, base) {
-                out.push_str(&resolved.to_string());
-            } else {
-                out.push_str(inner);
-            }
-        } else {
-            out.push_str(inner);
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80;
+    let (mut out, mut i) = (String::with_capacity(raw.len() + 32), 0);
+    while let Some(c) = raw[i..].chars().next() {
+        if c == '"' || c == '\'' {
+            let (_, end) = css_string_at(raw, i);
+            out.push_str(&raw[i..end]);
+            i = end;
+            continue;
         }
-        out.push_str("\")");
-        rest = &rest[end + 2..];
+        let function = matches!(lower.get(i..i + 4), Some("url(" | "src(")) && (i == 0 || !ident(raw.as_bytes()[i - 1]));
+        let quote = i + 4 + raw.get(i + 4..).map_or(0, |r| r.len() - r.trim_start().len());
+        if function && matches!(raw.as_bytes().get(quote), Some(b'"' | b'\'')) {
+            let (value, end) = css_string_at(raw, quote);
+            let url = value.trim();
+            let has_scheme = url.find(':').is_some_and(|c| {
+                c > 0 && url[..c].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            });
+            let resolved = (!url.is_empty() && !url.starts_with('#') && !has_scheme)
+                .then(|| makepad_web_net::Url::parse_with_base(url, base).ok()).flatten();
+            match resolved {
+                Some(abs) => {
+                    out.push_str(&raw[i..quote]);
+                    out.push('"');
+                    out.push_str(&abs.to_string().replace('\\', "\\\\").replace('"', "\\\""));
+                    out.push('"');
+                }
+                None => out.push_str(&raw[i..end]),
+            }
+            i = end;
+            continue;
+        }
+        out.push(c);
+        i += c.len_utf8();
     }
-    out.push_str(rest);
     out
+}
+
+/// The value of the CSS string whose opening quote is at byte `q` of `raw`, and the byte
+/// index past its closing quote (the end of `raw` for an unclosed string).
+fn css_string_at(raw: &str, q: usize) -> (String, usize) {
+    let quote = raw.as_bytes()[q] as char;
+    let mut value = String::new();
+    let mut chars = raw[q + 1..].char_indices().peekable();
+    while let Some((j, c)) = chars.next() {
+        match c {
+            '\\' => {
+                let mut hex = String::new();
+                while let Some(&(_, h)) = chars.peek().filter(|(_, h)| h.is_ascii_hexdigit() && hex.len() < 6) {
+                    hex.push(h);
+                    chars.next();
+                }
+                if hex.is_empty() {
+                    if let Some((_, e)) = chars.next() { if e != '\n' { value.push(e); } }
+                } else {
+                    if chars.peek().is_some_and(|(_, w)| w.is_ascii_whitespace()) { chars.next(); }
+                    value.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).filter(|&c| c != '\0').unwrap_or('\u{FFFD}'));
+                }
+            }
+            c if c == quote => return (value, q + 1 + j + 1),
+            c => value.push(c),
+        }
+    }
+    (value, raw.len())
 }
 
 /// Computed value for `flood-opacity` (not inherited, initial `1`).

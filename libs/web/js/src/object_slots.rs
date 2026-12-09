@@ -4,7 +4,7 @@ use crate::atom::Atom;
 use crate::builtins::{object::{self, PropDesc}, proxy};
 use crate::error::JsResult;
 use crate::gc::AccessorPair;
-use crate::object::{JsObject, ObjectKind, SlotValue};
+use crate::object::{JsObject, ObjectKind, ProxyInfo, SlotValue};
 use crate::shape::ShapeTable;
 use crate::value::{JsValue, ObjId, ShapeId, StrId, UpvalueId};
 use crate::vm::{JsContext, Vm};
@@ -26,40 +26,163 @@ pub struct RegExpIterData {
     pub done: bool,
 }
 
-/// Ordered entries retain their positions after deletion so existing cursors stay valid.
+/// Map/Set storage: entries in insertion order, and a flat intrusive hash
+/// table over them (no allocation per key or bucket). A deleted or cleared
+/// entry stays as a `None` tombstone so live iterators and `forEach` keep
+/// their positions; the collector compacts tombstones only when nothing
+/// iterates the table (`GcHeap::collect`).
 #[derive(Clone, Default)]
 pub struct MapData {
     pub entries: Vec<Option<(JsValue, JsValue)>>,
-    pub buckets: std::collections::HashMap<u64, Vec<usize>>,
+    /// Power-of-two bucket heads: an index into `entries`, `NO_ENTRY` when
+    /// empty. Empty while the table holds no key.
+    pub heads: Vec<u32>,
+    /// Beside each entry: its key's hash and the next entry of its bucket
+    /// chain (`NO_ENTRY` ends it). Only live entries are on a chain.
+    pub links: Vec<(u64, u32)>,
     pub size: usize,
     pub active_for_each: u32,
 }
 
+/// The end of a bucket chain, or an empty bucket.
+pub const NO_ENTRY: u32 = u32::MAX;
+/// Bucket count of a table's first key.
+const MIN_HEADS: usize = 8;
+
 impl MapData {
-    pub fn compact(&mut self) {
+    #[inline]
+    fn bucket(&self, hash: u64) -> usize {
+        (hash as usize) & (self.heads.len() - 1)
+    }
+
+    /// The entry index holding a key whose hash is `hash` and for which
+    /// `same` holds.
+    pub fn find(&self, hash: u64, mut same: impl FnMut(JsValue) -> bool) -> Option<usize> {
+        if self.heads.is_empty() {
+            return None;
+        }
+        let mut at = self.heads[self.bucket(hash)];
+        while at != NO_ENTRY {
+            let (h, next) = self.links[at as usize];
+            if h == hash {
+                if let Some((k, _)) = self.entries[at as usize] {
+                    if same(k) {
+                        return Some(at as usize);
+                    }
+                }
+            }
+            at = next;
+        }
+        None
+    }
+
+    /// Appends a new key last; returns the bytes the table grew by.
+    pub fn push(&mut self, hash: u64, key: JsValue, value: JsValue) -> usize {
+        let mut grown = std::mem::size_of::<Option<(JsValue, JsValue)>>() + std::mem::size_of::<(u64, u32)>();
+        if self.heads.is_empty() {
+            self.heads.resize(MIN_HEADS, NO_ENTRY);
+            grown += MIN_HEADS * std::mem::size_of::<u32>();
+        } else if (self.size + 1) * 4 > self.heads.len() * 3 {
+            let old = self.heads.len();
+            self.rehash(old * 2);
+            grown += (self.heads.len() - old) * std::mem::size_of::<u32>();
+        }
+        let at = u32::try_from(self.entries.len()).expect("a Map or Set holds fewer than 2^32 entries");
+        let b = self.bucket(hash);
+        self.entries.push(Some((key, value)));
+        self.links.push((hash, self.heads[b]));
+        self.heads[b] = at;
+        self.size += 1;
+        grown
+    }
+
+    /// Unlinks entry `at` from its chain and leaves a tombstone.
+    pub fn remove_at(&mut self, at: usize) {
+        let (hash, next) = self.links[at];
+        let b = self.bucket(hash);
+        if self.heads[b] == at as u32 {
+            self.heads[b] = next;
+        } else {
+            let mut prev = self.heads[b];
+            while self.links[prev as usize].1 != at as u32 {
+                prev = self.links[prev as usize].1;
+            }
+            self.links[prev as usize].1 = next;
+        }
+        self.links[at].1 = NO_ENTRY;
+        self.entries[at] = None;
+        self.size -= 1;
+    }
+
+    /// Drops every key by walking only live bucket chains (`O(size + heads)`).
+    /// Entries stay as tombstones so any live iterator still sees keys added
+    /// after `clear()` (ECMA-262 §24.1.3.1).
+    pub fn clear(&mut self) {
         if self.size == 0 {
-            self.entries = Vec::new();
-            self.buckets = Default::default();
             return;
         }
-        let mut remap = vec![0; self.entries.len()];
+        let heads = std::mem::take(&mut self.heads);
+        for mut at in heads {
+            while at != NO_ENTRY {
+                let next = self.links[at as usize].1;
+                self.links[at as usize].1 = NO_ENTRY;
+                self.entries[at as usize] = None;
+                at = next;
+            }
+        }
+        self.size = 0;
+    }
+
+    /// Rebuilds the chains over `n` buckets.
+    fn rehash(&mut self, n: usize) {
+        self.heads.clear();
+        self.heads.resize(n, NO_ENTRY);
+        for at in 0..self.entries.len() {
+            if self.entries[at].is_some() {
+                let b = self.bucket(self.links[at].0);
+                self.links[at].1 = self.heads[b];
+                self.heads[b] = at as u32;
+            } else {
+                self.links[at].1 = NO_ENTRY;
+            }
+        }
+    }
+
+    /// Drops the tombstones; only while no iterator or `forEach` holds a
+    /// position in `entries`.
+    pub fn compact(&mut self) {
+        if self.size == 0 {
+            *self = MapData { active_for_each: self.active_for_each, ..MapData::default() };
+            return;
+        }
         let mut write = 0;
-        for (read, index) in remap.iter_mut().enumerate() {
+        for read in 0..self.entries.len() {
             if let Some(entry) = self.entries[read].take() {
                 self.entries[write] = Some(entry);
-                *index = write;
+                self.links[write] = self.links[read];
                 write += 1;
             }
         }
         self.entries.truncate(write);
+        self.links.truncate(write);
         if self.entries.capacity() > write.saturating_mul(4) {
             self.entries.shrink_to_fit();
+            self.links.shrink_to_fit();
         }
-        for bucket in self.buckets.values_mut() {
-            for index in bucket {
-                *index = remap[*index];
-            }
+        let mut n = MIN_HEADS;
+        while self.size * 4 > n * 3 {
+            n *= 2;
         }
+        self.heads = Vec::new();
+        self.rehash(n);
+    }
+
+    /// Heap bytes the table holds.
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.entries.capacity() * std::mem::size_of::<Option<(JsValue, JsValue)>>()
+            + self.links.capacity() * std::mem::size_of::<(u64, u32)>()
+            + self.heads.capacity() * std::mem::size_of::<u32>()
     }
 }
 
@@ -105,11 +228,6 @@ impl JsObject {
         let mut flags = ShapeTable::ROOT.0 | OBJ_FLAG_EXTENSIBLE;
         if kind_is_exotic(&kind) {
             flags |= OBJ_FLAG_EXOTIC;
-        }
-        if let ObjectKind::Array { elements, len, .. } = &kind {
-            if elements.len() == *len as usize && !elements.iter().any(|v| v.is_hole()) {
-                flags |= OBJ_FLAG_DENSE_PACKED;
-            }
         }
         JsObject {
             proto_raw: proto.map_or(u32::MAX, |p| p.0),
@@ -261,8 +379,14 @@ impl Vm {
     }
 
     #[inline]
-    pub fn set_object_kind(&mut self, id: ObjId, kind: ObjectKind) {
+    /// Gives `id` another kind. The old kind's side entry is freed; the
+    /// new kind's box is counted. An array is made by `alloc_array` only.
+    pub(crate) fn set_object_kind(&mut self, id: ObjId, kind: ObjectKind) {
+        debug_assert!(!matches!(kind, ObjectKind::Array(_)), "arrays come from alloc_array");
         let exotic = kind_is_exotic(&kind);
+        self.heap.note_alloc(kind.box_bytes());
+        let old = std::mem::replace(&mut self.heap.obj_mut(id).kind, ObjectKind::Ordinary);
+        self.heap.free_side_data(&old);
         let obj = self.heap.obj_mut(id);
         let was_proto = obj.is_proto();
         if exotic {
@@ -419,7 +543,7 @@ impl JsContext<'_> {
 
     pub fn mop_is_array(&mut self, v: JsValue) -> JsResult<bool> {
         let Some(mut o) = v.as_obj() else { return Ok(false) };
-        while let ObjectKind::Proxy { target, .. } = self.vm.heap.obj(o).kind {
+        while let Some(ProxyInfo { target, .. }) = self.vm.heap.obj(o).kind.proxy() {
             self.vm.tick()?;
             o = target.ok_or_else(|| self.vm.type_error("Cannot perform 'IsArray' on a proxy that has been revoked"))?;
         }

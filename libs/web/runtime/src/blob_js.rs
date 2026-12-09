@@ -8,7 +8,7 @@ use crate::session::{Events, PageSession};
 use crate::web_apis::{for_each_iterable, utf8_lossy_len};
 use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
-use makepad_js::{GcTracer, JsContext, JsValue, NativeCallback, ObjId, ObjectKind};
+use makepad_js::{GcTracer, JsContext, JsValue, NativeCallback, ObjId};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -188,10 +188,7 @@ fn grow_blob(vm: &mut Vm, used: usize, add: usize, limit: usize) -> JsResult<()>
 }
 fn is_buffer(vm: &Vm, v: JsValue) -> bool {
     v.as_obj().is_some_and(|o| {
-        matches!(
-            vm.heap.obj(o).kind,
-            ObjectKind::ArrayBuffer { .. } | ObjectKind::TypedArray { .. } | ObjectKind::DataView { .. }
-        )
+        vm.is_buffer_source(o)
     })
 }
 fn crlf(s: &str) -> String {

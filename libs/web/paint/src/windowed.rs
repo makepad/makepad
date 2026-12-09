@@ -24,6 +24,7 @@ use crate::stacking::{
     is_viewport_fixed, line_clamp_float_owner,
 };
 use crate::text_paint::TextPainter;
+use crate::windowed_shift::ScrollShiftPlan;
 use makepad_web_layout::{clamp_sticky_offset, PaintContent, PaintableTree, StickyInsets, StickyScrollDep};
 use makepad_web_types::{
     BlendMode, BorderRadii, DisplayItem, DisplayList, FilterOp, Point, Rect, ScrollId, Size,
@@ -113,24 +114,24 @@ impl WindowedDisplayList {
     /// per axis, so the newly visible part of a sticky subtree lies between the old and the
     /// new viewport, inside the window it was culled against.
     pub fn shift_scroll(&mut self, new_scroll: Point) -> bool {
-        let Some(DisplayItem::PushScroll { id: ScrollId(0), offset }) = self.list.items.first_mut() else {
-            return false;
-        };
-        *offset = new_scroll;
-        for &idx in &self.fixed_transform_indices {
-            if let Some(DisplayItem::PushTransform(m)) = self.list.items.get_mut(idx) {
-                m[4] = new_scroll.x;
-                m[5] = new_scroll.y;
-            }
-        }
-        for slot in &self.sticky_transform_slots {
-            let d = slot.compute_offset(new_scroll);
-            if let Some(DisplayItem::PushTransform(m)) = self.list.items.get_mut(slot.item_index) {
-                m[4] = slot.base_transform[4] + d.x;
-                m[5] = slot.base_transform[5] + d.y;
-            }
-        }
-        true
+        let (fixed, sticky) = (&self.fixed_transform_indices, &self.sticky_transform_slots);
+        crate::windowed_shift::shift_items(&mut self.list.items, fixed, sticky, 0, new_scroll, 1.0)
+    }
+
+    /// The items [`Self::shift_scroll`] patches, for a compositor that shifts a copy of
+    /// `list` without this cache (see [`crate::shift_display_list_root_scroll`]).
+    pub fn shift_plan(&self) -> ScrollShiftPlan {
+        ScrollShiftPlan { fixed_indices: self.fixed_transform_indices.clone(), sticky_slots: self.sticky_transform_slots.clone() }
+    }
+
+    /// Whether a compositor may move this list's root scroll by itself anywhere inside
+    /// `window_rect`: no non-root sticky box, fixed background or clipped fixed box needs the
+    /// page, and the list opens with the root `PushScroll` the patch moves.
+    pub fn can_compositor_shift(&self) -> bool {
+        !self.has_nonroot_sticky_in_window
+            && !self.has_fixed_bg_in_window
+            && !self.has_clipped_fixed
+            && matches!(self.list.items.first(), Some(DisplayItem::PushScroll { id: ScrollId(0), .. }))
     }
 }
 
@@ -165,6 +166,7 @@ pub(crate) struct WindowPainter<'t> {
     pub(crate) root_wrapped: bool,
     pub(crate) stitched: Option<std::collections::HashMap<usize, Rect>>,
     pub(crate) items: Vec<DisplayItem>,
+    pub(crate) isolate: Vec<std::ops::Range<usize>>,
     pub(crate) open: Vec<DisplayItem>,
     pub(crate) masks: Vec<Vec<DisplayItem>>,
     pub(crate) outlines: Vec<(usize, Rect)>,
@@ -183,6 +185,7 @@ pub(crate) struct Mark {
     open: usize,
     fixed: usize,
     sticky: usize,
+    isolate: usize,
 }
 
 impl<'t> WindowPainter<'t> {
@@ -192,11 +195,13 @@ impl<'t> WindowPainter<'t> {
             open: self.open.len(),
             fixed: self.fixed_transform_indices.len(),
             sticky: self.sticky_transform_slots.len(),
+            isolate: self.isolate.len(),
         }
     }
 
     pub(crate) fn rollback(&mut self, m: Mark) {
         self.items.truncate(m.items);
+        self.isolate.truncate(m.isolate);
         self.open.truncate(m.open);
         self.fixed_transform_indices.truncate(m.fixed);
         self.sticky_transform_slots.truncate(m.sticky);
@@ -442,7 +447,7 @@ impl<'t> WindowPainter<'t> {
         None
     }
 
-    fn paint_hoisted(&mut self, root: usize, c: usize, shared_clip: bool, root_extra_clips: &[usize], cull: Bounds) {
+    pub(crate) fn paint_hoisted(&mut self, root: usize, c: usize, shared_clip: bool, root_extra_clips: &[usize], cull: Bounds) {
         let mut chain = Vec::new();
         let mut child = c;
         let mut reached_root = false;
@@ -497,7 +502,7 @@ impl<'t> WindowPainter<'t> {
         }
     }
 
-    fn visit_hoisted_slice(
+    pub(crate) fn visit_hoisted_slice(
         &mut self,
         root: usize,
         entry: &StackingEntry,
@@ -752,6 +757,7 @@ pub fn build_display_list_windowed_with_scratch(
         root_wrapped,
         stitched: None,
         items: Vec::with_capacity(scratch.items_hint.max(256)),
+        isolate: Vec::new(),
         open: std::mem::take(&mut scratch.open),
         masks: std::mem::take(&mut scratch.masks),
         outlines: std::mem::take(&mut scratch.outlines),
@@ -775,6 +781,18 @@ pub fn build_display_list_windowed_with_scratch(
     }
     wp.paint(0, true, &[], Bounds::from_rect(window_rect));
     wp.pop_states(1);
+    if !wp.isolate.is_empty() {
+        let old_len = wp.items.len();
+        wp.items = crate::frame_isolation::isolate_cross_origin(wp.items, &wp.isolate);
+        // Splitting any scope adds items. Scroll patches would miss the re-opened transforms.
+        if wp.items.len() != old_len {
+            wp.fixed_transform_indices.clear();
+            wp.sticky_transform_slots.clear();
+            wp.has_nonroot_sticky_in_window = true;
+            wp.has_fixed_bg_in_window = true;
+            wp.has_clipped_fixed = true;
+        }
+    }
     scratch.items_hint = wp.items.len();
     scratch.open = std::mem::take(&mut wp.open);
     scratch.masks = std::mem::take(&mut wp.masks);

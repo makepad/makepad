@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Input routed into child browsing contexts: hit tests that descend into `<iframe>`
 //! documents, wheel scrolling that chains from a frame to its parents, event dispatch in
 //! the realm of the target's own document, and the browsing context a link or form
@@ -5,12 +6,12 @@
 //!
 //! Cost: a deep hit test is the top-level indexed hit test plus one full hit-test walk per
 //! frame the point lands in (O(frame boxes)); a realm switch is O(1).
-#![forbid(unsafe_code)]
 
 use crate::events_js::EventInit;
 use crate::js_host::with_host;
 use crate::scroll::ScrollPort;
 use crate::session::{console, Events, PageSession};
+use crate::tree_build::carousel::CarouselTarget;
 use crate::tree_build::{dom_node, layout_id};
 use makepad_js::JsValue;
 use makepad_web_css::Overflow;
@@ -22,12 +23,22 @@ use makepad_web_types::{CursorKind, Point};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub(crate) fn sequential_tab_index(dom: &Dom, n: NodeId) -> Option<i32> {
+    let e = dom.element_data(n)?;
+    let index = e.attr("tabindex").and_then(|t| t.trim().parse::<i32>().ok());
+    let natural = (e.is_html("a") || e.is_html("area")) && e.attr("href").is_some()
+        || e.is_html("button") || e.is_html("textarea") || e.is_html("select") || e.is_html("iframe")
+        || (e.is_html("input") && !e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")));
+    let index = index.or(natural.then_some(0))?;
+    (index >= 0 && !crate::dom_adapter::is_disabled(dom, n)).then_some(index)
+}
+
 /// What a wheel tick over a frame scrolled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WheelScrollResult {
     None,
-    /// A frame's document or a box in it: its events stay in that frame.
-    Frame,
+    /// A frame's document (`port: None`) or a box in it: its events stay in that frame.
+    Frame { iframe: NodeId, port: ScrollPort },
     /// A port of the top-level document, whose `scroll` the caller sends.
     Top(ScrollPort),
 }
@@ -64,8 +75,8 @@ fn is_frame_element(dom: &Dom, n: NodeId) -> bool {
 }
 
 /// Scrolls the innermost box at or above `from` in `tree` that can move that way, else the
-/// frame's viewport. Returns whether anything moved.
-fn scroll_tree(tree: &mut PaintableTree, from: Option<LayoutNodeId>, dx: f32, dy: f32) -> bool {
+/// frame's viewport. Returns the port that moved (`Some(None)`: the frame's viewport).
+fn scroll_tree(tree: &mut PaintableTree, from: Option<LayoutNodeId>, dx: f32, dy: f32) -> Option<ScrollPort> {
     let scrolls = |o: Overflow| matches!(o, Overflow::Auto | Overflow::Scroll);
     let moves = |delta: f32, offset: f32, max: f32| (delta > 0.0 && offset < max) || (delta < 0.0 && offset > 0.0);
     let mut at = from.and_then(|id| tree.index_of(id));
@@ -76,12 +87,12 @@ fn scroll_tree(tree: &mut PaintableTree, from: Option<LayoutNodeId>, dx: f32, dy
         let down = scrolls(node.style.box_style.overflow_y) && moves(dy, offset.y, max.y);
         if let Some(id) = node.id.filter(|_| across || down) {
             let to = Point::new(offset.x + if across { dx } else { 0.0 }, offset.y + if down { dy } else { 0.0 });
-            return tree.set_scroll_offset(id, to).is_some_and(|clamped| clamped != offset);
+            return tree.set_scroll_offset(id, to).is_some_and(|clamped| clamped != offset).then_some(Some(id));
         }
         at = node.parent;
     }
     let from = tree.viewport_scroll;
-    tree.set_viewport_scroll(Point::new(from.x + dx, from.y + dy)) != from
+    (tree.set_viewport_scroll(Point::new(from.x + dx, from.y + dy)) != from).then_some(None)
 }
 
 impl PageSession {
@@ -128,6 +139,9 @@ impl PageSession {
     /// hit lands inside an active `<iframe>`'s `content_box`.
     pub(crate) fn deep_hit_test(&mut self, viewport_point: Point) -> Option<DeepHit> {
         let mut hit = self.host.hit_test_fast(viewport_point)?;
+        if let Some(marker) = hit.text_node.filter(|id| self.host.input.carousel.hit_map.contains_key(id)) {
+            hit.node = marker;
+        }
         let node = self.element_from_layout(hit.node)?;
         let mut out = DeepHit { frame: None, doc: self.host.page.doc, node, layout_id: hit.node, frame_point: viewport_point, cursor: hit.cursor };
         let mut current: Option<Arc<PaintableTree>> = None;
@@ -166,9 +180,9 @@ impl PageSession {
             let Some(iframe) = frame else {
                 return self.wheel(from, dx, dy).map_or(WheelScrollResult::None, WheelScrollResult::Top);
             };
-            if self.host.with_frame_tree_mut(iframe, |tree| scroll_tree(tree, from, dx, dy)) == Some(true) {
+            if let Some(Some(port)) = self.host.with_frame_tree_mut(iframe, |tree| scroll_tree(tree, from, dx, dy)) {
                 self.restore = None;
-                return WheelScrollResult::Frame;
+                return WheelScrollResult::Frame { iframe, port };
             }
             from = Some(layout_id(iframe));
             frame = self.parent_frame(iframe);
@@ -263,24 +277,50 @@ impl PageSession {
         let frame_tree = self.host.frames.frame_of_doc(doc).and_then(|f| self.host.frames.by_iframe.get(&f)).map(|f| f.render.paint_tree.clone());
         let tree: &PaintableTree = frame_tree.as_deref().unwrap_or(&self.host.paint_tree);
         let dom = &self.host.page.dom;
-        let mut order: Vec<(i32, usize, NodeId)> = dom.descendants(doc).enumerate().filter_map(|(i, n)| {
-            let e = dom.element_data(n)?;
-            let index = e.attr("tabindex").and_then(|t| t.trim().parse::<i32>().ok());
-            let natural = (e.is_html("a") || e.is_html("area")) && e.attr("href").is_some()
-                || e.is_html("button") || e.is_html("textarea") || e.is_html("select") || e.is_html("iframe")
-                || (e.is_html("input") && !e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")));
-            let index = index.or(natural.then_some(0))?;
-            (index >= 0 && !crate::dom_adapter::is_disabled(dom, n) && tree.index_of(layout_id(n)).is_some()).then_some((index, i, n))
+        // The top document's carousel pseudo-elements take their places in the order too.
+        let carousel = &self.host.page.pictures.carousel.scrollers;
+        let carousel = (doc == self.host.page.doc && !carousel.is_empty()).then_some(carousel);
+        let nav = self.host.input.focus_nav_start.take();
+        let mut nav_order = None;
+        let mut scrollers = Vec::new();
+        let mut order: Vec<(i32, usize, u8, NodeId, Option<CarouselTarget>)> = dom.descendants(doc).enumerate().filter_map(|(i, n)| {
+            if carousel.is_some_and(|c| c.contains_key(&n)) { scrollers.push((n, i)); }
+            if nav.is_some_and(|(node, _)| node == n) { nav_order = Some(i); }
+            let index = sequential_tab_index(dom, n)?;
+            tree.index_of(layout_id(n)).map(|_| (index, i, 1, n, None))
         }).collect();
+        for (scroller, start) in scrollers {
+            let end = start + dom.descendants(scroller).count();
+            order.extend(self.carousel_tab_stops(scroller, start, end).into_iter().map(|(i, side, t)| (0, i, side, scroller, Some(t))));
+        }
         if order.is_empty() { return; }
-        order.sort_unstable_by_key(|&(index, i, _)| (index == 0, index, i));
-        let at = self.host.input.focus.and_then(|f| order.iter().position(|&(_, _, n)| n == f));
+        if let (Some((_, inclusive)), Some(start)) = (nav, nav_order) {
+            let closest = order.iter().filter(|s| s.4.is_none() && if backwards {
+                s.1 < start || (inclusive && s.1 == start)
+            } else {
+                s.1 > start || (inclusive && s.1 == start)
+            }).min_by_key(|s| s.1.abs_diff(start));
+            if let Some(s) = closest {
+                self.set_focus(Some(s.3), events);
+                return;
+            }
+        }
+        order.sort_by_key(|&(index, i, side, ..)| (index == 0, index, i, side));
+        let at = if nav_order.is_some() {
+            None // The marker started past the last stop in this direction. Wrap.
+        } else {
+            self.host.input.carousel.focused_pseudo.and_then(|t| order.iter().position(|s| s.4 == Some(t)))
+                .or_else(|| self.host.input.focus.and_then(|f| order.iter().position(|s| s.3 == f && s.4.is_none())))
+        };
         let next = match (at, backwards) {
             (Some(i), false) => (i + 1) % order.len(),
             (Some(i), true) => (i + order.len() - 1) % order.len(),
             (None, false) => 0,
             (None, true) => order.len() - 1,
         };
-        self.set_focus(Some(order[next].2), events);
+        match order[next] {
+            (.., Some(target)) => self.carousel_focus(target, events),
+            (.., node, None) => self.set_focus(Some(node), events),
+        }
     }
 }

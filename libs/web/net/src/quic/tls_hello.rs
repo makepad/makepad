@@ -1,7 +1,8 @@
 //! TLS 1.3 handshake messages have no record layer in QUIC.
 //!
 #![forbid(unsafe_code)]
-use makepad_os_net::{crypto::sha256, tls13::{TlsClientConfig, TlsError, TlsHelloProfile}, tls13_verify::CLIENT_SIG_SCHEMES};
+use makepad_os_net::{crypto::sha256, tls13::{build_psk_extension, fill_psk_binder, TlsClientConfig,
+    TlsError, TlsHelloProfile, EXT_PRE_SHARED_KEY}, tls13_verify::{TranscriptHash, CLIENT_SIG_SCHEMES}};
 use super::{crypto::Suite, invalid, wire::take, Result};
 use std::collections::BTreeMap;
 
@@ -29,7 +30,7 @@ pub(super) fn ext(b: &mut Vec<u8>, kind: u16, data: &[u8]) -> Result<()> {
     b.extend(kind.to_be_bytes());
     push(b, 2, data)
 }
-pub(super) fn extensions<'a>(b: &mut &'a [u8]) -> Result<BTreeMap<u16, &'a [u8]>> {
+pub(super) fn extensions<'a>(b: &mut &'a [u8], client_hello: bool) -> Result<BTreeMap<u16, &'a [u8]>> {
     let mut list_bytes = list(b, 2)?;
     if !b.is_empty() {
         return Err(invalid("trailing hello data"));
@@ -38,6 +39,9 @@ pub(super) fn extensions<'a>(b: &mut &'a [u8]) -> Result<BTreeMap<u16, &'a [u8]>
     while !list_bytes.is_empty() {
         let t = num(&mut list_bytes)?;
         let val = list(&mut list_bytes, 2)?;
+        if client_hello && t == EXT_PRE_SHARED_KEY && !list_bytes.is_empty() {
+            return Err(TlsError::IllegalParameter.into());
+        }
         if map.insert(t, val).is_some() {
             return Err(invalid("duplicate TLS extension"));
         }
@@ -54,6 +58,7 @@ fn codes(width: usize, list: &[u16]) -> Result<Vec<u8>> {
 
 pub(super) fn client_hello(
     random: &[u8; 32], group: u16, key: &[u8], cfg: &TlsClientConfig, params: &[u8], cookie: Option<&[u8]>,
+    prefix: Option<&TranscriptHash>,
 ) -> Result<Vec<u8>> {
     let seed = sha256(&[b"mkp-tls-grease".as_slice(), random].concat());
     let grease = |i: usize| (seed[i] & 0xf0) | 0x0a;
@@ -118,11 +123,22 @@ pub(super) fn client_hello(
         }
     }
     ext(&mut e, u16::from_be_bytes([ext2; 2]), &[0])?;
+    if let Some(ticket) = &cfg.resumption_ticket {
+        let psk = build_psk_extension(ticket);
+        let unpadded = 4 + b.len() + 2 + e.len() + psk.len();
+        if (256..=511).contains(&unpadded) {
+            ext(&mut e, 21, &vec![0; 512usize.saturating_sub(unpadded + 4)])?;
+        }
+        e.extend(psk);
+    }
     push(&mut b, 2, &e)?;
-    Ok(b)
+    let mut message = vec![1];
+    push(&mut message, 3, &b)?;
+    if let Some(ticket) = &cfg.resumption_ticket { fill_psk_binder(&mut message, ticket, prefix); }
+    Ok(message)
 }
 
-pub(super) fn server_hello(random: &[u8; 32], group: u16, key: Option<&[u8]>, session: &[u8], suite: Suite) -> Result<Vec<u8>> {
+pub(super) fn server_hello(random: &[u8; 32], group: u16, key: Option<&[u8]>, session: &[u8], suite: Suite, resumed: bool) -> Result<Vec<u8>> {
     let mut b = vec![3, 3];
     b.extend(random);
     push(&mut b, 1, session)?;
@@ -133,6 +149,7 @@ pub(super) fn server_hello(random: &[u8; 32], group: u16, key: Option<&[u8]>, se
     let mut share = group.to_be_bytes().to_vec();
     if let Some(key) = key { push(&mut share, 2, key)?; }
     ext(&mut e, 51, &share)?;
+    if resumed { ext(&mut e, EXT_PRE_SHARED_KEY, &[0, 0])?; }
     push(&mut b, 2, &e)?;
     Ok(b)
 }
@@ -145,6 +162,9 @@ pub(super) struct Hello<'a> {
     pub params: Option<&'a [u8]>,
     pub is_hrr: bool,
     pub cookie: Option<&'a [u8]>,
+    pub selected_identity: Option<u16>,
+    #[cfg(test)]
+    pub psk_offer: Option<&'a [u8]>,
 }
 fn required<'a>(e: &BTreeMap<u16, &'a [u8]>, k: u16) -> Result<&'a [u8]> {
     e.get(&k).copied().ok_or_else(|| invalid("missing TLS extension"))
@@ -176,14 +196,20 @@ pub(super) fn parse_hello(mut b: &[u8], client: bool, prefer_group: Option<u16>)
         return Err(invalid("TLS compression"));
     }
     if !client && b.is_empty() { return Err(TlsError::ProtocolVersion.into()); }
-    let e = extensions(&mut b)?;
+    let e = extensions(&mut b, client)?;
+    let psk = e.get(&EXT_PRE_SHARED_KEY).copied();
+    let selected_identity = match (client, psk) {
+        (false, Some([a, b])) if !is_hrr => Some(u16::from_be_bytes([*a, *b])),
+        (false, Some(_)) => return Err(TlsError::IllegalParameter.into()),
+        _ => None,
+    };
     let versions = e.get(&43).copied().ok_or(TlsError::ProtocolVersion)?;
     if !client && versions != [3, 4] { return Err(TlsError::ProtocolVersion.into()); }
     let suite = suites
         .chunks_exact(2)
         .find_map(|s| Suite::from_code(u16::from_be_bytes([s[0], s[1]])))
         .ok_or_else(|| invalid("no shared TLS cipher"))?;
-    let mut shares = required(&e, 51)?;
+    let mut shares = e.get(&51).copied().ok_or(TlsError::IllegalParameter)?;
     let group = if client {
         if !vector_codes(versions, 1)?.chunks_exact(2).any(|s| s == [3, 4])
             || !vector_codes(required(&e, 13)?, 2)?.chunks_exact(2).any(|s| s == [4, 3])
@@ -209,10 +235,10 @@ pub(super) fn parse_hello(mut b: &[u8], client: bool, prefer_group: Option<u16>)
             .find(|g| groups.chunks_exact(2).any(|bytes| bytes == g.to_be_bytes()))
             .ok_or_else(|| invalid("no supported group"))?
     } else {
-        num(&mut shares)?
+        num(&mut shares).map_err(|_| TlsError::IllegalParameter)?
     };
     let expected_len = match group {
-        29 => 32, 23 => 65, 24 => 97, _ => return Err(invalid("unsupported key share group")),
+        29 => 32, 23 => 65, 24 => 97, _ => return Err(TlsError::IllegalParameter.into()),
     };
     let key = if client {
         let mut selected = None;
@@ -222,8 +248,8 @@ pub(super) fn parse_hello(mut b: &[u8], client: bool, prefer_group: Option<u16>)
             if offered == group && selected.replace(key).is_some() { return Err(invalid("duplicate key share")); }
         }
         selected
-    } else if is_hrr { None } else { Some(list(&mut shares, 2)?) };
-    if !shares.is_empty() || key.is_some_and(|k| k.len() != expected_len) { return Err(invalid("invalid key share")); }
+    } else if is_hrr { None } else { Some(list(&mut shares, 2).map_err(|_| TlsError::IllegalParameter)?) };
+    if !shares.is_empty() || key.is_some_and(|k| k.len() != expected_len) { return Err(TlsError::IllegalParameter.into()); }
     let cookie = match e.get(&44).copied() {
         Some(mut data) if is_hrr || client => {
             let cookie = list(&mut data, 2)?;
@@ -234,5 +260,9 @@ pub(super) fn parse_hello(mut b: &[u8], client: bool, prefer_group: Option<u16>)
         None => None,
     };
     let params = if client { Some(required(&e, 57)?) } else { None };
-    Ok(Hello { group, key, session, suite, params, is_hrr, cookie })
+    Ok(Hello { group, key, session, suite, params, is_hrr, cookie, selected_identity,
+        #[cfg(test)]
+        psk_offer: psk.filter(|_| client && e.get(&45).is_some_and(|m| m.first().is_some_and(|&n|
+            usize::from(n) + 1 == m.len() && m[1..].contains(&1)))),
+    })
 }

@@ -16,6 +16,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::compositor::{CompositorFrame, CompositorScrollResult, CompositorState, FrameInstallAction, ScrollFallbackReason};
 use crate::image_store::WebResourceStore;
 use crate::painter::{Affine, DisplayListPainter, PaintStats};
 use crate::perf_stats::RenderProfileSnapshot;
@@ -24,6 +25,7 @@ use crate::wt;
 use makepad_widgets::*;
 use makepad_widgets::event::ScrollPhase;
 use std::rc::Rc;
+use std::sync::Arc;
 
 script_mod! {
     use mod.prelude.widgets_internal.*
@@ -202,6 +204,9 @@ pub struct WebSurface {
     /// Draws still to time: `render_profile_snapshot` sets it, each draw takes one.
     #[rust]
     profile_draws: std::cell::Cell<u8>,
+    /// The shown tab's async compositor; the host swaps it with the tab's on a tab switch.
+    #[rust]
+    compositor: CompositorState,
 }
 
 /// The DOM `code` of a key: the physical key, whatever the layout.
@@ -399,6 +404,11 @@ impl WebSurface {
                 });
             self.spatial_structure_gen = key;
             self.install(list, reuse);
+            // The compositor's shown scroll is the installed list's (kept when it agrees).
+            let (d, at) = (self.compositor.displayed_scroll, self.scroll);
+            if (d.x * zoom - at.x).abs() > 0.01 || (d.y * zoom - at.y).abs() > 0.01 {
+                self.compositor.displayed_scroll = wt::Point::new(at.x / zoom, at.y / zoom);
+            }
         }
         self.redraw(cx);
     }
@@ -419,6 +429,74 @@ impl WebSurface {
             }
         }
         self.display_list = Some(list);
+    }
+
+    /// The shown tab's async compositor.
+    pub fn compositor(&self) -> &CompositorState {
+        &self.compositor
+    }
+
+    pub fn compositor_mut(&mut self) -> &mut CompositorState {
+        &mut self.compositor
+    }
+
+    /// A wheel of `(dx, dy)` at `(x, y)` (the page's CSS px) that the compositor takes by
+    /// itself when it can: the shown list scrolls now, in this event, and the host tells the
+    /// site the new scroll. Otherwise the reason the page has to take it.
+    pub fn apply_compositor_scroll(&mut self, cx: &mut Cx, x_css: f32, y_css: f32, dx_css: f32, dy_css: f32, zoom: f32) -> CompositorScrollResult {
+        match self.compositor.can_async_scroll(x_css, y_css, dx_css, dy_css) {
+            Ok((target, needs_refill)) if self.shift_active_display_list(cx, target, zoom) => {
+                self.compositor.async_scroll_hits += 1;
+                CompositorScrollResult::AsyncShifted { scroll_seq: self.compositor.move_to(target), target, needs_refill }
+            }
+            other => {
+                self.compositor.fallback_scroll_hits += 1;
+                CompositorScrollResult::FallbackToSite { reason: other.err().unwrap_or(ScrollFallbackReason::CannotShift) }
+            }
+        }
+    }
+
+    /// Takes in a committed frame of the shown tab ([`CompositorState::on_frame_committed`]).
+    /// A frame that carries the list already shown moves it to the frame's scroll here; a new
+    /// list is the host's to install, shifted to the returned scroll. When the move fails,
+    /// `displayed_scroll` stays where the shown list is, so the host installs it afresh.
+    pub fn install_compositor_frame(&mut self, cx: &mut Cx, frame: CompositorFrame, zoom: f32) -> FrameInstallAction {
+        let same_list = self.compositor.committed.as_ref().is_some_and(|c| Arc::ptr_eq(&c.display_list, &frame.display_list));
+        let shown = self.compositor.displayed_scroll;
+        let action = self.compositor.on_frame_committed(frame);
+        if let (true, FrameInstallAction::Install { scroll, .. }) = (same_list, action) {
+            if !self.shift_active_display_list(cx, scroll, zoom) { self.compositor.displayed_scroll = shown; }
+        }
+        action
+    }
+
+    /// Moves the shown list's root scroll, with its fixed and sticky boxes, to `new_scroll_css`
+    /// in place (by the committed frame's shift plan; zoomed lists keep their one scale
+    /// transform at index 1): O(1 + fixed + sticky), no copy while the surface alone holds
+    /// the list; `displayed_scroll` follows. False when the list is not of the committed
+    /// frame's shape (it is left as it was).
+    pub fn shift_active_display_list(&mut self, cx: &mut Cx, new_scroll_css: wt::Point, zoom: f32) -> bool {
+        let Some(plan) = self.compositor.committed.as_ref().filter(|c| c.can_shift_scroll).map(|c| c.shift_plan.clone()) else { return false };
+        let Some(shown) = self.display_list.as_mut() else { return false };
+        let scroll = wt::Point::new(new_scroll_css.x * zoom, new_scroll_css.y * zoom);
+        if self.scroll == scroll {
+            self.compositor.displayed_scroll = new_scroll_css;
+            return true;
+        }
+        let list = Rc::make_mut(shown);
+        let index_offset = usize::from((zoom - 1.0).abs() >= 0.001);
+        if !makepad_web_paint::shift_display_list_root_scroll(list, &plan, index_offset, new_scroll_css, zoom) {
+            return false;
+        }
+        (self.scroll, self.compositor.displayed_scroll) = (scroll, new_scroll_css);
+        self.bars = bars_of(list, scroll);
+        match self.spatial_index.as_mut() {
+            Some(index) if index.can_fast_apply_scroll_update(&list.items) => index.apply_scroll_update(scroll, &list.items),
+            Some(_) => self.spatial_index = Some(crate::spatial_plan::DisplayListSpatialIndex::build(list)),
+            None => {}
+        }
+        self.redraw(cx);
+        true
     }
 
     /// How many installs updated the spatial index in place instead of rebuilding it.

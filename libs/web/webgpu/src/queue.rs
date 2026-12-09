@@ -7,8 +7,8 @@ use makepad_js::error::JsResult;
 use makepad_js::vm::Vm;
 use makepad_js::{JsContext, JsValue};
 use makepad_web_types::{
-    GpuBufferUsage, GpuCommand, GpuError, GpuTexDataLayout, GpuTextureAspect, GpuTextureUsage,
-    GpuTextureWriteDst,
+    GpuBufferUsage, GpuCommand, GpuError, GpuTexDataLayout, GpuTextureAspect, GpuTextureFormat,
+    GpuTextureUsage, GpuTextureWriteDst,
 };
 
 use crate::adapter_device::{poll_single_device, record_device_error, record_gpu_error};
@@ -239,6 +239,72 @@ fn queue_write_texture(cx: &mut JsContext<'_>, this: JsValue, args: &[JsValue]) 
     Ok(JsValue::UNDEFINED)
 }
 
+/// Own properties that may hold an image object's RGBA8 pixels, in lookup order.
+const PIXEL_KEYS: [&str; 3] = ["data", "_mp_rgba", "rgba8"];
+
+/// An `ImageBitmap`/`ImageData`-shaped source: numeric `width` and `height` with RGBA8 bytes
+/// under one of [`PIXEL_KEYS`] (`Some(None)`: a bitmap whose pixels are gone, closed), or
+/// (a closed bitmap) a `close` method and zero size. `None`: no such object.
+fn image_from_object(cx: &mut JsContext<'_>, obj: JsValue) -> JsResult<Option<Option<ExternalImageData>>> {
+    let (w_v, h_v) = (prop(cx, obj, "width")?, prop(cx, obj, "height")?);
+    if !w_v.is_number() || !h_v.is_number() {
+        return Ok(None);
+    }
+    let (width, height) = (cx.to_uint32(w_v)?, cx.to_uint32(h_v)?);
+    let origin_clean = prop(cx, obj, "originClean")?.as_bool() != Some(false);
+    let mut has_pixels = false;
+    for key in PIXEL_KEYS {
+        let v = prop(cx, obj, key)?;
+        if v.is_nullish() {
+            continue;
+        }
+        has_pixels = true;
+        if let Some(b) = cx.vm.as_bytes_view(v) {
+            return Ok(Some(Some(ExternalImageData { width, height, rgba8: b.to_vec(), origin_clean })));
+        }
+    }
+    let close = prop(cx, obj, "close")?;
+    let closed = has_pixels || (cx.vm.is_callable(close) && (width == 0 || height == 0));
+    Ok(closed.then_some(None))
+}
+
+/// The pixels of a `copyExternalImageToTexture` source: the embedder's providers (DOM
+/// sources, then `ImageBitmap`s), else a bitmap- or `ImageData`-shaped object. A tainted
+/// source throws SecurityError, a closed or empty bitmap InvalidStateError, pixels shorter
+/// than the source's size OperationError, anything else TypeError.
+fn external_image(cx: &mut JsContext<'_>, source: JsValue) -> JsResult<ExternalImageData> {
+    let provided = with_state(cx, |vm, s| {
+        let ext = s.external_image_provider.as_mut().and_then(|p| p.resolve_external_image(vm, source));
+        Ok(ext.or_else(|| s.image_bitmap_provider.as_mut().and_then(|p| p.resolve_image_bitmap(vm, source))))
+    })?;
+    let img = match provided {
+        Some(img) => Some(img),
+        None if source.is_object() => match image_from_object(cx, source)? {
+            Some(img) => Some(img.unwrap_or(ExternalImageData { width: 0, height: 0, rgba8: Vec::new(), origin_clean: true })),
+            None => None,
+        },
+        None => None,
+    };
+    let Some(img) = img else {
+        return Err(cx.vm.type_error("Unsupported external image source for copyExternalImageToTexture"));
+    };
+    if !img.origin_clean {
+        return Err(throw_dom_exception(cx.vm, "SecurityError", "Cannot copy cross-origin tainted image to WebGPU texture"));
+    }
+    if img.width == 0 || img.height == 0 {
+        return Err(throw_dom_exception(cx.vm, "InvalidStateError", "copyExternalImageToTexture source is closed or empty"));
+    }
+    let need = (img.width as usize).checked_mul(img.height as usize).and_then(|n| n.checked_mul(4));
+    if need.is_none_or(|n| img.rgba8.len() < n) {
+        let msg = match need {
+            Some(n) => format!("copyExternalImageToTexture source has {} bytes of pixels, {n} needed", img.rgba8.len()),
+            None => "copyExternalImageToTexture source size overflows".to_string(),
+        };
+        return Err(throw_dom_exception(cx.vm, "OperationError", &msg));
+    }
+    Ok(img)
+}
+
 fn queue_copy_external_image_to_texture(
     cx: &mut JsContext<'_>,
     this: JsValue,
@@ -266,38 +332,7 @@ fn queue_copy_external_image_to_texture(
     let premultiply_alpha = opt_bool(cx, dst_v, "premultipliedAlpha", false)?;
     let [copy_w, copy_h, copy_d] = parse_extent_3d(cx, size_v)?;
 
-    let mut img_opt = with_state(cx, |vm, s| {
-        Ok(s.external_image_provider
-            .as_mut()
-            .and_then(|p| p.resolve_external_image(vm, source_obj)))
-    })?;
-    if img_opt.is_none() && !source_obj.is_nullish() {
-        let w = opt_u32(cx, source_obj, "width", 0)?;
-        let h = opt_u32(cx, source_obj, "height", 0)?;
-        let data_v = prop(cx, source_obj, "data")?;
-        let clean = opt_bool(cx, source_obj, "originClean", true)?;
-        if w > 0 && h > 0 {
-            if let Some(bytes) = cx.vm.as_bytes_view(data_v) {
-                img_opt = Some(ExternalImageData {
-                    width: w,
-                    height: h,
-                    rgba8: bytes.to_vec(),
-                    origin_clean: clean,
-                });
-            }
-        }
-    }
-
-    let Some(img) = img_opt else {
-        return Err(cx.vm.type_error("Unsupported external image source for copyExternalImageToTexture"));
-    };
-    if !img.origin_clean {
-        return Err(throw_dom_exception(
-            cx.vm,
-            "SecurityError",
-            "Cannot copy cross-origin tainted image to WebGPU texture",
-        ));
-    }
+    let img = external_image(cx, source_obj)?;
     if src_origin[0].saturating_add(copy_w) > img.width || src_origin[1].saturating_add(copy_h) > img.height {
         return Err(throw_dom_exception(
             cx.vm,
@@ -306,17 +341,13 @@ fn queue_copy_external_image_to_texture(
         ));
     }
 
-    let row_bytes = (copy_w as usize).saturating_mul(4);
-    let src_stride = (img.width as usize).saturating_mul(4);
-    let mut cropped = Vec::with_capacity(row_bytes.saturating_mul(copy_h as usize));
+    // The source rect is within the image (checked above), so every row is in bounds.
+    let row_bytes = (copy_w as usize) * 4;
+    let src_stride = (img.width as usize) * 4;
+    let mut cropped = Vec::with_capacity(row_bytes * copy_h as usize);
     for row in 0..copy_h as usize {
         let src_row = (src_origin[1] as usize + row) * src_stride + (src_origin[0] as usize) * 4;
-        let end = src_row + row_bytes;
-        if end <= img.rgba8.len() {
-            cropped.extend_from_slice(&img.rgba8[src_row..end]);
-        } else {
-            cropped.resize(cropped.len() + row_bytes, 0);
-        }
+        cropped.extend_from_slice(&img.rgba8[src_row..src_row + row_bytes]);
     }
 
     let (val_err, gpu_err) = with_state(cx, |_, s| {
@@ -329,6 +360,18 @@ fn queue_copy_external_image_to_texture(
         let TextureBacking::DeviceTexture(tid) = t.backing else {
             return Ok((Some("copyExternalImageToTexture target cannot be swapchain surface".into()), None));
         };
+        if copy_d > 1 {
+            return Ok((Some(format!("copyExternalImageToTexture copySize.depthOrArrayLayers {copy_d} must be 1")), None));
+        }
+        if copy_w == 0 || copy_h == 0 || copy_d == 0 {
+            return Ok((None, None));
+        }
+        // The source is RGBA8; a BGRA destination takes its pixels with red and blue swapped.
+        if matches!(t.format, GpuTextureFormat::Bgra8Unorm | GpuTextureFormat::Bgra8UnormSrgb) {
+            for px in cropped.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+        }
         let Some(dev) = s.devices.get_mut(&dev_id) else {
             return Ok((None, Some(GpuError::ContextLost("GPUDevice destroyed".into()))));
         };
@@ -339,7 +382,7 @@ fn queue_copy_external_image_to_texture(
             rows_per_image: Some(copy_h),
             width: copy_w,
             height: copy_h,
-            depth_or_array_layers: copy_d.max(1),
+            depth_or_array_layers: 1,
             flip_y,
             premultiply_alpha,
         };

@@ -16,7 +16,7 @@ impl OwnedInput {
             Some(u) => Self::Utf16(u.clone()),
             None => {
                 let is_ascii = vm.heap.str_entry(id).is_ascii();
-                Self::Utf8(vm.str_of(id).clone(), is_ascii)
+                Self::Utf8(vm.heap.str_rc(id), is_ascii)
             }
         }
     }

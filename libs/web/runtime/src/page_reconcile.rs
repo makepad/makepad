@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Reconciling the page's tables with its DOM after mutations: the `<base>`,
 //! `<meta>` and `<title>`, the style sheets, the pictures, the shadow trees
 //! and the frames.
@@ -6,10 +7,9 @@
 //! A class toggle, an inline style edit or a text update touches none that a
 //! walk reads, so it costs O(1) here; anything else is brought up to date in
 //! one walk over the document (plus one over each connected shadow tree).
-#![forbid(unsafe_code)]
 
 use super::Page;
-use crate::fetch_worker::ResourceKind;
+use crate::fetch_worker::{ResourceFetchOverride, ResourceKind, ResourceOverrideKey};
 use crate::js_host::{HostAction, WebHost};
 use crate::tree_build::Sheets;
 use crate::RuntimeEvent;
@@ -62,7 +62,7 @@ fn owner_scope_selector(path: &[i32]) -> makepad_web_css::SelectorList {
     }).collect();
     compounds.push(Compound { simples: vec![SimpleSelector::Pseudo(PseudoClass::Root)], combinator: Combinator::Child });
     makepad_web_css::SelectorList { selectors: vec![ComplexSelector {
-        compounds, pseudo_element: None, slotted: None, specificity: Default::default(),
+        compounds, pseudo_element: None, slotted: None, part: None, specificity: Default::default(),
     }] }
 }
 
@@ -115,49 +115,70 @@ struct DocScan {
     pics: Vec<NodeId>,
     shadow_roots: Vec<NodeId>,
     frames: Vec<NodeId>,
+    /// The first `<meta http-equiv="content-language" content>`'s language, if it set one.
+    content_language: Option<String>,
+}
+
+/// Which document categories a reconciliation walk needs to collect and commit.
+#[derive(Clone, Copy)]
+struct WalkMask {
+    meta: bool,
+    sheets: bool,
+    pics: bool,
+    frames: bool,
+    shadow_trees: bool,
+    inline_traits: bool,
 }
 
 /// The single traversal: `<base>`/`<meta>`/`<title>`, `<style>`/`<link>`,
 /// picture candidates, shadow roots and frames, plus the inline `style`
-/// attributes' CSS traits.
-fn scan_document(page: &mut Page, scan_refresh: bool) -> DocScan {
+/// attributes' CSS traits — each gated by `mask` so a picture-only mutation
+/// never clones every `<style>` sheet or re-checks `<meta>`/`<title>`.
+fn scan_document(page: &mut Page, scan_refresh: bool, mask: WalkMask) -> DocScan {
     let dom = &page.dom;
     let mut scan = DocScan::default();
     for node in dom.descendants(page.doc) {
         let Some(e) = dom.element_data(node) else { continue };
-        if let Some(sr) = e.shadow_root { scan.shadow_roots.push(sr); }
-        if let Some(style) = e.attr("style") { page.traits.scan(style); }
-        if crate::svg_embed::is_picture_element(e) { scan.pics.push(node); }
+        if mask.shadow_trees {
+            if let Some(sr) = e.shadow_root { scan.shadow_roots.push(sr); }
+        }
+        if mask.inline_traits {
+            if let Some(style) = e.attr("style") { page.traits.scan(style); }
+        }
+        if mask.pics && crate::svg_embed::is_picture_element(e) { scan.pics.push(node); }
         if e.ns != Namespace::Html { continue; }
         match e.tag.as_str() {
-            "base" if scan.base_href.is_none() => scan.base_href = e.attr("href").map(str::to_owned),
-            "meta" => {
+            "base" if mask.meta && scan.base_href.is_none() => scan.base_href = e.attr("href").map(str::to_owned),
+            "meta" if mask.meta => {
                 let is = |attr: &str, value: &str| e.attr(attr).is_some_and(|a| a.trim().eq_ignore_ascii_case(value));
                 if is("name", "referrer") {
                     scan.policy = e.attr("content").and_then(ReferrerPolicy::parse_token).or(scan.policy);
                 } else if scan_refresh && is("http-equiv", "refresh") {
                     scan.refresh_contents.extend(e.attr("content").map(str::to_owned));
+                } else if scan.content_language.is_none() && is("http-equiv", "content-language") {
+                    // HTML §4.2.5.3: an empty or comma-separated pragma sets nothing; a later one may.
+                    scan.content_language = e.attr("content").and_then(crate::dom_adapter::single_language);
                 }
             }
-            "title" if scan.title.is_none() => scan.title = Some(crate::tree_build::collapsed(&dom.text_content(node))),
-            "style" => {
+            "title" if mask.meta && scan.title.is_none() => scan.title = Some(crate::tree_build::collapsed(&dom.text_content(node))),
+            "style" if mask.sheets => {
                 let media = e.attr("media").filter(|m| !m.trim().is_empty()).map(str::to_owned);
                 scan.sheets.push((PendingSheet::Inline(node, dom.text_content(node)), media));
             }
-            "link" => {
-                if e.attr("disabled").is_none() && rel_has(e, "stylesheet") {
+            "link" if mask.sheets || mask.pics => {
+                if mask.sheets && e.attr("disabled").is_none() && rel_has(e, "stylesheet") {
                     if let Some(href) = e.attr("href").filter(|h| !h.trim().is_empty()) {
                         let media = e.attr("media").filter(|m| !m.trim().is_empty()).map(str::to_owned);
                         scan.sheets.push((PendingSheet::Link(node, href.to_owned()), media));
                     }
                 }
-                if rel_has(e, "preload") && e.attr("as").is_some_and(|a| a.trim().eq_ignore_ascii_case("image")) {
+                if mask.pics && rel_has(e, "preload") && e.attr("as").is_some_and(|a| a.trim().eq_ignore_ascii_case("image")) {
                     if let Some(href) = e.attr("href").filter(|h| !h.trim().is_empty()) {
                         scan.preload_hrefs.push((node, href.to_owned()));
                     }
                 }
             }
-            "iframe" | "frame" => scan.frames.push(node),
+            "iframe" | "frame" if mask.frames => scan.frames.push(node),
             _ => {}
         }
     }
@@ -170,6 +191,10 @@ impl WebHost {
     /// neither restyle the page nor fill the bounded dirty-element set.
     pub(crate) fn sync_dom_generation(&mut self) {
         let _ = self.page.dom.take_dirty();
+        // With no restyle queued, no element snapshot waits for one.
+        if self.dirty.attr_nodes.is_empty() {
+            self.page.dom.clear_element_snapshots();
+        }
         self.page.generation = Some(self.page.dom.generation());
     }
 
@@ -179,32 +204,98 @@ impl WebHost {
         let generation = self.page.dom.generation();
         if self.page.generation != Some(generation) {
             let initial = self.page.generation.replace(generation).is_none();
+            // With no restyle queued, every element snapshot of an earlier cycle was restyled
+            // in full since (its queue dropped): they are stale.
+            if self.dirty.attr_nodes.is_empty() {
+                self.page.dom.retire_stale_element_snapshots();
+            }
             // Drained on the first reconciliation too, so the parse's own flags do not
             // send the first change after it down the full path.
-            let drained = self.page.dom.take_dirty();
-            let delta = if initial { DomDirtyDelta { flags: DomDirtyFlags::ALL, attr_nodes: None } } else { drained };
+            let (drained, attrs_in_snapshots) = self.page.dom.take_dirty_with_snapshot_cover();
+            let delta = if initial {
+                DomDirtyDelta { flags: DomDirtyFlags::ALL, attr_nodes: None, attr_layout_input: Vec::new(), tree_parents: None }
+            } else {
+                drained
+            };
             let flags = delta.flags;
+            if initial || flags.contains(DomDirtyFlags::PRES_HINT) { self.dirty.hints = true; }
             if flags.contains(DomDirtyFlags::TABLE_HINT) { self.page.table_hints = None; }
-            // Inline `style` text feeds only the viewport trait; once set, nothing to learn.
-            let page = &self.page;
+            let had_font_units = self.page.traits.font_units;
+            let page = &mut self.page;
+            let inline = flags.contains(DomDirtyFlags::INLINE_STYLE);
+            let tree_inline_unbounded = flags.contains(DomDirtyFlags::TREE) && delta.tree_parents.is_none();
             let walk = flags.intersects(DomDirtyFlags::RECONCILE_WALK)
-                || (flags.contains(DomDirtyFlags::INLINE_STYLE) && !page.traits.viewport);
+                || (inline && (!page.traits.viewport || (!page.traits.font_units && (delta.attr_nodes.is_none() || tree_inline_unbounded))));
+            if !walk && inline && !page.traits.font_units {
+                for &node in delta.attr_nodes.iter().flatten() {
+                    if let Some(css) = page.dom.get_attr(node, "style") { page.traits.scan(css); }
+                }
+                if flags.contains(DomDirtyFlags::TREE) && !page.traits.font_units {
+                    if let Some(parents) = delta.tree_parents.as_deref() {
+                        'scan_tree: for &p in parents {
+                            if page.dom.ancestors(p).any(|a| parents.contains(&a)) {
+                                continue;
+                            }
+                            for n in std::iter::once(p).chain(page.dom.descendants(p)) {
+                                if let Some(css) = page.dom.get_attr(n, "style") {
+                                    page.traits.scan(css);
+                                    if page.traits.font_units { break 'scan_tree; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if walk {
-                self.reconcile_walk(initial);
+                self.reconcile_walk(initial, flags);
             } else if flags.contains(DomDirtyFlags::TREE) && self.scope_paths_moved() {
                 self.page.sheets_changed = true;
             }
-            // Attribute changes on a few elements of a laid-out page restyle just those.
-            let attr_only = !walk && !self.dirty.style && !self.dirty.engine && !self.dirty.layout && self.has_rendered_once
-                && !self.paint_tree.nodes.is_empty()
-                && (flags.0 & !(DomDirtyFlags::ATTR.0 | DomDirtyFlags::INLINE_STYLE.0)) == 0;
-            let queued = match delta.attr_nodes.filter(|n| attr_only && !n.is_empty()) {
-                Some(nodes) => crate::relayout_local::queue_attr_nodes(self, nodes),
-                None => false,
+            if !had_font_units && self.page.traits.font_units {
+                self.sync_font_unit_table();
+            }
+            // Bounded attribute and/or structural tree/text mutations on a laid-out page
+            // without sheet/frame/table-hint changes restyle only their affected subtrees.
+            // (`META_HEAD` changes that affect style — `<base>` or `content-language` — already
+            // set `page.sheets_changed` or `dirty.style` during `reconcile_walk` above.)
+            let local_flags_ok = !self.dirty.style && !self.dirty.engine && !self.page.sheets_changed
+                && self.has_rendered_once && !self.paint_tree.nodes.is_empty()
+                && !flags.intersects(
+                    DomDirtyFlags::STYLE_SHEET
+                        | DomDirtyFlags::FRAME_SHADOW
+                        | DomDirtyFlags::TABLE_HINT,
+                );
+            let queued = if local_flags_ok {
+                match (delta.attr_nodes, delta.tree_parents) {
+                    (Some(attrs), Some(parents)) => {
+                        let a_ok = attrs.is_empty()
+                            || crate::relayout_local::queue_attr_nodes(self, attrs, &delta.attr_layout_input);
+                        let t_ok = parents.is_empty()
+                            || crate::relayout_local::queue_tree_parents(self, parents);
+                        // When neither list overflowed and both are empty, all edits occurred on
+                        // strictly detached nodes and require no document restyle.
+                        a_ok && t_ok
+                    }
+                    // Past its bound the element list is in the snapshots, uncapped.
+                    (None, Some(parents)) if attrs_in_snapshots && self.page.dom.element_snapshot_count() > 0 => {
+                        crate::relayout_local::queue_snapshot_attr_overflow(self)
+                            && (parents.is_empty() || crate::relayout_local::queue_tree_parents(self, parents))
+                    }
+                    _ => false,
+                }
+            } else {
+                false
             };
             if !queued {
                 self.dirty.attr_nodes.clear();
+                self.dirty.attr_layout_input.clear();
+                self.dirty.tree_parents.clear();
+                // The full restyle reads every element as it is now.
+                self.page.dom.clear_element_snapshots();
                 self.dirty.style = true;
+            } else if !self.dirty.attr_nodes.is_empty() {
+                // Later cycles keep the queued elements' snapshots until the restyle diffs them.
+                self.page.dom.mark_element_snapshot_consumer();
             }
         }
         self.check_meta_refresh();
@@ -216,7 +307,7 @@ impl WebHost {
             for spec in specs {
                 let media = spec.media.map(|m| parse_media_query_list(&tokenize(&m)));
                 let slot = self.page.sheets.add(None, media, self.page.base.clone(), spec.origin);
-                if let Some((mut sheet, base)) = self.load_sheet(slot, 0, spec.source, &mut HashSet::new()) {
+                if let Some((mut sheet, base)) = self.load_sheet(slot, 0, spec.source, None, &mut HashSet::new()) {
                     if let Some(owner) = spec.origin {
                         sheet.bind_scope_root(|| {
                             let path = owner_scope_path(&self.page.dom, owner);
@@ -229,6 +320,8 @@ impl WebHost {
                     self.page.sheets.slots[slot].base = base;
                 }
             }
+            // A new engine restyles everything: no snapshot is needed.
+            self.page.dom.clear_element_snapshots();
             self.dirty.engine = true;
         }
     }
@@ -257,66 +350,122 @@ impl WebHost {
         page.scope_roots.iter().any(|(node, path)| owner_scope_path(&page.dom, *node) != *path)
     }
 
-    fn reconcile_walk(&mut self, initial: bool) {
+    fn reconcile_walk(&mut self, initial: bool, flags: DomDirtyFlags) {
+        let has_shadows = !self.shadow.shadow_style_sources.is_empty();
+        let want_meta = initial || flags.contains(DomDirtyFlags::META_HEAD);
+        let want_sheets = initial || flags.intersects(DomDirtyFlags::STYLE_SHEET | DomDirtyFlags::META_HEAD);
+        let want_pics = initial || flags.intersects(
+            DomDirtyFlags::MEDIA_IMG | DomDirtyFlags::META_HEAD | DomDirtyFlags::FRAME_SHADOW | DomDirtyFlags::STYLE_SHEET
+        );
+        let want_frames = initial || flags.contains(DomDirtyFlags::FRAME_SHADOW);
+        let want_shadow_trees = initial || flags.contains(DomDirtyFlags::FRAME_SHADOW)
+            || (has_shadows && (want_sheets || want_pics || flags.contains(DomDirtyFlags::INLINE_STYLE)));
+        let want_inline_traits = initial || flags.contains(DomDirtyFlags::INLINE_STYLE);
+        let mask = WalkMask {
+            meta: want_meta,
+            sheets: want_sheets,
+            pics: want_pics,
+            frames: want_frames,
+            shadow_trees: want_shadow_trees,
+            inline_traits: want_inline_traits,
+        };
         let page = &mut self.page;
         page.reconcile_walks += 1;
-        let scan_refresh = !page.meta_refresh_checked && page.pending_refresh.is_none();
-        let scan = scan_document(page, scan_refresh);
-        let base = scan.base_href.as_deref().and_then(|href| Url::parse_with_base(href, &page.url).ok())
-            .unwrap_or_else(|| page.url.clone());
-        if base.to_string() != page.base.to_string() {
-            page.sheets_changed = true;
-            page.pictures.background_urls.clear();
+        let scan_refresh = want_meta && !page.meta_refresh_checked && page.pending_refresh.is_none();
+        let scan = scan_document(page, scan_refresh, mask);
+        if want_meta {
+            let base = scan.base_href.as_deref().and_then(|href| Url::parse_with_base(href, &page.url).ok())
+                .unwrap_or_else(|| page.url.clone());
+            if base.to_string() != page.base.to_string() {
+                page.sheets_changed = true;
+                page.pictures.background_urls.clear();
+            }
+            page.base = base;
+            let meta_language = scan.content_language;
+            if meta_language != page.meta_content_language {
+                page.meta_content_language = meta_language;
+                self.dirty.style = true;
+            }
         }
-        page.base = base;
-        let refresh = scan.refresh_contents.iter().find_map(|c| refresh_target(c, page));
+        let page = &mut self.page;
+        let refresh = if scan_refresh {
+            scan.refresh_contents.iter().find_map(|c| refresh_target(c, page))
+        } else {
+            None
+        };
         let (mut sheets, mut link_sheets, mut style_nodes) = (Vec::new(), Vec::new(), Vec::new());
-        for (pending, media) in scan.sheets {
-            let (source, origin) = match pending {
-                PendingSheet::Inline(node, css) => {
-                    style_nodes.push((node, css.clone()));
-                    (Source::Inline(css), node)
-                }
-                PendingSheet::Link(node, href) => {
-                    let Ok(url) = Url::parse_with_base(&href, &page.base) else { continue };
-                    link_sheets.push((node, url.clone()));
-                    (Source::Link(url), node)
-                }
-            };
-            page.traits.viewport |= media.is_some();
-            sheets.push(SheetSpec { source, media, origin: Some(origin) });
+        if want_sheets {
+            for (pending, media) in scan.sheets {
+                let (source, origin) = match pending {
+                    PendingSheet::Inline(node, css) => {
+                        style_nodes.push((node, css.clone()));
+                        (Source::Inline(css), node)
+                    }
+                    PendingSheet::Link(node, href) => {
+                        let Ok(url) = Url::parse_with_base(&href, &page.base) else { continue };
+                        link_sheets.push((node, url.clone()));
+                        (Source::Link(url), node)
+                    }
+                };
+                page.traits.viewport |= media.is_some();
+                sheets.push(SheetSpec { source, media, origin: Some(origin) });
+            }
         }
-        let preload_imgs: Vec<(NodeId, Url)> = scan.preload_hrefs.into_iter()
-            .filter_map(|(node, href)| Some((node, Url::parse_with_base(&href, &page.base).ok()?))).collect();
+        let preload_imgs: Vec<(NodeId, Url)> = if want_pics {
+            scan.preload_hrefs.into_iter()
+                .filter_map(|(node, href)| Some((node, Url::parse_with_base(&href, &page.base).ok()?))).collect()
+        } else {
+            Vec::new()
+        };
         let (mut images, mut svg_nodes) = (HashMap::new(), Vec::new());
-        for node in scan.pics { self.register_picture(node, &mut images, &mut svg_nodes); }
+        if want_pics {
+            for node in scan.pics { self.register_picture(node, &mut images, &mut svg_nodes); }
+        }
         let mut frames = scan.frames;
-        self.reconcile_shadow_trees(scan.shadow_roots, &mut images, &mut svg_nodes, &mut frames);
+        if want_shadow_trees {
+            let update_shadow_sheets = initial || want_sheets || flags.contains(DomDirtyFlags::FRAME_SHADOW);
+            self.reconcile_shadow_trees(
+                scan.shadow_roots,
+                update_shadow_sheets,
+                want_pics,
+                &mut images,
+                &mut svg_nodes,
+                &mut frames,
+            );
+        }
         for (node, url) in link_sheets { crate::media_js::register_link_stylesheet(self, node, &url); }
         for (node, css) in style_nodes { crate::media_js::register_style_element(self, node, css); }
         for (node, url) in preload_imgs { crate::media_js::register_link_preload_image(self, node, url); }
         let page = &mut self.page;
-        if let Some(policy) = scan.policy.filter(|&p| p != page.referrer_policy) {
-            page.referrer_policy = policy;
-            self.worker.set_referrer_policy(policy);
+        if want_meta {
+            if let Some(policy) = scan.policy.filter(|&p| p != page.referrer_policy) {
+                page.referrer_policy = policy;
+                self.worker.set_referrer_policy(policy);
+            }
+            if scan_refresh {
+                // Before `</head>` is parsed a later `<meta>` may still come.
+                page.meta_refresh_checked = refresh.is_some() || page.parser.is_none();
+                page.pending_refresh = refresh;
+            }
+            let title = scan.title.unwrap_or_default();
+            if initial || self.title != title {
+                self.title = title.clone();
+                self.events_out.push(RuntimeEvent::Page(PageEvent::TitleChanged(title)));
+            }
         }
-        if scan_refresh {
-            // Before `</head>` is parsed a later `<meta>` may still come.
-            page.meta_refresh_checked = refresh.is_some() || page.parser.is_none();
-            page.pending_refresh = refresh;
+        if want_pics {
+            page.pictures.images = images;
+            page.inline_svg_nodes = svg_nodes;
         }
-        page.pictures.images = images;
-        page.inline_svg_nodes = svg_nodes;
-        let title = scan.title.unwrap_or_default();
-        if initial || self.title != title {
-            self.title = title.clone();
-            self.events_out.push(RuntimeEvent::Page(PageEvent::TitleChanged(title)));
-        }
-        if sheets != page.sheet_specs {
-            page.sheet_specs = sheets;
-            page.sheets_changed = true;
-        } else if page.scope_roots.iter().any(|(node, path)| owner_scope_path(&page.dom, *node) != *path) {
-            page.sheets_changed = true;
+        if want_sheets {
+            if sheets != page.sheet_specs {
+                page.sheet_specs = sheets;
+                page.sheets_changed = true;
+            } else if page.scope_roots.iter().any(|(node, path)| owner_scope_path(&page.dom, *node) != *path) {
+                page.sheets_changed = true;
+            }
+        } else if flags.contains(DomDirtyFlags::TREE) && self.scope_paths_moved() {
+            self.page.sheets_changed = true;
         }
         for frame in frames {
             if self.frames.discovered.insert(frame) {
@@ -328,7 +477,10 @@ impl WebHost {
     /// Reads an `<img>`, `<embed>`, `<object>`, `<video poster>`, or outermost inline `<svg>` into the picture tables.
     fn register_picture(&mut self, node: NodeId, images: &mut HashMap<NodeId, usize>, svg_nodes: &mut Vec<NodeId>) {
         let vp = self.media_ctx();
-        if self.page.dom.is_element(node, Namespace::Html, "img") { crate::media_js::track_responsive(self, node); }
+        if self.page.dom.is_element(node, Namespace::Html, "img") {
+            crate::media_js::track_responsive(self, node);
+            if crate::lazy_images::defer(self, node) { return; }
+        }
         let page = &mut self.page;
         let dom = &page.dom;
         let Some(e) = dom.element_data(node) else { return };
@@ -360,8 +512,15 @@ impl WebHost {
     /// `<style>` texts (an empty list too), scans their CSS for traits, reads
     /// the pictures inside and collects the frames. Marks the shadow engines
     /// stale when a source changed.
-    fn reconcile_shadow_trees(&mut self, mut roots: Vec<NodeId>, images: &mut HashMap<NodeId, usize>,
-        svg_nodes: &mut Vec<NodeId>, frames: &mut Vec<NodeId>) {
+    fn reconcile_shadow_trees(
+        &mut self,
+        mut roots: Vec<NodeId>,
+        update_sheets: bool,
+        want_pics: bool,
+        images: &mut HashMap<NodeId, usize>,
+        svg_nodes: &mut Vec<NodeId>,
+        frames: &mut Vec<NodeId>,
+    ) {
         let page = &mut self.page;
         let dom = &page.dom;
         let (mut sources, mut pics) = (HashMap::new(), Vec::new());
@@ -371,32 +530,39 @@ impl WebHost {
                 let Some(e) = dom.element_data(node) else { continue };
                 roots.extend(e.shadow_root);
                 if let Some(style) = e.attr("style") { page.traits.scan(style); }
-                if e.is_html("style") {
+                if update_sheets && e.is_html("style") {
                     let css = dom.text_content(node);
                     page.traits.scan(&css);
                     texts.push(css);
-                } else if crate::svg_embed::is_picture_element(e) { pics.push(node); }
+                } else if want_pics && crate::svg_embed::is_picture_element(e) { pics.push(node); }
                 if e.is_html("iframe") || e.is_html("frame") { frames.push(node); }
             }
-            sources.insert(sr, texts);
+            if update_sheets {
+                sources.insert(sr, texts);
+            }
         }
-        if sources != self.shadow.shadow_style_sources {
+        if update_sheets && sources != self.shadow.shadow_style_sources {
             self.shadow.shadow_style_sources = sources;
             self.shadow.engines_dirty = true;
         }
-        for node in pics { self.register_picture(node, images, svg_nodes); }
+        if want_pics {
+            for node in pics { self.register_picture(node, images, svg_nodes); }
+        }
     }
 
-    fn load_sheet(&mut self, slot: usize, depth: u8, source: Source, path: &mut HashSet<String>) -> Option<(Stylesheet, Url)> {
+    /// `fetch` is what an `@import`'s request modifiers change about its load (CSS Values 5
+    /// §4.5.4); such a load caches under its own key, never sharing another request's response.
+    fn load_sheet(&mut self, slot: usize, depth: u8, source: Source, fetch: Option<ResourceFetchOverride>,
+        path: &mut HashSet<String>) -> Option<(Stylesheet, Url)> {
         let mut path_entry = None;
         let (css, base) = match source {
             Source::Inline(css) => (css, self.page.base.clone()),
             Source::Link(url) => {
-                let key = url.to_string();
+                let key = sheet_key(&url, fetch.as_ref());
                 if !path.insert(key.clone()) { return None; }
                 let Some(cached) = self.page.sheet_cache.get(&key) else {
                     if self.page.requested_css.insert(key.clone()) {
-                        self.actions.push(HostAction::Resource(ResourceKind::Stylesheet { slot, depth }, url));
+                        self.request_sheet(SheetLoad { url, key: key.clone(), fetch, slot, depth });
                     }
                     path.remove(&key);
                     return None;
@@ -409,6 +575,7 @@ impl WebHost {
         let mut sheet = parse_stylesheet(&css);
         if path_entry.is_some() {
             sheet.rebase_urls(&mut |raw| (!raw.trim().is_empty()).then(|| Url::parse_with_base(raw, &base).ok()).flatten().map(|u| u.to_string()));
+            super::css_urls::rebase_sheet_urls(&mut sheet.rules, &base, &mut self.page.sheet_url_referrers);
         }
         // Expand each import at its source position, before wrapping the entire
         // imported subtree. Nested anonymous layers then share one parent and
@@ -417,9 +584,13 @@ impl WebHost {
             let mut rules = Vec::new();
             for rule in sheet.rules {
                 let CssRule::Import(import) = rule else { rules.push(rule); continue };
+                // An external sheet is the referrer of the loads its URLs start, its plain
+                // `@import`s included.
+                let fetch = (import.request.is_some() || path_entry.is_some())
+                    .then(|| ResourceFetchOverride::from_spec(import.request.as_ref(), path_entry.is_some().then(|| base.clone())));
                 let loaded = if depth < self.config.max_import_depth && !import.url.trim().is_empty() {
                     Url::parse_with_base(&import.url, &base).ok()
-                        .and_then(|url| self.load_sheet(slot, depth + 1, Source::Link(url), path))
+                        .and_then(|url| self.load_sheet(slot, depth + 1, Source::Link(url), fetch, path))
                 } else { None };
                 let mut child = loaded.map(|(sheet, _)| sheet).unwrap_or_default();
                 if let Some((start, end)) = import.scope { scope_import(&mut child, start, end); }
@@ -435,6 +606,47 @@ impl WebHost {
         }
         if let Some(key) = path_entry { path.remove(&key); }
         Some((sheet, base))
+    }
+}
+
+/// One style sheet load: its URL, its cache key and what its request modifiers change.
+pub(crate) struct SheetLoad { url: Url, key: String, fetch: Option<ResourceFetchOverride>, slot: usize, depth: u8 }
+
+/// The `sheet_cache` key of a load of `url`: requests whose modifiers change credentials,
+/// referrer policy or integrity never share a response (CSS Values 5 §4.5.4).
+pub(crate) fn sheet_key(url: &Url, fetch: Option<&ResourceFetchOverride>) -> String {
+    match fetch.map(ResourceFetchOverride::cache_key).filter(|k| !k.is_empty()) {
+        Some(mods) => format!("{url}\u{0}{mods}"),
+        None => url.to_string(),
+    }
+}
+
+impl WebHost {
+    /// Starts `load`, or queues it while another load of its URL is in flight: one fetch
+    /// per URL at a time, so the request each completion answers is known.
+    fn request_sheet(&mut self, load: SheetLoad) {
+        let SheetLoad { url, key, fetch, slot, depth } = load;
+        let bare = url.to_string();
+        if self.page.sheet_inflight.contains_key(&bare) {
+            self.page.sheet_queue.entry(bare).or_default().push_back(SheetLoad { url, key, fetch, slot, depth });
+            return;
+        }
+        if let Some(fetch) = fetch.filter(|f| !f.is_empty()) {
+            self.worker.set_override(ResourceOverrideKey::Stylesheet(slot, depth, bare.clone()), fetch);
+        }
+        self.page.sheet_inflight.insert(bare, key);
+        self.actions.push(HostAction::Resource(ResourceKind::Stylesheet { slot, depth }, url));
+    }
+
+    /// Ends the in-flight load of `url`, starts the next load queued for that URL and returns
+    /// the cache key the finished load was requested under.
+    pub(crate) fn finish_sheet_load(&mut self, url: &str) -> String {
+        let key = self.page.sheet_inflight.remove(url).unwrap_or_else(|| url.to_string());
+        let queue = self.page.sheet_queue.get_mut(url);
+        let next = queue.and_then(std::collections::VecDeque::pop_front);
+        if self.page.sheet_queue.get(url).is_some_and(|q| q.is_empty()) { self.page.sheet_queue.remove(url); }
+        if let Some(next) = next { self.request_sheet(next); }
+        key
     }
 }
 

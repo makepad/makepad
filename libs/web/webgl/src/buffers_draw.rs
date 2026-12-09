@@ -1,8 +1,9 @@
 //! WebGL buffers (zero-copy TypedArray uploads), clears, draws, flush/finish, and readPixels.
 
 use makepad_js::error::JsResult;
+use makepad_js::object::TypedArrayKind;
 use makepad_js::vm::Vm;
-use makepad_js::{JsContext, JsValue, ObjectKind};
+use makepad_js::{JsContext, JsValue};
 use makepad_web_types::{GpuBufferDesc, GpuBufferUsage, ReadbackTarget};
 
 use crate::constants as gl;
@@ -21,10 +22,7 @@ pub(crate) fn slice_array_buffer_source(
     length_elems: usize,
 ) -> Result<&[u8], u32> {
     let Some(bytes) = vm.as_bytes_view(val) else { return Err(gl::INVALID_VALUE); };
-    let elem_size = match val.as_obj().map(|o| &vm.heap.obj(o).kind) {
-        Some(ObjectKind::TypedArray { kind, .. }) => kind.elem_size(),
-        _ => 1,
-    };
+    let elem_size = val.as_obj().and_then(|o| vm.typed_array_info(o)).map_or(1, |view| view.kind.elem_size());
     let start = src_offset_elems.checked_mul(elem_size).ok_or(gl::INVALID_VALUE)?;
     if start > bytes.len() { return Err(gl::INVALID_VALUE); }
     let end = if length_elems == 0 {
@@ -44,29 +42,23 @@ pub(crate) fn write_into_array_buffer_view(
     src: &[u8],
 ) -> Result<(), u32> {
     let Some(obj) = dst.as_obj() else { return Err(gl::INVALID_VALUE); };
-    let (buffer_obj, base_off, view_len, elem_size) = match &vm.heap.obj(obj).kind {
-        ObjectKind::TypedArray { kind, buffer, byte_offset, len } => {
-            (*buffer, *byte_offset, len.saturating_mul(kind.elem_size()), kind.elem_size())
-        }
-        ObjectKind::DataView { buffer, byte_offset, byte_len } => (*buffer, *byte_offset, *byte_len, 1),
-        ObjectKind::ArrayBuffer { data, detached: false } => {
-            let end = dst_offset_elems.checked_add(src.len()).ok_or(gl::INVALID_VALUE)?;
-            if end > data.len() { return Err(gl::INVALID_OPERATION); }
-            if let ObjectKind::ArrayBuffer { data, detached: false } = &mut vm.heap.obj_mut(obj).kind {
-                data[dst_offset_elems..end].copy_from_slice(src);
-                return Ok(());
-            }
-            return Err(gl::INVALID_OPERATION);
-        }
-        _ => return Err(gl::INVALID_VALUE),
+    let (buffer_obj, base_off, view_len, elem_size) = if let Some(view) = vm.typed_array_info(obj) {
+        let elem_size = view.kind.elem_size();
+        (view.buffer, view.byte_offset, view.len.saturating_mul(elem_size), elem_size)
+    } else if let Some(view) = vm.data_view_info(obj) {
+        (view.buffer, view.byte_offset, view.byte_len, 1)
+    } else {
+        let bytes = vm.as_bytes_view(dst).ok_or(gl::INVALID_VALUE)?;
+        (obj, 0, bytes.len(), 1)
     };
     let rel_start = dst_offset_elems.checked_mul(elem_size).ok_or(gl::INVALID_VALUE)?;
     let rel_end = rel_start.checked_add(src.len()).ok_or(gl::INVALID_VALUE)?;
     if rel_end > view_len { return Err(gl::INVALID_OPERATION); }
     let abs_start = base_off.checked_add(rel_start).ok_or(gl::INVALID_VALUE)?;
     let abs_end = base_off.checked_add(rel_end).ok_or(gl::INVALID_VALUE)?;
-    match &mut vm.heap.obj_mut(buffer_obj).kind {
-        ObjectKind::ArrayBuffer { data, detached: false } if abs_end <= data.len() => {
+    // An immutable buffer is never written; a shared one keeps its bytes elsewhere.
+    match vm.array_buffer_bytes_mut(buffer_obj) {
+        Some(data) if abs_end <= data.len() => {
             data[abs_start..abs_end].copy_from_slice(src);
             Ok(())
         }
@@ -77,7 +69,7 @@ pub(crate) fn write_into_array_buffer_view(
 pub(crate) fn read_number_seq_f32(cx: &mut JsContext<'_>, val: JsValue) -> JsResult<Option<Vec<f32>>> {
     let Some(obj) = val.as_obj() else { return Ok(None); };
     if let Some(bytes) = cx.vm.as_bytes_view(val) {
-        if let ObjectKind::TypedArray { kind: makepad_js::object::TypedArrayKind::Float32, .. } = cx.vm.heap.obj(obj).kind {
+        if cx.vm.typed_array_info(obj).is_some_and(|view| view.kind == TypedArrayKind::Float32) {
             return Ok(Some(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()));
         }
     }
@@ -95,7 +87,7 @@ pub(crate) fn read_number_seq_f32(cx: &mut JsContext<'_>, val: JsValue) -> JsRes
 pub(crate) fn read_number_seq_i32(cx: &mut JsContext<'_>, val: JsValue) -> JsResult<Option<Vec<i32>>> {
     let Some(obj) = val.as_obj() else { return Ok(None); };
     if let Some(bytes) = cx.vm.as_bytes_view(val) {
-        if let ObjectKind::TypedArray { kind: makepad_js::object::TypedArrayKind::Int32, .. } = cx.vm.heap.obj(obj).kind {
+        if cx.vm.typed_array_info(obj).is_some_and(|view| view.kind == TypedArrayKind::Int32) {
             return Ok(Some(bytes.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()));
         }
     }
@@ -113,7 +105,7 @@ pub(crate) fn read_number_seq_i32(cx: &mut JsContext<'_>, val: JsValue) -> JsRes
 pub(crate) fn read_number_seq_u32(cx: &mut JsContext<'_>, val: JsValue) -> JsResult<Option<Vec<u32>>> {
     let Some(obj) = val.as_obj() else { return Ok(None); };
     if let Some(bytes) = cx.vm.as_bytes_view(val) {
-        if let ObjectKind::TypedArray { kind: makepad_js::object::TypedArrayKind::Uint32, .. } = cx.vm.heap.obj(obj).kind {
+        if cx.vm.typed_array_info(obj).is_some_and(|view| view.kind == TypedArrayKind::Uint32) {
             return Ok(Some(bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()));
         }
     }

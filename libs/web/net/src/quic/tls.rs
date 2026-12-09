@@ -16,7 +16,7 @@ use super::{
 use makepad_network::os_random;
 use makepad_os_net::{
     crypto::*,
-    tls13::{TlsClientConfig, TlsServerConfig},
+    tls13::{parse_new_session_ticket, TlsClientConfig, TlsError, TlsServerConfig, TlsSessionTicket},
     tls13_verify::{
         certificate_verify_content, verify_certificate_verify, verify_server_chain, HashBuf, TranscriptHash,
     },
@@ -51,6 +51,11 @@ pub(super) struct Tls {
     local_parameters: Vec<u8>,
     transcript: TranscriptHash,
     master: HashBuf,
+    resumption_master: HashBuf,
+    pub(super) resumed: bool,
+    pub(super) received_tickets: Vec<TlsSessionTicket>,
+    #[cfg(test)]
+    pub(super) server_ticket: Option<TlsSessionTicket>,
     handshake: [HashBuf; 2],
     leaf: Vec<u8>,
     pub writes: Vec<(usize, Vec<u8>)>,
@@ -59,7 +64,7 @@ pub(super) struct Tls {
     /// Test hooks: a server's suite in place of the client's first choice, and whole extensions
     /// added to its EncryptedExtensions.
     #[cfg(test)]
-    force_suite: Option<Suite>,
+    pub(super) force_suite: Option<Suite>,
     #[cfg(test)]
     extra_extensions: Vec<u8>,
 }
@@ -86,6 +91,11 @@ impl Tls {
             local_parameters: params,
             transcript: TranscriptHash::new(),
             master: HashBuf::zero(0),
+            resumption_master: HashBuf::zero(0),
+            resumed: false,
+            received_tickets: Vec::new(),
+            #[cfg(test)]
+            server_ticket: None,
             handshake: [HashBuf::zero(0); 2],
             leaf: Vec::new(),
             writes: Vec::new(),
@@ -97,7 +107,8 @@ impl Tls {
             extra_extensions: Vec::new(),
         })
     }
-    pub fn client(cfg: TlsClientConfig, params: Vec<u8>) -> Result<Self> {
+    pub fn client(mut cfg: TlsClientConfig, params: Vec<u8>) -> Result<Self> {
+        cfg.resumption_ticket = cfg.resumption_ticket.filter(|t| t.usable() && t.alpn.as_deref() == Some(b"h3"));
         let mut tls = Self::new(Role::Client(cfg), params)?;
         tls.send_client_hello(None)?;
         Ok(tls)
@@ -106,6 +117,25 @@ impl Tls {
         Self::new(Role::Server(cfg), params)
     }
     pub fn suite(&self) -> Suite { self.suite }
+
+    #[cfg(test)]
+    pub(super) fn issue_test_ticket(&mut self) -> Result<TlsSessionTicket> {
+        assert!(self.complete() && matches!(self.role, Role::Server(_)));
+        let suite = self.suite.tls();
+        let mut body = 600u32.to_be_bytes().to_vec();
+        body.extend(42u32.to_be_bytes());
+        push(&mut body, 1, &[7])?;
+        push(&mut body, 2, b"quic ticket")?;
+        body.extend([0, 0]);
+        let mut message = vec![4];
+        push(&mut message, 3, &body)?;
+        self.writes.push((2, message));
+        Ok(TlsSessionTicket {
+            ticket: b"quic ticket".to_vec(),
+            psk: makepad_os_net::tls13::derive_resumption_psk(&self.resumption_master, suite, &[7]),
+            suite, age_add: 42, lifetime_secs: 600, received_at: std::time::Instant::now(), alpn: Some(b"h3".to_vec()),
+        })
+    }
 
     pub fn complete(&self) -> bool {
         self.stage == Stage::Complete
@@ -141,21 +171,24 @@ impl Tls {
 
     fn send_client_hello(&mut self, cookie: Option<&[u8]>) -> Result<()> {
         let Role::Client(cfg) = &self.role else { return Err(invalid("expected TLS client")); };
-        let hello = client_hello(&self.random, self.group, &self.public_share(), cfg, &self.local_parameters, cookie)?;
-        self.send(0, 1, &hello)
+        let hello = client_hello(&self.random, self.group, &self.public_share(), cfg, &self.local_parameters,
+            cookie, self.retried.then_some(&self.transcript))?;
+        self.transcript.update(&hello);
+        self.writes.push((0, hello));
+        Ok(())
     }
 
-    fn agreement(&mut self, peer: &[u8]) -> Result<()> {
+    fn agreement(&mut self, peer: &[u8], psk: Option<HashBuf>) -> Result<()> {
         let shared = match self.group {
             29 => {
                 let key = x25519(&self.eph_x25519, peer.try_into().map_err(|_| invalid("invalid X25519 share"))?);
-                if key == [0; 32] { return Err(invalid("invalid X25519 result")); }
+                if key == [0; 32] { return Err(TlsError::IllegalParameter.into()); }
                 key.to_vec()
             }
             23 => p256_ecdh(&self.eph_p256, peer.try_into().map_err(|_| invalid("invalid P-256 share"))?)
-                .ok_or_else(|| invalid("invalid P-256 point"))?.to_vec(),
+                .ok_or(TlsError::IllegalParameter)?.to_vec(),
             24 => makepad_os_net::p384::p384_ecdh(&self.eph_p384, peer.try_into().map_err(|_| invalid("invalid P-384 share"))?)
-                .ok_or_else(|| invalid("invalid P-384 point"))?.to_vec(),
+                .ok_or(TlsError::IllegalParameter)?.to_vec(),
             _ => return Err(invalid("unsupported group")),
         };
         self.eph_x25519.fill(0);
@@ -164,7 +197,8 @@ impl Tls {
         let t = self.suite.tls();
         let zero = HashBuf::zero(t.hash_len());
         let empty = t.empty_hash();
-        let early = t.hkdf_extract(zero.as_slice(), zero.as_slice());
+        self.resumed = psk.is_some();
+        let early = t.hkdf_extract(zero.as_slice(), psk.as_ref().map_or(zero.as_slice(), HashBuf::as_slice));
         let derived = t.derive_secret(&early, "derived", &empty);
         let hs = t.hkdf_extract(derived.as_slice(), &shared);
         let h = self.hash();
@@ -176,7 +210,6 @@ impl Tls {
     fn app_keys(&mut self) {
         let (t, h) = (self.suite.tls(), self.hash());
         self.install(2, t.derive_secret(&self.master, "c ap traffic", &h), t.derive_secret(&self.master, "s ap traffic", &h));
-        self.master = HashBuf::zero(0);
     }
     fn finished(&self, server: bool) -> HashBuf {
         self.suite.tls().finished_mac(&self.handshake[usize::from(server)], &self.hash())
@@ -195,7 +228,7 @@ impl Tls {
         if !input.is_empty() {
             return Err(invalid("trailing handshake bytes"));
         }
-        match (&self.stage, &self.role, level, kind) {
+        match (&self.stage, &mut self.role, level, kind) {
             (Stage::Hello, Role::Server(cfg), 0, 1) => {
                 let preference = self.retried.then_some(self.group);
                 #[cfg(test)]
@@ -208,6 +241,15 @@ impl Tls {
                 if self.retried && (self.suite != hello.suite || self.group != hello.group) {
                     return Err(invalid("inconsistent second ClientHello"));
                 }
+                #[cfg(test)]
+                let psk = match (&self.server_ticket, hello.psk_offer) {
+                    (Some(ticket), Some(data)) if ticket.suite.hash_len() == hello.suite.tls().hash_len()
+                        && makepad_os_net::tls13::verify_psk_offer(ticket, self.retried.then_some(&self.transcript), message, data)?
+                        => Some(ticket.psk),
+                    _ => None,
+                };
+                #[cfg(not(test))]
+                let psk = None;
                 self.select(hello.suite);
                 self.group = hello.group;
                 let params = TransportParams::decode(hello.params.unwrap(), scid, None, None)?;
@@ -216,13 +258,13 @@ impl Tls {
                     if self.retried { return Err(invalid("second ClientHello missing requested share")); }
                     self.retried = true;
                     self.transcript.reset_for_hrr(self.suite.tls());
-                    let hrr = server_hello(&HRR_RANDOM, self.group, None, hello.session, self.suite)?;
+                    let hrr = server_hello(&HRR_RANDOM, self.group, None, hello.session, self.suite, false)?;
                     return self.send(0, 2, &hrr);
                 };
                 self.peer = Some(params);
-                let body = server_hello(&self.random, self.group, Some(&self.public_share()), hello.session, self.suite)?;
+                let body = server_hello(&self.random, self.group, Some(&self.public_share()), hello.session, self.suite, psk.is_some())?;
                 self.send(0, 2, &body)?;
-                self.agreement(peer_key)?;
+                self.agreement(peer_key, psk)?;
                 let mut exts = Vec::new();
                 ext(&mut exts, 16, H3)?;
                 ext(&mut exts, 57, &self.local_parameters)?;
@@ -231,28 +273,32 @@ impl Tls {
                 let mut body = Vec::new();
                 push(&mut body, 2, &exts)?;
                 self.send(1, 8, &body)?;
-                let mut entries = Vec::new();
-                push(&mut entries, 3, &cert)?;
-                entries.extend([0, 0]);
-                let mut body = vec![0];
-                push(&mut body, 3, &entries)?;
-                self.send(1, 11, &body)?;
-                let signature = p256_sign_rfc6979(&key, &certificate_verify_content(self.hash().as_slice()))
-                    .ok_or_else(|| invalid("invalid signing key"))?;
-                let mut body = vec![4, 3];
-                push(&mut body, 2, &ecdsa_der_from_raw(&signature))?;
-                self.send(1, 15, &body)?;
+                if !self.resumed {
+                    let mut entries = Vec::new();
+                    push(&mut entries, 3, &cert)?;
+                    entries.extend([0, 0]);
+                    let mut body = vec![0];
+                    push(&mut body, 3, &entries)?;
+                    self.send(1, 11, &body)?;
+                    let signature = p256_sign_rfc6979(&key, &certificate_verify_content(self.hash().as_slice()))
+                        .ok_or_else(|| invalid("invalid signing key"))?;
+                    let mut body = vec![4, 3];
+                    push(&mut body, 2, &ecdsa_der_from_raw(&signature))?;
+                    self.send(1, 15, &body)?;
+                }
                 let fin = self.finished(true);
                 self.send(1, 20, fin.as_slice())?;
                 self.app_keys();
                 self.stage = Stage::Finished;
             }
-            (Stage::Hello, Role::Client(_), 0, 2) => {
+            (Stage::Hello, Role::Client(cfg), 0, 2) => {
                 let hello = parse_hello(b, false, None)?;
                 if hello.is_hrr {
                     if self.retried || self.group == hello.group || !matches!(hello.group, 29 | 23 | 24) {
                         return Err(invalid("invalid HelloRetryRequest"));
                     }
+                    cfg.resumption_ticket = cfg.resumption_ticket.take()
+                        .filter(|t| t.suite.hash_len() == hello.suite.tls().hash_len());
                     self.suite = hello.suite;
                     self.retried = true;
                     self.group = hello.group;
@@ -261,15 +307,20 @@ impl Tls {
                     return self.send_client_hello(hello.cookie);
                 }
                 if self.retried && hello.suite != self.suite || hello.group != self.group {
-                    return Err(invalid("unexpected ServerHello group or suite"));
+                    return Err(TlsError::IllegalParameter.into());
                 }
+                let psk = match (hello.selected_identity, cfg.resumption_ticket.take()) {
+                    (Some(0), Some(t)) if t.suite.hash_len() == hello.suite.tls().hash_len() => Some(t.psk),
+                    (Some(_), _) => return Err(TlsError::IllegalParameter.into()),
+                    (None, _) => None,
+                };
                 self.select(hello.suite);
                 self.transcript.update(message);
-                self.agreement(hello.key.ok_or_else(|| invalid("missing server share"))?)?;
+                self.agreement(hello.key.ok_or(TlsError::IllegalParameter)?, psk)?;
                 self.stage = Stage::Extensions;
             }
             (Stage::Extensions, Role::Client(_), 1, 8) => {
-                let e = extensions(&mut b)?;
+                let e = extensions(&mut b, false)?;
                 // RFC 9001 §8: ALPN h3 and the transport parameters; a server may add others
                 // (early_data, record_size_limit, ...), which this client does not use.
                 if e.get(&16) != Some(&H3) || !e.contains_key(&57) {
@@ -278,7 +329,7 @@ impl Tls {
                 let params = e.get(&57).ok_or_else(|| invalid("missing server transport parameters"))?;
                 self.peer = Some(TransportParams::decode(params, scid, Some(original), retry)?);
                 self.transcript.update(message);
-                self.stage = Stage::Certificate;
+                self.stage = if self.resumed { Stage::Finished } else { Stage::Certificate };
             }
             (Stage::Certificate, Role::Client(cfg), 1, 11 | 25) => {
                 let decoded;
@@ -325,10 +376,15 @@ impl Tls {
                     let fin = self.finished(false);
                     self.send(1, 20, fin.as_slice())?;
                 }
+                self.resumption_master = self.suite.tls().derive_secret(&self.master, "res master", &self.hash());
+                self.master = HashBuf::zero(0);
                 self.handshake = [HashBuf::zero(0); 2];
                 self.stage = Stage::Complete;
             }
-            (Stage::Complete, Role::Client(_), 2, 4) => {} // Session ticket, resumption is optional.
+            (Stage::Complete, Role::Client(_), 2, 4) => {
+                parse_new_session_ticket(b, &self.resumption_master, self.suite.tls(), Some(b"h3".to_vec()),
+                    std::time::Instant::now())?.queue(&mut self.received_tickets);
+            }
             _ => return Err(invalid("unexpected TLS handshake message")),
         }
         Ok(())
@@ -371,7 +427,7 @@ mod tests {
                         let mut ids = Vec::new();
                         while !exts.is_empty() { ids.push(num(&mut exts)?); list(&mut exts, 2)?; }
                         assert!(grease(ids[0]) && grease(*ids.last().unwrap()) && ids.first() != ids.last());
-                        let e = extensions(&mut b)?;
+                        let e = extensions(&mut b, true)?;
                         assert_eq!(e[&ids[0]], &[] as &[u8]);
                         assert_eq!(e[ids.last().unwrap()], [0]);
                         assert_eq!(e[&5], [1, 0, 0, 0, 0]);

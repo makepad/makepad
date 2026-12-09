@@ -209,11 +209,10 @@ impl Stringifier {
                             return Ok(true);
                         }
                     } else if obj.proto() == Some(cx.vm.realm.array_proto) && shape.find(Atom::TO_JSON).is_none() {
-                        if let ObjectKind::Array { elements, len, .. } = &obj.kind {
-                            if elements.len() == *len as usize {
-                                self.fast_array(cx, o, *len as usize, value)?;
-                                return Ok(true);
-                            }
+                        if let Some(elements) = cx.vm.dense_elements(o) {
+                            let len = elements.len();
+                            self.fast_array(cx, o, len, value)?;
+                            return Ok(true);
                         }
                     }
                 }
@@ -290,10 +289,7 @@ impl Stringifier {
                 cx.vm.tick()?;
                 cx.vm.check_string_len(self.out.len())?;
                 self.separator(i == 0);
-                let item = match &cx.vm.heap.obj(o).kind {
-                    ObjectKind::Array { elements, .. } => elements[i],
-                    _ => unreachable!(),
-                };
+                let item = cx.vm.array_data(o).unwrap().elements[i];
                 if item.is_hole() {
                     self.promote_fast_frames(cx);
                     self.array_slow_tail(cx, value, i, len, true)?;

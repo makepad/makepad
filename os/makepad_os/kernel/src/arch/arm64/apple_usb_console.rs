@@ -1,5 +1,5 @@
 //! Stage-2 CDC-ACM console on the firmware-selected USB-C device port.
-use super::super::{apple_kexec::Prepared, mm_heap, mmu::phys_to_virt, timer};
+use super::super::{apple_kexec::{Prepared, SmpKexecHandoff}, mm_heap, mmu::phys_to_virt, timer};
 use super::apple_hw::{dma_sync, log_copy_from, Regs, Result};
 use core::mem::size_of;
 use super::apple_m0_contract::{
@@ -95,7 +95,7 @@ enum Tx { Idle, Log, Ack(After) }
 
 pub(in crate::arch::arm64) struct KexecRx { pa: u64, order: usize, len: usize }
 impl KexecRx {
-    fn new(len: usize) -> Option<Self> {
+    pub(in crate::arch::arm64) fn new(len: usize) -> Option<Self> {
         let order = mm_heap::order_for(len, PAGE_SIZE_16K);
         let pa = mm_heap::alloc_frames(order)?;
         // The stream parser takes an initialized destination slice, including its unwritten tail.
@@ -123,6 +123,7 @@ pub struct UsbConsole {
     // OTA framing on bulk OUT: refused payload bytes still to skip, unread bytes, what IN carries.
     parser: OtaStreamParser, discard: usize, seq: u32, rx: (usize, usize), tx: Tx,
     pending_reply: Option<(OtaAck, After)>, rejection: OtaStatus, kexec_rx: Option<KexecRx>,
+    smp_handoff: Option<SmpKexecHandoff>,
     ram: DtbRegionList, reserved: DtbRegionList, fb: Option<DtbMemRegion>, pub kexec: Option<Prepared>, log_pos: usize,
     event: usize, epoch: u32, capability: u32, fault_check: u64,
     pub fault: Option<DartFault>,
@@ -161,7 +162,7 @@ impl UsbConsole {
             // pid.codes' shared development VID and test PID for a private prototype.
             ep0: Ep0::new(0x1209, 0x0001),
             parser: OtaStreamParser::new(u32::MAX as usize), discard: 0, seq: 0, rx: (0, 0), tx: Tx::Idle, pending_reply: None, log_pos: 0, event: 0,
-            rejection: OtaStatus::UnsupportedKind, kexec_rx: None, kexec: None,
+            rejection: OtaStatus::UnsupportedKind, kexec_rx: None, kexec: None, smp_handoff: None,
             ram: info.memory, reserved: info.reserved_memory, fb: info.simplefb.map(|f| DtbMemRegion { base: f.phys_base, size: f.size }),
             // Ping detail as Stage-1 gives it: chip, MMU on, EL1.
             epoch: now as u32, capability: u32::from(chip) << 16 | PING_CAP_REPORTED | (1 << 2) | 1
@@ -440,11 +441,20 @@ impl UsbConsole {
         Ok(())
     }
 
+    pub fn configure_smp_kexec(&mut self, safe: bool, handoff: Option<SmpKexecHandoff>) {
+        if safe {
+            self.smp_handoff = handoff;
+        } else {
+            self.capability &= !PING_CAP_HOTLOAD_OK;
+            self.smp_handoff = None;
+        }
+    }
+
     fn prepare_kexec(&mut self) -> (OtaStatus, u32, After) {
         if self.capability & PING_CAP_HOTLOAD_OK == 0 { return (OtaStatus::UnsupportedKind, 0, After::Idle); }
         let Some(staging) = self.kexec_rx.take() else { return (OtaStatus::BadPayload, 0, After::Idle) };
         match Prepared::new(staging, (self.capability >> 16) as u16,
-            self.ram.as_slice(), self.reserved.as_slice(), self.fb) {
+            self.ram.as_slice(), self.reserved.as_slice(), self.fb, self.smp_handoff.as_ref()) {
             Ok(plan) => (OtaStatus::Ok, 0, After::Kexec(plan)),
             Err(msg) => {
                 let _ = writeln!(super::apple_hw::LogWriter, "[kexec] refused: {msg}");

@@ -202,12 +202,20 @@ pub(crate) fn format_column_rule(width: &str, style: &str, color: &str) -> Strin
     if parts.is_empty() { "medium".to_owned() } else { parts.join(" ") }
 }
 
+pub(crate) fn parse_color_with_current(s: &str, current: Color) -> Option<Color> {
+    crate::parse_color(&crate::tokenizer::tokenize(s), current)
+}
+
 impl BoxStyle {
     /// The multi-column and fragmentation properties, `None` when every one
     /// is initial (no multi-column container, no break control). `orphans`
     /// and `widows` are inherited, so here they hold their initial 2;
     /// [`crate::ComputedStyle::multicol`] fills them in.
     pub fn multicol(&self) -> Option<MulticolStyle> {
+        self.multicol_with_current(Color::BLACK)
+    }
+
+    fn multicol_with_current(&self, current: Color) -> Option<MulticolStyle> {
         const IDS: [PropId; 10] = [
             PropId::ColumnCount, PropId::ColumnWidth, PropId::ColumnSpan, PropId::ColumnFill, PropId::ColumnRuleWidth,
             PropId::ColumnRuleStyle, PropId::ColumnRuleColor, PropId::BreakBefore, PropId::BreakAfter,
@@ -242,7 +250,7 @@ impl BoxStyle {
             rule_style,
             rule_color: get(PropId::ColumnRuleColor)
                 .filter(|v| *v != "currentcolor")
-                .and_then(crate::values::parse_color_str),
+                .and_then(|v| parse_color_with_current(v, current)),
             break_before: between(PropId::BreakBefore),
             break_after: between(PropId::BreakAfter),
             break_inside: BREAK_INSIDE.iter().find(|(k, _)| *k == inside).map_or(BreakInside::Auto, |(_, v)| *v),
@@ -255,7 +263,7 @@ impl BoxStyle {
 impl crate::ComputedStyle {
     /// [`BoxStyle::multicol`] with the inherited `orphans` and `widows`.
     pub fn multicol(&self) -> Option<MulticolStyle> {
-        let mut m = self.box_style.multicol()?;
+        let mut m = self.box_style.multicol_with_current(self.inherited.color)?;
         m.orphans = self.inherited.orphans_widows(false);
         m.widows = self.inherited.orphans_widows(true);
         Some(m)
@@ -295,6 +303,24 @@ mod tests {
     use super::*;
     use crate::tokenizer::tokenize;
     use crate::values::split_components;
+
+    #[test]
+    fn column_rule_color_mix_tracks_currentcolor() {
+        let css = "color:rgb(0,128,0);column-rule-color:color-mix(in hsl,currentcolor 50%,white);text-decoration-color:blue";
+        let mut style = crate::StyleEngine::new().compute_style(crate::ua::tests::El("div"), None,
+            &crate::parse_inline_style(css), Default::default());
+        for (color, concrete) in [(Color::rgb(0,128,0), "green"), (Color::rgb(255,0,0), "red")] {
+            std::sync::Arc::make_mut(&mut style.inherited).color = color;
+            let mix = format!("color-mix(in hsl,{concrete} 50%,white)");
+            let expected = crate::parse_color_str(&mix).unwrap();
+            assert_eq!(style.multicol().unwrap().rule_color, Some(expected));
+            // The computed color keeps the mix's color space and precision, as `color-mix()` computes anywhere.
+            let cc = crate::color::ColorCtx { current: Color::BLACK, dark_mode: false };
+            let computed = crate::color_rcs::parse_parsed_color(&tokenize(&mix), cc).unwrap().serialize_computed();
+            assert_eq!(crate::props_ext::computed_color(&style.box_style, &style.inherited, PropId::ColumnRuleColor), computed);
+            assert_eq!(crate::ua::tests::read(&style, "text-decoration-color"), "rgb(0, 0, 255)");
+        }
+    }
 
     #[test]
     fn multicol_columns_column_rule_and_break_props_roundtrip() {

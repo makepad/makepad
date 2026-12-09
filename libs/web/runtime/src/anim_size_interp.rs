@@ -6,7 +6,8 @@
 use super::ext_prop;
 use crate::anim_interp::{mix_lp, mix_view_box, positive};
 use makepad_web_css::tokenizer::serialize;
-use makepad_web_css::{parse_inline_style, ComputedStyle, Declaration, LengthOrAuto, PropId};
+use makepad_web_css::{parse_inline_style, CalcNode, ComputedStyle, Declaration, LengthOrAuto, LengthPercentage, PropId};
+use std::sync::Arc;
 use makepad_web_dom::{Dom, NodeId};
 use PropId as P;
 
@@ -122,6 +123,24 @@ pub(crate) fn size_pair_needs_basis(id: P, a: &ComputedStyle, b: &ComputedStyle)
         }, LengthOrAuto::Length(_)))
 }
 
+/// The `stretch(<length-percentage>)` lengths of a sizing property's two endpoints, which
+/// interpolate like the lengths themselves (CSS Sizing 4 §3.1.1).
+pub(crate) fn stretch_pair<'a>(id: P, a: &'a ComputedStyle, b: &'a ComputedStyle)
+    -> Option<(&'a makepad_web_css::LengthPercentage, &'a makepad_web_css::LengthPercentage)> {
+    match (size_value(&a.box_style, id)?, size_value(&b.box_style, id)?) {
+        (LengthOrAuto::Stretch(Some(x)), LengthOrAuto::Stretch(Some(y))) => Some((x, y)),
+        _ => None,
+    }
+}
+
+fn size_value(s: &makepad_web_css::BoxStyle, id: P) -> Option<&LengthOrAuto> {
+    Some(match id {
+        P::Width => &s.width, P::Height => &s.height, P::MinWidth => &s.min_width, P::MinHeight => &s.min_height,
+        P::MaxWidth => &s.max_width, P::MaxHeight => &s.max_height, P::FlexBasis => &s.flex_basis,
+        _ => return None,
+    })
+}
+
 pub(crate) fn mix_sizing_extra(id: P, a: &ComputedStyle, b: &ComputedStyle, p: f32) -> Option<String> {
     if id == P::ObjectViewBox {
         return mix_view_box(ext_prop(a, id)?, ext_prop(b, id)?, p);
@@ -149,6 +168,19 @@ pub(crate) fn sample_size_basis(prop: P, a: &ComputedStyle, b: &ComputedStyle, p
         // A transition uses the after-change `interpolate-size`; an animation's keyframes
         // carry the element's own value (CSS Values 5 §8.1.1).
         let _ = transition;
+        if let Some((x, y)) = stretch_pair(prop, a, b) {
+            let mixed = LengthOrAuto::Stretch(Some(mix_lp(x, y, p, true)));
+            let bs = &mut out.box_style;
+            match prop {
+                P::Width => bs.width = mixed, P::Height => bs.height = mixed,
+                P::MinWidth => bs.min_width = mixed, P::MinHeight => bs.min_height = mixed,
+                P::MaxWidth => bs.max_width = mixed, P::MaxHeight => bs.max_height = mixed,
+                _ => bs.flex_basis = mixed,
+            }
+            // The stored text would shadow the interpolated value when serialized.
+            if let Some(ext) = bs.ext.as_mut() { ext.set_extra(prop, None); }
+            return true;
+        }
         let allow = ext_prop(b, P::InterpolateSize) == Some("allow-keywords");
         if let Some(css) = a.interpolate_size_css(prop, b, allow, p) {
             if out.box_style.set_calc_size(prop, &makepad_web_css::tokenize(&css), &Default::default()) { return true; }
@@ -229,7 +261,51 @@ mod tests {
         assert_eq!(parts[0].replace(' ', ""), "calc-size(auto,6px+(0.7*size))", "{out}");
         // Adding a length to a keyword keeps the keyword as the calc-size() basis.
         assert!(parts[1].starts_with("calc-size(fit-content, ") && parts[1].contains("100px + size"), "{out}");
-        // Without allow-keywords the pair is discrete: at 30% it is still the start value.
-        assert_eq!(parts[2], "auto", "{out}");
+        // Without allow-keywords the pair is discrete: at 30% it is still the start value,
+        // `auto`, which resolves to `0px` on a box that is not a flex or grid item.
+        assert_eq!(parts[2], "0px", "{out}");
     }
+}
+
+/// `fit-tolerance` (CSS Grid 3 §grid-lanes): its computed `<length-percentage>` text mixes as
+/// one (non-negative); `normal` and `infinite` give `None`, so they flip discretely.
+pub(crate) fn mix_fit_tolerance(a: &str, b: &str, p: f32) -> Option<String> {
+    lp_text(&mix_lp(&lp_of(a)?, &lp_of(b)?, p, true))
+}
+
+/// Reads the computed text of a `<length-percentage>`: `Npx`, `N%` or `calc(N% ± Mpx)`.
+fn lp_of(s: &str) -> Option<LengthPercentage> {
+    let s = s.trim();
+    if let Some(v) = s.strip_suffix("px") {
+        return v.parse().ok().map(LengthPercentage::Px);
+    }
+    if let Some(v) = s.strip_suffix('%') {
+        return v.parse().ok().map(LengthPercentage::Percent);
+    }
+    let (percent, rest) = s.strip_prefix("calc(")?.strip_suffix(')')?.split_once("% ")?;
+    let (sign, len) = rest.split_at_checked(1)?;
+    let px: f32 = len.trim().strip_suffix("px")?.parse().ok()?;
+    let px = match sign { "+" => px, "-" => -px, _ => return None };
+    Some(LengthPercentage::Calc(Arc::new(CalcNode::Value { px, percent: percent.parse().ok()? })))
+}
+
+/// The computed text of a mixed `<length-percentage>`, as the style engine writes it.
+fn lp_text(v: &LengthPercentage) -> Option<String> {
+    let px = |v: f32| format!("{}px", if v == 0.0 { 0.0 } else { v });
+    Some(match v {
+        LengthPercentage::Px(v) => px(*v),
+        LengthPercentage::Percent(v) => format!("{}%", if *v == 0.0 { 0.0 } else { *v }),
+        LengthPercentage::Calc(n) => {
+            let n = match &**n {
+                CalcNode::Max(v) if v.len() == 2 && matches!(v[1], CalcNode::Value { px: 0.0, percent: 0.0 }) => &v[0],
+                n => n,
+            };
+            match *n {
+                CalcNode::Value { px: l, percent } if l == 0.0 && percent != 0.0 => format!("{percent}%"),
+                CalcNode::Value { px: l, percent } if l < 0.0 => format!("calc({percent}% - {})", px(-l)),
+                CalcNode::Value { px: l, percent } => format!("calc({percent}% + {})", px(l)),
+                _ => return None,
+            }
+        }
+    })
 }

@@ -18,7 +18,8 @@ pub enum OfflineStepResult {
 
 /// Deterministic offline rendering engine backing W3C `OfflineAudioContext`.
 pub struct OfflineRenderEngine {
-    /// Embedding-owned worklet scope, released when the context finishes.
+    /// Embedding-owned worklet scope. It outlives rendering (a finished context still constructs
+    /// processors and answers on their ports) and drops with the engine.
     pub worklet_scope: Option<Box<dyn std::any::Any + Send>>,
     graph: AudioGraph,
     channels: usize,
@@ -156,10 +157,10 @@ impl OfflineRenderEngine {
                 "suspend time must be less than OfflineAudioContext duration".into(),
             ));
         }
-        let quantum_idx = ((suspend_time * self.sample_rate as f64)
-            / (RENDER_QUANTUM_FRAMES as f64))
-            .floor() as u64;
-        let frame = quantum_idx * (RENDER_QUANTUM_FRAMES as u64);
+        // W3C: the time is quantized and rounded up to the render quantum.
+        let q = RENDER_QUANTUM_FRAMES as u64;
+        let frame = (suspend_time * self.sample_rate as f64) as u64;
+        let frame = frame.div_ceil(q) * q;
         if self.started && frame <= self.graph.current_frame() {
             return Err(AudioError::InvalidState(
                 "suspend time is in the past".into(),
@@ -250,7 +251,6 @@ impl OfflineRenderEngine {
     fn finish(&mut self) -> OfflineStepResult {
         self.state = AudioContextState::Closed;
         self.graph.finish_offline_worklets();
-        self.worklet_scope.take();
         let channels = std::mem::take(&mut self.rendered);
         OfflineStepResult::Completed(AudioBufferData::from_planar(self.sample_rate, channels)
             .expect("validated offline buffer"))

@@ -2,20 +2,37 @@ use crate::{Result, TrapKind, Val, ValType, V128};
 use crate::store::region;
 use ValType::{F32, F64, I32, I64, V128 as V};
 
-pub(crate) fn alignment(op: u8) -> Option<u32> {
+/// Relaxed SIMD takes one fixed, spec-permitted result. Where that result is an existing
+/// instruction's, the opcode maps to it; madd, nmadd and the two dot products remain.
+pub(crate) fn deterministic(op: u16) -> Option<u16> {
+    Some(match op {
+        0..=0xff | 0x105..=0x108 | 0x112 | 0x113 => op,
+        0x100 => 14,                       // relaxed_swizzle: swizzle, out-of-range lanes are 0
+        0x101 => 0xf8, 0x102 => 0xf9,      // relaxed_trunc_f32x4: trunc_sat
+        0x103 => 0xfc, 0x104 => 0xfd,      // relaxed_trunc_f64x2_zero: trunc_sat_zero
+        0x109..=0x10c => 0x52,             // relaxed_laneselect: bitselect
+        0x10d => 0xe8, 0x10e => 0xe9,      // f32x4.relaxed_min/max: min/max
+        0x10f => 0xf4, 0x110 => 0xf5,      // f64x2.relaxed_min/max: min/max
+        0x111 => 0x82,                     // relaxed_q15mulr_s: q15mulr_sat_s
+        _ => return None,
+    })
+}
+
+pub fn alignment(op: u16) -> Option<u32> {
     Some(match op {
         0 | 11 => 4, 1..=6 | 10 | 0x5d => 3, 7..=9 => (op - 7) as u32,
         0x54..=0x5b => ((op - 0x54) % 4) as u32, 0x5c => 2, _ => return None,
     })
 }
-pub(crate) fn lane_count(op: u8) -> Option<u8> {
+pub fn lane_count(op: u16) -> Option<u8> {
     Some(match op {
         21..=23 => 16, 24..=26 => 8, 27..=28 | 31..=32 => 4, 29..=30 | 33..=34 => 2,
         0x54..=0x5b => 16 >> ((op - 0x54) % 4), _ => return None,
     })
 }
-pub(crate) fn signature(op: u8) -> Option<(&'static [ValType], &'static [ValType])> {
+pub fn signature(op: u16) -> Option<(&'static [ValType], &'static [ValType])> {
     Some(match op {
+        0x105..=0x108 | 0x113 => (&[V, V, V], &[V]), 0x112 => (&[V, V], &[V]), 0x100.. => return None,
         0x9a | 0xa2 | 0xa5..=0xa6 | 0xaf..=0xb0 | 0xb2..=0xb4 | 0xbb |
         0xc2 | 0xc5..=0xc6 | 0xcf..=0xd0 | 0xd2..=0xd4 | 0xe2 | 0xee => return None,
         0..=10 | 15..=17 | 0x5c..=0x5d => (&[I32], &[V]),
@@ -62,7 +79,7 @@ fn bits(v: Val) -> u64 {
         Val::F32(x) => x.to_bits() as u64, Val::F64(x) => x.to_bits(), _ => unreachable!() }
 }
 
-pub(crate) fn execute(op: u8, offset: u32, lane: u8, imm: &V128, args: &[Val], mem: &mut [u8]) -> Result<Option<Val>> {
+pub(crate) fn execute(op: u16, offset: u32, lane: u8, imm: &V128, args: &[Val], mem: &mut [u8]) -> Result<Option<Val>> {
     if alignment(op).is_some() {
         let addr = (bits(args[0]) as usize).checked_add(offset as usize).ok_or(TrapKind::MemoryOutOfBounds)?;
         let size = match op { 0 | 11 => 16, 1..=6 => 8, 7..=10 => 1 << (op - 7),
@@ -113,6 +130,7 @@ pub(crate) fn execute(op: u8, offset: u32, lane: u8, imm: &V128, args: &[Val], m
                     let c = vector(args[2]);
                     Val::V128(std::array::from_fn(|i| (a[i] & c[i]) | (b[i] & !c[i])))
                 }
+                0x105..=0x108 | 0x113 => Val::V128(relaxed_ternary(op, &a, &b, &vector(args[2]))),
                 0x6b..=0x6d | 0x8b..=0x8d | 0xab..=0xad | 0xcb..=0xcd => {
                     let w = 1 << ((op - 0x6b)/32);
                     let n = (bits(args[1]) as u32) % (8*w as u32);
@@ -128,8 +146,9 @@ pub(crate) fn execute(op: u8, offset: u32, lane: u8, imm: &V128, args: &[Val], m
     Ok(Some(scalar))
 }
 
-pub(crate) fn arithmetic(op: u8, a: &V128, b: &V128, imm: &V128) -> V128 {
+pub(crate) fn arithmetic(op: u16, a: &V128, b: &V128, imm: &V128) -> V128 {
     match op {
+        0x112 => relaxed_dot(a, b),
         13 => std::array::from_fn(|i| { let n=imm[i] as usize; if n<16 {a[n]} else {b[n-16]} }),
         14 => std::array::from_fn(|i| a.get(b[i] as usize).copied().unwrap_or(0)),
         0x23..=0x40 | 0xd6..=0xdb => {
@@ -199,7 +218,39 @@ pub(crate) fn arithmetic(op: u8, a: &V128, b: &V128, imm: &V128) -> V128 {
     }
 }
 
-fn float_ops(op: u8, a: &V128, b: &V128) -> V128 {
+/// i16x8.relaxed_dot_i8x16_i7x16_s as signed * signed products with a wrapping pairwise add.
+fn relaxed_dot(a: &V128, b: &V128) -> V128 {
+    let product = |j: usize| i16::from(a[j] as i8) * i16::from(b[j] as i8);
+    lanes(2, |i| product(2 * i).wrapping_add(product(2 * i + 1)) as u16 as u64)
+}
+
+/// madd/nmadd round the product and then the sum (unfused); the i32x4 dot adds pairs of the
+/// i16x8 dot lanes and the accumulator, matching relaxed_dot above.
+fn relaxed_ternary(op: u16, a: &V128, b: &V128, c: &V128) -> V128 {
+    match op {
+        0x105 | 0x106 => lanes(4, |i| {
+            let f = |v, i| f32::from_bits(word(v, i, 4) as u32);
+            let product = if op == 0x105 { f(a, i) * f(b, i) } else { -(f(a, i) * f(b, i)) };
+            let n = product + f(c, i);
+            u64::from((if n.is_nan() { f32::NAN } else { n }).to_bits())
+        }),
+        0x107 | 0x108 => lanes(8, |i| {
+            let f = |v, i| f64::from_bits(word(v, i, 8));
+            let product = if op == 0x107 { f(a, i) * f(b, i) } else { -(f(a, i) * f(b, i)) };
+            let n = product + f(c, i);
+            (if n.is_nan() { f64::NAN } else { n }).to_bits()
+        }),
+        _ => {
+            let dot = relaxed_dot(a, b);
+            lanes(4, |i| {
+                let pair = signed(word(&dot, 2 * i, 2), 2) + signed(word(&dot, 2 * i + 1, 2), 2);
+                (pair as i32).wrapping_add(word(c, i, 4) as i32) as u32 as u64
+            })
+        }
+    }
+}
+
+fn float_ops(op: u16, a: &V128, b: &V128) -> V128 {
     let f = |v,i| f32::from_bits(word(v,i,4) as u32);
     let d = |v,i| f64::from_bits(word(v,i,8));
     macro_rules! float {

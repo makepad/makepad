@@ -6,7 +6,7 @@
 use std::fmt::Write;
 
 use makepad_shader::shader_ir::*;
-use makepad_shader::shader_ir_compute::{compute_target_layout, ComputeTarget};
+use makepad_shader::shader_ir_compute::{compute_target_layout, ComputeLayout, ComputeSampler, ComputeTarget};
 use makepad_shader::shader_ir_compute_text::compute_text;
 use makepad_shader::shader_ir_spirv::ir_to_spirv;
 use makepad_shader::shader_ir_text::{
@@ -37,6 +37,10 @@ pub fn emit_module(ir: &IrModule, target: ShaderTargetDialect) -> Result<Compile
     }
     match target {
         ShaderTargetDialect::SpirV => {
+            // The SPIR-V draw ABI binds storage buffers read-only (`draw_storage_layout`).
+            if ir.globals.iter().any(|g| g.kind == IrGlobalKind::Io(IrIo::Storage(true))) {
+                return Err(GpuError::Unsupported("fragment storage writes: the SPIR-V draw backend binds storage read-only".into()));
+            }
             let stages = emit_spirv_stages(ir)?;
             match (stages.vertex, stages.fragment) {
                 (Some(v), Some(f)) => {
@@ -70,12 +74,12 @@ fn emit_compute(ir: &IrModule, entry: FuncId, target: ShaderTargetDialect) -> Re
             Ok(CompiledShaderBlob::SpirV(words))
         }
         ShaderTargetDialect::Msl => {
-            let layout = compute_target_layout(ir, ComputeTarget::Msl).map_err(GpuError::ShaderCompile)?;
+            let layout = kernel_layout(ir, ComputeTarget::Msl)?;
             let src = compute_text(ir, entry, &layout).map_err(GpuError::ShaderCompile)?;
             Ok(CompiledShaderBlob::Text(src))
         }
         ShaderTargetDialect::Hlsl => {
-            let layout = compute_target_layout(ir, ComputeTarget::Hlsl).map_err(GpuError::ShaderCompile)?;
+            let layout = kernel_layout(ir, ComputeTarget::Hlsl)?;
             let src = compute_text(ir, entry, &layout).map_err(GpuError::ShaderCompile)?;
             Ok(CompiledShaderBlob::Text(src))
         }
@@ -83,6 +87,23 @@ fn emit_compute(ir: &IrModule, entry: FuncId, target: ShaderTargetDialect) -> Re
             "compute shaders are not supported on GLSL ES 3.00".into(),
         )),
     }
+}
+
+/// The sampler every kernel sampler slot gets: linear (which reads texel centres exactly as
+/// nearest does), clamped to the edge (WebGPU's default address mode).
+pub const KERNEL_SAMPLER: ComputeSampler = ComputeSampler { filter: 1, address: 1 };
+
+/// The kernel layout of `ir` for `target`, with a sampler for each sampler slot the kernel
+/// declares. A dispatch binds no samplers: Metal declares them `constexpr` in the kernel and
+/// the other targets create them from the pipeline's sampler table.
+pub fn kernel_layout(ir: &IrModule, target: ComputeTarget) -> Result<ComputeLayout, GpuError> {
+    let mut layout = compute_target_layout(ir, target).map_err(GpuError::ShaderCompile)?;
+    let slots = ir.globals.iter().filter_map(|g| match g.kind {
+        IrGlobalKind::Sampler(slot) => Some(slot + 1),
+        _ => None,
+    });
+    layout.samplers = vec![KERNEL_SAMPLER; slots.max().unwrap_or(0) as usize];
+    Ok(layout)
 }
 
 /// Emit validated raw SPIR-V 1.3 modules for every entry point in `ir`.
@@ -259,6 +280,11 @@ fn emit_metal_render(ir: &IrModule) -> Result<String, GpuError> {
             }
         };
     }
+    // WebGPU points are one pixel; Metal leaves an unwritten `[[point_size]]` undefined.
+    let point_size = vs.is_some() && !vout_ios.iter().any(|io| io.binding == IrIoBinding::Builtin(IrBuiltinIo::PointSize));
+    if point_size {
+        out.push_str("    float _mp_point_size [[point_size]];\n");
+    }
     out.push_str("};\n");
 
     // Vertex entry point
@@ -268,29 +294,38 @@ fn emit_metal_render(ir: &IrModule) -> Result<String, GpuError> {
         let loc_inputs: Vec<&IrEntryIo> = ve.inputs.iter().filter(|io| matches!(io.binding, IrIoBinding::Location(_))).collect();
         let mut vparams = Vec::new();
         if !loc_inputs.is_empty() {
-            out.push_str("struct _MpVertexIn {\n");
-            for io in &loc_inputs {
-                if let IrIoBinding::Location(loc) = io.binding {
-                    writeln!(out, "    {} [[attribute({loc})]];", cx.decl(io.ty, &io.name)).ok();
-                }
-            }
-            out.push_str("};\n");
-            vparams.push("_MpVertexIn v_in [[stage_in]]".to_string());
+            // The HAL binds a draw's repacked vertex stream at buffer 0 and its instance
+            // stream at buffer 1 (no `MTLVertexDescriptor`): attributes are fetched by hand.
+            out.push_str(&metal_vertex_fetch_defaults(ir, &loc_inputs));
+            vparams.push("constant uint *_mp_geom [[buffer(0)]]".to_string());
+            vparams.push("constant uint *_mp_inst [[buffer(1)]]".to_string());
         }
         vparams.extend(resources.iter().cloned());
+        let (mut vid, mut iid) = (None, None);
         for io in &ve.inputs {
             match io.binding {
-                IrIoBinding::Builtin(IrBuiltinIo::VertexIndex) => vparams.push(format!("uint {} [[vertex_id]]", io.name)),
-                IrIoBinding::Builtin(IrBuiltinIo::InstanceIndex) => vparams.push(format!("uint {} [[instance_id]]", io.name)),
+                IrIoBinding::Builtin(IrBuiltinIo::VertexIndex) => vid = Some(io.name.clone()),
+                IrIoBinding::Builtin(IrBuiltinIo::InstanceIndex) => iid = Some(io.name.clone()),
                 _ => {}
             }
         }
+        if !loc_inputs.is_empty() {
+            vid.get_or_insert_with(|| "_mp_vid".to_string());
+            iid.get_or_insert_with(|| "_mp_iid".to_string());
+        }
+        if let Some(v) = &vid { vparams.push(format!("uint {v} [[vertex_id]]")); }
+        if let Some(i) = &iid { vparams.push(format!("uint {i} [[instance_id]]")); }
         writeln!(out, "vertex _MpVertexOut vertex_main(\n    {}\n) {{", vparams.join(",\n    ")).ok();
         out.push_str(&fill);
-        for io in &loc_inputs {
-            writeln!(out, "    {} = v_in.{};", cx.decl(io.ty, &io.name), io.name).ok();
+        if let (Some(v), Some(i)) = (&vid, &iid) {
+            for io in &loc_inputs {
+                out.push_str(&metal_vertex_fetch(&cx, ir, io, v, i));
+            }
         }
         out.push_str("    _MpVertexOut out_data = {};\n");
+        if point_size {
+            out.push_str("    out_data._mp_point_size = 1.0f;\n");
+        }
         cx.stmts(vf, &vf.body, 1, &mut out);
         if !vf.body.last().is_some_and(|s| matches!(s, Stmt::Return(_))) {
             out.push_str("    return out_data;\n");
@@ -302,6 +337,8 @@ fn emit_metal_render(ir: &IrModule) -> Result<String, GpuError> {
     if let Some(fi) = fs {
         let ff = &ir.functions[fi];
         let fe = ff.entry.as_ref().unwrap();
+        // A fragment writing nothing (depth/stencil only) is `void`: its returns carry no value.
+        let ret = if fe.outputs.is_empty() { "void" } else { "_MpFragmentOut" };
         out.push_str("struct _MpFragmentOut {\n");
         for io in &fe.outputs {
             match io.binding {
@@ -322,20 +359,80 @@ fn emit_metal_render(ir: &IrModule) -> Result<String, GpuError> {
             }
         }
         fparams.extend(resources.iter().cloned());
-        writeln!(out, "fragment _MpFragmentOut fragment_main(\n    {}\n) {{", fparams.join(",\n    ")).ok();
+        writeln!(out, "fragment {ret} fragment_main(\n    {}\n) {{", fparams.join(",\n    ")).ok();
         out.push_str(&fill);
-        out.push_str("    _MpFragmentOut out_data = {};\n");
+        if !fe.outputs.is_empty() {
+            out.push_str("    _MpFragmentOut out_data = {};\n");
+        }
         cx.stmts(ff, &ff.body, 1, &mut out);
-        if !ff.body.last().is_some_and(|s| matches!(s, Stmt::Return(_))) {
+        if !fe.outputs.is_empty() && !ff.body.last().is_some_and(|s| matches!(s, Stmt::Return(_))) {
             out.push_str("    return out_data;\n");
         }
         out.push_str("}\n");
+    } else {
+        // A vertex-only (depth-only) pipeline: the HAL builds Metal pipelines from both
+        // functions and leaves this empty stage out when no colour target is written.
+        out.push_str("fragment void fragment_main() {}\n");
     }
 
     Ok(out)
 }
 
 // --- HLSL SM5 Render Emitter ---
+
+/// The location of a vertex input in the HAL's repacked streams, as MSL macros a pipeline
+/// overrides (`gpu_core` prepends its layout's `#define`s): `_MP_VA<loc>_I` (1: instance
+/// stream), `_MP_VA<loc>_O` (word offset in the element), `_MP_VA<loc>_N` (words the format
+/// provides; 0: unbound) and the element strides `_MP_VSTRIDE` / `_MP_ISTRIDE` in words.
+/// Without a pipeline layout the inputs are packed per vertex in location order.
+fn metal_vertex_fetch_defaults(ir: &IrModule, inputs: &[&IrEntryIo]) -> String {
+    let mut sorted: Vec<(u32, u32)> = inputs
+        .iter()
+        .filter_map(|io| match io.binding {
+            IrIoBinding::Location(loc) => Some((loc, ir.lanes(io.ty).clamp(1, 4))),
+            _ => None,
+        })
+        .collect();
+    sorted.sort_unstable();
+    let mut out = String::from("#ifndef _MP_VSTRIDE\n");
+    let mut off = 0u32;
+    for (loc, n) in &sorted {
+        writeln!(out, "#define _MP_VA{loc}_I 0\n#define _MP_VA{loc}_O {off}\n#define _MP_VA{loc}_N {n}").ok();
+        off += n;
+    }
+    writeln!(out, "#define _MP_VSTRIDE {off}\n#define _MP_ISTRIDE 1\n#endif").ok();
+    for (loc, _) in &sorted {
+        writeln!(out, "#ifndef _MP_VA{loc}_N\n#define _MP_VA{loc}_I 0\n#define _MP_VA{loc}_O 0\n#define _MP_VA{loc}_N 0\n#endif").ok();
+    }
+    out
+}
+
+/// Reads vertex input `io` from the repacked streams (32-bit words: f32 bits, u32 or i32).
+/// Components the format lacks are 0, and 1 for `w` (WebGPU vertex attribute defaults).
+fn metal_vertex_fetch(cx: &TextCx, ir: &IrModule, io: &IrEntryIo, vid: &str, iid: &str) -> String {
+    let IrIoBinding::Location(loc) = io.binding else { return String::new() };
+    let decl = cx.decl(io.ty, &io.name);
+    let n = ir.lanes(io.ty);
+    let Some(scalar) = ir.scalar_of(io.ty).filter(|_| (1..=4).contains(&n)) else {
+        return format!("    {decl} = {{}};\n");
+    };
+    let (conv, zero, one): (fn(&str) -> String, &str, &str) = match scalar {
+        IrScalar::I32 => (|w| format!("as_type<int>({w})"), "0", "1"),
+        IrScalar::U32 => (|w| w.to_string(), "0u", "1u"),
+        IrScalar::F16 => (|w| format!("half(as_type<float>({w}))"), "half(0.0)", "half(1.0)"),
+        _ => (|w| format!("as_type<float>({w})"), "0.0f", "1.0f"),
+    };
+    let comps: Vec<String> = (0..n)
+        .map(|k| {
+            let default = if k == 3 { one } else { zero };
+            format!("(_MP_VA{loc}_N > {k} ? {} : {default})", conv(&format!("_mp_p{loc}[{k}]")))
+        })
+        .collect();
+    let value = if n == 1 { comps[0].clone() } else { format!("{}({})", cx.ty_name(io.ty), comps.join(", ")) };
+    format!(
+        "    constant uint *_mp_p{loc} = (_MP_VA{loc}_I ? _mp_inst + {iid} * _MP_ISTRIDE : _mp_geom + {vid} * _MP_VSTRIDE) + _MP_VA{loc}_O;\n    {decl} = {value};\n"
+    )
+}
 
 fn emit_hlsl_render(ir: &IrModule) -> Result<String, GpuError> {
     let vs = ir.functions.iter().position(|f| f.entry.as_ref().is_some_and(|e| e.stage == IrStage::Vertex));
@@ -387,7 +484,12 @@ fn emit_hlsl_render(ir: &IrModule) -> Result<String, GpuError> {
                 writeln!(out, "cbuffer cb_{cb_slot} : register(b{cb_slot}) {{ {} {pname}; }};", cx.ty_name(glob.ty)).ok();
                 cb_slot += 1;
             }
-            IrGlobalKind::Io(IrIo::Storage(_)) => {
+            // A fragment stage's `read_write` buffer is a UAV; its slot follows the SRVs'.
+            IrGlobalKind::Io(IrIo::Storage(true)) => {
+                writeln!(out, "RWByteAddressBuffer {pname} : register(u{t_slot});").ok();
+                t_slot += 1;
+            }
+            IrGlobalKind::Io(IrIo::Storage(false)) => {
                 writeln!(out, "ByteAddressBuffer {pname} : register(t{t_slot});").ok();
                 t_slot += 1;
             }
@@ -452,9 +554,14 @@ fn emit_hlsl_entry(
         writeln!(out, "    {interp}{} : {};", cx.decl(io.ty, &io.name), hlsl_semantic(io.binding, fragment)).ok();
     }
     out.push_str("};\n");
-    writeln!(out, "{out_name} {fn_name}({in_name} input) {{\n    {out_name} out_data = ({out_name})0;").ok();
+    // An entry writing nothing (a depth/stencil-only fragment) is `void`.
+    if e.outputs.is_empty() {
+        writeln!(out, "void {fn_name}({in_name} input) {{").ok();
+    } else {
+        writeln!(out, "{out_name} {fn_name}({in_name} input) {{\n    {out_name} out_data = ({out_name})0;").ok();
+    }
     cx.stmts(f, &f.body, 1, out);
-    if !f.body.last().is_some_and(|s| matches!(s, Stmt::Return(_))) {
+    if !e.outputs.is_empty() && !f.body.last().is_some_and(|s| matches!(s, Stmt::Return(_))) {
         out.push_str("    return out_data;\n");
     }
     out.push_str("}\n");

@@ -32,8 +32,7 @@ impl PageSession {
         let integrity = self.host.page.script_integrity.remove(&id);
         let script_cs = self.host.page.script_charset.remove(&id);
         let source=result.and_then(|payload| match payload {
-            DecodedPayload::Bytes {bytes,content_type,headers,final_url,status,..} => {
-                crate::perf_observer_js::record_resource(&mut self.host, "script", &final_url, &headers, status, bytes.len());
+            DecodedPayload::Bytes {bytes,content_type,headers,final_url,..} => {
                 if let Some(expected) = integrity.as_deref() {
                     if !crate::sri::matches_integrity(expected, &bytes) {
                         return Err(format!("Failed integrity check for {final_url}"));
@@ -54,31 +53,56 @@ impl PageSession {
         });
         self.host.page.script_sources.insert(id,source);
         if self.host.page.parser_blocked_on==Some(id) {
-            self.host.page.parser_blocked_on=None;
-            let finished = self.host.page.blocking_script.take();
-            let after_writes = finished.and_then(|n| self.host.page.pending_writes.remove(&n));
-            if let Some(n)=finished {self.external_ready(id,n,events);}
-            if self.document != doc { return; }
-            while self.host.page.parser_blocked_on.is_none() {
-                let Some(next) = self.host.page.written_scripts.pop_front() else { break };
-                self.prepare_script(next,events);
-                if self.document != doc { return; }
-            }
-            if self.host.page.parser_blocked_on.is_some() {
-                if let (Some(blk), Some(after)) = (self.host.page.blocking_script, after_writes) {
-                    self.host.page.pending_writes.entry(blk).or_default().push_str(&after);
-                }
+            if self.host.page.parser_sheet_script.take() == Some(id) && self.script_blocking_sheet_pending() {
+                self.host.page.style_blocked = Some(StyleBlocked::External(id));
                 return;
             }
-            if let Some(p)=self.host.page.parser.as_mut(){
-                p.script_done();
-                if let Some(after) = after_writes { p.insert_at_cursor(&after); }
-            }
-            self.resume_parser(events);
+            self.finish_parser_blocking_script(id, events);
         } else if let Some(n)=self.host.page.async_scripts.remove(&id) {self.external_ready(id,n,events);}
         else {
             self.drain_ordered(events);
             if self.document == doc && self.host.page.parser.is_none() { self.drain_defer(events); }
+        }
+    }
+
+    pub(super) fn finish_parser_blocking_script(&mut self, id: u64, events: &mut Events) {
+        let doc = self.document;
+        self.host.page.parser_blocked_on=None;
+        let finished = self.host.page.blocking_script.take();
+        let after_writes = finished.and_then(|n| self.host.page.pending_writes.remove(&n));
+        if let Some(n)=finished {self.external_ready(id,n,events);}
+        if self.document != doc { return; }
+        while self.host.page.parser_blocked_on.is_none() {
+            let Some(next) = self.host.page.written_scripts.pop_front() else { break };
+            self.prepare_script(next,events);
+            if self.document != doc { return; }
+        }
+        if self.host.page.parser_blocked_on.is_some() {
+            if let (Some(blk), Some(after)) = (self.host.page.blocking_script, after_writes) {
+                self.host.page.pending_writes.entry(blk).or_default().push_str(&after);
+            }
+            return;
+        }
+        if let Some(p)=self.host.page.parser.as_mut(){
+            p.script_done();
+            if let Some(after) = after_writes { p.insert_at_cursor(&after); }
+        }
+        self.resume_parser(events);
+    }
+
+    pub(crate) fn resume_style_blocked(&mut self, events: &mut Events) {
+        match self.host.page.style_blocked.take() {
+            Some(StyleBlocked::Inline(n)) => {
+                let doc = self.document;
+                if self.host.page.dom.node(n).is_some() {
+                    self.prepare_script(ScriptOptions::new(&self.host, n, true), events);
+                }
+                if self.document != doc || self.host.page.parser_blocked_on.is_some() { return; }
+                if let Some(p) = self.host.page.parser.as_mut() { p.script_done(); }
+                self.resume_parser(events);
+            }
+            Some(StyleBlocked::External(id)) => self.finish_parser_blocking_script(id, events),
+            None => {}
         }
     }
 
@@ -92,9 +116,10 @@ impl PageSession {
                     self.host.page.ordered_scripts.pop_front();
                     self.external_ready(script_id,node,events);
                 }
-                Some(DeferItem::Module { graph_id,.. }) if self.host.modules.is_ready(graph_id) => {
+                // A frame document's graph may wait here too; a frame that went away took it along.
+                Some(DeferItem::Module { graph_id,.. }) if self.host.module_graph_ready(graph_id) != Some(false) => {
                     self.host.page.ordered_scripts.pop_front();
-                    self.run_graph(graph_id,events);
+                    if self.host.module_graph_ready(graph_id).is_some() { self.run_graph(graph_id,events); }
                 }
                 _ => break,
             }
@@ -208,6 +233,7 @@ impl PageSession {
                         HostAction::ModuleFetch { url_id, .. } => self.module_arrived(url_id,Err("Host action limit exceeded".into()),events),
                         HostAction::ModuleAdvance => self.advance_module_graphs(events),
                         HostAction::ModuleDeferContinue => self.drain_defer(events),
+                        HostAction::ModuleFrameProgress(doc) => self.frame_module_progress(doc, events),
                         _ => {}
                     }
                 }
@@ -224,6 +250,7 @@ impl PageSession {
                 HostAction::ModuleFetch { url_id, url, credentials, blocks_load, blob } => self.submit_module_fetch(url_id,url,credentials,blocks_load,blob,events),
                 HostAction::ModuleAdvance => self.advance_module_graphs(events),
                 HostAction::ModuleDeferContinue => self.drain_defer(events),
+                HostAction::ModuleFrameProgress(doc) => self.frame_module_progress(doc, events),
                 HostAction::FrameNavigate(iframe) => self.navigate_iframe(iframe, events),
                 HostAction::FrameNavigateUrl(iframe, url) => self.navigate_iframe_url(iframe, url, events),
                 HostAction::FrameLoadRelease => { self.outstanding = self.outstanding.saturating_sub(1); }
@@ -239,5 +266,6 @@ impl PageSession {
         self.title.clone_from(&self.host.title);
         self.stats.js_errors=self.host.js_errors;
         events.append(&mut self.host.events_out);
+        if self.host.local_storage.is_dirty() { let _ = self.host.local_storage.flush_if_dirty(); }
     }
 }

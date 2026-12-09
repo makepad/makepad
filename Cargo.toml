@@ -180,6 +180,8 @@ workspace.members = [
     "libs/web/net",
     "libs/web/idb",
     "libs/web/wasm",
+    "libs/web/wasm_jit",
+    "libs/web/js_jit",
     "libs/web/dom",
     "libs/web/css",
     "libs/web/layout",
@@ -432,7 +434,9 @@ workspace.members = [
     "os/makepad_os/desklink",
     "os/makepad_os/video_codec",
     "os/makepad_os/vmm",
+    "os/makepad_os/arm64_softvm_accel",
     "os/makepad_os/arm64_softvm",
+    "os/makepad_os/arm64_softvm_host",
     "os/makepad_os/drivers/intel_hda",
     # Source drivers of the RK3399 / DHO900 board (no_std + alloc, host-tested with mock hardware)
     "os/makepad_os/drivers/rk3399_pcie_xdma",
