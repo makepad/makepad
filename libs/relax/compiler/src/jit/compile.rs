@@ -132,6 +132,9 @@ pub(crate) fn main_rec_behind(queue: u64, class: u8, from: u64, site: Option<&'s
 }
 
 pub(super) fn main_how(how: u8) {
+    if cfg!(feature = "makepados") && how != 3 && BOOT_COMPILE_KIND.get() == Some(u8::MAX) {
+        BOOT_COMPILE_KIND.set(Some(how));
+    }
     main_rec(|r| {
         if r.how == u8::MAX {
             r.how = how;
@@ -329,7 +332,92 @@ pub(super) unsafe fn slot_ready_fast(u: &Unit, id: u32) -> Option<u64> {
     (cur != 0 && cur != stub).then_some(cur)
 }
 
+// A lazy call is timed on its calling thread, including waits for the owner. The owner's
+// compile_slot_locked can satisfy the request in its second cache lookup after a race.
+static BOOT_LINK_MAIN_COUNT: AtomicU64 = AtomicU64::new(0);
+static BOOT_LINK_MAIN_NS: AtomicU64 = AtomicU64::new(0);
+static BOOT_LINK_OTHER_COUNT: AtomicU64 = AtomicU64::new(0);
+static BOOT_LINK_OTHER_NS: AtomicU64 = AtomicU64::new(0);
+static BOOT_COMPILE_MAIN_COUNT: AtomicU64 = AtomicU64::new(0);
+static BOOT_COMPILE_MAIN_NS: AtomicU64 = AtomicU64::new(0);
+static BOOT_COMPILE_OTHER_COUNT: AtomicU64 = AtomicU64::new(0);
+static BOOT_COMPILE_OTHER_NS: AtomicU64 = AtomicU64::new(0);
+static SLOWEST_MIN_NS: AtomicU64 = AtomicU64::new(0);
+static SLOWEST: std::sync::Mutex<[(u64, u32, bool, String); 10]> =
+    std::sync::Mutex::new([const { (0, 0, false, String::new()) }; 10]);
+
+thread_local! {
+    static BOOT_COMPILE_KIND: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Observe the owner's existing cache/compile decision, scoped across nested calls and panics.
+unsafe fn boot_compile_locked(up: *mut Unit, id: u32, outer: bool, timed: bool) -> (Compiled, bool) {
+    if !timed { return (compile_slot_locked(up, id, outer), false); }
+    struct Restore(Option<u8>);
+    impl Drop for Restore {
+        fn drop(&mut self) { BOOT_COMPILE_KIND.set(self.0); }
+    }
+    let _restore = Restore(BOOT_COMPILE_KIND.replace(Some(u8::MAX)));
+    let result = compile_slot_locked(up, id, outer);
+    let compiled = match BOOT_COMPILE_KIND.get() {
+        Some(4 | 5) => true, // split or plain compile
+        // An explicitly O3 function can compile before the ordinary front end runs.
+        Some(u8::MAX) => (&*up).fns[id as usize].o3.load(Ordering::Relaxed),
+        _ => false,
+    };
+    (result, compiled)
+}
+
+fn boot_slot_done(start: u64, main: bool, compiled: bool, id: u32, name: &str) {
+    if FIRST_PRESENT.load(Ordering::Acquire) { return; }
+    let dt = wall_ns().saturating_sub(start);
+    let (count, ns) = match (compiled, main) {
+        (false, true) => (&BOOT_LINK_MAIN_COUNT, &BOOT_LINK_MAIN_NS),
+        (false, false) => (&BOOT_LINK_OTHER_COUNT, &BOOT_LINK_OTHER_NS),
+        (true, true) => (&BOOT_COMPILE_MAIN_COUNT, &BOOT_COMPILE_MAIN_NS),
+        (true, false) => (&BOOT_COMPILE_OTHER_COUNT, &BOOT_COMPILE_OTHER_NS),
+    };
+    count.fetch_add(1, Ordering::Relaxed);
+    ns.fetch_add(dt, Ordering::Relaxed);
+    if dt > SLOWEST_MIN_NS.load(Ordering::Relaxed) {
+        let mut top = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
+        if dt > top[9].0 {
+            let _kept = crate::zone_alloc::kept();
+            top[9] = (dt, id, compiled, short_name(name).to_owned());
+            top.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
+            SLOWEST_MIN_NS.store(top[9].0, Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn boot_compile_prof_summary() -> String {
+    use std::fmt::Write;
+    let mut line = String::new();
+    for (name, count, ns) in [
+        ("link_main", &BOOT_LINK_MAIN_COUNT, &BOOT_LINK_MAIN_NS),
+        ("link_other", &BOOT_LINK_OTHER_COUNT, &BOOT_LINK_OTHER_NS),
+        ("compile_main", &BOOT_COMPILE_MAIN_COUNT, &BOOT_COMPILE_MAIN_NS),
+        ("compile_other", &BOOT_COMPILE_OTHER_COUNT, &BOOT_COMPILE_OTHER_NS),
+    ] {
+        let _ = write!(line, "{name}={}/{:.2}ms ", count.load(Ordering::Relaxed), ns.load(Ordering::Relaxed) as f64 / 1e6);
+    }
+    line.push_str("slowest=");
+    let top = SLOWEST.lock().unwrap_or_else(|e| e.into_inner());
+    for (i, (dt, id, compiled, name)) in top.iter().take_while(|s| s.0 != 0).enumerate() {
+        if i != 0 { line.push(','); }
+        let kind = if *compiled { "compile" } else { "link" };
+        let _ = write!(line, "{kind}#{id}({name})/{:.2}ms", *dt as f64 / 1e6);
+    }
+    line
+}
+
 pub(super) unsafe fn compile_slot_on_stack_inner(up: *mut Unit, id: u32) -> u64 {
+    let boot_start = (cfg!(feature = "makepados") && !FIRST_PRESENT.load(Ordering::Relaxed)).then(wall_ns);
+    let note = |compiled| {
+        if let Some(start) = boot_start {
+            boot_slot_done(start, MAIN_TID.load(Ordering::Relaxed) == me(), compiled, id, &(&*up).fns[id as usize].name);
+        }
+    };
     // Inside a unit call (a constant's initializer or a nested build), and on every
     // thread of a fork child, the whole build runs here with no worker to split it to.
     if owner::is_owner() || !queue::takes_jobs() {
@@ -337,9 +425,11 @@ pub(super) unsafe fn compile_slot_on_stack_inner(up: *mut Unit, id: u32) -> u64 
         // panics, and the Rust frame that ran the code -- run_init_code -- cancels the request)
         // (no park: a call made on the owner -- a constant's code -- gets the error stub)
         let depth0 = BUILD_STACK.with(|s| s.borrow().len());
-        return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| park_slot(u32::MAX, || compile_slot_locked(up, id, false)))) {
-            Ok(Compiled::Code(a)) => a,
-            Ok(Compiled::Back(_)) => unreachable!("a nested compile is never split"),
+        return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            park_slot(u32::MAX, || boot_compile_locked(up, id, false, boot_start.is_some()))
+        })) {
+            Ok((Compiled::Code(a), compiled)) => { note(compiled); a }
+            Ok((Compiled::Back(_), _)) => unreachable!("a nested compile is never split"),
             Err(p) if p.is::<crate::preempt::OwnerBusy>() => {
                 // the builds the cancellation unwound out of: closed (the JIT code runs on with
                 // the stub; a caller that catches the cancellation may build them again)
@@ -387,6 +477,7 @@ pub(super) unsafe fn compile_slot_on_stack_inner(up: *mut Unit, id: u32) -> u64 
             if !warm && (*up).cache.is_some() { link() } else { None }
         });
         if let Some(a) = r {
+            note(false);
             return a;
         }
     }
@@ -430,7 +521,7 @@ pub(super) unsafe fn compile_slot_on_stack_inner(up: *mut Unit, id: u32) -> u64 
                     *crate::postframe::LOG_KEY.lock().unwrap() = k;
                 }
             }
-            let r = park_slot(id, || compile_slot_locked(up, id, true));
+            let (r, compiled) = park_slot(id, || boot_compile_locked(up, id, true, boot_start.is_some()));
             if let Compiled::Code(_) = r {
                 compile_note(up, id, w0);
             }
@@ -438,15 +529,15 @@ pub(super) unsafe fn compile_slot_on_stack_inner(up: *mut Unit, id: u32) -> u64 
                 let e = wall_ns();
                 main_rec(|m| { m.gap[1] += e - w0; m.mark = e; });
             }
-            (r, w0)
+            (r, w0, compiled)
         }) else {
             if let Some(at) = slot_ready_fast(&*up, id) { return at; }
             continue;
         };
         handed(2);
         let (work, w0) = match front {
-            (Compiled::Code(a), _) => return a,
-            (Compiled::Back(w), w0) => (w, w0),
+            (Compiled::Code(a), _, compiled) => { note(compiled); return a; }
+            (Compiled::Back(w), w0, _) => (w, w0),
         };
         let mut guard = FlightGuard::new(up, work.slots.clone());
         let done = work.run();
@@ -468,7 +559,7 @@ pub(super) unsafe fn compile_slot_on_stack_inner(up: *mut Unit, id: u32) -> u64 
         });
         handed(4);
         match r {
-            Split::Installed(a) => return a,
+            Split::Installed(a) => { note(true); return a; }
             Split::Restart => continue,
             Split::Spec | Split::Failed(_) => unreachable!("a lazy compile's finish installs"),
         }

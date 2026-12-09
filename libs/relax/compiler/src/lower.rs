@@ -563,6 +563,8 @@ pub fn display_path(prog: &crate::program::Program, d: crate::program::DefId) ->
     if def.parent == crate::program::NO_DEF || prog.def(def.parent).kind != DefKind::Impl {
         return prog.def_path(d);
     }
+    #[cfg(test)]
+    crate::cache::front_read(crate::cache::FrontRead::Impl);
     let imp = prog.def(def.parent);
     let file = &prog.files[imp.file as usize];
     let Some(ii) = file.ast.as_impl(&file.ast.item(imp.item).kind) else { return prog.def_path(d) };

@@ -1011,6 +1011,12 @@ pub(crate) unsafe fn leave_ended_run() -> ! {
     leave(target as u64, LEAVE_RUN_ENDED)
 }
 
+pub(crate) fn has_end_ctx() -> bool {
+    END_CTX.with(|c| unsafe { *(c.get() as *const u64) != 0 })
+}
+
+pub(super) fn is_cleaning(ctx: u64) -> bool { CLEANING.with(|c| c.get() == ctx) }
+
 #[derive(Clone)]
 pub struct PanicInfo {
     pub kind: String,
@@ -1797,7 +1803,20 @@ pub(super) fn rt_compile_in(up: usize, slot: u64) -> u64 {
             return (&*(up as *mut Unit)).glue_end;
         }
     }
-    let first = unsafe { (&*(up as *mut Unit)).fns[slot as usize].first_code_ns.load(Ordering::Acquire) == 0 };
+    let u = unsafe { &*(up as *const Unit) };
+    if !u.hydrate.is_ready() {
+        let owner = owner::is_owner();
+        let tid = MAIN_TID.load(Ordering::Relaxed);
+        let main = !owner && tid != 0 && current_thread_id() == tid;
+        if owner || u.hydrate.wait_ready_for_compile(main, || {
+            u.code_ended.load(Ordering::Acquire) || owner::exit_active() || crate::run_threads::ending()
+        }).is_err() {
+            if u.code_ended.load(Ordering::Acquire) { return u.glue_end; }
+            if u.hydrate_fail_stub == 0 { std::process::abort(); }
+            return u.hydrate_fail_stub;
+        }
+    }
+    let first = u.fns[slot as usize].first_code_ns.load(Ordering::Acquire) == 0;
     let note_call = |a| {
         if first && a != PARK_AT_ERROR {
             let f = unsafe { &(&*(up as *mut Unit)).fns[slot as usize] };

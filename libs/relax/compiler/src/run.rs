@@ -1209,11 +1209,25 @@ pub fn boot_crate_recipe(
 pub fn restore_boot_front(
     sess: &std::sync::Arc<crate::Session>, root: &std::path::Path, pre: &[crate::preload::PreCrate],
 ) -> Result<(crate::program::Program, crate::tcx::Tcx, crate::cache::CollectedCache), String> {
-    let images = crate::cache::FrontImages::open_in(root, false).ok_or("front cache unavailable")?;
-    if !images.certified(pre) {
+    restore_boot_front_with_tree(sess, root, pre, None, false)
+}
+
+pub fn restore_boot_front_with_tree(
+    sess: &std::sync::Arc<crate::Session>, root: &std::path::Path, pre: &[crate::preload::PreCrate],
+    tree: Option<crate::unit_cache::TreeCertificate<'_>>, require_tree_match: bool,
+) -> Result<(crate::program::Program, crate::tcx::Tcx, crate::cache::CollectedCache), String> {
+    restore_boot_front_with_progress(sess, root, pre, tree, require_tree_match, &|_| {})
+}
+
+pub fn restore_boot_front_with_progress(
+    sess: &std::sync::Arc<crate::Session>, root: &std::path::Path, pre: &[crate::preload::PreCrate],
+    tree: Option<crate::unit_cache::TreeCertificate<'_>>, require_tree_match: bool, on_phase: &(dyn Fn(&str) + Sync),
+) -> Result<(crate::program::Program, crate::tcx::Tcx, crate::cache::CollectedCache), String> {
+    let images = crate::cache::FrontImages::open_in_with_tree(root, false, tree).ok_or("front cache unavailable")?;
+    if !images.certified_for_boot(pre, require_tree_match) {
         return Err("front graph missing or its source inputs changed".into());
     }
-    let (prog, tcx, proof) = warm_front(&images, sess, pre, false)?;
+    let (prog, tcx, proof) = images.restore_collected_with_progress(sess, pre, on_phase)?;
     if prog.crates.len() != pre.len() {
         return Err("incomplete collected image".into());
     }

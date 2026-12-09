@@ -19,6 +19,569 @@ use super::*;
 use crate::jit::DropPlanId;
 use crate::lower::drop_plan::{DropCallee, DropPlan, DropStep, EnumDropKind};
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum FrontRead { Impl, Location, Fingerprint, Ordinals, Generics }
+
+#[cfg(test)]
+static FRONT_READS: [std::sync::atomic::AtomicUsize; 5] = [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
+
+#[cfg(test)]
+pub(crate) fn front_read(kind: FrontRead) {
+    FRONT_READS[kind as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FrontSeal { ident: u128, main: u128, part: u128 }
+
+/// Zero is the identity of an absent part. A published part needs a mapped, nonzero key.
+fn part_seal_key(pf: &crate::parser::ParsedFile) -> Option<u128> {
+    match pf.part.get() {
+        None => Some(0),
+        Some(part) => part.image.as_ref().map(|loc| loc.key).filter(|&key| key != 0),
+    }
+}
+
+impl FrontSeal {
+    /// Appended segments have independent contents. The first mapping's key
+    /// covers the whole part only while it is the sole segment.
+    fn whole_part_key(pf: &crate::parser::ParsedFile) -> Option<u128> {
+        let key = part_seal_key(pf)?;
+        (key == 0 || pf.part.get()?.next.get().is_none()).then_some(key)
+    }
+}
+type MemoKey = (u16, u32);
+
+struct MemoName {
+    key: u32,
+    seal_lo: u32,
+    seal_n: u16,
+    text_lo: u32,
+    text_len: u32,
+    closed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct FrontMemo {
+    seals: Vec<FrontSeal>,
+    // Binding in both directions. File indices are local to the current process.
+    sealed: Vec<Option<u16>>,
+    files: Vec<Option<u32>>,
+    name_of: Vec<u32>,
+    names: Vec<MemoName>,
+    name_seals: Vec<u16>,
+    name_text: String,
+    site_of: Vec<u32>,
+    sites: Vec<(u32, u16, u32, u32)>,
+    fps: FxHashMap<MemoKey, u64>,
+    text_only: FxHashMap<MemoKey, u64>,
+    ordinals: FxHashMap<MemoKey, std::sync::Arc<[u32]>>,
+    counts: FxHashMap<MemoKey, u32>,
+    // Sealed file lookups without a recorded answer, by query kind.
+    misses: [std::sync::atomic::AtomicU64; 5],
+}
+
+/// A stored-only key can supply type arguments for recording, but decoding it
+/// must neither replay a loaded memo nor publish closure or coroutine identities.
+struct RecordingDecoder<'a>(&'a mut Cache);
+
+impl IdentityDecoder for RecordingDecoder<'_> {
+    fn dec_def(&mut self, u: &Unit, d: &mut D) -> Option<DefId> {
+        let saved = self.0.closed_body;
+        let def = self.0.dec_def(u, d);
+        self.0.closed_body = saved;
+        def
+    }
+
+    fn dec_file(&mut self, u: &Unit, d: &mut D) -> Option<u32> { self.0.dec_file(u, d) }
+
+    fn closure_fp_agrees(&mut self, u: &Unit, f: u32, x: u32, fp: u64) -> bool {
+        closure_text_fp(u, f, x) == Some(fp)
+    }
+
+    fn item_closures(&mut self, u: &Unit, item: DefId, f: u32) -> Option<std::sync::Arc<[u32]>> {
+        let pf = &u.prog.files[f as usize];
+        if pf.lazy.is_some() && pf.part.get().is_none() { return None; }
+        let item = crate::program::item_in_version(&u.prog, item, f)?;
+        Some(read_closure_ords(u, f, item))
+    }
+
+    fn scratch(&mut self) -> (&mut TyRead, &mut Vec<Vec<TyId>>) { self.0.scratch() }
+    fn ty_args_scratch(&mut self) -> &mut Vec<TyId> { self.0.ty_args_scratch() }
+    fn front_memo(&self) -> Option<&FrontMemo> { None }
+    fn note_coroutine(&mut self, _: &Unit, _: u32, _: u32) {}
+}
+
+impl FrontMemo {
+    fn bind(&mut self, u: &Unit, file_ids: &FxHashMap<u128, u32>) {
+        self.sealed = vec![None; u.prog.files.len()];
+        self.files = vec![None; self.seals.len()];
+        for (i, seal) in self.seals.iter().enumerate() {
+            let Some(&file) = file_ids.get(&seal.ident) else { continue };
+            if !u.prog.is_edit_version(file) && u.prog.files[file as usize].image.as_ref().is_some_and(|im| im.key == seal.main) {
+                self.sealed[file as usize] = Some(i as u16);
+                self.files[i] = Some(file);
+            }
+        }
+    }
+
+    fn same(&self, u: &Unit, file: u32) -> Option<u16> {
+        let s = (*self.sealed.get(file as usize)?)?;
+        (FrontSeal::whole_part_key(&u.prog.files[file as usize])? == self.seals[s as usize].part).then_some(s)
+    }
+
+    fn counted<T>(&self, kind: usize, hit: Option<T>) -> Option<T> {
+        if hit.is_none() { self.misses[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        hit
+    }
+
+    fn name_row(&self, k: u32) -> Option<&MemoName> {
+        self.names.get(*self.name_of.get(k as usize)? as usize)
+    }
+
+    fn name(&self, u: &Unit, k: u32) -> Option<&str> {
+        let row = self.name_row(k)?;
+        let at = row.seal_lo as usize;
+        let same = self.name_seals[at..at + row.seal_n as usize].iter().all(|&s|
+            self.files[s as usize].is_some_and(|f| self.same(u, f) == Some(s) && !u.prog.current_versions().contains_key(&f)));
+        let lo = row.text_lo as usize;
+        same.then(|| &self.name_text[lo..lo + row.text_len as usize])
+    }
+
+    fn slot_name(&self, u: &Unit, k: u32, key: &FnKey, closed: Option<DefId>) -> Option<&str> {
+        let closed_now = match key {
+            FnKey::Inst(d, _) => d.is_body_local() && !u.prog.has_def(*d),
+            _ => closed.is_some(),
+        };
+        (self.name_row(k)?.closed == closed_now).then(|| self.name(u, k)).flatten()
+    }
+
+    fn site(&self, u: &Unit, k: u32, f: u32) -> Option<(u32, u32)> {
+        let seal = self.same(u, f)?;
+        if !u.prog.files[f as usize].line_origins.0.is_empty() { return None; }
+        let row = self.site_of.get(k as usize).and_then(|&i| self.sites.get(i as usize));
+        self.counted(0, row.and_then(|&(_, s, l, c)| (s == seal).then_some((l, c))))
+    }
+
+    pub(super) fn text_fp(&self, u: &Unit, f: u32, x: u32) -> Option<u64> {
+        self.counted(1, self.fps.get(&(self.same(u, f)?, x)).copied())
+    }
+
+    pub(super) fn text_only_fp(&self, u: &Unit, f: u32, x: u32) -> Option<u64> {
+        self.counted(2, self.text_only.get(&(self.same(u, f)?, x)).copied())
+    }
+
+    pub(super) fn ords(&self, u: &Unit, owner: DefId, file: u32) -> Option<std::sync::Arc<[u32]>> {
+        let s = self.same(u, file)?;
+        // An older version may have a different item number. Keep its exact fallback.
+        let d = u.prog.def(owner);
+        if d.file != file { return None; }
+        self.counted(3, self.ordinals.get(&(s, d.item.0)).cloned())
+    }
+
+    pub(super) fn generics(&self, u: &Unit, def: DefId) -> Option<u32> {
+        if def.is_body_local() { return None; }
+        let d = u.prog.def(def);
+        if !matches!(d.kind, DefKind::Fn | DefKind::AssocFn) { return None; }
+        let s = self.same(u, d.file)?;
+        if !generics_in_file(u, def) { return None; }
+        self.counted(4, self.counts.get(&(s, d.item.0)).copied())
+    }
+
+    fn record_seal(&mut self, c: &mut Cache, u: &Unit, file: u32) -> Option<u16> {
+        if u.prog.is_edit_version(file) { return None; }
+        let pf = u.prog.files.get(file as usize)?;
+        let part = FrontSeal::whole_part_key(pf)?;
+        let main = pf.image.as_ref()?.key;
+        if let Some(s) = self.sealed[file as usize] {
+            return (self.seals[s as usize].part == part).then_some(s);
+        }
+        let mut e = E::default();
+        c.enc_file(u, file, &mut e)?;
+        let ident = u128::from_le_bytes(e.0.try_into().ok()?);
+        if ident == 0 { return None; }
+        let index = u16::try_from(self.seals.len()).ok()?;
+        self.seals.push(FrontSeal { ident, main, part });
+        self.sealed[file as usize] = Some(index);
+        Some(index)
+    }
+
+    /// Some inlined, kept and thunk identities live only in stored code. Resolve
+    /// their independent key and the enclosing closure coordinates without allocating
+    /// a JIT slot for an uncalled function.
+    fn stored_key(c: &mut Cache, u: &Unit, bytes: &[u8], types: &mut ClosureTypes) -> Option<FnKey> {
+        let mut c = RecordingDecoder(c);
+        let mut d = D { b: bytes, p: 0 };
+        let mut coords = Vec::new();
+        let key = loop {
+            let kind = KeyKind::of(d.u8()?)?;
+            match kind {
+                KeyKind::Closure | KeyKind::ClosureInFile => {
+                    let file = if kind == KeyKind::ClosureInFile { Some(c.dec_file(u, &mut d)?) } else { None };
+                    coords.push((file, d.u32()?, d.u64()?));
+                }
+                KeyKind::Twin | KeyKind::Ctfe => {}
+                KeyKind::Sandbox => { d.str()?; }
+                _ => break c.dec_independent_key(u, kind, &mut d)?,
+            }
+        };
+        if d.p != bytes.len() { return None; }
+        let owner = if let FnKey::Inst(def, _) = key { Some(def.skeleton()) } else { None };
+        for (file, x, fp) in coords {
+            let at = match file {
+                Some(f) => Some((f, x)),
+                None => owner.and_then(|def| c.closure_at(u, def, x, fp)),
+            };
+            if let Some((f, x)) = at { types.closures.push((f, x, owner)); }
+        }
+        Some(key)
+    }
+
+    /// Build facts from the live program. Encoded keys select slots, but none of the
+    /// loaded image's answers (including names and pre-resolved sites) are copied.
+    fn record(c: &mut Cache, u: &Unit, tab: &ImageTables, by_bytes: &FxHashMap<Vec<u8>, u32>, stop: &dyn Fn() -> bool) -> Result<Self, ()> {
+        let mut m = Self { sealed: vec![None; u.prog.files.len()], ..Self::default() };
+        if u.prog.files.iter().all(|pf| pf.image.is_none()) { return Ok(m); }
+        let mut types = ClosureTypes::default();
+        for (k, bytes) in tab.keys.list.iter().enumerate() {
+            if k % 64 == 0 && stop() { return Err(()); }
+            types.seen.clear();
+            types.closures.clear();
+            types.const_defs.clear();
+            types.unstable_name = false;
+            let live = by_bytes.get(bytes).filter(|&&id| !is_unnamed(u, id));
+            let stored;
+            let key = if let Some(&id) = live {
+                &u.fns[id as usize].key
+            } else {
+                let Some(decoded) = Self::stored_key(c, u, bytes, &mut types) else { continue };
+                stored = decoded;
+                &stored
+            };
+            let kind = bytes.first().copied().and_then(KeyKind::of);
+            let mut name_files = Vec::new();
+            let mut name_def = None;
+            let mut callees = Vec::new();
+            // A plan contains ordinary function keys. Its own diagnostic hash can
+            // contain process-local ids, so only its callees' front facts are saved.
+            if let FnKey::Glue(g, _) = key {
+                if crate::jit::is_drop_plan_glue(*g) {
+                    callees = crate::lower::drop_plan::plan_keys(u, crate::jit::drop_plan_id(*g));
+                }
+            }
+            // Dependent keys embed their parent; it need not have its own table row.
+            let mut parent = key;
+            for _ in 0..32 { // enc_fnkey's nesting limit
+                let (FnKey::Closure(_, _, id) | FnKey::Plain(id) | FnKey::Ctfe(id) | FnKey::Sandbox(id)) = parent else { break };
+                if *id as usize >= u.fns.len() { break; }
+                parent = &u.fns[*id as usize].key;
+                callees.push(parent.clone());
+            }
+            for nested in std::iter::once(key).chain(&callees) {
+                use crate::types::fold::TypeFolder;
+                let args: &[TyId] = match nested {
+                    FnKey::Inst(def, args) => {
+                        if !def.is_body_local() {
+                            let d = u.prog.def(*def);
+                            if let Some(s) = m.record_seal(c, u, d.file) {
+                                if generics_in_file(u, *def) && !m.counts.contains_key(&(s, d.item.0)) {
+                                    if let Some(n) = read_generic_count(u, *def) { m.counts.insert((s, d.item.0), n); }
+                                }
+                            }
+                        }
+                        if kind == Some(KeyKind::Inst) && std::ptr::eq(nested, key) {
+                            name_def = Some(*def);
+                            impl_files(u, def.skeleton(), &mut name_files);
+                            if def.is_body_local() { name_files.push(u.prog.def(def.skeleton()).file); }
+                        }
+                        args
+                    }
+                    FnKey::Closure(f, x, parent) => {
+                        let owner = key_defs(u, &u.fns[*parent as usize].key).first().copied();
+                        types.closures.push((*f, *x, owner));
+                        &[]
+                    }
+                    FnKey::Glue(_, t) => std::slice::from_ref(t),
+                    FnKey::Shim(shim) => {
+                        use relax_types::instance::ShimKind;
+                        if let ShimKind::FnPtr(_, t) | ShimKind::FnPtrAsPtr(_, t) | ShimKind::FnPtrFromPtr(_, t) = shim.kind {
+                            types.fold_ty(&u.tcx.tys, t, 0);
+                        }
+                        &shim.args
+                    }
+                    _ => &[],
+                };
+                for &t in args { types.fold_ty(&u.tcx.tys, t, 0); }
+            }
+            // The type printer spells an anonymous array length or const argument
+            // with its source text. It can live outside the closure's file.
+            if matches!(kind, Some(KeyKind::Shim | KeyKind::Glue)) {
+                for &d in &types.const_defs {
+                    if d.is_body_local() && !u.prog.has_def(d) {
+                        types.unstable_name = true;
+                        break;
+                    }
+                    if u.prog.def(d).kind == DefKind::AnonConst {
+                        name_files.push(u.prog.def(d).file);
+                        if let Some((f, _)) = u.prog.def_node(d) { name_files.push(f); }
+                    }
+                }
+            }
+            let name_closures = kind == Some(KeyKind::Shim) || (kind == Some(KeyKind::Glue) && !name_files.is_empty());
+            for (file, expr, owner) in types.closures.drain(..) {
+                if name_closures {
+                    name_files.push(file);
+                    if let Some(d) = owner { impl_files(u, d.skeleton(), &mut name_files); }
+                }
+                let Some(s) = m.record_seal(c, u, file) else { continue };
+                if !m.fps.contains_key(&(s, expr)) {
+                    if let Some(fp) = closure_text_fp(u, file, expr) { m.fps.insert((s, expr), fp); }
+                }
+                if !m.text_only.contains_key(&(s, expr)) {
+                    if let Some(fp) = closure_text_only_fp(u, file, expr) { m.text_only.insert((s, expr), fp); }
+                }
+                if let Some(owner) = owner.filter(|d| !d.is_body_local() || u.prog.has_def(*d)) {
+                    let pf = &u.prog.files[file as usize];
+                    // Do not open a body just to record a memo, especially during exit.
+                    if pf.lazy.is_some() && pf.part.get().is_none() { continue; }
+                    if let Some(item) = crate::program::item_in_version(&u.prog, closure_item(u, owner), file) {
+                        m.ordinals.entry((s, item.0)).or_insert_with(|| read_closure_ords(u, file, item));
+                    }
+                }
+            }
+            let closed_owner = match kind {
+                Some(KeyKind::Glue | KeyKind::Shim) => match unique_body_local(bytes) {
+                    Ok(Some((ci, k, ord))) => {
+                        let Some(owner) = c.dec_def_key(u, ci, k) else { continue };
+                        let Some(d) = body_local_def(owner, ord) else { continue };
+                        name_files.clear();
+                        impl_files(u, owner, &mut name_files);
+                        Some(d)
+                    }
+                    Ok(None) => None,
+                    Err(()) => continue,
+                },
+                _ => None,
+            };
+            name_files.sort_unstable();
+            name_files.dedup();
+            if !name_files.is_empty() {
+                let seals: Option<Vec<_>> = name_files.iter().map(|&f| m.record_seal(c, u, f)).collect();
+                if let Some(seals) = seals {
+                    let name = match name_def {
+                        // Only the closed form is reusable. Once the definition exists
+                        // its current path wins even if the file part has the same bytes.
+                        Some(d) if d.is_body_local() => format!("{}::{{body#{}}}", crate::lower::display_path(&u.prog, d.body_owner()), d.body_ord()),
+                        Some(d) => crate::lower::display_path(&u.prog, d),
+                        None if closed_owner.is_some() => {
+                            let Some(name) = super::closed_body_slot_name(u, key, closed_owner) else { continue };
+                            name
+                        }
+                        None if !types.unstable_name && name_files.iter().all(|&f| u.prog.files[f as usize].lazy.is_none() || u.prog.files[f as usize].part.get().is_some()) => crate::lower::fn_name(u, key),
+                        None => continue,
+                    };
+                    m.names.push(MemoName {
+                        key: k as u32, seal_lo: u32::try_from(m.name_seals.len()).map_err(|_| ())?,
+                        seal_n: u16::try_from(seals.len()).map_err(|_| ())?,
+                        text_lo: u32::try_from(m.name_text.len()).map_err(|_| ())?,
+                        text_len: u32::try_from(name.len()).map_err(|_| ())?,
+                        closed: closed_owner.is_some() || name_def.is_some_and(|d| d.is_body_local()),
+                    });
+                    m.name_seals.extend_from_slice(&seals);
+                    m.name_text.push_str(&name);
+                }
+            }
+        }
+        for (k, b) in tab.syms.list.iter().enumerate() {
+            if k % 128 == 0 && stop() { return Err(()); }
+            if b.first() != Some(&6) { continue; }
+            let mut d = D { b, p: 1 };
+            let Some(file) = c.dec_file(u, &mut d) else { continue };
+            let Some(pos) = d.u32() else { continue };
+            if !u.prog.files[file as usize].line_origins.0.is_empty() { continue; }
+            if let Some(s) = m.record_seal(c, u, file) {
+                let (line, col) = u.prog.files[file as usize].location(pos);
+                m.sites.push((k as u32, s, line as u32, col as u32));
+            }
+        }
+        // A live query can publish a lazy part while we record. Such a row
+        // belongs to neither snapshot with certainty. An unbound seal always misses.
+        for (f, s) in m.sealed.iter().enumerate() {
+            if let Some(s) = s {
+                let seal = &mut m.seals[*s as usize];
+                if FrontSeal::whole_part_key(&u.prog.files[f]) != Some(seal.part) { seal.ident = 0; }
+            }
+        }
+        Ok(m)
+    }
+}
+
+fn generics_in_file(u: &Unit, def: DefId) -> bool {
+    let d = u.prog.def(def);
+    d.parent == NO_DEF || {
+        let parent = u.prog.def(d.parent);
+        parent.file == d.file || !matches!(parent.kind, DefKind::Impl | DefKind::Trait)
+    }
+}
+
+fn impl_files(u: &Unit, mut d: DefId, out: &mut Vec<u32>) {
+    while d != NO_DEF {
+        let def = u.prog.def(d);
+        if def.kind == DefKind::Impl { out.push(def.file); }
+        d = def.parent;
+    }
+}
+
+#[derive(Default)]
+struct ClosureTypes {
+    seen: FxHashSet<TyId>,
+    closures: Vec<(u32, u32, Option<DefId>)>,
+    const_defs: Vec<DefId>,
+    unstable_name: bool,
+}
+
+impl crate::types::fold::TypeFolder for ClosureTypes {
+    fn fold_const(&mut self, tys: &crate::types::Types, ct: relax_types::consts::Const, depth: u32) -> relax_types::consts::Const {
+        if let relax_types::consts::ConstKind::Alias(_, alias) = tys.const_kind(ct) {
+            self.const_defs.push(alias.kind.def_id());
+        }
+        crate::types::fold::super_fold_const(tys, ct, self, depth)
+    }
+
+    fn fold_ty(&mut self, tys: &crate::types::Types, t: TyId, depth: u32) -> TyId {
+        if !self.seen.insert(t) { return t; }
+        // Bound parameter diagnostics can contain process-local ids, and opaque
+        // bounds can be filled during type checking. Recompute those names.
+        if matches!(tys.kind(t), TyKind::Bound(..) | TyKind::Alias(_, AliasTy { kind: AliasTyKind::Opaque { .. }, .. })) {
+            self.unstable_name = true;
+        }
+        if let TyKind::Closure(file, expr, a) = tys.kind(t) {
+            let def = match tys.kind(a.parent_args) { TyKind::FnDef(d, ..) => Some(*d), _ => None };
+            self.closures.push((*file, *expr, def));
+        }
+        crate::types::fold::super_fold_ty(tys, t, self, depth)
+    }
+}
+
+impl FrontMemo {
+    /// Fixed-size rows followed by the shared ordinal, seal and UTF-8 arenas. All
+    /// offsets are relative to their own arena and every count is checked before use.
+    fn encode(&self, out: &mut E) -> Option<()> {
+        out.0.extend_from_slice(b"FMEM");
+        out.u32(self.seals.len() as u32);
+        for s in &self.seals { out.u128(s.ident); out.u128(s.main); out.u128(s.part); }
+        out.u32(self.names.len() as u32);
+        for row in &self.names {
+            out.u32(row.key); out.u32(row.seal_lo); out.u32(row.seal_n as u32);
+            out.u32(row.text_lo); out.u32(row.text_len);
+        }
+        out.u32(self.sites.len() as u32);
+        for &(k, s, l, c) in &self.sites {
+            out.u32(k); out.u32(s as u32); out.u32(l); out.u32(c);
+        }
+        out.u32(u32::try_from(self.fps.len() + self.text_only.len()).ok()?);
+        for (kind, map) in [&self.fps, &self.text_only].into_iter().enumerate() {
+            for (&(s, x), &fp) in map {
+                out.u32((kind as u32) << 16 | s as u32); out.u32(x); out.u64(fp);
+            }
+        }
+        let mut exprs = Vec::new();
+        out.u32(self.ordinals.len() as u32);
+        for (&(s, item), ords) in &self.ordinals {
+            out.u32(s as u32); out.u32(item); out.u32(u32::try_from(exprs.len()).ok()?);
+            out.u32(u32::try_from(ords.len()).ok()?);
+            exprs.extend_from_slice(ords);
+        }
+        out.u32(u32::try_from(exprs.len()).ok()?);
+        for x in exprs { out.u32(x); }
+        out.u32(self.counts.len() as u32);
+        for (&(s, item), &n) in &self.counts { out.u32(s as u32); out.u32(item); out.u32(n); }
+        out.u32(u32::try_from(self.name_seals.len()).ok()?);
+        for s in &self.name_seals { out.0.extend_from_slice(&s.to_le_bytes()); }
+        out.u32(u32::try_from(self.name_text.len()).ok()?);
+        out.0.extend_from_slice(self.name_text.as_bytes());
+        Some(())
+    }
+
+    fn decode(d: &mut D<'_>, keys: &MappedKeys, key_ok: &[bool], syms: &[&[u8]]) -> Option<Self> {
+        fn rows<'a>(d: &mut D<'a>, size: usize) -> Option<&'a [u8]> {
+            let count = d.u32()? as usize;
+            d.take(count.checked_mul(size)?)
+        }
+        if d.take(4)? != b"FMEM" { return None; }
+        let mut m = Self::default();
+        let raw = rows(d, 48)?;
+        let n = raw.len() / 48;
+        if n > 1 + u16::MAX as usize { return None; }
+        for b in raw.chunks_exact(48) {
+            let mut r = D { b, p: 0 };
+            m.seals.push(FrontSeal { ident: r.u128()?, main: r.u128()?, part: r.u128()? });
+        }
+        let seal = |x: u32| ((x as usize) < n).then_some(x as u16);
+        let names = rows(d, 20)?;
+        m.name_of.resize(keys.len(), NO_SLOT);
+        m.site_of.resize(syms.len(), NO_SLOT);
+        for b in rows(d, 16)?.chunks_exact(16) {
+            let mut r = D { b, p: 0 };
+            let k = r.u32()?;
+            if syms.get(k as usize)?.first() != Some(&6) || m.site_of[k as usize] != NO_SLOT { return None; }
+            m.site_of[k as usize] = m.sites.len() as u32;
+            m.sites.push((k, seal(r.u32()?)?, r.u32()?, r.u32()?));
+        }
+        for b in rows(d, 16)?.chunks_exact(16) {
+            let mut r = D { b, p: 0 };
+            let flags = r.u32()?;
+            let s = seal(flags & 0xffff)?;
+            let map = match flags >> 16 { 0 => &mut m.fps, 1 => &mut m.text_only, _ => return None };
+            if map.insert((s, r.u32()?), r.u64()?).is_some() { return None; }
+        }
+        let ords = rows(d, 16)?;
+        let exprs = rows(d, 4)?;
+        let mut used = 0;
+        for b in ords.chunks_exact(16) {
+            let mut r = D { b, p: 0 };
+            let key = (seal(r.u32()?)?, r.u32()?);
+            if r.u32()? as usize != used { return None; }
+            let end = used.checked_add(r.u32()? as usize)?;
+            let values = exprs.get(used.checked_mul(4)?..end.checked_mul(4)?)?.chunks_exact(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
+            if m.ordinals.insert(key, values.into()).is_some() { return None; }
+            used = end;
+        }
+        if used != exprs.len() / 4 { return None; }
+        for b in rows(d, 12)?.chunks_exact(12) {
+            let mut r = D { b, p: 0 };
+            if m.counts.insert((seal(r.u32()?)?, r.u32()?), r.u32()?).is_some() { return None; }
+        }
+        let ids = rows(d, 2)?;
+        m.name_seals = ids.chunks_exact(2).map(|w| seal(u16::from_le_bytes(w.try_into().unwrap()) as u32)).collect::<Option<_>>()?;
+        m.name_text = std::str::from_utf8(d.bytes()?).ok()?.to_owned();
+        let (mut used_ids, mut used_text) = (0usize, 0usize);
+        for b in names.chunks_exact(20) {
+            let mut r = D { b, p: 0 };
+            let (key, seal_lo, seal_n, text_lo, text_len) = (r.u32()?, r.u32()?, u16::try_from(r.u32()?).ok()?, r.u32()?, r.u32()?);
+            if seal_n == 0 || seal_lo as usize != used_ids || text_lo as usize != used_text { return None; }
+            used_ids = used_ids.checked_add(seal_n as usize)?;
+            used_text = used_text.checked_add(text_len as usize)?;
+            if used_ids > m.name_seals.len() || !m.name_text.is_char_boundary(used_text) { return None; }
+            let index = m.name_of.get_mut(key as usize)?;
+            if *index != NO_SLOT { return None; }
+            *index = m.names.len() as u32;
+            let bytes = keys.key(key as usize)?;
+            let closed = match KeyKind::of(*bytes.first()?)? {
+                KeyKind::Inst => bytes.get(1..17)? == super::BODY_LOCAL_DEF_TAG.to_le_bytes(),
+                KeyKind::Shim | KeyKind::Glue => unique_body_local(bytes).ok()?.is_some(),
+                _ => return None,
+            };
+            m.names.push(MemoName { key, seal_lo, seal_n, text_lo, text_len, closed });
+        }
+        for row in &m.names {
+            if !key_ok[row.key as usize] { m.name_of[row.key as usize] = NO_SLOT; }
+        }
+        (used_ids == m.name_seals.len() && used_text == m.name_text.len()).then_some(m)
+    }
+}
+
 type BuiltImage = (Vec<u8>, u32, Vec<u64>);
 
 /// Larger static initializers stay in the crate store and hydrate through const_value.
@@ -222,7 +785,7 @@ impl Cache {
             resume.phase = 2;
             resume.at = 0;
         }
-        let ImageWork { chosen, chosen_set, in_image, tab, slots, blob, tail, data, thunk_keys, sym_slot_keys, key_crates, aliases, alias_at, image_aliases, .. } = &mut *resume.work;
+        let ImageWork { chosen, chosen_set, in_image, by_bytes: live_keys, tab, slots, blob, tail, data, thunk_keys, sym_slot_keys, key_crates, aliases, alias_at, image_aliases, .. } = &mut *resume.work;
         if resume.phase == 2 {
             // SPEC-V: the image sends a verified-clean caller's calls to a twin to the twin's base when the
             // base's code is in the image too (a twin's key is its base's key behind tag 4): the code is
@@ -562,6 +1125,8 @@ impl Cache {
                 for &ci in list.iter() { e.u32(ci); }
             }
         }
+        let memo = FrontMemo::record(self, u, tab, live_keys, stop)?;
+        if memo.encode(&mut e).is_none() { return Ok(None); }
         crate::run::yield_section("image frame");
         let t_frame = std::time::Instant::now();
         if stop() { return Err(()); }
@@ -628,7 +1193,7 @@ impl Cache {
         let mut out = Vec::with_capacity(atoms.len());
         for a in atoms {
             out.push(match a {
-                Atom::Crate(ident) => *self.crate_by_ident.get(&ident)?,
+                Atom::Crate(ident) | Atom::BodyLocal(ident, ..) => *self.crate_by_ident.get(&ident)?,
                 Atom::File(ident) => {
                     let f = self.file_by_ident(u, ident)?;
                     *u.prog.file_crate.get(f as usize)?
@@ -1026,7 +1591,7 @@ impl Cache {
 /// one of the same entry version) is not read: the run records a new one.
 pub(super) const MANIFEST_SPLIT_MAGIC: u32 = 0x4D46_5332;
 
-/// V2 maps the unwind trailers, pc maps, key bytes and key indexes directly from the store.
+/// V3 adds the sealed FMEM section after the boot aliases and maps the unwind trailers, pc maps, key bytes and key indexes directly from the store.
 /// After this magic, the section contains the crate count and (identity, fingerprint) pairs,
 /// then eight little-endian u32s:
 /// ```text
@@ -1035,10 +1600,10 @@ pub(super) const MANIFEST_SPLIT_MAGIC: u32 = 0x4D46_5332;
 /// The tail starts on an eight-byte boundary. All three key offsets are relative to its start.
 /// The (key_count + 1) offsets index concatenated key bytes; sorted holds key_count indices
 /// in bytewise order. The boot follows the tail, with an LZ4 block directory before the blocks.
-pub(super) const IMAGE_MAGIC_SPLIT_V2: u32 = 0x3249_4c50;
+pub(super) const IMAGE_MAGIC_SPLIT_V3: u32 = 0x3349_4c50;
 
 #[derive(Clone, Copy)]
-struct MappedKeys {
+pub(super) struct MappedKeys {
     arena: &'static [u8],
     offs: &'static [u8],
     sorted: &'static [u8],
@@ -1050,13 +1615,13 @@ fn index_word(bytes: &[u8], i: usize) -> Option<u32> {
 }
 
 impl MappedKeys {
-    fn len(&self) -> usize { self.sorted.len() / 4 }
+    pub(super) fn len(&self) -> usize { self.sorted.len() / 4 }
 
     fn key_range(&self, k: usize) -> Option<(usize, usize)> {
         Some((index_word(self.offs, k)? as usize, index_word(self.offs, k.checked_add(1)?)? as usize))
     }
 
-    fn key(&self, k: usize) -> Option<&[u8]> {
+    pub(super) fn key(&self, k: usize) -> Option<&[u8]> {
         let (lo, hi) = self.key_range(k)?;
         self.arena.get(lo..hi)
     }
@@ -1066,14 +1631,14 @@ impl MappedKeys {
     }
 }
 
-struct ImagePartsV2 {
+struct MappedImageParts {
     tail: &'static [u8],
     boot: &'static [u8],
     key_arena_off: usize,
     keys: MappedKeys,
 }
 
-fn image_parts_v2(img: &'static [u8]) -> Option<ImagePartsV2> {
+fn mapped_image_parts(img: &'static [u8]) -> Option<MappedImageParts> {
     let mut d = D { b: img, p: 0 };
     let nc = d.u32()? as usize;
     d.take(nc.checked_mul(32)?)?;
@@ -1092,7 +1657,7 @@ fn image_parts_v2(img: &'static [u8]) -> Option<ImagePartsV2> {
     let sorted_end = sorted_off.checked_add(nk.checked_mul(4)?)?;
     if d.p != img.len() || arena_end > offs_off || offs_end > sorted_off || sorted_end != tail_len { return None; }
     let keys = MappedKeys { arena: tail.get(key_arena_off..arena_end)?, offs: tail.get(offs_off..offs_end)?, sorted: tail.get(sorted_off..sorted_end)? };
-    Some(ImagePartsV2 { tail, boot, key_arena_off, keys })
+    Some(MappedImageParts { tail, boot, key_arena_off, keys })
 }
 
 const BOOT_CHUNK: usize = 4 << 20;
@@ -1125,7 +1690,7 @@ fn encode_image_boot(raw: &[u8]) -> Option<Vec<u8>> {
     Some(encoded.0)
 }
 
-fn image_boot_v2(boot: &[u8]) -> Option<Vec<u8>> {
+fn decode_boot_blocks(boot: &[u8]) -> Option<Vec<u8>> {
     let mut d = D { b: boot, p: 0 };
     let raw_len = d.u32()? as usize;
     let count = d.u32()? as usize;
@@ -1174,8 +1739,8 @@ fn image_boot_v2(boot: &[u8]) -> Option<Vec<u8>> {
     Some(dst)
 }
 
-fn image_boot(img: &'static [u8]) -> Option<Vec<u8>> {
-    image_boot_v2(image_parts_v2(img)?.boot)
+pub(super) fn image_boot(img: &'static [u8]) -> Option<Vec<u8>> {
+    decode_boot_blocks(mapped_image_parts(img)?.boot)
 }
 
 /// A loaded manifest's image section, read in place: the store it is mapped from stays open.
@@ -1271,7 +1836,7 @@ impl ImageTables {
 /// Reads past one encoded symbol (`enc_sym`). None: a kind the image does not hold, and the slot
 /// naming it stays out of the image (linked from the cache instead). `inner`: the symbol a made
 /// cell names (a vtable's, never another made cell).
-fn skip_sym(d: &mut D, inner: bool) -> Option<()> {
+pub(super) fn skip_sym(d: &mut D, inner: bool) -> Option<()> {
     match d.u8()? {
         1 | 5 | 9 | 19 => {
             d.str()?;
@@ -1316,10 +1881,10 @@ fn skip_sym(d: &mut D, inner: bool) -> Option<()> {
 
 /// A data object's pointer word in an image: another data object of the image (index, addend),
 /// or a symbol of its table.
-const DATA_OBJ: u8 = 0;
-const DATA_SYM: u8 = 1;
+pub(super) const DATA_OBJ: u8 = 0;
+pub(super) const DATA_SYM: u8 = 1;
 /// An image data relocation record: offset u32, target u8, index u32, addend u64.
-const DREL_SIZE: usize = 17;
+pub(super) const DREL_SIZE: usize = 17;
 
 /// The data objects of an image being built: by key, the ones still to read, and the symbols
 /// (table index) that name each.
@@ -1423,14 +1988,14 @@ impl ImageData {
 
 /// Relocation targets in an image: a slot's table word, its thunk, a symbol, or the fixed values;
 /// a call through a slot's thunk or its body word.
-const IMG_SLOT: u8 = 0;
-const IMG_THUNK: u8 = 1;
-const IMG_SYM: u8 = 2;
-const IMG_TLS_KEY: u8 = 3;
-const IMG_TLS_SLOW: u8 = 4;
-const IMG_RESUME: u8 = 5;
-const IMG_CALL: u8 = 6;
-const IMG_BODY: u8 = 7;
+pub(super) const IMG_SLOT: u8 = 0;
+pub(super) const IMG_THUNK: u8 = 1;
+pub(super) const IMG_SYM: u8 = 2;
+pub(super) const IMG_TLS_KEY: u8 = 3;
+pub(super) const IMG_TLS_SLOW: u8 = 4;
+pub(super) const IMG_RESUME: u8 = 5;
+pub(super) const IMG_CALL: u8 = 6;
+pub(super) const IMG_BODY: u8 = 7;
 
 /// Callee identities, whether the relocation calls the callee (Call or Body), and whether it
 /// takes its thunk (a fn pointer's or a vtable's address: Reloc::Thunk).
@@ -1639,6 +2204,7 @@ fn image_slot(tab: &mut ImageTables, out: &mut E, blob: &mut Vec<u8>, tail: &mut
 #[derive(Clone, Copy)]
 pub(crate) enum Atom {
     Crate(u128),
+    BodyLocal(u128, u128, u32),
     File(u128),
 }
 
@@ -1649,14 +2215,26 @@ fn skip_def(d: &mut D, v: &mut dyn FnMut(Atom)) -> Option<()> {
     let first = d.u128()?;
     if first == super::BODY_LOCAL_DEF_TAG {
         // (a body-local definition: its owner's crate and key, then its ordinal)
-        v(Atom::Crate(d.u128()?));
-        d.u128()?;
-        d.u32()?;
+        v(Atom::BodyLocal(d.u128()?, d.u128()?, d.u32()?));
     } else {
         v(Atom::Crate(first));
         d.u128()?;
     }
     Some(())
+}
+
+/// A closed shim/glue is named for the first still-closed definition in its key.
+/// With multiple candidates that choice can change between runs.
+fn unique_body_local(bytes: &[u8]) -> Result<Option<(u128, u128, u32)>, ()> {
+    let mut body = Ok(None);
+    skip_fnkey(&mut D { b: bytes, p: 0 }, 0, &mut |atom| {
+        if let Atom::BodyLocal(ci, key, ord) = atom {
+            let found = (ci, key, ord);
+            if body == Ok(None) { body = Ok(Some(found)); }
+            else if body != Ok(Some(found)) { body = Err(()); }
+        }
+    }).ok_or(())?;
+    body
 }
 
 fn skip_file(d: &mut D, v: &mut dyn FnMut(Atom)) -> Option<()> {
@@ -1978,6 +2556,7 @@ fn skip_drop_steps(d: &mut D, depth: u32, v: &mut dyn FnMut(Atom)) -> Option<()>
 #[derive(Default)]
 pub(crate) struct PrelinkBatch {
     pub slots: Vec<PrelinkedSlot>,
+    pub pre_split_trailers: bool,
     /// no slot of the batch is a sandboxed twin (img_place knows from the key kinds), so the
     /// install need not look each slot's key up; false: look
     pub sandbox_free: bool,
@@ -2000,6 +2579,9 @@ pub(crate) struct PrelinkedSlot {
     pub len: u32,
     /// its unwind trailer, read in place from the image's mapped tail (Unit::unwind_at)
     pub trailer: &'static [u8],
+    pub part_trailer: Option<(u32, &'static [u8])>,
+    pub trailer_crc32: Option<u32>,
+    pub part_trailer_crc32: Option<u32>,
     pub pc: crate::jit::PcMap,
     /// the slots its code took in, at every tier: a live patch of one builds this code again
     /// (reload: `inlined_into`), which a copy inlined unguarded relies on (opt::unguard_prefix)
@@ -2037,47 +2619,47 @@ impl PrelinkedSlot {
 }
 
 /// One slot record of a loaded image (ranges into the flat arrays of `Img`).
-struct ImgSlot {
-    entry: u128,
+pub(super) struct ImgSlot {
+    pub(super) entry: u128,
     /// the checksum of the entry payload its code is (the store index's sum64): the entry under
     /// `entry` may since have been replaced by another payload (recorded again once a slot its
     /// code inlined changed), whose certificate says nothing about this code
-    sum: u64,
-    key: u32,
-    tier: u8,
-    inl: (usize, usize),
+    pub(super) sum: u64,
+    pub(super) key: u32,
+    pub(super) tier: u8,
+    pub(super) inl: (usize, usize),
     /// O3 code: the callees it kept as calls for lack of a body
-    kept: (usize, usize),
+    pub(super) kept: (usize, usize),
     crates: (usize, usize),
     /// the direct answers its code stands on (pairs in `flat`: key, CERT_NOUNWIND / CERT_NOCAPTURE)
     /// and the files of the rest (a range of `Img::summary_files`)
-    direct: (usize, usize),
-    summary_files: (usize, usize),
+    pub(super) direct: (usize, usize),
+    pub(super) summary_files: (usize, usize),
     /// its machine code in the blob (offset, length), without the unwind trailer
-    code: (usize, usize),
+    pub(super) code: (usize, usize),
     /// byte ranges of its unwind trailer and its pc map (PcMap's bytes) in the image's mapped
     /// tail (checked when the image is read: `parse_image`)
-    trailer: (usize, usize),
-    pc: (usize, usize),
+    pub(super) trailer: (usize, usize),
+    pub(super) pc: (usize, usize),
     /// byte range of its relocation records (REL_SIZE each) in the boot part
-    rel: (usize, usize),
+    pub(super) rel: (usize, usize),
     /// its digest gate tail (gate.rs), in the boot part
     gate: (usize, usize),
 }
 
 /// An SPCS alias of a loaded image: its key and its exemplar's (`Img::keys` indices), and ranges
 /// of `Img::alias_crates`: its validation crates followed by its shape dependency crates.
-struct ImgAlias {
-    key: u32,
-    phys: u32,
-    crates: (usize, usize),
-    deps: (usize, usize),
+pub(super) struct ImgAlias {
+    pub(super) key: u32,
+    pub(super) phys: u32,
+    pub(super) crates: (usize, usize),
+    pub(super) deps: (usize, usize),
 }
 
 /// An image relocation record: offset u32, kind u8, target u8, index u32.
-const REL_SIZE: usize = 10;
+pub(super) const REL_SIZE: usize = 10;
 /// No slot for an image key (not made: no installed slot names it; or its key did not decode).
-const NO_SLOT: u32 = u32::MAX;
+pub(super) const NO_SLOT: u32 = u32::MAX;
 
 /// Whether slot `id`'s bit is set in `bits`.
 pub(super) fn has_bit(bits: &[u64], id: u32) -> bool {
@@ -2085,7 +2667,7 @@ pub(super) fn has_bit(bits: &[u64], id: u32) -> bool {
 }
 
 /// Sets slot `id`'s bit in `bits` (grown to hold it).
-fn set_bit(bits: &mut Vec<u64>, id: u32) {
+pub(super) fn set_bit(bits: &mut Vec<u64>, id: u32) {
     let w = (id / 64) as usize;
     if bits.len() <= w { bits.resize(w + 1, 0); }
     bits[w] |= 1u64 << (id % 64);
@@ -2093,42 +2675,43 @@ fn set_bit(bits: &mut Vec<u64>, id: u32) {
 
 /// A loaded startup image and what this run resolved of it so far: its boot part decoded for
 /// the prelink (`'a`: nothing of it outlives that), its mapped tail read in place.
-struct Img<'a> {
+pub(super) struct Img<'a> {
+    memo: FrontMemo,
     /// SPCS aliases whose exemplar's code is in the image (ranges of `alias_crates`: every crate
     /// it holds by, then a separate range for its shape dependencies)
-    aliases: Vec<ImgAlias>,
-    alias_crates: Vec<u32>,
-    crate_ok: Vec<bool>,
-    crate_ident: Vec<u128>,
+    pub(super) aliases: Vec<ImgAlias>,
+    pub(super) alias_crates: Vec<u32>,
+    pub(super) crate_ok: Vec<bool>,
+    pub(super) crate_ident: Vec<u128>,
     /// per key: every crate it names is unchanged, so it decodes (the others are decoded before
     /// any slot is linked to them: `prelink`)
-    key_ok: Vec<bool>,
-    keys: MappedKeys,
-    syms: Vec<&'a [u8]>,
+    pub(super) key_ok: Vec<bool>,
+    pub(super) keys: MappedKeys,
+    pub(super) syms: Vec<&'a [u8]>,
     sym_direct_slot: Vec<(u32, u8, i64)>,
-    files: Vec<&'a [u8]>,
-    slots: Vec<ImgSlot>,
-    flat: Vec<u32>,
+    pub(super) files: Vec<&'a [u8]>,
+    pub(super) slots: Vec<ImgSlot>,
+    pub(super) flat: Vec<u32>,
     /// the slots' summary files (ImgSlot::summary_files: `DepGraph::file_path_hash` values)
-    summary_files: Vec<u64>,
+    pub(super) summary_files: Vec<u64>,
     /// keys of the functions thunk symbols name (their slots are made with the others)
     thunks: Vec<u32>,
     /// the boot part (relocation records and gate tails are read from it), and the slots' code
-    bytes: &'a [u8],
-    blob: &'a [u8],
+    pub(super) bytes: &'a [u8],
+    pub(super) blob: &'a [u8],
     /// the slots' pc maps and unwind trailers, where the store maps them: what the installed
     /// slots keep of the image (`PrelinkedSlot::trailer`, `PcMap::mapped`)
-    mapped_tail: &'static [u8],
+    pub(super) mapped_tail: &'static [u8],
     /// per key: its slot in this run (NO_SLOT: none)
     slot: Vec<u32>,
     /// per symbol: what it resolved to (img_sym, place_data)
     sym_sym: Vec<Option<Option<relax_backend::rir::Sym>>>,
     /// the data objects (place_data), and the object each symbol names (NO_SLOT: none)
-    data: Vec<ImgData<'a>>,
+    pub(super) data: Vec<ImgData<'a>>,
     sym_obj: Vec<u32>,
     /// static symbols and the object of their cached initial value (placed with the data, so
     /// the static's initialization links it from there)
-    static_obj: Vec<(u32, u32)>,
+    pub(super) static_obj: Vec<(u32, u32)>,
     /// the image's files in this run (img_files), and the store that keeps the image mapped
     pc_files: Option<std::sync::Arc<crate::jit::PcFiles>>,
     store: std::sync::Arc<Store>,
@@ -2181,7 +2764,14 @@ fn par_all(n: usize, min: usize, ok: &(dyn Fn(std::ops::Range<usize>) -> bool + 
 /// Reads a startup image (`build_image`'s layout): section `img` as the store maps it, with its
 /// boot part decoded as `boot` (`image_boot`); `crate_ok(ident, fp)`: whether that crate is in
 /// this program with that fingerprint.
-fn parse_image<'a>(img: &'static [u8], boot: &'a [u8], store: std::sync::Arc<Store>, crate_ok: impl Fn(u128, u128) -> bool) -> Option<Img<'a>> {
+pub(super) fn parse_image<'a>(img: &'static [u8], boot: &'a [u8], store: std::sync::Arc<Store>, crate_ok: impl Fn(u128, u128) -> bool) -> Option<Img<'a>> {
+    parse_image_with_reason(img, boot, store, crate_ok, &mut None)
+}
+
+pub(super) fn parse_image_with_reason<'a>(
+    img: &'static [u8], boot: &'a [u8], store: std::sync::Arc<Store>, crate_ok: impl Fn(u128, u128) -> bool,
+    why: &mut Option<String>,
+) -> Option<Img<'a>> {
     let crates = image_crates(img)?;
     let mut ok = Vec::with_capacity(crates.len());
     let mut crate_ident = Vec::with_capacity(crates.len());
@@ -2189,7 +2779,7 @@ fn parse_image<'a>(img: &'static [u8], boot: &'a [u8], store: std::sync::Arc<Sto
         ok.push(crate_ok(ident, fp));
         crate_ident.push(ident);
     }
-    let parts = image_parts_v2(img)?;
+    let parts = mapped_image_parts(img)?;
     let mapped_tail = parts.tail;
     let keys = parts.keys;
     let nk = keys.len();
@@ -2378,15 +2968,20 @@ fn parse_image<'a>(img: &'static [u8], boot: &'a [u8], store: std::sync::Arc<Sto
         for part in 0..2 {
             for _ in 0..d.u32()? {
                 let ci = d.u32()?;
-                if ci as usize >= ok.len() { return None; }
+                if ci as usize >= ok.len() {
+                    *why = Some(format!("image alias {lk} has unknown crate index {ci} ({} crates)", ok.len()));
+                    return None;
+                }
                 alias_crates.push(ci);
             }
             if part == 0 { mid = alias_crates.len(); }
         }
         aliases.push(ImgAlias { key: lk, phys: pk, crates: (lo, mid), deps: (mid, alias_crates.len()) });
     }
+    let memo = FrontMemo::decode(&mut d, &keys, &key_ok, &syms)?;
     if d.p != boot.len() || flat.len() != flat_len || summary_files.len() != summary_files_len { return None; }
     Some(Img {
+        memo,
         aliases,
         alias_crates,
         crate_ok: ok,
@@ -2425,13 +3020,13 @@ fn parse_image<'a>(img: &'static [u8], boot: &'a [u8], store: std::sync::Arc<Sto
 }
 
 /// A data object of a loaded image (bytes and relocation records read from its boot part).
-struct ImgData<'a> {
-    key: u128,
-    ok: bool,
-    align: u64,
-    name: Option<&'a [u8]>,
-    bytes: &'a [u8],
-    rel: (usize, usize),
+pub(super) struct ImgData<'a> {
+    pub(super) key: u128,
+    pub(super) ok: bool,
+    pub(super) align: u64,
+    pub(super) name: Option<&'a [u8]>,
+    pub(super) bytes: &'a [u8],
+    pub(super) rel: (usize, usize),
 }
 
 /// The index of the key encoded as `b` in an image's key table of `n` keys (`sorted(i)`: the
@@ -2467,14 +3062,14 @@ impl Img<'_> {
     }
 
     /// The relocation record at boot position `at` (offset, kind, target, index).
-    fn rel_at(&self, at: usize) -> Option<(u32, RelocKind, u8, u32)> {
+    pub(super) fn rel_at(&self, at: usize) -> Option<(u32, RelocKind, u8, u32)> {
         let b = self.bytes.get(at..at + REL_SIZE)?;
         let u = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
         Some((u(0), kind_of(b[4])?, b[5], u(6)))
     }
 
     /// The data relocation record at boot position `at` (offset, target, index, addend).
-    fn drel_at(&self, at: usize) -> (u32, u8, u32, u64) {
+    pub(super) fn drel_at(&self, at: usize) -> (u32, u8, u32, u64) {
         let b = &self.bytes[at..at + DREL_SIZE];
         let u = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
         (u(0), b[4], u(5), u64::from_le_bytes(b[9..17].try_into().unwrap()))
@@ -2486,17 +3081,17 @@ impl Img<'_> {
     }
 }
 
-/// Mapped slices stay live as long as the store is held. Synthetic decoder tests own the bytes.
+/// Store images carry a sorted index. Snapshot keys are in slot order and build that index at hydration.
 #[derive(Clone)]
 enum KeyBacking {
     Mapped { store: std::sync::Arc<Store>, keys: MappedKeys },
-    #[cfg(test)]
-    Owned { arena: std::sync::Arc<[u8]>, offs: Box<[u32]>, sorted: Box<[u32]> },
+    Indexed { arena: KeyArenaPin, offs: KeyArenaPin, sorted: Box<[u32]> },
 }
 
+#[derive(Clone)]
 enum KeyArenaPin {
     Mapped { _store: std::sync::Arc<Store>, arena: &'static [u8] },
-    #[cfg(test)]
+    Snapshot { bytes: std::sync::Arc<crate::pack::Bytes>, range: std::ops::Range<usize> },
     Owned(std::sync::Arc<[u8]>),
 }
 
@@ -2504,7 +3099,7 @@ impl KeyArenaPin {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Mapped { arena, .. } => arena,
-            #[cfg(test)]
+            Self::Snapshot { bytes, range } => &bytes[range.clone()],
             Self::Owned(arena) => arena,
         }
     }
@@ -2528,16 +3123,59 @@ impl ImageIds {
         ImageIds { keys: KeyBacking::Mapped { store: im.store.clone(), keys: im.keys }, slot: im.slot.clone(), pending, first }
     }
 
-    #[cfg(test)]
-    fn from_keys(keys: &[&[u8]], sorted: Box<[u32]>, slot: Vec<u32>, pending: Vec<u32>, first: u32) -> Self {
-        let mut arena = Vec::with_capacity(keys.iter().map(|k| k.len()).sum());
-        let mut offs = Vec::with_capacity(keys.len() + 1);
-        for k in keys {
-            offs.push(arena.len() as u32);
-            arena.extend_from_slice(k);
+    /// Index and check the tail before decoding identities on the hydrator.
+    pub(crate) fn for_snapshot(b: &crate::jit::SnapshotBindings) -> Result<Self, String> {
+        let ids = if let Some(bytes) = &b.tail_bytes {
+            let pin = |range| -> Result<_, String> {
+                Ok(KeyArenaPin::Snapshot { bytes: bytes.clone(), range: b.tail_range(range).ok_or("snapshot key range outside tail")? })
+            };
+            ImageIds::indexed(pin(b.key_arena_range)?, pin(b.key_offs_range)?, 0, b.total_slots)?
+        } else {
+            if b.owned_keys.len() != b.total_slots as usize { return Err("snapshot key count mismatch".into()); }
+            ImageIds::from_keys(&b.owned_keys, 0)?
+        };
+        for id in 0..b.total_slots {
+            let bytes = ids.key(id as usize).ok_or_else(|| format!("missing snapshot key for slot {id}"))?;
+            let mut d = D { b: bytes, p: 0 };
+            if skip_fnkey(&mut d, 0, &mut no_atoms).is_none() || d.p != bytes.len() {
+                return Err(format!("invalid snapshot key for slot {id}"));
+            }
         }
-        offs.push(arena.len() as u32);
-        ImageIds { keys: KeyBacking::Owned { arena: arena.into(), offs: offs.into(), sorted }, slot, pending, first }
+        Ok(ids)
+    }
+
+    fn from_keys(keys: &[Vec<u8>], first: u32) -> Result<Self, String> {
+        let n = u32::try_from(keys.len()).map_err(|_| "too many snapshot keys")?;
+        let mut arena = Vec::new();
+        let mut offs = Vec::with_capacity((keys.len() + 1) * 4);
+        offs.extend_from_slice(&0u32.to_le_bytes());
+        for key in keys {
+            arena.extend_from_slice(key);
+            let end = u32::try_from(arena.len()).map_err(|_| "snapshot key arena exceeds u32")?;
+            offs.extend_from_slice(&end.to_le_bytes());
+        }
+        Self::indexed(KeyArenaPin::Owned(arena.into()), KeyArenaPin::Owned(offs.into()), first, n)
+    }
+
+    fn indexed(arena: KeyArenaPin, offs: KeyArenaPin, first: u32, n: u32) -> Result<Self, String> {
+        let words = offs.as_slice();
+        let bytes = arena.as_slice();
+        if words.len() as u64 != (u64::from(n) + 1) * 4 || index_word(words, 0) != Some(0)
+            || index_word(words, n as usize).map(|i| i as usize) != Some(bytes.len()) {
+            return Err("invalid snapshot key offsets".into());
+        }
+        let pending: Vec<_> = (0..n).collect();
+        let slot = (first..first.checked_add(n).ok_or("snapshot slot range overflow")?).collect();
+        let mut sorted = Vec::with_capacity(n as usize);
+        for &id in &pending {
+            let lo = index_word(words, id as usize).unwrap() as usize;
+            let hi = index_word(words, id as usize + 1).unwrap() as usize;
+            let key = bytes.get(lo..hi).ok_or_else(|| format!("invalid key range for slot {id}"))?;
+            sorted.push((key, id));
+        }
+        sorted.sort_unstable();
+        let sorted = sorted.into_iter().map(|(_, id)| id).collect();
+        Ok(Self { keys: KeyBacking::Indexed { arena, offs, sorted }, slot, pending, first })
     }
 
     #[cfg(test)]
@@ -2548,12 +3186,7 @@ impl ImageIds {
     #[cfg(test)]
     fn test_decode_report(c: &mut Cache, u: &mut Unit, keys: &[Vec<u8>], parallel: bool) -> (Vec<u32>, Vec<(usize, bool)>, usize) {
         let first = u.new_slots(keys.len());
-        let pending: Vec<_> = (0..keys.len() as u32).collect();
-        let mut sorted = pending.clone();
-        sorted.sort_unstable_by_key(|&k| &keys[k as usize]);
-        let slots = pending.iter().map(|&i| first + i).collect();
-        let bytes: Vec<_> = keys.iter().map(Vec::as_slice).collect();
-        c.image_ids = Some(std::sync::Arc::new(Self::from_keys(&bytes, sorted.into(), slots, pending, first)));
+        c.image_ids = Some(std::sync::Arc::new(Self::from_keys(keys, first).unwrap()));
         let mut linker = unsafe { Linker::new(c) };
         if parallel {
             linker.decode_identities(u);
@@ -2567,26 +3200,23 @@ impl ImageIds {
     fn key_range(&self, k: usize) -> Option<(usize, usize)> {
         match &self.keys {
             KeyBacking::Mapped { keys, .. } => keys.key_range(k),
-            #[cfg(test)]
-            KeyBacking::Owned { offs, .. } => Some((*offs.get(k)? as usize, *offs.get(k.checked_add(1)?)? as usize)),
+            KeyBacking::Indexed { offs, .. } => Some((index_word(offs.as_slice(), k)? as usize, index_word(offs.as_slice(), k.checked_add(1)?)? as usize)),
         }
     }
 
     fn pin_arena(&self) -> KeyArenaPin {
         match &self.keys {
             KeyBacking::Mapped { store, keys } => KeyArenaPin::Mapped { _store: store.clone(), arena: keys.arena },
-            #[cfg(test)]
-            KeyBacking::Owned { arena, .. } => KeyArenaPin::Owned(arena.clone()),
+            KeyBacking::Indexed { arena, .. } => arena.clone(),
         }
     }
 
     fn key(&self, k: usize) -> Option<&[u8]> {
         match &self.keys {
             KeyBacking::Mapped { keys, .. } => keys.key(k),
-            #[cfg(test)]
-            KeyBacking::Owned { arena, .. } => {
+            KeyBacking::Indexed { arena, .. } => {
                 let (lo, hi) = self.key_range(k)?;
-                arena.get(lo..hi)
+                arena.as_slice().get(lo..hi)
             }
         }
     }
@@ -2595,8 +3225,7 @@ impl ImageIds {
     pub(crate) fn key_index(&self, b: &[u8]) -> Option<usize> {
         match &self.keys {
             KeyBacking::Mapped { keys, .. } => keys.key_index(b),
-            #[cfg(test)]
-            KeyBacking::Owned { sorted, .. } => key_index(sorted.len(), |i| sorted[i] as usize, |k| self.key(k), b),
+            KeyBacking::Indexed { sorted, .. } => key_index(sorted.len(), |i| sorted[i] as usize, |k| self.key(k), b),
         }
     }
 
@@ -2617,8 +3246,10 @@ impl ImageIds {
     pub(super) fn heap_bytes(&self) -> usize {
         let owned = match &self.keys {
             KeyBacking::Mapped { .. } => 0,
-            #[cfg(test)]
-            KeyBacking::Owned { arena, offs, sorted } => arena.len() + (offs.len() + sorted.len()) * 4,
+            KeyBacking::Indexed { arena, offs, sorted } => {
+                let owned = |pin: &KeyArenaPin| match pin { KeyArenaPin::Owned(b) => b.len(), _ => 0 };
+                owned(arena) + owned(offs) + sorted.len() * 4
+            }
         };
         owned + (self.slot.capacity() + self.pending.capacity()) * 4
     }
@@ -2630,6 +3261,7 @@ type ClosureOrds = crate::fxhash::HashMap<(DefId, u32), std::sync::Arc<[u32]>>;
 /// Workers never borrow the cache cell, resolve parent slots, or initiate a lazy parse.
 struct DecodeView<'a> {
     unit: &'a Unit,
+    memo: Option<&'a FrontMemo>,
     crate_by_ident: &'a FxHashMap<u128, u32>,
     mapped: Option<&'a collected::MappedDefinitions>,
     def_maps: &'a FxHashMap<u32, FxHashMap<u128, DefId>>,
@@ -2675,12 +3307,12 @@ impl TouchedClosures {
     fn replay(&self, u: &Unit, c: &mut Cache, fps: std::ops::Range<usize>, coros: std::ops::Range<usize>) -> bool {
         let fps = &self.fps[fps];
         // An earlier serial key can parse a file or record a conflicting identity.
-        if !fps.iter().all(|&(f, e, fp)| match closure_text_fp(u, f, e) {
+        if !fps.iter().all(|&(f, e, fp)| match c.decoded_text_fp(u, f, e) {
             Some(have) => have == fp,
             None => c.closure_fps.get(&(f, e)).is_none_or(|&known| known == fp),
         }) { return false; }
         for &(f, e, fp) in fps {
-            if closure_text_fp(u, f, e).is_none() { c.closure_fps.entry((f, e)).or_insert(fp); }
+            if c.decoded_text_fp(u, f, e).is_none() { c.closure_fps.entry((f, e)).or_insert(fp); }
         }
         for &(f, e) in &self.coros[coros] { c.note_coroutine(u, f, e); }
         true
@@ -2745,7 +3377,7 @@ struct WorkerDecoder<'a> {
 
 impl<'a> DecodeView<'a> {
     fn new(unit: &'a Unit, c: &'a Cache) -> Self {
-        Self { unit, crate_by_ident: &c.crate_by_ident, mapped: c.mapped_definitions.as_ref(),
+        Self { unit, memo: c.front_memo.as_ref(), crate_by_ident: &c.crate_by_ident, mapped: c.mapped_definitions.as_ref(),
             def_maps: &c.def_maps, file_ids: &c.file_ids, closure_fps: &c.closure_fps, closure_ords: &c.closure_ords,
             cpu: Default::default(), timed: c.verbose && std::env::var_os("RELAX_BOOT_TRACE").is_some(),
             erased_regions: std::array::from_fn(|n| unit.tcx.tys.intern_region_args(&[crate::types::RegionId::ERASED; 8][..n])) }
@@ -2767,7 +3399,7 @@ impl<'a> DecodeView<'a> {
     /// Decodes the jobs of `jobs` this worker claims, `step` at a time from `next` (the workers
     /// run on cores of different speeds: fixed shares left the slowest one last by milliseconds),
     /// with one reader and its caches for all of them. Results name their job's position.
-    fn decode(&self, first: u32, jobs: &[(usize, KeyKind, &[u8])], next: &std::sync::atomic::AtomicUsize, step: usize) -> (Vec<(usize, WorkerDecode)>, ClosureOrds, TouchedClosures) {
+    fn decode(&self, first: u32, jobs: &[(usize, u32, KeyKind, &[u8])], next: &std::sync::atomic::AtomicUsize, step: usize) -> (Vec<(usize, WorkerDecode)>, ClosureOrds, TouchedClosures) {
         let _thread = crate::zone_alloc::compiler_thread();
         let mut reader = self.reader();
         let _slots = crate::zone_alloc::slots();
@@ -2778,7 +3410,7 @@ impl<'a> DecodeView<'a> {
             let s = next.fetch_add(step.max(1), std::sync::atomic::Ordering::Relaxed);
             (s < jobs.len()).then(|| &jobs[s..(s + step.max(1)).min(jobs.len())])
         });
-        for &(i, kind, b) in claims.flatten() {
+        for &(i, k, kind, b) in claims.flatten() {
             let t0 = clock();
             reader.slot_plans.clear();
             reader.defer = false;
@@ -2803,12 +3435,13 @@ impl<'a> DecodeView<'a> {
                 // (a body-local definition whose body is still closed is named by its owner:
                 // fn_name would open its body to name it)
                 let closed;
-                let name = match &key {
+                let memo_name = if self.unit.staging || self.unit.hydrate.is_ready() { self.memo.and_then(|m| m.slot_name(self.unit, k, &key, reader.closed_body)) } else { Some("") };
+                let name = if memo_name.is_some() { memo_name } else { match &key {
                     FnKey::Inst(def, _) => Some(reader.def_names.entry(*def)
                         .or_insert_with(|| super::closed_body_slot_name(self.unit, &key, None)
                             .unwrap_or_else(|| crate::lower::display_path(&self.unit.prog, *def))).as_str()),
                     _ => { closed = super::closed_body_slot_name(self.unit, &key, reader.closed_body); closed.as_deref() }
-                };
+                } };
                 let t1 = clock();
                 let slot = self.unit.predecode_in_slots_with(first + i as u32, key, name, &mut reader.name_buf);
                 let t2 = clock();
@@ -2847,13 +3480,14 @@ impl<'a> DecodeView<'a> {
                     let at = match (kind, file) {
                         (KeyKind::Twin, _) => None,
                         (_, Some(file)) => {
-                            if self.unit.prog.files[file as usize].lazy.is_some() || closure_text_fp(self.unit, file, expr)? != fp { return None; }
+                            if !reader.dependent_fp(self.unit, file, expr, fp) { return None; }
                             Some((file, expr))
                         }
                         _ => {
                             let FnKey::Inst(def, _) = pk else { return None };
                             let owner = def.skeleton();
-                            if self.unit.prog.files[self.unit.prog.def(owner).file as usize].lazy.is_some() { return None; }
+                            let f = self.unit.prog.def(owner).file;
+                            if self.unit.prog.files[f as usize].lazy.is_some() && self.memo.and_then(|m| m.ords(self.unit, owner, f)).is_none() { return None; }
                             Some(reader.closure_at(self.unit, owner, expr, fp)?)
                         }
                     };
@@ -2871,12 +3505,13 @@ impl<'a> DecodeView<'a> {
                 }
                 let (file, expr) = if let Some(file) = file {
                     // A serial predecessor may still open a lazy file or change its fingerprint facts.
-                    if self.unit.prog.files[file as usize].lazy.is_some() || closure_text_fp(self.unit, file, expr)? != fp { return None; }
+                    if !reader.dependent_fp(self.unit, file, expr, fp) { return None; }
                     (file, expr)
                 } else {
                     let FnKey::Inst(def, _) = base.front_key else { return None };
                     let owner = def.skeleton();
-                    if self.unit.prog.files[self.unit.prog.def(owner).file as usize].lazy.is_some() { return None; }
+                    let f = self.unit.prog.def(owner).file;
+                    if self.unit.prog.files[f as usize].lazy.is_some() && self.memo.and_then(|m| m.ords(self.unit, owner, f)).is_none() { return None; }
                     reader.closure_at(self.unit, owner, expr, fp)?
                 };
                 Some(Ok(self.unit.predecode_in_slots_with(id, FnKey::Closure(file, expr, parent), None, &mut reader.name_buf)))
@@ -2896,7 +3531,7 @@ impl<'a> DecodeView<'a> {
 #[cfg(test)]
 pub(super) fn test_worker_deferred(c: &mut Cache, u: &Unit, keys: &[&[u8]]) -> Vec<bool> {
     c.ensure_decode_tables(u);
-    let jobs: Vec<_> = keys.iter().enumerate().map(|(i, &b)| (i, KeyKind::of(b[0]).unwrap(), b)).collect();
+    let jobs: Vec<_> = keys.iter().enumerate().map(|(i, &b)| (i, i as u32, KeyKind::of(b[0]).unwrap(), b)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let (results, _, _) = DecodeView::new(u, c).decode(0, &jobs, &next, jobs.len());
     results.into_iter().map(|(_, r)| match r {
@@ -2906,6 +3541,13 @@ pub(super) fn test_worker_deferred(c: &mut Cache, u: &Unit, keys: &[&[u8]]) -> V
 }
 
 impl WorkerDecoder<'_> {
+    fn dependent_fp(&self, u: &Unit, file: u32, expr: u32, want: u64) -> bool {
+        self.view.memo.and_then(|m| m.text_fp(u, file, expr)).or_else(|| {
+            if u.prog.files[file as usize].lazy.is_some() { None } else { closure_text_fp(u, file, expr) }
+        }) == Some(want)
+    }
+
+
     /// The key of a dependent's parent the startup image does not name (`bytes`, a whole key),
     /// when it decodes on a worker without facts for the owner to replay; None: the owner's.
     fn dec_detached_parent(&mut self, u: &Unit, bytes: &[u8]) -> Option<FnKey> {
@@ -2952,6 +3594,7 @@ impl WorkerDecoder<'_> {
 }
 
 impl IdentityDecoder for WorkerDecoder<'_> {
+    fn front_memo(&self) -> Option<&FrontMemo> { self.view.memo }
     fn intern_drop_plan(&mut self, _: &Unit, plan: DropPlan) -> DropPlanId {
         let id = DropPlanId(self.slot_plans.len() as u32);
         self.slot_plans.push(plan);
@@ -2962,7 +3605,8 @@ impl IdentityDecoder for WorkerDecoder<'_> {
     fn ty_args_scratch(&mut self) -> &mut Vec<TyId> { &mut self.ty_args_scratch }
 
     fn fn_generic_count(&mut self, u: &Unit, def: DefId) -> Option<u32> {
-        *self.fn_gen_cache.entry(def).or_insert_with(|| u.tcx.fn_generic_count(&u.prog, def))
+        self.view.memo.and_then(|m| m.generics(u, def)).or_else(||
+            *self.fn_gen_cache.entry(def).or_insert_with(|| read_generic_count(u, def)))
     }
 
     fn note_coroutine(&mut self, _: &Unit, file: u32, expr: u32) {
@@ -3029,7 +3673,7 @@ impl IdentityDecoder for WorkerDecoder<'_> {
             self.defer = true;
             return false;
         }
-        let agrees = match closure_text_fp(u, file, expr) {
+        let agrees = match self.decoded_text_fp(u, file, expr) {
             Some(have) => have == fp,
             None if self.view.closure_fps.get(&(file, expr)).is_some_and(|&known| known != fp) => false,
             None => {
@@ -3044,9 +3688,14 @@ impl IdentityDecoder for WorkerDecoder<'_> {
     }
 
     fn item_closures(&mut self, u: &Unit, item: DefId, file: u32) -> Option<std::sync::Arc<[u32]>> {
+        if self.shim && u.prog.files[file as usize].lazy.is_some() {
+            self.defer = true;
+            return None;
+        }
+        if let Some(v) = self.view.memo.and_then(|m| m.ords(u, item, file)) { return Some(v); }
         let k = (item, file);
         let cached = self.view.closure_ords.get(&k).or_else(|| self.local_closure_ords.get(&k));
-        if u.prog.files[file as usize].lazy.is_some() && (cached.is_none() || self.shim) {
+        if u.prog.files[file as usize].lazy.is_some() && cached.is_none() {
             // closure_exprs_at and stable shim names can call Program::body_ranges.
             // Parsing here could change an earlier file-keyed closure's acceptance.
             self.defer = true;
@@ -3054,7 +3703,7 @@ impl IdentityDecoder for WorkerDecoder<'_> {
         }
         if let Some(ords) = cached { return Some(ords.clone()); }
         let at = crate::program::item_in_version(&u.prog, item, file)?;
-        let ords: std::sync::Arc<[u32]> = crate::program::closure_exprs_at(&u.prog, file, at).into();
+        let ords = read_closure_ords(u, file, at);
         self.local_closure_ords.insert(k, ords.clone());
         Some(ords)
     }
@@ -3081,13 +3730,13 @@ enum Resolved { Ready(u32), NeedsStatics(u32), Lazy }
 
 /// A slot's input text and its range in the batch of resolved fields. Each fill worker
 /// owns its patch results as well as a disjoint range of the writable code mapping.
-struct ImagePatch<'a> {
-    off: usize,
-    text: &'a [u8],
-    relocs: std::ops::Range<usize>,
-    ok: bool,
-    refs_meta: crate::jit::RefsMeta,
-    bypassed: std::ops::Range<usize>,
+pub(super) struct ImagePatch<'a> {
+    pub(super) off: usize,
+    pub(super) text: &'a [u8],
+    pub(super) relocs: std::ops::Range<usize>,
+    pub(super) ok: bool,
+    pub(super) refs_meta: crate::jit::RefsMeta,
+    pub(super) bypassed: std::ops::Range<usize>,
 }
 
 /// Whether image slot `si` can be placed (`crates`: every crate it names unchanged), marking the
@@ -3323,7 +3972,7 @@ fn fill_image_code(buf: &mut [u8], at: u64, patches: &mut [ImagePatch], resolved
 /// `fill_image_code` straight into the code block at `at` (`total` bytes): each worker writes
 /// its own contiguous range through `os::mem::fill_code`, which also makes the instruction cache
 /// see that range -- a block of tens of MB is flushed in parallel, not on one core.
-unsafe fn fill_image_code_at(at: u64, total: usize, patches: &mut [ImagePatch], resolved: &[(u32, RelocKind, u64)], o3_bytes: usize) {
+pub(super) unsafe fn fill_image_code_at(at: u64, total: usize, patches: &mut [ImagePatch], resolved: &[(u32, RelocKind, u64)], o3_bytes: usize) {
     let workers = if total < 256 * 1024 { 1 } else { image_workers().min(patches.len()) };
     if workers <= 1 {
         crate::os::mem::fill_code(at, total, |buf| fill_image_code(buf, at, patches, resolved, o3_bytes));
@@ -3445,6 +4094,8 @@ impl Linker {
     fn img_sites(&mut self, u: &mut Unit, im: &mut Img<'_>, need_sym: &[bool]) {
         let t = if im.timed { crate::jit::wall_ns() } else { 0 };
         let mut items = Vec::new();
+        let mut known = Vec::new();
+        let mut known_ix = Vec::new();
         for ix in 0..im.syms.len() {
             if !need_sym[ix] || im.sym_sym[ix].is_some() { continue; }
             let b = im.syms[ix];
@@ -3453,17 +4104,29 @@ impl Linker {
             let Some(file) = self.cache().dec_file(u, &mut d) else { continue };
             let (Some(pos), Some(msg)) = (d.u32(), d.str()) else { continue };
             let Some(off) = d.u64() else { continue };
-            items.push((ix, file, pos, msg, off as i64));
+            if let Some((line, col)) = self.cache().front_memo.as_ref().and_then(|m| m.site(u, ix as u32, file)) {
+                known.push((file, pos, msg, line, col));
+                known_ix.push((ix, off as i64));
+            } else {
+                items.push((ix, file, pos, msg, off as i64));
+            }
         }
-        if items.len() < 64 { return; }
-        let batch: Vec<(u32, u32, &str)> = items.iter().map(|&(_, file, pos, msg, _)| (file, pos, msg)).collect();
-        let syms = u.site_syms_batch(&batch);
-        for (&(ix, _, _, _, off), s) in items.iter().zip(syms) {
-            im.sym_sym[ix] = Some(Some(relax_backend::rir::Sym { id: s.id, off }));
+        if !known.is_empty() {
+            for ((ix, off), s) in known_ix.into_iter().zip(u.site_syms_known(&known)) {
+                im.sym_sym[ix] = Some(Some(relax_backend::rir::Sym { id: s.id, off }));
+            }
         }
-        if im.timed {
+        let mut resolved = known.len();
+        if items.len() >= 64 {
+            let batch: Vec<_> = items.iter().map(|&(_, file, pos, msg, _)| (file, pos, msg)).collect();
+            for (&(ix, _, _, _, off), s) in items.iter().zip(u.site_syms_batch(&batch)) {
+                im.sym_sym[ix] = Some(Some(relax_backend::rir::Sym { id: s.id, off }));
+            }
+            resolved += items.len();
+        }
+        if im.timed && resolved != 0 {
             let e = &mut im.t_tag[6];
-            e.0 += crate::jit::wall_ns() - t; e.1 += items.len() as u32;
+            e.0 += crate::jit::wall_ns() - t; e.1 += resolved as u32;
         }
     }
 
@@ -4052,7 +4715,7 @@ impl Linker {
             if kind.is_none_or(|k| matches!(k, KeyKind::Sandbox)) && matches!(u.fns[id as usize].key, crate::jit::FnKey::Sandbox(_)) {
                 batch.sandbox_free = false;
             }
-            batch.slots.push(PrelinkedSlot { id, at: at + off as u64, len: n as u32, trailer, pc, inlined, kept, o3: tier == TIER_O3, guards: if live { std::mem::take(&mut guards[k]) } else { Vec::new() }, refs_meta, o2: level == TIER_O2 || is_standin_o3, base: level == TIER_BASE, provisional, kind, verdict, digest });
+            batch.slots.push(PrelinkedSlot { id, at: at + off as u64, len: n as u32, trailer, part_trailer: None, trailer_crc32: None, part_trailer_crc32: None, pc, inlined, kept, o3: tier == TIER_O3, guards: if live { std::mem::take(&mut guards[k]) } else { Vec::new() }, refs_meta, o2: level == TIER_O2 || is_standin_o3, base: level == TIER_BASE, provisional, kind, verdict, digest });
         }
         batch.refs_pool.truncate(refs_end);
         let st = &mut self.cache().stats.img_place_ns;
@@ -4082,6 +4745,10 @@ impl Linker {
             self.cache().image_rewrite = true;
             return 0;
         };
+        let c = self.cache();
+        c.ensure_file_ids(u);
+        im.memo.bind(u, &c.file_ids);
+        c.front_memo = Some(std::mem::take(&mut im.memo));
         im.timed = self.cache().verbose && std::env::var_os("RELAX_BOOT_TRACE").is_some();
         let t_parsed = crate::jit::wall_ns();
         // the slots that can be placed, and the keys they name
@@ -4264,6 +4931,10 @@ impl Linker {
                 ms(t_parsed - t0), ms(new_slots_ns), ms(im.t_syms),
                 ms(install_at - placed_at + second_install_at - second_at),
                 ms(installed_at - install_at + crate::jit::wall_ns() - second_install_at));
+            if let Some(m) = &self.cache().front_memo {
+                let [sites, fp, text, ords, generics] = m.misses.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+                eprintln!("relax cache: front_memo_miss sites={sites} fp={fp} text_only={text} ords={ords} generics={generics}");
+            }
             let p = self.cache().stats.img_place_ns;
             eprintln!("relax cache: prelink img_place: layout {:.1} ms, relocations {:.1} ms, fill {:.1} ms, bookkeeping {:.1} ms",
                 ms(p[0]), ms(p[1]), ms(p[2]), ms(p[3]));
@@ -4357,6 +5028,22 @@ impl Linker {
         Some(s)
     }
 
+    pub(super) fn decode_snapshot_slots(&mut self, u: &mut Unit, ids: ImageIds) -> Result<(), String> {
+        let n = ids.slot.len() as u32;
+        if !u.staging || u.hydrate.is_ready() || n as usize != u.fns.len() {
+            return Err("snapshot slots do not match the staging unit".into());
+        }
+        if let Some(id) = (0..n).find(|&id| !is_unnamed(u, id)) {
+            return Err(format!("snapshot slot {id} already has an identity"));
+        }
+        self.cache().image_ids = Some(std::sync::Arc::new(ids));
+        self.decode_identities(u);
+        if let Some(id) = (0..n).find(|&id| is_unnamed(u, id)) {
+            return Err(format!("could not decode snapshot slot {id}"));
+        }
+        Ok(())
+    }
+
     /// Decodes the identities of the startup image's slots, in image order, before any code is
     /// linked to them. A key that does not decode leaves its slot unnamed (no lookup finds it,
     /// and the slots and data naming it stay lazy and build from source); a key an earlier slot
@@ -4381,7 +5068,7 @@ impl Linker {
             let Some(b) = arena.as_slice().get(lo..hi) else { continue };
             let Some(kind) = b.first().and_then(|&v| KeyKind::of(v)) else { continue };
             match kind {
-                KeyKind::Inst | KeyKind::Glue | KeyKind::Shim | KeyKind::DropPlan => jobs.push((i, kind, b)),
+                KeyKind::Inst | KeyKind::Glue | KeyKind::Shim | KeyKind::DropPlan => jobs.push((i, k, kind, b)),
                 KeyKind::Closure | KeyKind::ClosureInFile | KeyKind::Twin => dependents.push((i, kind, b)),
                 KeyKind::Sandbox | KeyKind::Ctfe => {}
             }
@@ -4398,13 +5085,18 @@ impl Linker {
         let reserve_ns = crate::jit::wall_ns() - t_jobs;
         c.ensure_decode_tables(u);
         let t_tables = crate::jit::wall_ns();
+        let worker_hook = u.hydrate.worker_hook();
+        let hook = worker_hook.as_deref();
         let view = DecodeView::new(u, c);
         let batches = std::thread::scope(|scope| {
             // (contiguous shares: neighbouring keys name the same definitions and types, which a
             // worker's caches then hold; claims interleaved over the workers cost 25% more cpu)
             let chunk = jobs.len().div_ceil(image_workers());
             let view = &view;
-            let handles: Vec<_> = jobs.chunks(chunk).map(|part| scope.spawn(move || view.decode(first, part, &std::sync::atomic::AtomicUsize::new(0), part.len()))).collect();
+            let handles: Vec<_> = jobs.chunks(chunk).map(|part| scope.spawn(move || {
+                if let Some(start) = hook { start(); }
+                view.decode(first, part, &std::sync::atomic::AtomicUsize::new(0), part.len())
+            })).collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
         });
         let t_wave1 = crate::jit::wall_ns();
@@ -4425,7 +5117,10 @@ impl Linker {
                 let width = dependents.len().div_ceil(image_workers());
                 let (view, ids, wave1) = (&view, &*ids, decoded.as_slice());
                 let handles: Vec<_> = dependents.chunks(width).map(|part|
-                    scope.spawn(move || view.decode_dependent(first, ids, wave1, part))).collect();
+                    scope.spawn(move || {
+                        if let Some(start) = hook { start(); }
+                        view.decode_dependent(first, ids, wave1, part)
+                    })).collect();
                 handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
             });
             for (results, ords, facts) in batches {
@@ -4440,10 +5135,10 @@ impl Linker {
         let prep = [t_jobs - t0, t_tables - t_jobs, t_wave1 - t_tables, t_merge1 - t_wave1, worker_end - t_merge1];
         // the keys a worker decoded with nothing to replay on the owner: named on workers first,
         // in image order; the owner's walk names the rest
-        let slots = stage_plain(u, first, &mut decoded);
+        let slots = stage_plain(u, first, &mut decoded, hook);
         // the parents outside the image that exist already (in the map, or among the slots just
         // staged), found on workers: the walk's lookup of each (staged_fn_id) would find them
-        let index = probe_detached(u, &slots, &mut decoded);
+        let index = probe_detached(u, &slots, &mut decoded, hook);
         let indexed = if index.is_empty() { 0 } else { slots.len() };
         let plain = slots.len();
         let plain_ns = crate::jit::wall_ns() - worker_end;
@@ -4453,7 +5148,7 @@ impl Linker {
         let walk_at = crate::jit::wall_ns();
         for id in first..first + n as u32 { self.name_unnamed(u, id); }
         let walk_ns = crate::jit::wall_ns() - walk_at;
-        self.name_drop_plans(u);
+        if u.hydrate.is_ready() || u.staging { self.name_drop_plans(u, hook); }
         self.flush_staged(u);
         // (its ~tens of MB freed off the startup path)
         let st = self.staged.take();
@@ -4465,7 +5160,8 @@ impl Linker {
                 (end - worker_end) as f64 / 1e6, commits.0, commits.1, fallbacks, drop_plans, dp_ns as f64 / 1e6, ext, detached, ext_ns as f64 / 1e6, plain, plain_ns as f64 / 1e6, walk_ns as f64 / 1e6, serial.0, serial.1 as f64 / 1e6, commit_ns as f64 / 1e6);
         }
         if let Some(st) = st {
-            crate::run::drop_later(st);
+            // Hydration already runs off-owner. Its temporary decode index can go here.
+            if !u.staging { crate::run::drop_later(st); }
         }
         self.cache().stats.ids_ns = old_ns + end - t0;
     }
@@ -4478,13 +5174,15 @@ fn plain_independent(d: &Option<(usize, WorkerDecode)>) -> bool {
         if fps.is_empty() && coros.is_empty() && !matches!(s.front_key, FnKey::Closure(..) | FnKey::Plain(_)))
 }
 
+type WorkerHook<'a> = Option<&'a (dyn Fn() + Send + Sync)>;
+
 /// Names on workers the image slots whose worker result stages as it is (plain_independent),
 /// and the closures and twins with no facts to replay whose parent is one of them (named in the
 /// same pass, so named once the pass ends): their entries, in image order, for the commit. What
 /// the owner's walk would have done for them (try_staged_worker: replay nothing, stage, push),
 /// minus its order among the rest: they come before the owner's, which only decides which of two
 /// slots with one key the map names (the first; distinct keys are the rule).
-fn stage_plain(u: &Unit, first: u32, decoded: &mut [Option<(usize, WorkerDecode)>]) -> Vec<crate::jit::PredecodedSlot> {
+fn stage_plain(u: &Unit, first: u32, decoded: &mut [Option<(usize, WorkerDecode)>], hook: WorkerHook<'_>) -> Vec<crate::jit::PredecodedSlot> {
     let n = decoded.len();
     let workers = image_workers();
     if workers <= 1 || n < 4096 {
@@ -4497,6 +5195,7 @@ fn stage_plain(u: &Unit, first: u32, decoded: &mut [Option<(usize, WorkerDecode)
         let all = &*decoded;
         std::thread::scope(|scope| {
             let handles: Vec<_> = take.chunks_mut(width).enumerate().map(|(p, out)| scope.spawn(move || {
+                if let Some(start) = hook { start(); }
                 let mut c = 0;
                 for (j, t) in out.iter_mut().enumerate() {
                     let d = &all[p * width + j];
@@ -4526,6 +5225,7 @@ fn stage_plain(u: &Unit, first: u32, decoded: &mut [Option<(usize, WorkerDecode)
             let dst = at;
             at += c;
             scope.spawn(move || {
+                if let Some(start) = hook { start(); }
                 let (base, unit) = (base, unit);
                 let mut k = dst;
                 for (d, &t) in part.iter_mut().zip(keep) {
@@ -4551,16 +5251,17 @@ fn stage_plain(u: &Unit, first: u32, decoded: &mut [Option<(usize, WorkerDecode)
 /// Unit::fn_id_with with the staged index) finds them. Each found one is set in its result; the
 /// rest (a parent made by the walk, a constructor's rewrite) stay the walk's lookups. Returns the
 /// staged index it built (empty: too few detached ones to go on workers, none built).
-fn probe_detached(u: &Unit, slots: &[crate::jit::PredecodedSlot], decoded: &mut [Option<(usize, WorkerDecode)>]) -> Vec<crate::fxhash::HashMap<u64, u32>> {
+fn probe_detached(u: &Unit, slots: &[crate::jit::PredecodedSlot], decoded: &mut [Option<(usize, WorkerDecode)>], hook: WorkerHook<'_>) -> Vec<crate::fxhash::HashMap<u64, u32>> {
     let at: Vec<usize> = decoded.iter().enumerate().filter(|(_, d)| matches!(d, Some((_, WorkerDecode::Detached(..))))).map(|(j, _)| j).collect();
     let workers = image_workers();
     if at.len() < 64 || workers <= 1 { return Vec::new(); }
-    let index = index_staged(slots);
+    let index = index_staged(slots, hook);
     let found: Vec<(usize, u32)> = {
         let (all, index, unit) = (&*decoded, &index, SyncRef(u));
         let width = at.len().div_ceil(workers);
         std::thread::scope(|scope| {
             let handles: Vec<_> = at.chunks(width).map(|part| scope.spawn(move || {
+                if let Some(start) = hook { start(); }
                 let unit = unit;
                 let u = unit.0;
                 let _thread = crate::zone_alloc::compiler_thread();
@@ -4569,7 +5270,7 @@ fn probe_detached(u: &Unit, slots: &[crate::jit::PredecodedSlot], decoded: &mut 
                     let Some((_, WorkerDecode::Detached(pk, _, _))) = &all[j] else { continue };
                     // (Unit::fn_id_with's key)
                     let key = u.slot_key_form(pk.clone());
-                    let key = if crate::lower::mono_fold::enabled() { crate::lower::mono_fold::canonicalize_fn_key(u, key) } else { key };
+                    let key = if !u.staging && crate::lower::mono_fold::enabled() { crate::lower::mono_fold::canonicalize_fn_key(u, key) } else { key };
                     let id = u.fn_map.get(&key).or_else(|| {
                         let h = crate::conc::MemoMap::<FnKey, u32>::hash_key(&key);
                         let &i = index[index_shard(h)].get(&h)?;
@@ -4597,11 +5298,12 @@ fn index_shard(h: u64) -> usize { (h >> 58) as usize }
 
 /// StagedDecode's index of `slots`, built on workers: each takes a range of the slots and sorts
 /// them by shard (in order), then each shard keeps the first position of each hash.
-fn index_staged(slots: &[crate::jit::PredecodedSlot]) -> Vec<crate::fxhash::HashMap<u64, u32>> {
+fn index_staged(slots: &[crate::jit::PredecodedSlot], hook: WorkerHook<'_>) -> Vec<crate::fxhash::HashMap<u64, u32>> {
     let workers = if slots.len() >= 4096 { image_workers() } else { 1 };
     let width = slots.len().div_ceil(workers).max(1);
     let parts: Vec<Vec<Vec<(u64, u32)>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = slots.chunks(width).enumerate().map(|(p, part)| scope.spawn(move || {
+            if let Some(start) = hook { start(); }
             let _thread = crate::zone_alloc::compiler_thread();
             let mut by: Vec<Vec<(u64, u32)>> = (0..INDEX_SHARDS).map(|_| Vec::with_capacity(part.len() / INDEX_SHARDS + 16)).collect();
             for (j, s) in part.iter().enumerate() {
@@ -4616,6 +5318,7 @@ fn index_staged(slots: &[crate::jit::PredecodedSlot]) -> Vec<crate::fxhash::Hash
     std::thread::scope(|scope| {
         let parts = &parts;
         let handles: Vec<_> = (0..INDEX_SHARDS).step_by(per).map(|lo| scope.spawn(move || {
+            if let Some(start) = hook { start(); }
             let _thread = crate::zone_alloc::compiler_thread();
             (lo..(lo + per).min(INDEX_SHARDS)).map(|shard| {
                 let n: usize = parts.iter().map(|p| p[shard].len()).sum();
@@ -4705,7 +5408,7 @@ fn img_classify(im: &Img<'_>, fns: &crate::conc::AppendVec<crate::jit::FnEntry>,
 /// world's confinement), after the image's prelink; it links lazily from its entry.
 /// A constant-evaluation twin runs only while a constant is evaluated, never at the program's
 /// start: it links from its entry when an initializer runs (jit.rs run_init_code).
-fn not_in_image(u: &Unit, id: u32) -> bool {
+pub(super) fn not_in_image(u: &Unit, id: u32) -> bool {
     matches!(u.fns[id as usize].key, crate::jit::FnKey::Sandbox(_) | crate::jit::FnKey::Ctfe(_))
 }
 
@@ -4774,7 +5477,7 @@ impl Linker {
     /// staged slots' commit would find it, without committing them: a commit per such parent
     /// would cut the image-order commit into runs too short for its parallel path.
     /// Names the drop plan slots the walk staged under a placeholder (plan_name, on workers).
-    fn name_drop_plans(&mut self, u: &mut Unit) {
+    fn name_drop_plans(&mut self, u: &mut Unit, hook: WorkerHook<'_>) {
         let Some(st) = self.staged.as_deref_mut() else { return };
         let list = std::mem::take(&mut st.plan_names);
         if list.is_empty() { return; }
@@ -4783,6 +5486,7 @@ impl Linker {
         let unit = SyncRef(&*u);
         let names: Vec<Box<str>> = std::thread::scope(|scope| {
             let handles: Vec<_> = list.chunks(width).map(|part| scope.spawn(move || {
+                if let Some(start) = hook { start(); }
                 let unit = unit;
                 let _thread = crate::zone_alloc::compiler_thread();
                 let _slots = crate::zone_alloc::slots();
@@ -4806,7 +5510,7 @@ impl Linker {
         let Some(st) = self.staged.as_deref_mut() else { return u.fn_id(key) };
         st.ext_parents += 1;
         if st.index.is_empty() {
-            st.index = index_staged(&st.slots);
+            st.index = index_staged(&st.slots, u.hydrate.worker_hook().as_deref());
         } else {
             for i in st.indexed..st.slots.len() {
                 let (_, h, _) = st.slots[i].map_entry();
@@ -4905,7 +5609,10 @@ impl Linker {
         match self.dec_fnkey(u, &mut D { b, p: 0 }, 0) {
             Some(key) => {
                 // (a key naming a body still closed: named without opening it)
-                let name = super::closed_body_slot_name(u, &key, self.cache().closed_body.take());
+                let c = self.cache();
+                let closed = c.closed_body.take();
+                let name = c.front_memo.as_ref().and_then(|m| m.slot_name(u, k as u32, &key, closed)).map(str::to_owned)
+                    .or_else(|| super::closed_body_slot_name(u, &key, closed));
                 if let Some(st) = self.staged.as_mut() {
                     let mut slot = u.predecode_slot(id, key, name.as_deref());
                     u.stage_predecoded(&mut slot);
@@ -5065,6 +5772,433 @@ mod bounds_tests {
 mod tests {
     use super::super::data_tests::{image_test_slot, image_test_start, open_test_cache, CACHE_UNIT};
     use super::*;
+
+    const MEMO_SOURCE: &str = "#![no_std]
+pub struct Example<T>(T);
+impl<T> Example<T> { pub fn method<U>() {} }
+pub trait Sample { fn trait_method(); }
+impl Sample for Example<u32> { fn trait_method() {} }
+pub fn owner() { let _ = || 7; }
+pub fn nested_owner() { let _ = || 11; }
+pub fn wide<T>() {}
+";
+
+    fn memo_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("relax-front-memo-{}-{}", std::process::id(), crate::clock::wall_ns()));
+        pack::ensure_private_dir(&dir).unwrap();
+        pack::ensure_private_dir(&dir.join("cache")).unwrap();
+        std::fs::write(dir.join("app.rs"), MEMO_SOURCE).unwrap();
+        std::fs::write(dir.join("dep.rs"), "#![no_std] pub fn untouched() {} pub fn shaped(_: [u8; {3 + 2}]) {}").unwrap();
+        dir
+    }
+
+    fn memo_unit(dir: &std::path::Path) -> (Box<Unit>, u32) {
+        let mut session = crate::Session::default();
+        session.options.tier1 = false;
+        session.options.tyck_ahead = false;
+        let sess = std::sync::Arc::new(session);
+        let mut prog = crate::program::Program::new(&sess);
+        prog.record_front = true;
+        prog.front_sink = Some(FrontSink::for_dir(&dir.join("cache")));
+        let cfg = crate::cfg::CfgSet::host(&sess, &[]);
+        let dep = prog.load_crate("dep", dir.join("dep.rs").to_str().unwrap(), 2021, cfg.clone(), vec![]).unwrap();
+        let deps = vec![(prog.syms.intern("dep"), dep)];
+        let app = prog.load_crate("app", dir.join("app.rs").to_str().unwrap(), 2021, cfg, deps).unwrap();
+        let mut tcx = crate::tcx::Tcx::new();
+        tcx.collect(&prog);
+        assert!(prog.files.iter().all(|p| p.image.is_some()), "the fixture needs mapped files");
+        (Unit::new(prog, tcx, 0), app)
+    }
+
+    fn restore_memo_files(writer: &Unit, reader: &mut Unit, dir: &std::path::Path, include: impl Fn(usize) -> bool) {
+        // A fresh parse of the same text can emit a different image. Restore the
+        // actual writer mappings, as the collected-graph opener does at warm boot.
+        for (_, i, encoded) in &writer.prog.front_files {
+            if !include(*i) { continue; }
+            let loc = writer.prog.files[*i].image.as_ref().unwrap();
+            let (loc, bytes) = front_run::resolve(&dir.join("cache"), &front_run::encode_ref(loc), true).unwrap();
+            let mut meta = crate::crate_image::decode(encoded).unwrap();
+            let mut pf = crate::front::restore_certified(&mut meta, bytes).unwrap();
+            pf.image = Some(loc);
+            if let Some(part) = writer.prog.files[*i].part.get() {
+                let loc = part.image.as_ref().unwrap();
+                let (loc, bytes) = front_run::resolve(&dir.join("cache"), &front_run::encode_ref(loc), true).unwrap();
+                assert!(crate::front::apply_part(&meta.path, &mut pf, bytes, &reader.prog.crates[reader.prog.file_crate[*i] as usize].cfg, true));
+                pf.part.get_mut().unwrap().image = Some(loc);
+            }
+            reader.prog.files[*i] = std::sync::Arc::new(pf);
+        }
+    }
+
+    fn memo_def(u: &Unit, name: &str) -> DefId {
+        (0..u.prog.defs.len() as u32).map(DefId).find(|&d| u.prog.name(d) == name &&
+            (name != "trait_method" || u.prog.def(u.prog.def(d).parent).kind == DefKind::Impl)).unwrap()
+    }
+
+    // Real sites, both forms of closure key and two impl paths. The wide variant
+    // feeds the production parallel decoder. The small variant takes its serial path.
+    fn write_memo_image(u: &Unit, root: u32, dir: &std::path::Path, wide: bool) -> Vec<u32> {
+        let owner = memo_def(u, "owner");
+        let file = u.prog.def(owner).file;
+        let expr = crate::program::closure_exprs(&u.prog, owner)[0];
+        let parent = u.fn_id(FnKey::Inst(owner, vec![]));
+        let ty = u.tcx.tys.u32_;
+        let method = u.fn_id(FnKey::Inst(memo_def(u, "method"), vec![ty, ty]));
+        let tr = u.fn_id(FnKey::Inst(memo_def(u, "trait_method"), vec![]));
+        let dep = image_test_slot(u, "untouched");
+        let mut order = vec![method, tr, parent, dep, u.fn_id(FnKey::Closure(file, expr, parent))];
+        // An anonymous parent has no owner item: its closure is encoded by file and expression.
+        let glue = u.fn_id(FnKey::Glue(crate::jit::GLUE_DROP, ty));
+        order.extend([glue, u.fn_id(FnKey::Closure(file, expr, glue))]);
+        // This closure exists only inside a shim's type argument. Its stable name
+        // and owner-local identity both consult the file when the memo misses.
+        use crate::types::{ClosureArgs, FnHeader, List, RegionArgsId};
+        let tys = &u.tcx.tys;
+        let nested = memo_def(u, "nested_owner");
+        let nested_expr = crate::program::closure_exprs(&u.prog, nested)[0];
+        let closure = tys.intern(TyKind::Closure(file, nested_expr, ClosureArgs {
+            parent_args: tys.intern(TyKind::FnDef(nested, List::EMPTY, RegionArgsId::EMPTY)),
+            closure_kind_ty: tys.prim(crate::program::Prim::I8),
+            closure_sig_as_fn_ptr_ty: tys.intern(TyKind::FnPtr(List::EMPTY, tys.u32_, FnHeader::RUST, 0)),
+            tupled_upvars_ty: tys.unit,
+        }));
+        let dep_file = u.prog.def(memo_def(u, "untouched")).file;
+        let anon = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| {
+            let item = u.prog.def(d);
+            item.file == dep_file && item.kind == DefKind::AnonConst
+        }).unwrap();
+        use crate::consts::{AliasConst, AliasConstKind, ConstKind, IsRigid};
+        let len = tys.intern_const(ConstKind::Alias(IsRigid::No, AliasConst::new(tys, AliasConstKind::Anon { def_id: anon }, &[])));
+        order.push(u.fn_id(FnKey::Shim(crate::jit::ShimInstance {
+            kind: relax_types::instance::ShimKind::Reify(owner, None),
+            args: vec![tys.intern(TyKind::Array(closure, len))],
+        })));
+        if wide {
+            let def = memo_def(u, "wide");
+            for len in 0..256 {
+                let t = u.tcx.tys.intern(TyKind::Array(ty, u.tcx.tys.const_usize(len)));
+                order.push(u.fn_id(FnKey::Inst(def, vec![t])));
+            }
+        }
+        let mut c = open_test_cache(u, dir);
+        let sym = u.site_sym(file, MEMO_SOURCE.find("method").unwrap() as u32, "memo site");
+        let reloc = RelocAt { at: 0, kind: RelocKind::Pool64, target: Reloc::Sym(sym) };
+        for &id in &order {
+            c.record(u, id, &[0; 8], if id == method { std::slice::from_ref(&reloc) } else { &[] }, &[]);
+        }
+        assert!(c.record_manifest(u, root, &order, order.len(), &|| false));
+        c.flush().unwrap();
+        order
+    }
+
+    fn read_memo(u: &Unit, root: u32, dir: &std::path::Path) -> (FrontMemo, Vec<Vec<u8>>) {
+        let mut c = Cache::open_in_collected_with_manifest(u, Mode::ReadOnly, dir.to_owned(), None, root).unwrap();
+        assert!(c.manifest_prefetch.is_some(), "open issued the root manifest checksum");
+        c.load_manifest(root);
+        assert!(c.manifest_prefetch.is_none());
+        let img = c.image.as_ref().unwrap();
+        let boot = image_boot(img.bytes()).unwrap();
+        let im = parse_image(img.bytes(), &boot, img._store.clone(), |_, _| true).unwrap();
+        let keys = (0..im.keys.len()).map(|i| im.keys.key(i).unwrap().to_vec()).collect();
+        c.ensure_file_ids(u);
+        let mut memo = im.memo;
+        memo.bind(u, &c.file_ids);
+        (memo, keys)
+    }
+
+    #[test]
+    fn front_memo_answers_equal_recomputation() {
+        isolated_test!(front_memo_answers_equal_recomputation);
+        let dir = memo_dir();
+        let (u, root) = memo_unit(&dir);
+        let order = write_memo_image(&u, root, &dir, false);
+        let (m, keys) = read_memo(&u, root, &dir);
+        let mut c = open_test_cache(&u, &dir);
+        assert_eq!(m.names.len(), 3, "both impl paths and the shim over a closure");
+        for row in &m.names {
+            let k = row.key;
+            let id = order.iter().find(|&&id| c.slot_bytes(&u, id).as_ref() == Some(&keys[k as usize])).unwrap();
+            let key = &u.fns[*id as usize].key;
+            assert_eq!(m.name(&u, k), Some(crate::lower::fn_name(&u, key).as_str()));
+            if matches!(key, FnKey::Shim(_)) {
+                assert_eq!(row.seal_n, 2, "closure and anonymous array length come from different files");
+            }
+        }
+        assert_eq!(m.sites.len(), 1);
+        for &(k, s, _, _) in &m.sites {
+            let f = m.files[s as usize].unwrap();
+            let (l, c) = u.prog.files[f as usize].location(MEMO_SOURCE.find("method").unwrap() as u32);
+            assert_eq!(m.site(&u, k, f), Some((l as u32, c as u32)));
+        }
+        assert!(!m.fps.is_empty() && !m.text_only.is_empty() && !m.ordinals.is_empty());
+        for &(s, x) in m.fps.keys() {
+            let f = m.files[s as usize].unwrap();
+            assert_eq!(m.text_fp(&u, f, x), closure_text_fp(&u, f, x));
+        }
+        for &(s, x) in m.text_only.keys() {
+            let f = m.files[s as usize].unwrap();
+            assert_eq!(m.text_only_fp(&u, f, x), closure_text_only_fp(&u, f, x));
+        }
+        for (&(s, item), ords) in &m.ordinals {
+            let f = m.files[s as usize].unwrap();
+            assert_eq!(&**ords, crate::program::closure_exprs_at(&u.prog, f, crate::ast::ItemId(item)));
+        }
+        for (&(s, item), &n) in &m.counts {
+            let f = m.files[s as usize].unwrap();
+            let d = (0..u.prog.defs.len() as u32).map(DefId).find(|&d| {
+                let d = u.prog.def(d); d.file == f && d.item.0 == item && matches!(d.kind, DefKind::Fn | DefKind::AssocFn)
+            }).unwrap();
+            assert_eq!(Some(n), u.tcx.fn_generic_count(&u.prog, d));
+        }
+        assert_eq!(m.generics(&u, memo_def(&u, "method")), Some(2));
+        // A kept/inlined key may have no live slot. Its facts still come from this
+        // run's definitions, closure bodies and type arguments.
+        let mut tab = ImageTables::default();
+        for b in keys { tab.keys.id(&b); }
+        let disk = FrontMemo::record(&mut c, &u, &tab, &Default::default(), &|| false).unwrap();
+        assert_eq!(disk.counts, m.counts);
+        assert_eq!(disk.fps, m.fps);
+        assert_eq!(disk.ordinals, m.ordinals);
+        assert_eq!(disk.name_text, m.name_text);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn front_memo_refuses_changed_file() {
+        isolated_test!(front_memo_refuses_changed_file);
+        let dir = memo_dir();
+        let (old, root) = memo_unit(&dir);
+        write_memo_image(&old, root, &dir, false);
+        let (mut m, _) = read_memo(&old, root, &dir);
+        std::fs::write(dir.join("app.rs"), MEMO_SOURCE.replace("method<U>", "method<U,V>")).unwrap();
+        let (mut new, _) = memo_unit(&dir);
+        let dep = new.prog.def(memo_def(&new, "untouched")).file;
+        restore_memo_files(&old, &mut new, &dir, |i| i == dep as usize);
+        let mut c = open_test_cache(&new, &dir);
+        c.ensure_file_ids(&new);
+        m.bind(&new, &c.file_ids);
+        let method = memo_def(&new, "method");
+        assert_eq!(m.generics(&new, method), None);
+        assert_eq!(m.generics(&new, memo_def(&new, "untouched")), Some(0));
+        c.front_memo = Some(m);
+        assert_eq!(c.fn_generic_count(&new, method), Some(3));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn lazy_memo_file(u: &mut Unit, file: u32, dir: &std::path::Path) {
+        use crate::parser::ImageSink;
+        let path = &u.prog.file_paths[file as usize];
+        let cfg = &u.prog.crates[u.prog.file_crate[file as usize] as usize].cfg;
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("app", path, "app", cfg));
+        let scope = crate::macros::MacroScope::new(u.prog.macros.clone());
+        let (mut pf, _) = crate::parser::parse_owned_ctx(&u.session, std::fs::read(path).unwrap(),
+            None, 2021, Some(scope), "app", Some(ctx), true).unwrap();
+        let sink = FrontSink::for_dir(&dir.join("cache"));
+        sink.file(path, &mut pf).unwrap();
+        pf.sink = Some(sink);
+        assert!(pf.lazy.is_some() && pf.part.get().is_none());
+        u.prog.files[file as usize] = std::sync::Arc::new(pf);
+    }
+
+    #[test]
+    fn front_memo_refuses_same_text_other_numbering() {
+        isolated_test!(front_memo_refuses_same_text_other_numbering);
+        let dir = memo_dir();
+        let (mut u, root) = memo_unit(&dir);
+        write_memo_image(&u, root, &dir, false);
+        let (mut m, _) = read_memo(&u, root, &dir);
+        let file = u.prog.def(memo_def(&u, "owner")).file;
+        let old = &u.prog.files[file as usize];
+        let path = u.prog.file_paths[file as usize].clone();
+        let (text, numbering) = (old.source_hash(&path), old.numbering());
+        lazy_memo_file(&mut u, file, &dir);
+        assert_eq!(u.prog.files[file as usize].source_hash(&path), text);
+        assert_ne!(u.prog.files[file as usize].numbering(), numbering);
+        let mut c = open_test_cache(&u, &dir);
+        c.ensure_file_ids(&u);
+        assert!(!c.file_ids.contains_key(&m.seals[m.sealed[file as usize].unwrap() as usize].ident));
+        m.bind(&u, &c.file_ids);
+        assert!(m.same(&u, file).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn front_memo_refuses_part_mismatch() {
+        isolated_test!(front_memo_refuses_part_mismatch);
+        let dir = memo_dir();
+        let (mut u, _) = memo_unit(&dir);
+        let owner = memo_def(&u, "owner");
+        let file = u.prog.def(owner).file;
+        lazy_memo_file(&mut u, file, &dir);
+        let mut c = open_test_cache(&u, &dir);
+        c.ensure_file_ids(&u);
+        let mut before = FrontMemo { sealed: vec![None; u.prog.files.len()], ..Default::default() };
+        let empty = before.record_seal(&mut c, &u, file).unwrap();
+        assert_eq!(before.seals[empty as usize].part, 0);
+        // Exercise an ordinal row on the unopened version; the real fallback opens the body.
+        before.ordinals.insert((empty, u.prog.def(owner).item.0), Vec::new().into());
+        before.bind(&u, &c.file_ids);
+        assert_eq!(before.ords(&u, owner, file).unwrap().len(), 0);
+        let exprs = crate::program::closure_exprs(&u.prog, owner);
+        assert_eq!(exprs.len(), 1);
+        assert!(before.ords(&u, owner, file).is_none());
+        c.front_memo = Some(before);
+        assert_eq!(c.item_closures(&u, owner, file).unwrap().as_ref(), exprs);
+        let mut after = FrontMemo { sealed: vec![None; u.prog.files.len()], ..Default::default() };
+        let s = after.record_seal(&mut c, &u, file).unwrap();
+        after.bind(&u, &c.file_ids);
+        assert_ne!(after.seals[s as usize].part, 0);
+        assert_eq!(after.same(&u, file), Some(s));
+        for zero_key in [true, false] {
+            let pf = std::sync::Arc::get_mut(&mut u.prog.files[file as usize]).unwrap();
+            let image = &mut pf.part.get_mut().unwrap().image;
+            if zero_key {
+                image.as_mut().unwrap().key = 0;
+            } else {
+                *image = None;
+            }
+            assert_eq!(part_seal_key(pf), None, "published part without a usable image key");
+            let mut fresh = FrontMemo { sealed: vec![None; u.prog.files.len()], ..Default::default() };
+            assert_eq!(fresh.record_seal(&mut c, &u, file), None, "recording needs a content proof");
+            assert!(fresh.seals.is_empty());
+            assert!(after.same(&u, file).is_none(), "the old mapped seal must miss");
+            assert!(c.front_memo.as_ref().unwrap().ords(&u, owner, file).is_none(), "the absent-part seal must miss");
+            c.closure_ords.clear();
+            assert_eq!(c.item_closures(&u, owner, file).unwrap().as_ref(), exprs);
+        }
+        lazy_memo_file(&mut u, file, &dir);
+        assert!(after.same(&u, file).is_none(), "published to absent");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn front_memo_ignores_edit_versions() {
+        isolated_test!(front_memo_ignores_edit_versions);
+        let dir = memo_dir();
+        let (mut u, root) = memo_unit(&dir);
+        write_memo_image(&u, root, &dir, false);
+        let (mut m, _) = read_memo(&u, root, &dir);
+        let (&(s, expr), &fp) = m.fps.iter().next().unwrap();
+        let old = m.files[s as usize].unwrap();
+        let path = u.prog.file_paths[old as usize].clone();
+        let v = u.prog.parse_version(old, &path, MEMO_SOURCE.replace("|| 7", "|| 8").into_bytes()).unwrap();
+        let pairs = (0..u.prog.files[old as usize].ast.items.len() as u32).map(|i| (i, i)).collect::<Vec<_>>();
+        let edited = u.prog.commit_body_version(v, &pairs).unwrap();
+        let mut c = open_test_cache(&u, &dir);
+        c.ensure_file_ids(&u);
+        m.bind(&u, &c.file_ids);
+        assert_eq!(m.text_fp(&u, old, expr), Some(fp));
+        assert_eq!(closure_text_fp(&u, old, expr), Some(fp));
+        assert!(u.prog.is_edit_version(edited) && m.same(&u, edited).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prelink_sealed_image_asks_front_nothing() {
+        isolated_test!(prelink_sealed_image_asks_front_nothing);
+        let dir = memo_dir();
+        let (writer, root) = memo_unit(&dir);
+        let order = write_memo_image(&writer, root, &dir, true);
+        for sealed in [false, true] {
+            let (mut reader, _) = memo_unit(&dir);
+            restore_memo_files(&writer, &mut reader, &dir, |_| true);
+            if !sealed {
+                // Keep the bytes identical and remove their proofs. The same
+                // prelink must now exercise every instrumented fallback.
+                for f in &mut reader.prog.files { std::sync::Arc::get_mut(f).unwrap().image = None; }
+            }
+            let mut c = open_test_cache(&reader, &dir);
+            c.load_manifest(root);
+            reader.set_cache(c);
+            assert!(reader.prog.files.iter().all(|f| f.line_starts.get().is_none()));
+            for count in &FRONT_READS { count.store(0, std::sync::atomic::Ordering::Relaxed); }
+            let placed = unsafe { prelink_unit(&mut *reader, &mut |_, _| {}) };
+            assert_eq!(placed, order.len(), "all slots reach installation");
+            let reads = FRONT_READS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+            let m = reader.cache.as_ref().unwrap().front_memo.as_ref().unwrap();
+            for i in 0..reader.prog.files.len() {
+                assert_eq!(m.same(&reader, i as u32).is_some(), sealed, "seal for fixture file {i}");
+            }
+            if sealed {
+                assert_eq!(reads, [0; 5], "impl, location, fingerprint, ordinals and generic-count reads");
+                assert!(reader.prog.files.iter().all(|f| f.line_starts.get().is_none()));
+            } else {
+                assert!(reads.iter().all(|&n| n > 0), "unsealed fallback counts: {reads:?}");
+                assert!(reader.prog.files.iter().any(|f| f.line_starts.get().is_some()));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forced_image_captures_startup_tier_upgrades() {
+        isolated_test!(forced_image_captures_startup_tier_upgrades);
+        let dir = memo_dir();
+        let (writer, root) = memo_unit(&dir);
+        let order = write_memo_image(&writer, root, &dir, true);
+        let (mut reader, _) = memo_unit(&dir);
+        restore_memo_files(&writer, &mut reader, &dir, |_| true);
+        let mut c = open_test_cache(&reader, &dir);
+        c.load_manifest(root);
+        reader.set_cache(c);
+        assert_eq!(unsafe { prelink_unit(&mut *reader, &mut |_, _| {}) }, order.len());
+        let mut c = reader.cache.take().unwrap();
+        let ids = c.image_ids.as_ref().unwrap();
+        let order: Vec<_> = c.manifest.iter().map(|b| ids.slot_of(b).unwrap()).collect();
+        // One real replacement is below the ordinary 2% rebuild threshold.
+        let id = order[0];
+        let key = c.slot_bytes(&reader, id).unwrap();
+        assert_eq!(c.startup_tier_upgrades(), 0);
+        c.record_o2(&reader, id, &[0; 8], &[], &[]);
+        c.record_o2(&reader, id, &[0; 8], &[], &[]);
+        assert_eq!(c.startup_tier_upgrades(), 1);
+        assert!(!c.image_needs_rebuild());
+        c.force_image_rebuild();
+        assert!(c.record_manifest(&reader, root, &order, order.len(), &|| false));
+        c.flush().unwrap();
+
+        let (mut next, _) = memo_unit(&dir);
+        restore_memo_files(&writer, &mut next, &dir, |_| true);
+        let mut c = open_test_cache(&next, &dir);
+        c.load_manifest(root);
+        next.set_cache(c);
+        let mut promoted = Vec::new();
+        let placed = unsafe { prelink_unit(&mut *next, &mut |_, batch| {
+            promoted.extend(batch.slots.iter().filter(|s| s.o2).map(|s| s.id));
+        }) };
+        let c = next.cache.as_ref().unwrap();
+        assert_eq!(placed, order.len());
+        assert_eq!(promoted, vec![c.image_ids.as_ref().unwrap().slot_of(&key).unwrap()]);
+        assert_eq!(c.startup_tier_upgrades(), 0, "the new image converged");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn v2_image_refused_heals_to_v3() {
+        isolated_test!(v2_image_refused_heals_to_v3);
+        let dir = memo_dir();
+        let (u, root) = memo_unit(&dir);
+        let order = write_memo_image(&u, root, &dir, false);
+        let mut c = open_test_cache(&u, &dir);
+        c.load_manifest(root);
+        let image = c.image.as_ref().unwrap();
+        let key = c.manifest_key(root).unwrap();
+        let (_, payload) = image._store.get_mapped_checked(key).unwrap();
+        let at = image.bytes().as_ptr() as usize - payload.as_ptr() as usize - 4;
+        let mut old = payload.to_vec();
+        assert_eq!(old[at..at + 4], IMAGE_MAGIC_SPLIT_V3.to_le_bytes());
+        old[at..at + 4].copy_from_slice(&0x3249_4c50u32.to_le_bytes());
+        crate::store::append(&image._store.path, vec![NewEntry { key, kind: KIND_MANIFEST, payload: old }], false).unwrap();
+        drop(c);
+        let mut c = open_test_cache(&u, &dir);
+        c.load_manifest(root);
+        assert!(c.has_startup_manifest() && c.image.is_none() && c.image_rewrite);
+        assert!(c.record_manifest(&u, root, &order, order.len(), &|| false));
+        c.flush().unwrap();
+        let (m, _) = read_memo(&u, root, &dir);
+        assert!(m.generics(&u, memo_def(&u, "method")).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn record_manifest_and_tail_prune_replaced_dead_twins() {
@@ -5467,19 +6601,63 @@ mod tests {
         let again: Vec<Vec<u8>> = keys.iter().filter(|k| KeyKind::of(k[0]) == Some(KeyKind::Inst)).step_by(37).take(dups).cloned().collect();
         assert_eq!(again.len(), dups);
         keys.extend(again);
-        let decode = |parallel| {
+        let decode = |parallel, hydrating| {
             let (mut u, index) = unit_over(&root, crates);
             let mut c = open_test_cache(&u, &root.join("cache"));
             assert!(c.map_crate_defs(&u, index["app"], &|| false).unwrap());
             c.crate_by_ident.insert(alternate, index["app"]);
-            for &def in &preexisting { u.fn_id(FnKey::Inst(def, vec![])); }
-            let (ids, batches, workers) = ImageIds::test_decode_report(&mut c, &mut u, &keys, parallel);
-            if parallel {
-                assert_eq!(workers, plans, "all DropPlans consumed their worker result");
-                assert_eq!(batches, [(keys.len(), true)], "interleaved closures preserve the striped batch");
-            }
+            let ids = if hydrating {
+                let mut live = Unit::new_code_only(&u.session, false);
+                let total = keys.len();
+                assert_eq!(live.new_slots(total), 0);
+                live.hydrate.set_bindings(Box::new(crate::jit::SnapshotBindings {
+                    owned_keys: keys.clone(), total_slots: total as u32, ..Default::default()
+                }));
+                let address = &mut *live as *mut Unit as usize;
+                let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let count = starts.clone();
+                let caller = std::thread::current().id();
+                live.hydrate.set_on_worker_start(std::sync::Arc::new(move || {
+                    assert_ne!(std::thread::current().id(), caller);
+                    if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                        let before = crate::owner::call_within(crate::owner::Class::Program, 5000, || {
+                            let live = unsafe { &*(address as *const Unit) };
+                            (live.prog.crates.is_empty(), live.fns.len(), is_unnamed(live, 0))
+                        });
+                        assert_eq!(before, Some((true, total, true)), "owner serves the code-only unit during decode");
+                    }
+                }));
+                let prog = std::mem::replace(&mut u.prog, crate::program::Program::new(&u.session));
+                let tcx = std::mem::replace(&mut u.tcx, crate::tcx::Tcx::new());
+                unsafe { Unit::attach_hydrated_front(&mut *live, prog, tcx, u.core_crate, vec![], c) }.unwrap();
+                assert!(starts.load(Ordering::Relaxed) > image_workers(), "hydrating decode starts workers for both waves");
+                assert!(live.hydrate.is_ready());
+                assert_eq!(live.tcx.const_eval_provider.unwrap().context, address);
+                assert_eq!(live.drop_plans.len(), plans);
+                assert_eq!(live.fns.len(), total + outside - canonical.len(), "one slot per missing parent");
+                for id in total..live.fns.len() {
+                    let f = &live.fns[id];
+                    assert!(!f.compiled && !f.name.is_empty());
+                    assert_eq!(live.fn_map.get(&f.key), Some(id as u32));
+                    assert_eq!(live.published_slot_key(id as u32).as_ref(), Some(&f.key));
+                    assert_eq!(f.code, live.slots.stub(id as u32));
+                    assert_eq!(unsafe { *(live.slots.body(id as u32) as *const u64) }, f.code);
+                }
+                c = live.cache.take().unwrap().into_inner();
+                std::mem::forget(std::mem::replace(&mut u, live));
+                c.image_ids.as_ref().unwrap().slot.clone()
+            } else {
+                for &def in &preexisting { u.fn_id(FnKey::Inst(def, vec![])); }
+                let (ids, batches, workers) = ImageIds::test_decode_report(&mut c, &mut u, &keys, parallel);
+                if parallel {
+                    assert_eq!(workers, plans, "all DropPlans consumed their worker result");
+                    assert_eq!(batches, [(keys.len(), true)], "interleaved closures preserve the striped batch");
+                }
+                ids
+            };
             let winners: Vec<_> = ids.iter().zip(&keys).enumerate().map(|(i, (&id, bytes))| {
                 let key = &u.fns[id as usize].key;
+                assert_eq!(u.published_slot_key(id).as_ref(), Some(key));
                 let mut e = E::default();
                 c.enc_fnkey(&u, key, &mut e, &mut vec![], 0).unwrap();
                 assert_eq!(&e.0, canonical.get(&i).unwrap_or(bytes), "resolved identity including interned plan structure");
@@ -5492,9 +6670,12 @@ mod tests {
             std::mem::forget(u); // dropping a Unit stops the process-wide JIT
             (winners, entries, c.stats.ids_dup, c.stats.ids_decoded)
         };
-        let parallel = decode(true);
+        let parallel = decode(true, false);
         assert_eq!(parallel.2, dups as u64, "duplicates counted");
-        assert_eq!(parallel, decode(false), "workers preserve map winners, slot identities and decode counts");
+        assert_eq!(parallel, decode(false, false), "workers preserve map winners, slot identities and decode counts");
+        // Hydration preserves the names already published by the snapshot.
+        // Exercise both decode waves with its scheduling hook on a separate unit.
+        if detached { decode(true, true); }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5646,10 +6827,10 @@ mod tests {
     }
 
     #[test]
-    fn v2_mapped_keys_chunked_lz4_and_preindexed_thunks() {
-        isolated_test!(v2_mapped_keys_chunked_lz4_and_preindexed_thunks);
+    fn mapped_keys_chunked_lz4_and_preindexed_thunks() {
+        isolated_test!(mapped_keys_chunked_lz4_and_preindexed_thunks);
         let _unit = CACHE_UNIT.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("relax-image-v2-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("relax-image-mapped-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("app.rs"), "#![no_std] pub fn caller() {}").unwrap();
         std::fs::write(dir.join("unchanged.rs"), "#![no_std] pub fn callee() {}").unwrap();
@@ -5707,17 +6888,17 @@ mod tests {
         let mut c = open_test_cache(u, &dir.join("cache"));
         c.load_manifest(app);
         let (img, store) = c.image.as_ref().map(|im| (im.bytes(), im._store.clone())).unwrap();
-        let parts = image_parts_v2(img).unwrap();
+        let parts = mapped_image_parts(img).unwrap();
         assert_eq!(parts.tail.as_ptr() as usize % 8, 0);
         assert_eq!(index_word(parts.boot, 1), Some(2), "the code crosses the boot chunk boundary");
-        let boot = image_boot_v2(parts.boot).unwrap();
+        let boot = decode_boot_blocks(parts.boot).unwrap();
         let mut broken = parts.boot.to_vec();
         let second = 8 + 2 * 8 + index_word(parts.boot, 2).unwrap() as usize;
         broken[second..].fill(0);
-        assert!(image_boot_v2(&broken).is_none(), "a bad second chunk rejects the whole boot");
+        assert!(decode_boot_blocks(&broken).is_none(), "a bad second chunk rejects the whole boot");
         let mut broken = parts.boot.to_vec();
         broken[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(image_boot_v2(&broken).is_none(), "overstated raw length rejected before allocation");
+        assert!(decode_boot_blocks(&broken).is_none(), "overstated raw length rejected before allocation");
 
         let mut im = parse_image(img, &boot, store.clone(), |_, _| true).unwrap();
         let callee = image_test_slot(u, "callee");
@@ -5816,7 +6997,7 @@ mod tests {
 
     fn check_wide_validation(c: &mut Cache, img: &'static [u8], boot: &[u8], store: &std::sync::Arc<Store>) {
         let parse = |image, bytes| parse_image(image, bytes, store.clone(), |_, _| true);
-        let parts = image_parts_v2(img).unwrap();
+        let parts = mapped_image_parts(img).unwrap();
         let index_at = |table: &[u8], i: usize| table.as_ptr() as usize - img.as_ptr() as usize + 4 * i;
         // The descending offset is the first offset in the second worker's range.
         let boundary = (parts.keys.len() + 1).div_ceil(image_workers().max(2));
@@ -6044,9 +7225,9 @@ mod tests {
         assert_eq!(d.u32(), Some(0));
         let list = crate::lz4::decompress_framed(d.take(list_frame).unwrap(), u32::MAX as usize).expect("the slot list's frame");
         d.take((8 - (list_frame & 7)) & 7).unwrap();
-        assert_eq!(d.u32(), Some(IMAGE_MAGIC_SPLIT_V2));
+        assert_eq!(d.u32(), Some(IMAGE_MAGIC_SPLIT_V3));
         assert_eq!(payload[d.p..].as_ptr(), img.as_ptr(), "the image section follows the padded list");
-        let parts = image_parts_v2(img).expect("the section's parts");
+        let parts = mapped_image_parts(img).expect("the section's parts");
         let (tail, boot_frame) = (parts.tail, parts.boot);
         let boot = image_boot(img).expect("the boot part's frame");
         // on disk it is well under the bytes it holds (here: keys alike, code alike)

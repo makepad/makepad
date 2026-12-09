@@ -1373,9 +1373,15 @@ pub(super) fn rt_hot(slot: u64) -> u64 {
         if crate::forkexec::exec_child() {
             return (*tier_rec(&u.slots, slot as u32).add(1)).load(Ordering::Relaxed);
         }
-        u.exec_event(slot as u32, "call");
         let rec = tier_rec(&u.slots, slot as u32);
         let code = (*rec.add(1)).load(Ordering::Acquire);
+        if !u.hydrate.is_ready() {
+            if let Some(tier) = &u.tier1 {
+                (*rec).store(tier.threshold, Ordering::Relaxed);
+            }
+            return code;
+        }
+        u.exec_event(slot as u32, "call");
         let stub0 = (*rec.add(2)).load(Ordering::Acquire);
         let s = SlotWord::of(&u.slots, slot as u32);
         // from here on atomics only (rule I-CALL)

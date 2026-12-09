@@ -1069,6 +1069,42 @@ pub unsafe fn run_boot_entry(
     main_def: crate::program::DefId,
     entry: u64,
 ) -> Result<(), String> {
+    run_boot_main(up, package, |u| crate::run::main_call(u, main_def, entry),
+        |base| crate::sections::run_constructors(up, root_crate, Some(base)))
+}
+
+/// Enters a code-only startup snapshot using its ordered constructor and entry slots.
+///
+/// # Safety
+/// The caller owns the boot main thread and keeps the unit and its snapshot code live.
+/// The slots must have the constructor, main, and lang-start ABIs of the recorded crate.
+pub unsafe fn run_boot_entry_slots(
+    up: *mut Unit, package: &str, root_crate: u32, ctor_slots: &[u32],
+    main_slot: u32, lang_start_slot: Option<u32>,
+) -> Result<(), String> {
+    run_boot_main(up, package, |u| {
+        for id in ctor_slots.iter().copied().chain([main_slot]).chain(lang_start_slot) {
+            if id as usize >= u.fns.len() {
+                return Err(format!("invalid boot slot {id} for root crate {root_crate}"));
+            }
+        }
+        let main = u.entry(main_slot);
+        Ok(match lang_start_slot { Some(start) => (u.entry(start), main), None => (main, 0) })
+    }, |base| {
+        for &id in ctor_slots {
+            let entry = (&*up).entry(id);
+            crate::jit::call_jit_in(up, base, entry, 0)
+                .map_err(|p| format!("constructor slot {id} (before main) {}: {}", p.kind, p.message))?;
+        }
+        Ok(())
+    })
+}
+
+unsafe fn run_boot_main(
+    up: *mut Unit, package: &str,
+    prepare: impl FnOnce(&mut Unit) -> Result<(u64, u64), String>,
+    constructors: impl FnOnce(u64) -> Result<(), String>,
+) -> Result<(), String> {
     let base = (&*up).syms.dom0();
     {
         let mut ds = domains();
@@ -1103,10 +1139,10 @@ pub unsafe fn run_boot_entry(
             for e in errs { eprintln!("[FAIL] jit-boot: {package} unit error: {e}"); }
             return Err(format!("{package} has {} unit error(s): {first}", errs.len()));
         }
-        crate::run::main_call(&mut *up, main_def, entry).inspect_err(|e| eprintln!("[FAIL] jit-boot: {package} main: {e}"))
+        prepare(&mut *up).inspect_err(|e| eprintln!("[FAIL] jit-boot: {package} main: {e}"))
     });
     let run = |target, arg| {
-        crate::sections::run_constructors(up, root_crate, Some(base))
+        constructors(base)
             .inspect_err(|e| eprintln!("[FAIL] jit-boot: {package}: {e}"))?;
         match crate::jit::call_jit_in(up, base, target, arg) {
             Ok(_) => { end(0, DomainState::Exited(0)); Ok(()) }
@@ -2498,6 +2534,16 @@ mod tests {
     #[test]
     fn boot_entry_runs_constructors_and_main_result() {
         isolated_test!(boot_entry_runs_constructors_and_main_result);
+        check_boot_constructors(false);
+    }
+
+    #[test]
+    fn boot_entry_slots_run_recorded_constructors_and_main_result() {
+        isolated_test!(boot_entry_slots_run_recorded_constructors_and_main_result);
+        check_boot_constructors(true);
+    }
+
+    fn check_boot_constructors(by_slot: bool) {
         let section = if cfg!(target_vendor = "apple") { "__DATA,__mod_init_func" } else if cfg!(windows) { ".CRT$XCU" } else { ".init_array" };
         let (up, root, main, entry) = boot_fixture(&format!(r#"
             static mut COUNT: u64 = 0;
@@ -2510,7 +2556,16 @@ mod tests {
                 std::process::ExitCode::SUCCESS
             }}
         "#));
-        unsafe { run_boot_entry(up, "fixture", root, main, entry) }.unwrap();
+        if by_slot {
+            let (ctor, main, start) = crate::owner::call(crate::owner::Class::Program, || unsafe {
+                let u = &mut *up;
+                let ctor = crate::cache::tests::slot(u, root, "init");
+                (ctor, u.fn_id(FnKey::Inst(main, vec![])), crate::run::lang_start_slot(u, main).unwrap())
+            });
+            unsafe { run_boot_entry_slots(up, "fixture", root, &[ctor], main, start) }.unwrap();
+        } else {
+            unsafe { run_boot_entry(up, "fixture", root, main, entry) }.unwrap();
+        }
         let base = unsafe { (&*up).syms.dom0() };
         assert_eq!(run_scope(), foreign_scope_of(base));
         crate::owner::call(crate::owner::Class::Program, || unsafe {

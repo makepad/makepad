@@ -9,6 +9,59 @@ use crate::jit::{wall_ns, MainCompile, FIRST_PRESENT_NS};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 pub const WINDOW_NS: u64 = 10_000_000_000;
+
+#[derive(Clone, Copy, Debug)]
+pub struct HydrateHudStatus {
+    pub state: crate::jit::HydrateState,
+    pub permille: u16,
+    pub urgent: bool,
+    pub label_len: u8,
+    pub label: [u8; 48],
+}
+
+// Publish into the other bank. Even a preempted writer leaves a complete
+// snapshot available to the GPU worker.
+static HYDRATE_WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static HYDRATE_SEQ: AtomicU64 = AtomicU64::new(0);
+static HYDRATE_WORDS: [[AtomicU64; 7]; 2] = [const { [const { AtomicU64::new(0) }; 7] }; 2];
+
+pub(crate) fn publish_hydrate(s: crate::jit::HydrateSnapshot) {
+    use std::sync::atomic::{fence, Ordering::Release};
+    let _writer = HYDRATE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let next = HYDRATE_SEQ.load(Relaxed).wrapping_add(1);
+    let bank = &HYDRATE_WORDS[next as usize & 1];
+    fence(Release);
+    let meta = u64::from(s.state as u8) | (u64::from(s.permille) << 8)
+        | (u64::from(s.urgent) << 24) | (u64::from(s.label_len) << 32);
+    bank[0].store(meta, Relaxed);
+    for (word, chunk) in bank[1..].iter().zip(s.label.chunks_exact(8)) {
+        word.store(u64::from_le_bytes(chunk.try_into().unwrap()), Relaxed);
+    }
+    HYDRATE_SEQ.store(next, Release);
+}
+
+pub fn hydrate_status() -> Option<HydrateHudStatus> {
+    use std::sync::atomic::{fence, Ordering::Acquire};
+    loop {
+        let seq = HYDRATE_SEQ.load(Acquire);
+        let bank = &HYDRATE_WORDS[seq as usize & 1];
+        let meta = bank[0].load(Relaxed);
+        let state = crate::jit::HydrateState::from_byte(meta as u8);
+        let mut label = [0; 48];
+        if state != crate::jit::HydrateState::Ready {
+            for (dst, word) in label.chunks_exact_mut(8).zip(&bank[1..]) {
+                dst.copy_from_slice(&word.load(Relaxed).to_le_bytes());
+            }
+        }
+        fence(Acquire);
+        if HYDRATE_SEQ.load(Relaxed) == seq {
+            return (state != crate::jit::HydrateState::Ready).then_some(HydrateHudStatus {
+                state, permille: (meta >> 8) as u16, urgent: meta & (1 << 24) != 0,
+                label_len: (meta >> 32) as u8, label,
+            });
+        }
+    }
+}
 pub(crate) const STALL_LOG_NS: u64 = 5_000_000;
 const FRAME_GAP_NS: u64 = 50_000_000;
 /// log lines at most (stalls and gaps; the sums count every one)
@@ -130,9 +183,9 @@ pub(crate) fn ui_wait_begin() {
     if outer {
         crate::inspect::flightrec::ui_busy();
     }
-    if outer && present_ns() != 0 {
+    if outer {
         let hook = UI_WAIT_HOOK.load(Relaxed);
-        if !hook.is_null() {
+        if !hook.is_null() && (present_ns() != 0 || hydrate_status().is_some_and(|s| s.urgent)) {
             // SAFETY: only `on_ui_wait` stores here, always a `fn()`
             unsafe { std::mem::transmute::<*mut (), fn()>(hook)() }
         }
@@ -141,8 +194,8 @@ pub(crate) fn ui_wait_begin() {
 
 static UI_WAIT_HOOK: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-/// `hook` runs on the UI thread when it begins a JIT wait after the first present (the outermost
-/// one): the host's window wakes to show the wait's activity once it lasts. It must not wait.
+/// Wake the host HUD on an outermost UI wait after the first present, or an urgent
+/// hydration wait before it. The hook runs on the UI thread and must return promptly.
 pub fn on_ui_wait(hook: fn()) {
     UI_WAIT_HOOK.store(hook as *mut (), Relaxed);
 }
@@ -1143,6 +1196,8 @@ pub(crate) unsafe fn reset_statics() {
     reset(&BEFORE, [const { AtomicU64::new(0) }; 11]);
     reset(&BEFORE_HOW, [const { AtomicU64::new(0) }; 7]);
     reset(&UI_WAITING, AtomicU64::new(0));
+    reset(&HYDRATE_SEQ, AtomicU64::new(0));
+    reset(&HYDRATE_WORDS, [const { [const { AtomicU64::new(0) }; 7] }; 2]);
     reset(&UI_WAIT_START, AtomicU64::new(0));
     reset(&UI_WAIT_END, AtomicU64::new(0));
     reset(&LABEL_SEQ, AtomicU64::new(0));

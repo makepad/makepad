@@ -46,9 +46,12 @@ use std::path::PathBuf;
 mod collected;
 pub use collected::{CollectedCache, CollectedDest, CollectedRecord, CollectedWritten};
 pub(crate) use collected::GRAPH_MOVED_ON;
+pub(crate) mod code_snap;
 mod image;
 pub(crate) use image::{image_workers, ImageIds};
-use image::{ManifestImage, IMAGE_MAGIC_SPLIT_V2, MANIFEST_SPLIT_MAGIC};
+#[cfg(test)]
+pub(crate) use image::{front_read, FrontRead};
+use image::{ManifestImage, IMAGE_MAGIC_SPLIT_V3, MANIFEST_SPLIT_MAGIC};
 pub(crate) use image::{prelink_unit, PrelinkBatch, PrelinkedSlot};
 mod items;
 pub(crate) mod seen_bodies;
@@ -1267,16 +1270,7 @@ impl crate::gate::Ids for Cache {
         Some(relax_session::sip::hash_bytes(&b))
     }
     fn def(&mut self, u: &Unit, d: DefId) -> Option<u128> {
-        if self.crate_ident.get(u.prog.def(d).krate as usize).is_none() {
-            return None;
-        }
-        // (not one of an entry's named definitions: enc_defs collects a key's)
-        let named = self.enc_defs.take();
-        let mut e = E::default();
-        let mut cr = Vec::new();
-        self.enc_def(u, d, &mut e, &mut cr);
-        self.enc_defs = named;
-        Some(relax_session::sip::hash_bytes(&e.0))
+        Some(relax_session::sip::hash_bytes(&self.enc_def_bytes(u, d)?))
     }
     fn slot_bytes_from(&mut self, u: &Unit, x: u32) -> (&'static str, Option<Vec<u8>>) {
         if let Some(b) = self.fnkey_bytes.get(&x) {
@@ -1340,6 +1334,38 @@ impl ManifestList {
     fn heap_bytes(&self) -> usize {
         self.bytes.capacity() + self.offs.capacity() * 4 + self.wide.capacity() * std::mem::size_of::<usize>()
     }
+}
+
+/// A checksum belongs to one immutable store mapping. Dropping an unused prefetch
+/// joins the worker before releasing its store.
+struct ManifestPrefetch {
+    root: u32,
+    key: u128,
+    store: std::sync::Arc<Store>,
+    worker: Option<std::thread::JoinHandle<Option<ManifestImage>>>,
+}
+
+impl ManifestPrefetch {
+    fn start(root: u32, key: u128, store: &std::sync::Arc<Store>, workers: usize) -> Option<Self> {
+        if !store.has_entry(key, KIND_MANIFEST) { return None; }
+        let mapped = store.clone();
+        let worker = std::thread::Builder::new().name("manifest-check".into()).spawn(move || {
+            let _thread = crate::zone_alloc::compiler_thread();
+            let (kind, bytes) = mapped.get_mapped_checked_with(key, workers)?;
+            if kind != KIND_MANIFEST { return None; }
+            let (at, len) = (bytes.as_ptr() as usize, bytes.len());
+            Some(ManifestImage { _store: mapped, at, len })
+        }).ok()?;
+        Some(Self { root, key, store: store.clone(), worker: Some(worker) })
+    }
+
+    fn finish(&mut self) -> Option<ManifestImage> {
+        self.worker.take()?.join().ok()?
+    }
+}
+
+impl Drop for ManifestPrefetch {
+    fn drop(&mut self) { let _ = self.finish(); }
 }
 
 pub struct Cache {
@@ -1652,6 +1678,8 @@ pub struct Cache {
     /// moved to a higher tier), in order: an image's stale slots are its own among them
     /// (image_replaced; the replacements of every slot counted code that no image holds)
     replaced: Vec<u32>,
+    /// Prelinked slots whose replacement demonstrably outranks its stored entry.
+    tier_upgraded: Vec<u64>,
     /// the loaded image's slots, a bit per slot id (made at the first ask: image_ids)
     loaded_bits: std::sync::OnceLock<Vec<u64>>,
     /// the identities (identity_hash) of the loaded manifest's slots before its first present,
@@ -1677,6 +1705,8 @@ pub struct Cache {
     manifest_root: Option<u32>,
     /// Generation of the store from which this run loaded the manifest.
     manifest_store_gen: u64,
+    manifest_prefetch: Option<ManifestPrefetch>,
+    front_memo: Option<image::FrontMemo>,
     /// Held from the re-key refresh decision through the write of the manifest and its sources:
     /// paired with `manifest_sources_key(key)` so `spill_take` transfers the lock only with the
     /// spill that carries the refreshed manifest.
@@ -2060,6 +2090,33 @@ impl Cache {
     /// program no other thread reaches (settle_rebuild opens the new state's cache before its
     /// replace).
     pub fn open_from(from: &OpenFrom<'_>, mode: Mode, root: PathBuf, collected: Option<&CollectedCache>) -> Result<Cache, String> {
+        Self::open_from_with_manifest(from, mode, root, collected, None)
+    }
+
+    pub fn open_in_collected_with_manifest(u: &Unit, mode: Mode, root: PathBuf, collected: Option<&CollectedCache>, manifest_root: u32) -> Result<Cache, String> {
+        Self::open_from_with_manifest(&OpenFrom::with_collected(u, &u.prog, &u.tcx, collected), mode, root, collected, Some(manifest_root))
+    }
+
+    /// Opens the restored front's stores before attaching it to a running code-only unit.
+    pub fn prepare_hydration_cache(
+        prog: &mut crate::program::Program, tcx: &crate::tcx::Tcx, core_crate: u32,
+        root: PathBuf, collected: Option<&CollectedCache>, manifest_root: u32,
+    ) -> Result<(Vec<(u32, crate::provided::ProvidedCrate)>, Cache), String> {
+        let provided = Unit::prepare_provided(prog, core_crate);
+        let options = &prog.session.options;
+        let from = OpenFrom {
+            prog, tcx, opt: relax_codegen::opt::OptCfg::from_options(options),
+            tier1: crate::jit::Tier1Cfg::from_options(options).is_some(),
+            global_allocator: cached_global_allocator(prog, manifest_root, collected),
+            provided: provided.iter().map(|(k, pc)| (*k, pc.binding)).collect(),
+            anchors: None, shared: process_shared_code(),
+        };
+        let mut cache = Self::open_from_with_manifest(&from, Mode::On, root, collected, Some(manifest_root))?;
+        cache.load_manifest(manifest_root);
+        Ok((provided, cache))
+    }
+
+    fn open_from_with_manifest(from: &OpenFrom<'_>, mode: Mode, root: PathBuf, collected: Option<&CollectedCache>, manifest_root: Option<u32>) -> Result<Cache, String> {
         let options = &from.prog.session.clone().options;
         let verbose = options.verbose;
         let t0 = std::time::Instant::now();
@@ -2240,6 +2297,8 @@ impl Cache {
             image: None,
             image_ids: None,
             prelinked_bits: Vec::new(),
+            manifest_prefetch: None,
+            front_memo: None,
             image_rewrite: true,
             manifest_done: false,
             manifest_len: 0,
@@ -2250,6 +2309,7 @@ impl Cache {
             written_ids: None,
             image_built: None,
             replaced: Vec::new(),
+            tier_upgraded: Vec::new(),
             loaded_bits: std::sync::OnceLock::new(),
             startup_ids: std::sync::OnceLock::new(),
             image_kept: None,
@@ -2401,7 +2461,10 @@ impl Cache {
         let mut code_checked: Vec<Option<bool>> = vec![None; ncr];
         // (per front store: the restore's own store object, whose ledger it checked and replayed)
         let mut front_reused: Vec<bool> = vec![false; ncr];
+        let manifest = manifest_root.and_then(|r| Some((r, c.manifest_key(r)?)));
+        let prefetch = std::sync::OnceLock::new();
         let opened: Vec<Option<std::sync::Arc<Store>>> = {
+            let prefetch = &prefetch;
             let all: Vec<PathBuf> = c.crate_path.iter().chain(c.code_path.iter()).chain(c.shared_path.iter().flatten()).cloned().collect();
             let paths = &all;
             let (late_claims, present) = (&late_claims, &present);
@@ -2422,6 +2485,11 @@ impl Cache {
                                     .filter(|s| s.path == *p).cloned();
                                 let reused = saved.is_some();
                                 let st = saved.or_else(|| Store::open(p).map(std::sync::Arc::new));
+                                if let Some((r, key)) = manifest.filter(|(r, _)| k == ncr + *r as usize) {
+                                    if let Some(job) = st.as_ref().and_then(|st| ManifestPrefetch::start(r, key, st, (n / 2).max(1))) {
+                                        let _ = prefetch.set(job);
+                                    }
+                                }
                                 // a front or code store's late inputs, hashed here beside the
                                 // other opens (a few include!d files are MBs: on one thread
                                 // they were most of the packs' check)
@@ -2444,6 +2512,7 @@ impl Cache {
             }
             out
         };
+        c.manifest_prefetch = prefetch.into_inner();
         // (the late inputs the workers hashed: each pack's check below finds them in the memo)
         let mut late: HashMap<(u8, String, String), u128> = late_claims.into_inner().unwrap_or_else(|e| e.into_inner())
             .into_iter().filter_map(|(k, h)| Some((k, h?))).collect();
@@ -2761,11 +2830,80 @@ impl Cache {
     /// Whether slot `id` has a stored code entry (any tier, including provisional stand-in O3).
     pub(crate) fn has_stored_entry(&mut self, u: &Unit, id: u32) -> bool {
         if !self.has_code_entries() { return false; }
-        self.slot_key(u, id).is_some_and(|key| {
-            let Some((p, e)) = self.index_at(key) else { return false };
-            self.stores[p as usize].index.get(e as usize).is_some_and(|ix|
-                ix.key == key && ix.logical_kind() == KIND_CODE && ix.len != 0)
-        })
+        self.slot_key(u, id).is_some_and(|key| self.has_code_key(key))
+    }
+
+    pub(crate) fn has_code_key(&self, key: u128) -> bool {
+        let Some((p, e)) = self.index_at(key) else { return false };
+        self.stores[p as usize].index.get(e as usize).is_some_and(|ix|
+            ix.key == key && ix.logical_kind() == KIND_CODE && ix.len != 0)
+    }
+
+    pub(crate) fn decode_snapshot_slots(&mut self, staging: &mut Unit, ids: ImageIds) -> Result<(), String> {
+        unsafe { Linker::new(self) }.decode_snapshot_slots(staging, ids)
+    }
+
+    /// Restore the cache's view of live code and storage after installing the decoded slot identities.
+    pub(crate) fn bind_snapshot_state_post_decode(&mut self, u: &mut Unit, b: &crate::jit::SnapshotBindings) -> Result<(), String> {
+        let mut o2 = Vec::new();
+        for t in &b.slot_tiers {
+            let id = t.slot_id;
+            if id >= b.total_slots || image::has_bit(&self.prelinked_bits, id) {
+                return Err(format!("invalid or repeated snapshot code slot {id}"));
+            }
+            let level = t.tier & !TIER_PROVISIONAL;
+            if !matches!(level, TIER_BASE | TIER_O1 | TIER_O2 | TIER_O3) {
+                return Err(format!("unknown snapshot tier {} for slot {id}", t.tier));
+            }
+            self.linked.insert(id);
+            image::set_bit(&mut self.prelinked_bits, id);
+            // A replacement entry can have the same key but certify a different body.
+            if self.entry_sum(t.entry_key) == Some(t.entry_sum) {
+                self.linked_key.insert(id, t.entry_key);
+            }
+            let standin = t.tier == (TIER_O3 | TIER_PROVISIONAL);
+            if standin { self.standin_o3_linked.insert(id); }
+            if level == TIER_O2 || standin { o2.push(id); }
+            let f = &u.fns[id as usize];
+            f.ran_before.store(t.ran_before, std::sync::atomic::Ordering::Relaxed);
+            f.base_code.store(level == TIER_BASE, std::sync::atomic::Ordering::Relaxed);
+            f.o3.store(t.tier == TIER_O3, std::sync::atomic::Ordering::Relaxed);
+        }
+        crate::zone_alloc::kept_with(|| u.start_order.extend(b.slot_tiers.iter().map(|t| t.slot_id)));
+        for a in &b.aliases {
+            let (alias, phys) = (a.alias, a.phys);
+            if alias >= b.total_slots || phys >= b.total_slots || alias == phys
+                || u.fns[alias as usize].alias_of.is_some() || u.fns[phys as usize].alias_of.is_some()
+                || u.aliased_by.contains_key(&alias) {
+                return Err(format!("invalid snapshot alias {alias} -> {phys}"));
+            }
+            let crates = a.crates.get(&b.alias_crates).ok_or("invalid snapshot alias crate range")?.iter()
+                .map(|ident| self.crate_by_ident.get(ident).copied()
+                    .ok_or_else(|| format!("snapshot alias {alias} validation crate {ident:032x} is missing")))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut deps: Vec<_> = a.deps.get(&b.alias_crates).ok_or("invalid snapshot alias dependency range")?.iter()
+                .filter_map(|ident| self.crate_by_ident.get(ident).copied()).filter(|&c| c != u.core_crate).collect();
+            deps.sort_unstable();
+            deps.dedup();
+            self.alias_crates.insert(alias, crates.into_boxed_slice());
+            if !deps.is_empty() { u.shape_pool.alias_deps.insert(alias, deps.into_boxed_slice()); }
+            // Fault handlers can still borrow the published name in this entry.
+            let af = unsafe { &mut *u.fns.element_ptr(alias as usize) };
+            af.alias_of = Some(phys);
+            af.code = u.slots.stub(alias);
+            af.code_len = 0;
+            af.compiled = true;
+            af.version += 1;
+            af.ran_before.store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::zone_alloc::slots_with(|| u.aliased_by.entry(phys).or_default().push(alias));
+            image::set_bit(&mut self.prelinked_bits, alias);
+        }
+        crate::zone_alloc::kept_with(|| u.start_order.extend(b.aliases.iter().map(|a| a.alias)));
+        unsafe { crate::jit::o2_cached_batch(u, &o2); }
+        self.image_slots = b.slot_tiers.len().max(1);
+        self.data_addr.extend(b.data_addrs.iter().copied());
+        self.const_copy.extend(b.const_copies.iter().copied());
+        Ok(())
     }
 
     /// After probing for stored code, a speculative worker can also skip preparing the
@@ -2815,7 +2953,7 @@ impl Cache {
 
     /// The checksum of the payload stored under `key` (the store index's sum64), unread: which
     /// of the payloads a key has had it holds now (the startup image keeps it per slot).
-    fn entry_sum(&self, key: u128) -> Option<u64> {
+    pub(crate) fn entry_sum(&self, key: u128) -> Option<u64> {
         let (p, e) = self.code_index_at(key)?;
         let x = self.stores[p as usize].index.get(e as usize)?;
         (x.key == key).then_some(x.sum)
@@ -3142,7 +3280,7 @@ impl Cache {
     /// otherwise; the build checks it then). False rejects the entry: it was made from another
     /// numbering of the file, and linking it would run or call the wrong code.
     fn closure_fp_agrees(&mut self, u: &Unit, file: u32, expr: u32, fp: u64) -> bool {
-        let ok = match closure_text_fp(u, file, expr) {
+        let ok = match self.decoded_text_fp(u, file, expr) {
             Some(have) => have == fp,
             None => *self.closure_fps.entry((file, expr)).or_insert(fp) == fp,
         };
@@ -3166,11 +3304,12 @@ impl Cache {
     /// running closure names: program::item_in_version), memoized per item and file version.
     /// None: the item has no item in that version.
     fn item_closures(&mut self, u: &Unit, item: DefId, file: u32) -> Option<std::sync::Arc<[u32]>> {
+        if let Some(v) = self.front_memo.as_ref().and_then(|m| m.ords(u, item, file)) { return Some(v); }
         if let Some(v) = self.closure_ords.get(&(item, file)) {
             return Some(v.clone());
         }
         let at = crate::program::item_in_version(&u.prog, item, file)?;
-        let v: std::sync::Arc<[u32]> = crate::program::closure_exprs_at(&u.prog, file, at).into();
+        let v = read_closure_ords(u, file, at);
         self.closure_ords.insert((item, file), v.clone());
         Some(v)
     }
@@ -3232,9 +3371,12 @@ impl Cache {
             let shared = &shared;
             let mut idents = vec![0u128; end - start];
             let per = (end - start).div_ceil(workers);
+            let worker_hook = u.hydrate.worker_hook();
+            let hook = worker_hook.as_deref();
             std::thread::scope(|scope| {
                 for (c, part) in idents.chunks_mut(per).enumerate() {
                     scope.spawn(move || {
+                        if let Some(start) = hook { start(); }
                         let shared = shared;
                         for (j, out) in part.iter_mut().enumerate() { *out = (shared.0)(start + c * per + j); }
                     });
@@ -3282,6 +3424,22 @@ impl Cache {
         e.u128(self.crate_ident.get(c as usize).copied().unwrap_or(0));
         let k = self.def_key(u, d);
         e.u128(k);
+    }
+
+    /// A standalone definition identity, outside a code entry's list of named definitions.
+    pub(crate) fn enc_def_bytes(&mut self, u: &Unit, d: DefId) -> Option<Vec<u8>> {
+        self.crate_ident.get(u.prog.def(d).krate as usize)?;
+        let named = self.enc_defs.take();
+        let mut e = E::default();
+        self.enc_def(u, d, &mut e, &mut Vec::new());
+        self.enc_defs = named;
+        Some(e.0)
+    }
+
+    pub(crate) fn dec_def_bytes(&mut self, u: &Unit, bytes: &[u8]) -> Option<DefId> {
+        let mut d = D { b: bytes, p: 0 };
+        let def = self.dec_def(u, &mut d)?;
+        (d.p == bytes.len()).then_some(def)
     }
 
     fn dec_def(&mut self, u: &Unit, dd: &mut D) -> Option<DefId> {
@@ -3701,7 +3859,13 @@ trait IdentityDecoder {
     fn item_closures(&mut self, u: &Unit, item: DefId, file: u32) -> Option<std::sync::Arc<[u32]>>;
     fn scratch(&mut self) -> (&mut TyRead, &mut Vec<Vec<TyId>>);
     fn ty_args_scratch(&mut self) -> &mut Vec<TyId>;
-    fn fn_generic_count(&mut self, u: &Unit, def: DefId) -> Option<u32> { u.tcx.fn_generic_count(&u.prog, def) }
+    fn front_memo(&self) -> Option<&image::FrontMemo>;
+    fn decoded_text_fp(&self, u: &Unit, file: u32, expr: u32) -> Option<u64> {
+        self.front_memo().and_then(|m| m.text_fp(u, file, expr)).or_else(|| closure_text_fp(u, file, expr))
+    }
+    fn fn_generic_count(&mut self, u: &Unit, def: DefId) -> Option<u32> {
+        self.front_memo().and_then(|m| m.generics(u, def)).or_else(|| read_generic_count(u, def))
+    }
     fn note_coroutine(&mut self, u: &Unit, file: u32, expr: u32);
 
     fn intern_drop_plan(&mut self, u: &Unit, plan: crate::lower::drop_plan::DropPlan) -> crate::jit::DropPlanId {
@@ -3728,7 +3892,8 @@ trait IdentityDecoder {
         let item = closure_item(u, owner);
         let file = u.prog.def(item).file;
         let expr = *self.item_closures(u, item, file)?.get(ord as usize)?;
-        (closure_text_only_fp(u, file, expr)? == fp).then_some((file, expr))
+        (self.front_memo().and_then(|m| m.text_only_fp(u, file, expr))
+            .or_else(|| closure_text_only_fp(u, file, expr))? == fp).then_some((file, expr))
     }
 
     fn dec_const(&mut self, u: &Unit, d: &mut D, depth: u32) -> Option<relax_types::consts::Const> {
@@ -4155,6 +4320,7 @@ trait IdentityDecoder {
 }
 
 impl IdentityDecoder for Cache {
+    fn front_memo(&self) -> Option<&image::FrontMemo> { self.front_memo.as_ref() }
     fn ty_args_scratch(&mut self) -> &mut Vec<TyId> { &mut self.ty_args_scratch }
     fn note_coroutine(&mut self, u: &Unit, file: u32, expr: u32) {
         if !u.tcx.coroutines.contains(&(file, expr)) { u.tcx.coroutines.insert((file, expr), ()); }
@@ -4594,7 +4760,7 @@ impl Cache {
             let mut all = true;
             let mut d = D { b, p: 0 };
             let read = image::skip_fnkey(&mut d, 0, &mut |a| all &= match a {
-                image::Atom::Crate(ident) => self.crate_by_ident.get(&ident).is_some_and(|&c| ok.get(c as usize) == Some(&true)),
+                image::Atom::Crate(ident) | image::Atom::BodyLocal(ident, ..) => self.crate_by_ident.get(&ident).is_some_and(|&c| ok.get(c as usize) == Some(&true)),
                 image::Atom::File(_) => false,
             });
             if read.is_none() || d.p != b.len() || !all { return None; }
@@ -6032,7 +6198,11 @@ impl Cache {
         if replace && (existing || self.linked.contains(&id)) {
             match self.entry_tier(key) {
                 None => { self.stats.rewrite_why[0] += 1; self.replaced.push(id); }
-                Some(old) if payload_tier(&payload).is_some_and(|new| tier_rank(new) > tier_rank(old)) => { self.stats.rewrite_why[1] += 1; self.replaced.push(id); }
+                Some(old) if payload_tier(&payload).is_some_and(|new| tier_rank(new) > tier_rank(old)) => {
+                    self.stats.rewrite_why[1] += 1;
+                    self.replaced.push(id);
+                    if image::has_bit(&self.prelinked_bits, id) { image::set_bit(&mut self.tier_upgraded, id); }
+                }
                 Some(_) => {}
             }
         }
@@ -6652,6 +6822,7 @@ impl Cache {
         self.image_stale = old.image_stale;
         self.image_rekeyed = old.image_rekeyed;
         self.replaced = old.replaced.clone();
+        self.tier_upgraded.clone_from(&old.tier_upgraded);
         self.collected_committed = true;
         self.stats = old.stats.clone();
         // the same program (settle_rebuild compares it): the same item graph and definitions
@@ -6674,13 +6845,27 @@ impl Cache {
     pub(crate) fn image_ids_arc(&self) -> Option<std::sync::Arc<ImageIds>> { self.image_ids.clone() }
 
     pub fn load_manifest(&mut self, root: u32) {
+        let prefetched = self.manifest_prefetch.take();
         self.manifest_root = Some(root);
         let Some(key) = self.manifest_key(root) else { return };
         if let Some(pk) = self.stores.iter().find(|st| st.path == self.code_path[root as usize]).cloned() {
             // checksummed before use: its image section becomes executable code (prelink). The
             // slot list is decoded beside the sum (on the image workers) and kept only when the
             // sum holds: a failed sum leaves everything as an absent manifest does.
-            if let Some((KIND_MANIFEST, p)) = pk.get_mapped(key) {
+            let checked = match prefetched.filter(|job| job.root == root && job.key == key && std::sync::Arc::ptr_eq(&pk, &job.store)) {
+                Some(mut job) => match job.finish() {
+                    Some(payload) => Some(payload),
+                    None => return,
+                },
+                None => None,
+            };
+            // The pinned, checked mapping is already the payload. Even a store from
+            // an earlier epoch must not go through its suspect-page checksum again.
+            let payload = match checked.as_ref() {
+                Some(p) => Some((KIND_MANIFEST, p.bytes())),
+                None => pk.get_mapped(key),
+            };
+            if let Some((KIND_MANIFEST, p)) = payload {
                 let mut d = D { b: p, p: 0 };
                 let mut out = ManifestList::default();
                 let mut hashes: Vec<u128> = Vec::new();
@@ -6692,10 +6877,10 @@ impl Cache {
                 let sum_w = (total_w / 2).max(1);
                 let hash_w = total_w.saturating_sub(sum_w).max(1);
                 let (ok, checked) = std::thread::scope(|scope| {
-                let check = scope.spawn(move || {
+                let check = checked.is_none().then(|| scope.spawn(move || {
                     let _z = crate::zone_alloc::compiler_thread();
                     summed.get_mapped_checked_with(key, sum_w).is_some_and(|(kind, q)| kind == KIND_MANIFEST && std::ptr::eq(q, p))
-                });
+                }));
                 let ok = (|| {
                     if d.u32()? != ENTRY_VERSION {
                         return None;
@@ -6724,16 +6909,17 @@ impl Cache {
                     (hashes, (uncached, missing, present_cached)) = manifest_hash_counts(&items, &keys, present, workers, &has);
                     Some(present.min(n))
                 })();
-                (ok, check.join().unwrap_or(false))
+                (ok, check.is_none_or(|h| h.join().unwrap_or(false)))
                 });
                 let ok = ok.filter(|_| checked);
                 if let Some(present) = ok {
                     self.manifest_store_gen = pk.generation;
+                    self.front_memo = None;
                     // the image section after the slot list (the store keeps the mapping alive)
-                    if d.u32() == Some(IMAGE_MAGIC_SPLIT_V2) {
+                    self.image = (d.u32() == Some(IMAGE_MAGIC_SPLIT_V3)).then(|| {
                         let rest = &p[d.p..];
-                        self.image = Some(ManifestImage { _store: pk.clone(), at: rest.as_ptr() as usize, len: rest.len() });
-                    }
+                        ManifestImage { _store: pk.clone(), at: rest.as_ptr() as usize, len: rest.len() }
+                    });
                     // recorded from these very sources: its keys are this run's keys; else those
                     // of the slots whose crates its image records with this run's fingerprints
                     let sources = self.manifest_sources_key(key);
@@ -7008,7 +7194,14 @@ impl Cache {
                         _ => 0,
                     }
                 };
-                placeable.push(entry != 0 || (!alias && n < present && self.twin_placeable_key(u, id).is_some()));
+                placeable.push(
+                    entry != 0
+                        || (!alias && n < present && self.twin_placeable_key(u, id).is_some())
+                        || (n < present
+                            && u.fns[id as usize]
+                                .alias_of
+                                .is_some_and(|phys| (phys as usize) < u.fns.len() && u.fns[phys as usize].compiled)),
+                );
                 list.push((b, entry));
                 list_ids.push(Some(id));
                 if n < present {
@@ -7208,7 +7401,7 @@ impl Cache {
         e.0.extend_from_slice(&frame);
         e.0.resize(e.0.len() + ((8 - (frame.len() & 7)) & 7), 0);
         if let Some((img, _, _)) = &img {
-            e.u32(IMAGE_MAGIC_SPLIT_V2);
+            e.u32(IMAGE_MAGIC_SPLIT_V3);
             for part in img.chunks(1 << 20) {
                 e.0.extend_from_slice(part);
                 if stop() { break 'steps false; }
@@ -7368,6 +7561,25 @@ impl Cache {
         }
     }
 
+    /// Distinct pre-present slots placed by this image that acquired higher-tier code.
+    pub fn startup_tier_upgrades(&self) -> usize {
+        let mut startup = Vec::new();
+        for &id in &self.replaced {
+            if image::has_bit(&self.tier_upgraded, id) && self.was_startup_slot(id) {
+                image::set_bit(&mut startup, id);
+            }
+        }
+        self.replaced_in(&startup, 0)
+    }
+
+    pub(crate) fn force_image_rebuild(&mut self) {
+        self.image_rewrite = true;
+        self.image_kept = None;
+        self.discard_image_resume();
+    }
+
+    pub(crate) fn image_rewrite(&self) -> bool { self.image_rewrite }
+
     /// Once this run has built an image, coalesce replacements until 15% during tier
     /// builds. When quiet, refresh as soon as more than 5% of the image has changed.
     pub fn image_needs_refresh(&self) -> bool {
@@ -7459,7 +7671,7 @@ impl Cache {
         Some(format!("{} code entries ({levels}), {} provisional ({:.2}%)", tiers.len(), provisional, 100.0 * provisional as f64 / tiers.len() as f64))
     }
 
-    pub fn flush(&mut self) -> Result<usize, String> {
+    pub(crate) fn take_flush_plan(&mut self) -> Result<Option<FlushPlan>, String> {
         let _claim = self.refresh_claim.take();
         if let Some(c) = self.verbose.then(|| self.census()).flatten() {
             eprintln!("relax cache: census: {c}");
@@ -7469,12 +7681,12 @@ impl Cache {
             eprintln!("relax cache: verify: {} identical, {} different ({} with other recorded inputs, {} code from the same inputs, {} only a relocation), {} of another tier, {} provisional (not compared), outside the rule (not compared): {} O2, {} O3; {} purity breaches", s.verify_same, s.verify_diff, s.verify_diff_inputs, s.verify_diff_code, s.verify_diff_reloc, s.verify_other_tier, s.verify_provisional, s.verify_outside[0], s.verify_outside[1], s.purity_breaches);
         }
         if self.mode == Mode::ReadOnly {
-            return Ok(0);
+            return Ok(None);
         }
         // data entries matter only to code that refers to them: alone (a function that then
         // could not be stored) they are not worth a write
         if !self.pending.iter().any(|e| e.1.kind != KIND_DATA) {
-            return Ok(0);
+            return Ok(None);
         }
         let pending = std::mem::take(&mut self.pending);
         self.pending_bytes = 0;
@@ -7485,8 +7697,8 @@ impl Cache {
         let late = crate::sip::late_inputs();
         let moved = crate::sip::late_moved();
         pack::ensure_private_dir(&self.dir)?;
-        let _io = spill_io_write();
         let ncode = self.code_path.len() as u32;
+        let mut batches = Vec::new();
         for ((c, front), entries) in self.by_store_shared(pending) {
             if self.reads_moved(self.crate_of_store(c), front, &moved) {
                 continue;
@@ -7515,15 +7727,44 @@ impl Cache {
             let stale = std::mem::replace(stale, false);
             let payload = ledger.unwrap_or_else(|| own_ledger(&path, &late));
             entries.insert(0, NewEntry { key: LEDGER_KEY, kind: KIND_LEDGER, payload }.into());
-            append_store(&path, entries, stale, &marks)?;
+            batches.push((path, entries, stale));
         }
-        if let Some(root) = self.dir.parent() {
-            prune_root(root);
+        Ok(Some(FlushPlan {
+            count: n,
+            marks,
+            batches,
+            prune_root: self.dir.parent().map(std::path::Path::to_path_buf),
+            prune_shared: self.shared.as_ref().map(|sh| sh.dir.clone()),
+        }))
+    }
+
+    pub fn flush(&mut self) -> Result<usize, String> {
+        let Some(plan) = self.take_flush_plan()? else { return Ok(0) };
+        plan.write()
+    }
+}
+
+pub(crate) struct FlushPlan {
+    count: usize,
+    marks: front_run::RunMarks,
+    batches: Vec<(PathBuf, Vec<NewEntry>, bool)>,
+    prune_root: Option<PathBuf>,
+    prune_shared: Option<PathBuf>,
+}
+
+impl FlushPlan {
+    pub(crate) fn write(self) -> Result<usize, String> {
+        let _io = spill_io_write();
+        for (path, entries, stale) in self.batches {
+            append_store(&path, entries, stale, &self.marks)?;
         }
-        if let Some(sh) = self.shared.as_ref() {
-            prune_shared(&sh.dir);
+        if let Some(root) = self.prune_root {
+            prune_root(&root);
         }
-        Ok(n)
+        if let Some(shared) = self.prune_shared {
+            prune_shared(&shared);
+        }
+        Ok(self.count)
     }
 }
 
@@ -8428,9 +8669,8 @@ pub fn app_store_files(dir: &std::path::Path, krate: &str) -> Vec<PathBuf> {
             let Some(e) = st.index.get(i).copied() else { continue };
             let (key, kind) = (e.key, e.logical_kind());
             if kind != KIND_FRONT_GRAPH { continue; }
-            let Some((_, bytes)) = st.get_at(i, key) else { continue };
-            let Some(graph) = crate::crate_image::decode::<crate::crate_image::GraphImage>(&bytes) else { continue };
-            let graph = graph.head;
+            let Some(bytes) = st.sized_header(key, KIND_FRONT_GRAPH) else { continue };
+            let Some((graph, _, _)) = front_graph_header(&bytes) else { continue };
             if graph.crates.iter().any(|((name, _, _), _)| name == krate) {
                 bases.push(g.clone());
                 bases.push(collected::path(dir, graph.identity));
@@ -9625,12 +9865,26 @@ fn kind_of(c: u8) -> Option<RelocKind> {
     })
 }
 
+fn read_closure_ords(u: &Unit, f: u32, item: crate::ast::ItemId) -> std::sync::Arc<[u32]> {
+    #[cfg(test)]
+    image::front_read(image::FrontRead::Ordinals);
+    crate::program::closure_exprs_at(&u.prog, f, item).into()
+}
+
+fn read_generic_count(u: &Unit, d: DefId) -> Option<u32> {
+    #[cfg(test)]
+    image::front_read(image::FrontRead::Generics);
+    u.tcx.fn_generic_count(&u.prog, d)
+}
+
 /// Skips a code entry's capture section (Cache::capture_section).
 /// A closure's identity in its parse (closure keys and capture sections carry it): the text of
 /// its expression (an async fn body: its block) and where that text was authored. A closure's
 /// expression id is a position in one parse's arenas, so a key holds what that position must
 /// still be. None: this run has not parsed the expression.
 fn closure_text_fp(u: &Unit, file: u32, expr: u32) -> Option<u64> {
+    #[cfg(test)]
+    image::front_read(image::FrontRead::Fingerprint);
     let pf = u.prog.files.get(file as usize)?;
     let body = expr & crate::tcx::ASYNC_FN_BODY != 0;
     let (lo, hi) = if body {
@@ -9692,6 +9946,8 @@ fn closure_item(u: &Unit, mut d: DefId) -> DefId {
 /// A closure expression's text alone (closure_ordinal's identity): closure_text_fp without
 /// where the text is.
 fn closure_text_only_fp(u: &Unit, file: u32, expr: u32) -> Option<u64> {
+    #[cfg(test)]
+    image::front_read(image::FrontRead::Fingerprint);
     let pf = u.prog.files.get(file as usize)?;
     let x = crate::ast::ExprId(expr);
     if !pf.ast.has_expr(x) {
@@ -9709,7 +9965,7 @@ fn closure_text_only_fp(u: &Unit, file: u32, expr: u32) -> Option<u64> {
 pub(crate) fn closure_identity_ok(u: &Unit, file: u32, expr: u32) -> bool {
     let Some(c) = u.cache.as_ref() else { return true };
     let want = c.closure_expected_fp(file, expr);
-    match (want, closure_text_fp(u, file, expr)) {
+    match (want, c.decoded_text_fp(u, file, expr)) {
         (Some(w), Some(have)) => w == have,
         _ => true,
     }
@@ -9937,10 +10193,52 @@ fn demand_stores_key(identity: u128) -> u128 {
 fn front_graph_path(dir: &std::path::Path, identity: u128) -> PathBuf {
     dir.join(format!("front_graph-{:016x}.rcs", front_graph_key(identity) as u64))
 }
+#[derive(Clone, PartialEq, Eq)]
+struct FrontTree {
+    key: [u8; 32],
+    roots: Vec<PathBuf>,
+}
+
+// Keep the desktop header intact. An embedder's certificate is inside the sized,
+// checksummed header so the collected image fingerprint binds this exact generation.
+fn encode_front_graph(graph: &crate::crate_image::GraphImage, tree: Option<&FrontTree>) -> Vec<u8> {
+    use crate::crate_image::Codec;
+    let Some(tree) = tree else { return crate::crate_image::encode(graph) };
+    let mut out = vec![0; 4];
+    graph.head.put(&mut out);
+    graph.demand_image.is_some().put(&mut out);
+    out.extend_from_slice(&tree.key);
+    tree.roots.len().put(&mut out);
+    for root in &tree.roots {
+        let path = root.to_str().expect("UTF-8 resolver root");
+        path.len().put(&mut out);
+        out.extend_from_slice(path.as_bytes());
+    }
+    let size = u32::try_from(out.len()).expect("front metadata length");
+    out[..4].copy_from_slice(&size.to_le_bytes());
+    if let Some(plan) = &graph.demand_image { plan.put(&mut out); }
+    out
+}
+
+fn front_graph_header(bytes: &[u8]) -> Option<(crate::crate_image::GraphHead, bool, Option<FrontTree>)> {
+    use crate::crate_image::{Codec, Decode, GraphHead};
+    let mut r = Decode::new(bytes);
+    if usize::get(&mut r)? != bytes.len() { return None; }
+    let head = GraphHead::get(&mut r)?;
+    let has_plan = bool::get(&mut r)?;
+    let tree = if r.bytes.is_empty() { None } else {
+        let key = r.take(32)?.try_into().ok()?;
+        let roots = Vec::<String>::get(&mut r)?.into_iter().map(PathBuf::from).collect();
+        Some(FrontTree { key, roots })
+    };
+    r.bytes.is_empty().then_some((head, has_plan, tree))
+}
+
 /// A graph generation and its verified metadata. A whole collected restore only
 /// needs the header. An edited load can decode its demand selection from this
 /// same immutable mapping, even when a concurrent writer publishes a new graph.
 pub(crate) struct StoredFrontGraph {
+    tree: Option<FrontTree>,
     head: crate::crate_image::GraphHead,
     fingerprint: u128,
     demand: Option<StoredDemand>,
@@ -9972,16 +10270,17 @@ fn read_front_graph(dir: &std::path::Path, identity: u128) -> Option<StoredFront
     let store = Store::open(&front_graph_path(dir, identity))?;
     let key = front_graph_key(identity);
     let (bytes, fingerprint) = store.certified_header(key, KIND_FRONT_GRAPH)?;
-    let (head, has_plan) = crate::crate_image::GraphHead::from_record(&bytes)?;
+    let (head, has_plan, tree) = front_graph_header(&bytes)?;
     let start = bytes.len();
     drop(bytes);
     let demand = has_plan.then(|| StoredDemand { store, key, start, image: Default::default() });
-    Some(StoredFrontGraph { head, fingerprint, demand })
+    Some(StoredFrontGraph { head, fingerprint, demand, tree })
 }
 
 /// Published after all eager crate stores exist. A stable graph key replaces the
 /// old certificate on edits even when an independent Rust-only crate is last.
 struct FrontGraphWrite {
+    tree: Option<FrontTree>,
     dir: PathBuf,
     options: crate::options::Options,
     recipe: crate::crate_image::GraphRecipe,
@@ -10004,7 +10303,7 @@ impl FrontGraphWrite {
                 return Err(format!("recipe crate mismatch at index {ci}: expected {key:?}, got {actual:?}"));
             }
         }
-        Ok(Self { dir: dir.to_owned(), options: prog.session.options.clone(), recipe: recipe.clone(),
+        Ok(Self { tree: None, dir: dir.to_owned(), options: prog.session.options.clone(), recipe: recipe.clone(),
             fps: fps.to_vec(), demand: prog.demand_plan.clone(), profile: prog.session.runtime.profile })
     }
 }
@@ -10314,7 +10613,7 @@ fn write_front_graph_checked(job: &FrontGraphWrite) -> Result<(), String> {
         entries.push(NewEntry { key: demand_stores_key(recipe.identity), kind: KIND_DEMAND_STORES, payload: names.into_bytes() });
     }
     mark("demand-encode");
-    let payload = crate::crate_image::encode(&graph);
+    let payload = encode_front_graph(&graph, job.tree.as_ref());
     entries.push(NewEntry { key: front_graph_key(recipe.identity), kind: KIND_FRONT_GRAPH, payload });
     // a load of the same graph makes the same entries (a test's subject loads again for its lints
     // each run, run.rs test_lints): the store holds them already, and its rewrite wrote 72 MB on
@@ -10444,6 +10743,7 @@ pub struct BootFrontReport {
 
 #[derive(Default)]
 pub struct FrontImages {
+    tree: Option<FrontTree>,
     dir: PathBuf,
     hashes: relax_session::sync::Mutex<Option<HashMap<String, Option<u128>>>>,
     /// inputs whose contents this handle read and hashed to validate (an unchanged warm start: 0)
@@ -10590,11 +10890,20 @@ impl FrontImages {
 
     /// Open the front stores beside an embedder's code stores (`Cache::open_in`).
     pub fn open_in(root: &std::path::Path, record: bool) -> Option<Self> {
+        Self::open_in_with_tree(root, record, None)
+    }
+
+    pub fn open_in_with_tree(root: &std::path::Path, record: bool, tree: Option<crate::unit_cache::TreeCertificate<'_>>) -> Option<Self> {
         pack::ensure_private_dir(root).ok()?;
         let dir = root.join("cache");
         pack::ensure_private_dir(&dir).ok()?;
         let sink = record.then(|| FrontSink::for_dir(&dir));
-        Some(Self { dir, sink, ..Default::default() })
+        let tree = tree.map(|(key, roots)| FrontTree { key, roots: roots.iter().map(PathBuf::from).collect() });
+        Some(Self { dir, sink, tree, ..Default::default() })
+    }
+
+    fn certified_roots(&self, graph: &StoredFrontGraph) -> &[PathBuf] {
+        self.tree.as_ref().filter(|tree| Some(*tree) == graph.tree.as_ref()).map_or(&[], |tree| tree.roots.as_slice())
     }
     /// Finish an embedded cold load's crate records and graph in this cache before the
     /// host records the collected program with `Cache::record_collected`.
@@ -10604,13 +10913,17 @@ impl FrontImages {
 
     /// Finish an embedded cold load and identify the first crate or gate that prevented recording.
     pub fn finish_boot_load_checked(&self, prog: &mut crate::program::Program) -> BootFrontReport {
-        ColdFront::default().finish_mode(prog, self.dir.clone(), false)
+        ColdFront::default().finish_mode(prog, self.dir.clone(), false, self.tree.as_ref())
     }
 
     /// Whether the stored graph of `pre` is current (its certificate holds): a restore of it then
     /// reads its collected image and stores only.
     pub(crate) fn certified(&self, pre: &[crate::preload::PreCrate]) -> bool {
         self.certificate(pre).is_some()
+    }
+    /// A packed filesystem cannot use source mtimes to establish a match across generations.
+    pub(crate) fn certified_for_boot(&self, pre: &[crate::preload::PreCrate], require_tree_match: bool) -> bool {
+        self.certificate(pre).is_some_and(|graph| !require_tree_match || (self.tree.is_some() && self.tree == graph.tree))
     }
     /// The stored graph of `pre` when it is current: its certificate (begin_load validates it;
     /// a load of `pre` after this one does not again).
@@ -10749,12 +11062,8 @@ impl FrontImages {
         if !ledger_current(&st, &present, &mut HashMap::new()) {
             return None;
         }
-        // Offsets, lengths and kinds are checked here; an image of the current epoch needs no
-        // payload checksum, and one of an earlier boot is checked at its first read
-        // (Store::get_at) -- checksumming every image here touched all of their pages on the
-        // boot path. Pin only after validation.
-        // the file images: all in this store, else the record still certifies the fingerprint
-        // (dependents restore; this crate is parsed)
+        // A missing main image or a damaged reference or image leaves only the fingerprint
+        // usable. A file can legitimately have no recorded lazy part.
         let restored = (|| -> Option<Vec<(String, crate::preload::Preparsed)>> {
             why.set("file image missing");
             let mut entries = HashMap::new();
@@ -10783,7 +11092,9 @@ impl FrontImages {
                 let mut pf = crate::front::restore(&mut f, img)?;
                 pf.image = Some(loc);
                 pf.sink = self.sink();
-                if let Some((loc, part)) = mapped(Cache::front_part_key(&f.path, f.hash)) {
+                let part_key = Cache::front_part_key(&f.path, f.hash);
+                if let Some(&part_ix) = entries.get(&part_key) {
+                    let (loc, part) = front_file_entry(&st, part_ix, part_key)?;
                     if !crate::front::apply_part(&f.path, &mut pf, part, &c.cfg, false) {
                         return None;
                     }
@@ -10995,15 +11306,18 @@ impl crate::crate_image::CrateImages for FrontImages {
         let jobs = image_workers();
         let chunk = graph.probes.len().max(graph.inputs.len()).div_ceil(jobs).max(1);
         if graph.stamps.len() != graph.inputs.len() { rejected("input stamps"); return; }
+        let roots = self.certified_roots(&graph);
+        let trust_stamps = self.tree.is_none() && graph.tree.is_none();
+        let covered = |path: &str| crate::unit_cache::under_trusted_roots(std::path::Path::new(path), roots);
         let g = &graph;
         let probes_ok = crate::pool::scope(|scope| {
             let workers: Vec<_> = (0..jobs).map(|k| scope.spawn(move || {
                 let range = |n: usize| (k * chunk).min(n)..((k + 1) * chunk).min(n);
-                let ok = g.probes[range(g.probes.len())].iter().all(|(p, exists)| self.probe_current(p, *exists));
-                // An input whose stat is the recorded one is unchanged: its recorded hash goes in
-                // the memo and its contents are not read. The others are hashed below.
+                let ok = g.probes[range(g.probes.len())].iter().all(|(p, exists)| covered(p) || self.probe_current(p, *exists));
+                // A desktop stat can witness a hash. With a tree certificate, only a covered
+                // path can reuse it. inputs_current hashes external files and directory entries.
                 let trusted: Vec<_> = g.inputs[range(g.inputs.len())].iter().zip(&g.stamps[range(g.inputs.len())])
-                    .filter(|((path, _), stamp)| stamp.is_some() && crate::vfs::file_stat(path) == **stamp).map(|((path, hash), _)| (path.clone(), *hash)).collect();
+                    .filter(|((path, _), stamp)| covered(path) || (trust_stamps && stamp.is_some() && crate::vfs::file_stat(path) == **stamp)).map(|((path, hash), _)| (path.clone(), *hash)).collect();
                 (ok, trusted)
             })).collect();
             let mut ok = true;
@@ -11017,7 +11331,7 @@ impl crate::crate_image::CrateImages for FrontImages {
         });
         if !probes_ok {
             if crate::preload::trace() {
-                if let Some((p, existed)) = graph.probes.iter().find(|(p, e)| !self.probe_current(p, *e)) {
+                if let Some((p, existed)) = graph.probes.iter().find(|(p, e)| !covered(p) && !self.probe_current(p, *e)) {
                     rejected(&format!("probe {} was {}", p, existed));
                 }
             }
@@ -11785,15 +12099,15 @@ impl ColdFront {
 
     pub fn finish(&mut self, prog: &mut crate::program::Program) {
         if !Self::enabled(&prog.session.options) || !prog.record_front { return; }
-        self.finish_mode(prog, crate::dirs::cache_dir(), true);
+        self.finish_mode(prog, crate::dirs::cache_dir(), true, None);
     }
 
     #[cfg(test)]
     pub(crate) fn finish_in(&mut self, prog: &mut crate::program::Program, dir: PathBuf) {
-        self.finish_mode(prog, dir, false);
+        self.finish_mode(prog, dir, false, None);
     }
 
-    fn finish_mode(&mut self, prog: &mut crate::program::Program, dir: PathBuf, deferred: bool) -> BootFrontReport {
+    fn finish_mode(&mut self, prog: &mut crate::program::Program, dir: PathBuf, deferred: bool, tree: Option<&FrontTree>) -> BootFrontReport {
         let _profile = crate::load_profile::span(prog.session.runtime.profile, "front-load-finish", "main");
         self.fps.resize(prog.crates.len(), None);
         // A completed load may have skipped some callbacks. Hash these crates in dependency
@@ -11872,7 +12186,10 @@ impl ColdFront {
         // writer still needs this load's fingerprints and whole-plan demand
         // proof. It commits them before the post-present collected certificate.
         let _capture = crate::load_profile::span(prog.session.runtime.profile, "front-load-graph-capture", "main");
-        let graph = FrontGraphWrite::capture_checked(prog, &dir, &self.fps);
+        let graph = FrontGraphWrite::capture_checked(prog, &dir, &self.fps).map(|mut job| {
+            job.tree = tree.cloned();
+            job
+        });
         let mut report = BootFrontReport {
             crates_total: prog.crates.len(), records_written: self.records, graph_written: false, failure_reason: None,
         };
@@ -12107,6 +12424,44 @@ mod cold_tests {
     }
 
 
+
+    #[test]
+    fn certified_front_graph_rechecks_external_files_and_directories() {
+        isolated_test!(certified_front_graph_rechecks_external_files_and_directories);
+        let root = std::env::temp_dir().join(format!("relax-certified-inputs-{}", std::process::id()));
+        pack::ensure_private_dir(&root).unwrap();
+        let trusted = root.join("trusted");
+        let external = root.join("external");
+        let file = external.join("data");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(&file, "old").unwrap();
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let paths = [file.to_str().unwrap(), external.to_str().unwrap()];
+        let inputs: Vec<_> = paths.iter().map(|&p| (p.to_owned(), crate::source_context::input_hash(p).unwrap())).collect();
+        let roots = [trusted.to_str().unwrap()];
+        let validate = || {
+            let images = FrontImages::open_in_with_tree(&root, false, Some(([7; 32], &roots))).unwrap();
+            let identity = images.recipe(&[]).identity;
+            // Model a filesystem that returns identical metadata across edits, including
+            // inode and ctime: pair the original content hashes with the current full stamps.
+            let stamps = paths.iter().map(|p| Some(crate::vfs::file_stat(p).unwrap())).collect();
+            let graph = crate::crate_image::GraphImage {
+                head: crate::crate_image::GraphHead { identity, crates: vec![], inputs: inputs.clone(), stamps, probes: vec![] },
+                demand_image: None,
+            };
+            let entry = NewEntry { key: front_graph_key(identity), kind: KIND_FRONT_GRAPH, payload: encode_front_graph(&graph, images.tree.as_ref()) };
+            crate::store::append(&front_graph_path(&images.dir, identity), vec![entry], true).unwrap();
+            images.certified_for_boot(&[], true)
+        };
+        assert!(validate(), "unchanged external inputs certify");
+        std::fs::write(&file, "new").unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(mtime).unwrap();
+        assert!(!validate(), "a same-length edit with the same mtime must miss");
+        std::fs::write(&file, "old").unwrap();
+        std::fs::write(external.join("added"), "").unwrap();
+        assert!(!validate(), "a changed directory listing must miss");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn warm_validation_is_by_stat_and_racy_edits_are_caught() {
@@ -12607,7 +12962,11 @@ mod cold_tests {
             return;
         }
 
-        let images = FrontImages::open_in(&root, true).unwrap();
+        // Certify only the root source; its sibling module remains an external input.
+        let roots = [source.to_str().unwrap()];
+        let tree = Some(([7; 32], roots.as_slice()));
+        let images = FrontImages::open_in_with_tree(&root, true, tree).unwrap();
+        let tree_restore = || crate::run::restore_boot_front_with_tree(sess, &root, &pre, tree, true);
         std::fs::write(&source, "pub mod value;").unwrap();
         std::fs::write(&module, "pub fn first() {}").unwrap();
         let cold = || {
@@ -12642,6 +13001,21 @@ mod cold_tests {
             .env("RELAX_TEST_EMBEDDED_BOOT_DIR", &dir).env("RELAX_WHY", dir.join("warm")));
         assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "warm boot child: {}", String::from_utf8_lossy(&output.stderr));
+
+        let next = Some(([8; 32], roots.as_slice()));
+        assert!(crate::run::restore_boot_front_with_tree(sess, &root, &pre, next, false).is_ok(), "full stamp validation can accept an unchanged desktop tree");
+        assert!(crate::run::restore_boot_front_with_tree(sess, &root, &pre, next, true).is_err(), "packed timestamps cannot certify another tree generation");
+        std::fs::remove_file(&source).unwrap();
+        let phases = std::sync::Mutex::new(Vec::new());
+        crate::run::restore_boot_front_with_progress(sess, &root, &pre, tree, true, &|name| {
+            phases.lock().unwrap().push(name.to_string());
+        }).expect("the trusted root source needs no stat");
+        assert_eq!(phases.into_inner().unwrap(), ["crate stores", "Program", "Tcx", "prefix records", "definitions"]);
+        assert!(restore().is_err(), "ordinary restore detects the missing file");
+        std::fs::remove_file(&module).unwrap();
+        assert!(tree_restore().is_err(), "a sibling outside the certified roots still needs its source");
+        std::fs::write(&source, "pub mod value;").unwrap();
+        std::fs::write(&module, "pub fn first() {}").unwrap();
 
         // Publish a damaged generation and validate it in a different store epoch.
         crate::store::set_epoch(2);
@@ -14066,6 +14440,8 @@ mod data_tests {
             image: None,
             image_ids: None,
             prelinked_bits: Vec::new(),
+            manifest_prefetch: None,
+            front_memo: None,
             image_rewrite: false,
             manifest_done: false,
             manifest_len: 0,
@@ -14076,6 +14452,7 @@ mod data_tests {
             written_ids: None,
             image_built: None,
             replaced: Vec::new(),
+            tier_upgraded: Vec::new(),
             loaded_bits: std::sync::OnceLock::new(),
             startup_ids: std::sync::OnceLock::new(),
             image_kept: None,
@@ -15711,6 +16088,9 @@ mod data_tests {
     #[test]
     fn front_record_writes_host_files_into_own_stores() {
         isolated_test!(front_record_writes_host_files_into_own_stores);
+        // Keep writes and reads in one known epoch so only explicit checksum verification
+        // can catch the corrupt part reference below.
+        crate::store::set_epoch(1);
         let options = &crate::options::Options::default();
         let sess = &std::sync::Arc::new(crate::Session::default());
         let (root, mut prog, pre) = front_fixture(sess, "host");
@@ -15749,6 +16129,16 @@ mod data_tests {
             crate::front::verify_file(&u.prog.files[ci], restored);
             if ci < 2 { assert!(restored.part.get().unwrap().toks.is_mapped()); }
         }
+        // An unreadable/truncated present part reference must reject the entire file restore
+        // (returning `fp_only`) rather than silently restoring the file without its lazy part.
+        let part_key = Cache::front_part_key(&pre[0].root, u.prog.files[0].source_hash(&pre[0].root));
+        let mut st = Store::open(&c.crate_path[0]).unwrap();
+        let part_ix = st.index.binary_search_by_key(&part_key, |e| e.key).unwrap();
+        st.index[part_ix].len = st.index[part_ix].len.saturating_sub(1);
+        assert!(st.get_at(part_ix, part_key).is_some(), "the current-epoch reference passes the initial lookup");
+        let why = std::cell::Cell::new("");
+        let damaged = images.candidate_of(options, &pre[0], &[], &std::sync::Arc::new(st), &why, None).unwrap();
+        assert!(damaged.fp_only && damaged.files.is_empty(), "a corrupt part must force a reparse");
         // Identical length is insufficient: even one changed source byte rejects the record.
         std::fs::write(&pre[0].root, "pub fn value() -> u32 { 8 }").unwrap();
         let why = std::cell::Cell::new("");
@@ -19053,6 +19443,13 @@ pub(crate) mod tests {
             }
         }) };
         assert_eq!(n, 2);
+        let c = u.cache.as_ref().unwrap();
+        let record = c.defer_record_as(&u, ids[0], bodies[0].as_slice(), relocs.as_slice(), &[][..], RecKind::O2, None).unwrap();
+        assert_eq!(c.startup_tier_upgrades(), 0);
+        u.defer_cache_record(record);
+        assert_eq!(unsafe { crate::jit::startup_tier_upgrades(&mut *u) }, 1,
+            "the startup query must drain the worker's queued O2 replacement of a pre-present slot");
+        assert_eq!(unsafe { crate::jit::startup_tier_upgrades(&mut *u) }, 1, "an empty drain keeps the count stable");
         drop(u.cache.take());
         std::fs::remove_dir_all(dir).unwrap();
     }

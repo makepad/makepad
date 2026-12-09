@@ -2037,6 +2037,8 @@ pub fn exit_tid() -> u64 {
     EXIT_TID.load(Ordering::Acquire)
 }
 
+pub(crate) fn exit_active() -> bool { EXIT_TID.load(Ordering::Acquire) != 0 }
+
 /// The request being served is the exit's (the exiting thread's or its helper's).
 pub fn serving_exit() -> bool {
     let from = serving().1;

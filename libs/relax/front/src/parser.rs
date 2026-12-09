@@ -6846,11 +6846,85 @@ pub type HygCtxt = Vec<u32>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpnKind { Root, LocalRules, ExternalRules, Builtin }
 
+/// Per-lazy-body flags, sorted by token index. A certified image keeps its word
+/// pairs mapped. Reading a row never requires allocating or decoding the others.
+#[derive(Debug)]
+pub enum LazyFlags {
+    Owned(Box<[(u32, u16)]>),
+    Mapped(&'static [u32]),
+}
+
+impl LazyFlags {
+    pub fn len(&self) -> usize {
+        match self { Self::Owned(rows) => rows.len(), Self::Mapped(words) => words.len() / 2 }
+    }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub fn get(&self, index: usize) -> Option<(u32, u16)> {
+        match self {
+            Self::Owned(rows) => rows.get(index).copied(),
+            Self::Mapped(words) => {
+                let row = words.get(index.checked_mul(2)?..)?.get(..2)?;
+                Some((row[0], row[1].try_into().ok()?))
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (u32, u16)> + '_ {
+        // Keep individual lookups lazy. A whole-section consumer gets no rows if the
+        // mapping cannot be decoded, including a partial final pair.
+        let len = match self {
+            Self::Owned(rows) => rows.len(),
+            Self::Mapped(words) => {
+                let (rows, tail) = words.as_chunks::<2>();
+                if tail.is_empty() && rows.iter().all(|row| u16::try_from(row[1]).is_ok()) { rows.len() } else { 0 }
+            }
+        };
+        (0..len).map(|i| match self {
+            Self::Owned(rows) => rows[i],
+            Self::Mapped(words) => (words[i * 2], words[i * 2 + 1] as u16),
+        })
+    }
+}
+
+impl PartialEq for LazyFlags {
+    fn eq(&self, other: &Self) -> bool { self.iter().eq(other.iter()) }
+}
+
+type Registry = Option<std::sync::Arc<SourceRegistry>>;
+
+/// Most files need no source registry. An image with snapshots opens its registry
+/// once, when a diagnostic, macro expansion or body first asks for it.
+pub enum FileSources {
+    Ready(Registry),
+    Deferred(Box<std::sync::LazyLock<Registry, Box<dyn FnOnce() -> Registry + Send + Sync>>>),
+}
+
+impl FileSources {
+    pub fn deferred(open: impl FnOnce() -> Registry + Send + Sync + 'static) -> Self {
+        Self::Deferred(Box::new(std::sync::LazyLock::new(Box::new(open))))
+    }
+}
+
+impl std::ops::Deref for FileSources {
+    type Target = Registry;
+    fn deref(&self) -> &Registry {
+        match self { Self::Ready(reg) => reg, Self::Deferred(reg) => reg }
+    }
+}
+
+impl std::ops::DerefMut for FileSources {
+    fn deref_mut(&mut self) -> &mut Registry {
+        if let Self::Deferred(reg) = self { *self = Self::Ready((***reg).clone()); }
+        match self { Self::Ready(reg) => reg, Self::Deferred(_) => unreachable!() }
+    }
+}
+
 /// A parsed file that owns its source, tokens and tree.
 pub struct ParsedFile {
     /// the file's source followed by the text of its macro expansions
     pub src: FileSrc,
-    pub toks: crate::packed::PackedToks,
+    pub toks: crate::compact_toks::FileToks,
     /// Initial lexer token count and the surviving parser edits to that prefix.
     pub authored_n: u32,
     pub authored_patches: Box<[(u32, Tok)]>,
@@ -6871,7 +6945,7 @@ pub struct ParsedFile {
     pub token_origins: Table<Origins>,
     /// Whole-file TokenStream input: diagnostics use authored origins.
     pub token_input: bool,
-    pub sources: Option<std::sync::Arc<SourceRegistry>>,
+    pub sources: FileSources,
     /// macro_rules expansion regions with their macro's definition position (Parser::rules_exp;
     /// u32::MAX: defined in another file) and the definition's edition
     pub rules_exp: Table<Rules>,
@@ -6898,7 +6972,7 @@ pub struct ParsedFile {
     /// `T::LazyBody` tokens, which parse_part lexes when it parses them.
     pub skeleton_lex: bool,
     /// Per `T::LazyBody` token: its index and its body's `skip_body::SB_*` flags, by index.
-    pub lazy_flags: Box<[(u32, u16)]>,
+    pub lazy_flags: LazyFlags,
 }
 
 /// The regions of a file's text that were copied from another text and count their lines from
@@ -7396,6 +7470,10 @@ impl std::fmt::Debug for PartBodies {
 pub type BodyResult = Result<(BlockId, [u32; 4]), String>;
 
 impl ParsedFile {
+    pub fn lazy_flags(&self) -> &LazyFlags { &self.lazy_flags }
+    pub fn token_origins(&self) -> &Table<Origins> { &self.token_origins }
+    pub fn sources(&self) -> Option<&std::sync::Arc<SourceRegistry>> { self.sources.as_ref() }
+
     /// Whether the fn item at `item_lo` with its body at `body_lo` returns an `impl Trait`.
     pub fn returns_impl(&self, item_lo: u32, body_lo: u32) -> bool {
         // `impl Trait` in the return type: callers' types are the body's. (In an argument the
@@ -7479,7 +7557,7 @@ impl ParsedFile {
 
     /// Warm images use private source IDs until publication into their Program's registry.
     pub fn bind_sources(&mut self, path: &str, sources: &std::sync::Arc<SourceRegistry>) -> Result<(), String> {
-        let Some(old) = &self.sources else { return Ok(()); };
+        let Some(old) = &*self.sources else { return Ok(()); };
         if std::sync::Arc::ptr_eq(old, sources) { return Ok(()); }
         let mut ids = crate::fxhash::HashMap::default();
         for origin in self.token_origins.iter().chain(self.parts().flat_map(|p| p.token_origins.iter())) {
@@ -7503,7 +7581,7 @@ impl ParsedFile {
             let authored = self.src.with_authored(self.src_len as usize, |b| std::sync::Arc::<[u8]>::from(b));
             sources.register(path, authored)?;
         }
-        self.sources = Some(sources.clone());
+        *self.sources = Some(sources.clone());
         Ok(())
     }
 
@@ -8372,7 +8450,7 @@ fn parse_owned_attempt(sess: &std::sync::Arc<crate::Session>, mut src: Vec<u8>, 
     };
     src.reserve_exact(ext.len());
     src.extend_from_slice(&ext);
-    let mut pf = ParsedFile { src: src.into(), toks, authored_n, authored_patches, ast, edition, exp_map: Table::from_rows(&exp_map), line_starts: std::sync::OnceLock::new(), src_len, source_hash: Default::default(), numbering: Default::default(), tok_origin: Table::from_rows(&tok_origin), token_origins: Table::from_rows(&token_origins), token_input, sources, rules_exp: Table::from_rows(&rules_exp), body_origin: Table::from_rows(&body_origin), meta_origin: Table::from_rows(&meta_origin), pm_editions: Table::from_rows(&pm_editions), lazy: lazy.into(), part: std::sync::OnceLock::new(), impl_heads: std::sync::OnceLock::new(), image: None, sink: None, line_origins, skeleton_lex, lazy_flags };
+    let mut pf = ParsedFile { src: src.into(), toks: toks.into(), authored_n, authored_patches, ast, edition, exp_map: Table::from_rows(&exp_map), line_starts: std::sync::OnceLock::new(), src_len, source_hash: Default::default(), numbering: Default::default(), tok_origin: Table::from_rows(&tok_origin), token_origins: Table::from_rows(&token_origins), token_input, sources: FileSources::Ready(sources), rules_exp: Table::from_rows(&rules_exp), body_origin: Table::from_rows(&body_origin), meta_origin: Table::from_rows(&meta_origin), pm_editions: Table::from_rows(&pm_editions), lazy: lazy.into(), part: std::sync::OnceLock::new(), impl_heads: std::sync::OnceLock::new(), image: None, sink: None, line_origins, skeleton_lex, lazy_flags: LazyFlags::Owned(lazy_flags) };
     pf.shrink();
     Ok((pf, used))
 }
@@ -8438,7 +8516,7 @@ pub fn parse_part(pf: &ParsedFile, cfg: &crate::cfg::CfgSet) -> (FilePart, Ast) 
     // and spans of macro output map through them to call sites), its tokens and expansion
     // tables -- all read in place; the parse keeps only what its own expansions append
     let n_src = pf.src_len as usize;
-    let mut p = Parser::new(sess, &pf.src[..n_src], &pf.toks, pf.edition);
+    let mut p = Parser::new(sess, &pf.src[..n_src], &*pf.toks, pf.edition);
     p.ext = lazy_bodies::Seg::on(&pf.src[n_src..]);
     p.exp_map = OSeg::on(&pf.exp_map);
     p.tok_origin = OSeg::on(&pf.tok_origin);
@@ -8781,6 +8859,14 @@ mod diagnostic_tests {
 
     /// relax issue 111: a cfg predicate inside configured-out code is never evaluated, so its
     /// shape is not checked either (rustc only needs the stripped code to parse).
+    #[test]
+    fn malformed_mapped_lazy_flags_have_no_decoded_rows() {
+        let flags = LazyFlags::Mapped(&[11, 0, 17, u32::MAX]);
+        assert_eq!(flags.get(1), None);
+        assert_eq!(flags.iter().next(), None);
+        assert_eq!(LazyFlags::Mapped(&[11]).iter().len(), 0);
+    }
+
     #[test]
     fn cfg_predicates_inside_configured_out_code_are_not_checked() {
         let sess = &std::sync::Arc::new(crate::Session::default());
@@ -9173,7 +9259,7 @@ mod skeleton_tests {
         // a direct lazy parse: the skeleton lex and its flags
         let (direct, _) = parse_owned_input(sess, src.to_vec(), None, 2021, scope(), "test", Some(ctx()), true, None, None).unwrap();
         assert!(direct.skeleton_lex, "a direct lazy parse lexes a skeleton");
-        assert_eq!(direct.lazy_flags, flags);
+        assert!(direct.lazy_flags.iter().eq(flags.iter().copied()));
         assert_eq!(deferred(&direct), [true, true]);
         // not lazy, or through parse_owned_ctx: the full lex
         let (eager, _) = parse_owned_input(sess, src.to_vec(), None, 2021, scope(), "test", Some(ctx()), false, None, None).unwrap();
@@ -9187,6 +9273,6 @@ mod skeleton_tests {
         assert_eq!(threaded.lazy_flags.iter().map(|f| f.1).collect::<Vec<_>>(), marked.iter().map(|m| m.flags).collect::<Vec<_>>());
         // rows without flags: each body scanned once, the same flags as the lex's
         let (scanned, _) = parse_owned_input(sess, src.to_vec(), Some(crate::lexer::LexToks::from_aos(&rows)), 2021, scope(), "test", Some(ctx()), true, None, None).unwrap();
-        assert_eq!(scanned.lazy_flags, flags);
+        assert!(scanned.lazy_flags.iter().eq(flags.iter().copied()));
     }
 }

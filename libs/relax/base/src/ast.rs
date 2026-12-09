@@ -1973,6 +1973,60 @@ pub const ARENAS: usize = 57;
 /// The features whose syntax the parser records in `Ast::gated_syntax`.
 pub const GATED_SYNTAX: &[&str] = &["default_field_values", "async_trait_bounds", "stmt_expr_attributes", "closure_track_caller", "coroutines"];
 
+/// A parse owns its (feature, position) rows. A certified image keeps the
+/// corresponding (feature index, position) words mapped until the first query.
+#[derive(Clone, Default)]
+pub struct GatedSyntax {
+    words: &'static [u32],
+    rows: std::sync::OnceLock<Vec<(&'static str, u32)>>,
+}
+
+impl GatedSyntax {
+    /// Validates every `(feature index, position)` pair up front while keeping the
+    /// decoded vector deferred until the first query, so corruption fails restore.
+    pub fn mapped_from_dir(words: &'static [u32]) -> Option<Self> {
+        let (pairs, tail) = words.as_chunks::<2>();
+        if !tail.is_empty() || pairs.iter().any(|&[id, _]| (id as usize) >= GATED_SYNTAX.len()) {
+            return None;
+        }
+        Some(Self { words, rows: Default::default() })
+    }
+
+    pub fn decode(words: &[u32]) -> Option<Vec<(&'static str, u32)>> {
+        let (pairs, tail) = words.as_chunks::<2>();
+        if !tail.is_empty() { return None; }
+        pairs.iter().map(|&[id, pos]| Some((*GATED_SYNTAX.get(id as usize)?, pos))).collect()
+    }
+
+    pub fn len(&self) -> usize { self.rows.get().map_or(self.words.len() / 2, Vec::len) }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    fn materialize(&self) -> &Vec<(&'static str, u32)> {
+        self.rows.get_or_init(|| Self::decode(self.words).unwrap_or_default())
+    }
+}
+
+impl From<Vec<(&'static str, u32)>> for GatedSyntax {
+    fn from(rows: Vec<(&'static str, u32)>) -> Self { Self { words: &[], rows: rows.into() } }
+}
+
+// AST comparisons used by parse verification format both trees with Debug.
+impl std::fmt::Debug for GatedSyntax {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.materialize().fmt(f) }
+}
+
+impl std::ops::Deref for GatedSyntax {
+    type Target = Vec<(&'static str, u32)>;
+    fn deref(&self) -> &Self::Target { self.materialize() }
+}
+
+impl std::ops::DerefMut for GatedSyntax {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.materialize();
+        self.rows.get_mut().unwrap()
+    }
+}
+
 /// Where a tree being built stood (Ast::mark), for Ast::undo_to.
 #[derive(Debug, Clone, Copy)]
 pub struct AstMark {
@@ -2088,7 +2142,7 @@ pub struct AstCold {
     /// syntax the parser met that a feature gates, wherever it is written (cfg'd-out code and
     /// macro arguments included; rustc ParseSess::gated_spans): (feature, position). The
     /// feature is one of `GATED_SYNTAX` (a front image stores its index).
-    pub gated_syntax: Vec<(&'static str, u32)>,
+    pub gated_syntax: GatedSyntax,
 }
 
 #[derive(Debug, Default)]
@@ -2180,7 +2234,7 @@ impl Ast {
 
     #[inline]
     pub fn gated_syntax(&self) -> &[(&'static str, u32)] {
-        self.cold().map_or(&[], |c| &c.gated_syntax)
+        self.cold().filter(|c| !c.gated_syntax.is_empty()).map_or(&[], |c| &c.gated_syntax)
     }
 
     pub fn push_gated_syntax(&mut self, feature: &'static str, pos: u32) {
@@ -2654,7 +2708,7 @@ impl Ast {
     }
     /// Where this tree stands while it is built: a look-ahead parse is undone to it (undo_to).
     pub fn mark(&self) -> AstMark {
-        AstMark { had_cold: self.cold.is_some(), ends: self.ends(), root_attrs: self.root_attrs.len(), root_items: self.root_items.len(), stmt_attrs: self.cold().map_or(0, |c| c.stmt_attrs.len()), gated_syntax: self.gated_syntax().len() }
+        AstMark { had_cold: self.cold.is_some(), ends: self.ends(), root_attrs: self.root_attrs.len(), root_items: self.root_items.len(), stmt_attrs: self.cold().map_or(0, |c| c.stmt_attrs.len()), gated_syntax: self.cold().map_or(0, |c| c.gated_syntax.len()) }
     }
     /// Takes away everything added since `m` (a parse that must leave no trace): every arena
     /// ends where it ended then, so what is parsed next gets the ids it would have had.
@@ -2679,7 +2733,7 @@ impl Ast {
                     let AstCold { $($f,)* stmt_attrs, gated_syntax } = c;
                     $($f.truncate(len($i));)*
                     stmt_attrs.truncate(m.stmt_attrs);
-                    gated_syntax.truncate(m.gated_syntax);
+                    if gated_syntax.len() > m.gated_syntax { gated_syntax.truncate(m.gated_syntax); }
                 }};
             }
             cold_arenas!(cold);
@@ -2701,7 +2755,7 @@ impl Ast {
         let cold = self.cold().map_or(0, |c| {
             macro_rules! bytes { ($($f:ident: $i:literal,)*) => { 0 $(+ c.$f.heap_bytes())* }; }
             std::mem::size_of::<AstCold>() + cold_arenas!(bytes) + c.stmt_attrs.heap_bytes()
-                + c.gated_syntax.capacity() * std::mem::size_of::<(&str, u32)>()
+                + c.gated_syntax.rows.get().map_or(0, Vec::capacity) * std::mem::size_of::<(&str, u32)>()
         });
         (hot as u64, (cold + self.base.0.as_deref().map_or(0, std::mem::size_of_val)) as u64)
     }
@@ -2729,7 +2783,7 @@ impl Ast {
                 true $(&& c.$f.is_empty())*
             }}; }
             shrink_arena(&mut c.stmt_attrs);
-            shrink_vec(&mut c.gated_syntax);
+            if let Some(rows) = c.gated_syntax.rows.get_mut() { shrink_vec(rows); }
             if cold_arenas!(cold) && c.stmt_attrs.is_empty() && c.gated_syntax.is_empty() {
                 self.cold = None;
             }
@@ -2788,6 +2842,24 @@ mod tests {
         assert_eq!(ast.exprs.vec_mut().capacity(), small_cap);
         assert_eq!(ast.stmts.vec_mut().capacity(), 1);
         assert!(ast.cold().is_none() && ast.base.0.is_none());
+
+        ast.cold_mut().gated_syntax = GatedSyntax::mapped_from_dir(&[0, 7]).unwrap();
+        let mark = ast.mark();
+        let before = ast.heap_bytes();
+        ast.shrink();
+        ast.undo_to(&mark);
+        let mapped = &ast.cold().unwrap().gated_syntax;
+        let mut copy = mapped.clone();
+        copy.push(("coroutines", 11));
+        assert_eq!(&copy[..], &[("default_field_values", 7), ("coroutines", 11)]);
+        assert!(mapped.rows.get().is_none(), "bookkeeping and mutating a clone keep the original lazy");
+        assert_eq!(ast.gated_syntax(), &[("default_field_values", 7)]);
+        assert!(ast.heap_bytes().1 > before.1, "the decoded gate vector is counted");
+        assert!(GatedSyntax::mapped_from_dir(&[0, 7, u32::MAX, 11]).is_none(),
+            "a bad feature index must be refused up front rather than silently dropped");
+        ast.push_gated_syntax("coroutines", 13);
+        ast.undo_to(&mark);
+        assert_eq!(ast.gated_syntax(), &[("default_field_values", 7)]);
     }
 
     #[test]

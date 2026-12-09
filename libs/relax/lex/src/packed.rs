@@ -378,11 +378,19 @@ impl PackedToks {
         builder.finish()
     }
 
-    /// An array stored by `words()`; None when the words are not a whole array.
+    /// An array stored by `words()`; None when the words are not a whole, valid array.
     pub fn mapped(words: &'static [u32]) -> Option<Self> {
         let (n, ne) = (*words.first()? as usize, *words.get(1)? as usize);
         let nb = n.div_ceil(BLOCK);
-        if words.len() != 2 + nb + n + 2 * ne { return None; }
+        let rows_start = 2usize.checked_add(nb)?;
+        let esc_start = rows_start.checked_add(n)?;
+        let total = esc_start.checked_add(ne.checked_mul(2)?)?;
+        if words.len() != total { return None; }
+        let max_kind = T::LazyBody as u32;
+        for &row in &words[rows_start..esc_start] {
+            if (row & 0x7f) > max_kind { return None; }
+            if row & ESCAPE != 0 && (row >> 8) as usize >= ne { return None; }
+        }
         let (bases, rows, esc) = Self::pointers(words, n, nb);
         Some(Self { n, bases, rows, esc, store: Store::Mapped(words) })
     }
@@ -763,5 +771,22 @@ mod tests {
         let bad_starts: &'static [u32] = Box::leak(vec![20, 10].into_boxed_slice());
         let bad_meta: &'static [u32] = Box::leak(vec![2, 0, 2, 2].into_boxed_slice());
         assert!(PackedToks::sparse(120, bad_starts, bad_meta, ret2, prov).is_none());
+    }
+
+    #[test]
+    fn mapped_rejects_corrupt_kind_and_oob_escape() {
+        let valid = PackedToks::encode(&[Tok { kind: T::Ident, lo: 0, hi: 300 }]);
+        assert_eq!(valid.words()[0], 1);
+        assert_eq!(valid.words()[1], 1);
+        // Corrupt kind tag past T::LazyBody must be rejected before transmute.
+        let mut bad_kind = valid.words().to_vec();
+        bad_kind[3] = (bad_kind[3] & !0x7f) | ((T::LazyBody as u32) + 1);
+        assert!(PackedToks::mapped(Box::leak(bad_kind.into_boxed_slice())).is_none());
+        // Out-of-bounds escape index (>= ne) must be rejected before raw pointer read.
+        let mut bad_esc = valid.words().to_vec();
+        bad_esc[3] = (T::Ident as u32) | ESCAPE | (1u32 << 8);
+        assert!(PackedToks::mapped(Box::leak(bad_esc.into_boxed_slice())).is_none());
+        // Overflowing escape table count must be rejected safely.
+        assert!(PackedToks::mapped(Box::leak(vec![0u32, u32::MAX].into_boxed_slice())).is_none());
     }
 }

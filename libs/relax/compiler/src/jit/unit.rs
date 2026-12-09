@@ -192,6 +192,7 @@ pub(super) fn const_eval_to_valtree(context: usize, _env: crate::tcx::TypingEnv,
 
 /// A unit's reservation and tables, made from its program before the unit is (Unit::alloc_tables).
 pub(crate) struct UnitTables {
+    staging_gate: Option<std::sync::Arc<HydrateGate>>,
     no_codegen: bool,
     w32: bool,
     exec_base: u64,
@@ -246,6 +247,244 @@ impl Unit {
         let provided = Unit::prepare_provided(&mut prog, core_crate);
         let tables = Unit::alloc_tables(&prog, core_crate, &provided);
         Unit::assemble(prog, tcx, core_crate, provided, tables)
+    }
+
+    pub fn new_code_only(session: &std::sync::Arc<crate::Session>, routes_allocator: bool) -> Box<Unit> {
+        assert!(!session.options.no_codegen, "Unit::new_code_only does not support no_codegen");
+        owner::start();
+        let prog = Program::new(session);
+        let tables = Unit::alloc_tables(&prog, 0, &[]);
+        let mut u = Unit::assemble(prog, Tcx::new(), 0, Vec::new(), tables);
+        u.routes_allocator = routes_allocator;
+        u.front.linked_start.store(true, Ordering::Relaxed);
+        u.front.alive.store(false, Ordering::Release);
+        u.hydrate = crate::zone_alloc::kept_with(|| std::sync::Arc::new(HydrateGate::deferred()));
+        u
+    }
+
+    fn new_staging(
+        prog: Program, tcx: Tcx, core_crate: u32, provided: Vec<(u32, crate::provided::ProvidedCrate)>,
+        provided_types: HashMap<DefId, u64>, provided_offsets: HashMap<DefId, &'static [u64]>,
+        provided_layout_reasons: HashMap<DefId, String>, opaque_layouts: HashMap<DefId, (u32, u32)>,
+        check_layouts: Vec<(DefId, u32, u32, String, &'static [u64], &'static [u64])>, handles: HandleLayouts,
+        gate: std::sync::Arc<HydrateGate>, total_slots: usize,
+    ) -> Box<Unit> {
+        let tables = UnitTables {
+            staging_gate: Some(gate), no_codegen: false, w32: prog.ptr_bytes == 4,
+            exec_base: 0, exec_size: 0, data_base: 0, data_size: 0, rw_base: 0, rw_size: 0,
+            provided_types, provided_offsets, provided_layout_reasons, opaque_layouts, check_layouts, handles,
+            slots: Box::new(relax_backend::rir::SlotTable::new(8, 8, 8, 8)),
+            fns: crate::conc::AppendVec::with_capacity(u32::MAX as usize + 1),
+            fn_map: crate::conc::MemoMap::new_kept(17), syms: crate::syms::Syms::empty_staging(),
+        };
+        let u = Self::assemble(prog, tcx, core_crate, provided, tables);
+        u.fns.extend_par(total_slots, 1, |_| FnEntry::new_unnamed(0, 0));
+        u
+    }
+
+    /// Attaches a restored compiler front to the native code already running in this unit.
+    ///
+    /// # Safety
+    /// The single hydrator keeps `up` and its snapshot storage live through this call.
+    /// The program, types, provided crates, and cache belong to the same restored session.
+    pub unsafe fn attach_hydrated_front(
+        up: *mut Unit, mut prog: Program, tcx: Tcx, core_crate: u32,
+        provided: Vec<(u32, crate::provided::ProvidedCrate)>, mut cache: crate::cache::Cache,
+    ) -> Result<(), String> {
+        let gate = (*up).hydrate.clone();
+        let attach = || -> Result<(), String> {
+            let mut b = gate.take_bindings().ok_or("missing snapshot bindings")?;
+            b.verify_tail()?;
+            let reload = crate::cache::code_snap::reload_metadata(&mut b)?;
+            let ids = crate::cache::ImageIds::for_snapshot(&b)?;
+            if !std::sync::Arc::ptr_eq(&prog.session, &(*up).session) {
+                return Err("snapshot unit and hydrated program have different sessions".into());
+            }
+            if (*up).routes_allocator != provided.iter().any(|(_, pc)| pc.runs_in_program()) {
+                return Err("snapshot allocator routing disagrees with the provided crates".into());
+            }
+            for &(id, _) in &provided {
+                prog.crates.get_mut(id as usize).ok_or("invalid provided crate in hydrated program")?.rustc_laid = true;
+            }
+            let (types, opaque, checks, handles, reasons) = provided_type_tables(&prog, &provided);
+            let types = crate::zone_alloc::kept_clone(&types);
+            let reasons = crate::zone_alloc::kept_clone(&reasons);
+            let offsets = crate::zone_alloc::kept_with(|| handles.iter()
+                .filter(|(d, ..)| prog.def(*d).kind == DefKind::Struct)
+                .map(|(d, _, _, offs, _)| (*d, *offs)).collect());
+            let total_slots = b.total_slots as usize;
+            let mut staging = Self::new_staging(prog, tcx, core_crate, provided, types, offsets, reasons,
+                opaque, checks, handles, gate.clone(), total_slots);
+            cache.decode_snapshot_slots(&mut staging, ids)?;
+            let result = owner::call(owner::Class::Program, || {
+                let _front = front_write();
+                let u = &mut *up;
+                if u.fns.len() != total_slots {
+                    return Err(format!("expected {total_slots} code-only slots at hydration, found {}", u.fns.len()));
+                }
+                u.install_staging(&mut staging, total_slots)?;
+                u.bind_snapshot_defs(&mut b, &mut cache)?;
+                cache.bind_snapshot_state_post_decode(u, &b)?;
+                u.set_cache(cache);
+                crate::cache::code_snap::attach_reload(u, &b, reload);
+                set_shared_front(u, core_crate);
+                let mut arm_verdicts = Vec::with_capacity(b.slot_tiers.len());
+                let mut provisional_ids = Vec::new();
+                let mut hot_twins = Vec::new();
+                for t in &b.slot_tiers {
+                    let f = &u.fns[t.slot_id as usize];
+                    if f.alias_of.is_some() { continue; }
+                    let (base, o3, provisional) = crate::cache::code_snap::tier_flags(t.tier);
+                    let cache_ref = u.cache.as_ref().unwrap();
+                    let verdict = crate::cache::code_snap::slot_verdict(cache_ref, t.slot_id, t.entry_key, t.tier);
+                    arm_verdicts.push((t.slot_id, f.code, verdict, base, o3));
+                    if let Some(level) = provisional { provisional_ids.push((t.slot_id, level)); }
+                    if o3 && matches!(f.key, FnKey::Plain(_)) { hot_twins.push(t.slot_id); }
+                }
+                // Arm tier counters without adding snapshot slots to PRELINKED_AHEAD: init-only
+                // functions already ran before hydration armed them and must not read as uncalled.
+                u.arm_counters_inner(&arm_verdicts, false);
+                super::note_linked_provisional_batch(u, &provisional_ids);
+                for id in hot_twins { super::twin_stored_at_startup(u, id); }
+                crate::jit::spec_seed_manifest(up);
+                gate.mark_ready();
+                // An urgent miss may have completed hydration before the first present.
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if first_present_seen() { o2_release_later(); }
+                startup_wake();
+                Ok(())
+            });
+            drop(staging);
+            result
+        };
+        attach().inspect_err(|err| gate.mark_failed(err.clone()))
+    }
+
+    fn install_staging(&mut self, staged: &mut Unit, total_slots: usize) -> Result<(), String> {
+        use std::mem::swap;
+        if let Some(id) = (0..total_slots).find(|&i| !matches!(self.fns[i].key, FnKey::Glue(GLUE_UNNAMED, _))) {
+            return Err(format!("snapshot slot {id} already has an identity"));
+        }
+        let front = std::sync::Arc::get_mut(&mut staged.front).expect("private staging front");
+        if let Some(keys) = front.slot_keys.0.take() {
+            if let Err(keys) = self.front.slot_keys.0.set(keys) {
+                front.slot_keys.0 = std::sync::OnceLock::from(keys);
+                return Err("code-only front already has slot keys".into());
+            }
+        }
+        swap(&mut self.prog, &mut staged.prog);
+        swap(&mut self.tcx, &mut staged.tcx);
+        swap(&mut self.query_errors, &mut staged.query_errors);
+        self.bind_const_eval_provider();
+        self.core_crate = staged.core_crate;
+        self.web_target = staged.web_target;
+        swap(&mut self.provided, &mut staged.provided);
+        swap(&mut self.provided_types, &mut staged.provided_types);
+        swap(&mut self.provided_offsets, &mut staged.provided_offsets);
+        swap(&mut self.provided_layout_reasons, &mut staged.provided_layout_reasons);
+        self.provided_shared.take();
+        self.provided_static_index.take();
+        self.provided_std_same.take();
+        swap(&mut self.lay, &mut staged.lay);
+        swap(&mut self.fn_map, &mut staged.fn_map);
+        swap(&mut self.drop_plans, &mut staged.drop_plans);
+        swap(&mut self.unwind_drop_cache, &mut staged.unwind_drop_cache);
+        swap(&mut self.closure_owners, &mut staged.closure_owners);
+        swap(&mut self.core_path_cache, &mut staged.core_path_cache);
+        swap(&mut self.reload_slots, &mut staged.reload_slots);
+        for (i, src) in staged.fns.iter_mut().take(total_slots).enumerate() {
+            // Fault reporting reads the published name lock-free, even while hydration runs.
+            // Borrow only the identity fields. Code, counters and the name stay in place.
+            let dst = self.fns.element_ptr(i);
+            unsafe {
+                swap(&mut (*dst).key, &mut src.key);
+                (*dst).file = src.file;
+            }
+        }
+        self.push_staging_extra_slots(staged, total_slots);
+        if relax_codegen::exec_census::active() || crate::why::enabled() {
+            for (i, f) in self.fns.iter().enumerate() { self.note_slot_identity(i as u32, &f.key); }
+        }
+        Ok(())
+    }
+
+    fn push_staging_extra_slots(&self, staged: &mut Unit, total_slots: usize) {
+        let _create = self.fn_create.lock().unwrap_or_else(|e| e.into_inner());
+        for i in total_slots..staged.fns.len() {
+            // The maps already contain this ID. Publish its entry only once its lazy stub is live.
+            let mut entry = std::mem::replace(&mut staged.fns[i], FnEntry::new_unnamed(0, 0));
+            (entry.code, entry.code_len) = self.make_lazy_slot(i as u32);
+            self.fns.push(entry);
+        }
+    }
+
+    fn bind_snapshot_defs(&mut self, b: &mut SnapshotBindings, cache: &mut crate::cache::Cache) -> Result<(), String> {
+        use crate::syms::SymKind;
+        let decode = |cache: &mut crate::cache::Cache, u: &Unit, range, owned: &[u8]| {
+            cache.dec_def_bytes(u, b.def_bytes(range, owned)?)
+        };
+        let mut rebound = crate::fxhash::HashMap::default();
+        for (i, s) in b.statics.iter().enumerate() {
+            let def = decode(cache, self, s.def_enc_tail, &s.def_enc_owned)
+                .ok_or_else(|| format!("could not decode snapshot static {i}"))?;
+            let _kept = crate::zone_alloc::kept();
+            let sym = self.syms.intern(SymKind::Static(def), s.live_buf);
+            if self.syms.addr(sym) != s.live_buf || self.statics.insert(def, s.live_buf).is_some() {
+                return Err(format!("conflicting snapshot static {i}"));
+            }
+            if let Some(old) = s.unbound_sym {
+                self.syms.bind_snapshot_static(old, sym.id);
+                rebound.insert(old, sym.id);
+            }
+            self.front.consts.insert((def, Vec::new()), s.live_buf);
+            self.syms.insert_static_span(s.live_buf, def, s.size);
+            if let Some(addr) = s.initial_addr { self.rt_static_initials.insert(def, addr); }
+        }
+        for (i, t) in b.tls_places.iter().enumerate() {
+            let def = decode(cache, self, t.def_enc_tail, &t.def_enc_owned)
+                .ok_or_else(|| format!("could not decode snapshot TLS definition {i}"))?;
+            let _kept = crate::zone_alloc::kept();
+            let sym = self.syms.intern(SymKind::ThreadLocal(def), t.value);
+            let place = TlsPlace { sym, fixed: t.fixed, init: t.init };
+            if self.syms.value(sym) != t.value || self.tls_places.insert(def, place).is_some() {
+                return Err(format!("conflicting snapshot TLS place {i}"));
+            }
+            if let Some(old) = t.unbound_sym { rebound.insert(old, sym.id); }
+            self.front.tls.insert(def, place);
+        }
+        for f in &b.foreign_syms {
+            let def = decode(cache, self, f.def_enc_tail, &f.def_enc_owned)
+                .ok_or_else(|| format!("could not decode snapshot foreign symbol {}", f.sym_id))?;
+            if !matches!(self.syms.kind_ref(f.sym_id), Some(SymKind::Foreign(_) | SymKind::Missing(_))) {
+                return Err(format!("invalid snapshot foreign symbol {}", f.sym_id));
+            }
+            let _kept = crate::zone_alloc::kept();
+            self.syms.foreign_defs.lock().unwrap_or_else(|e| e.into_inner()).insert(f.sym_id, def);
+        }
+        self.syms.bind_snapshot_data_refs(&b.ro_addrs,&rebound);
+        for id in &mut b.resolved_snap_syms {
+            if let Some(&v) = rebound.get(id) { *id = v; }
+        }
+        if b.pc_files.is_some() || !b.site_paths.is_empty() {
+            let paths: crate::fxhash::HashMap<_,_> = self.prog.file_paths.iter().enumerate()
+                .map(|(i,p)| (p.as_str(),i as u32)).collect();
+            if let Some((files,names)) = &b.pc_files {
+                let f = files.keep.downcast_ref::<crate::cache::code_snap::SnapshotFiles>().ok_or("invalid snapshot file map")?;
+                let _ = f.translated.set(crate::zone_alloc::slots_with(|| names.iter()
+                    .map(|n| paths.get(n.as_str()).copied().unwrap_or(u32::MAX)).collect()));
+            }
+            let mut ix = self.site_ix.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+            for (i,s) in sites.iter_mut().enumerate() {
+                if let Some(file) = b.site_paths.get(&s.file).and_then(|n| paths.get(n.as_str())) {
+                    let locations = ix.get_mut(&s.msg).ok_or("missing snapshot site index")?;
+                    locations.remove(&(s.file,s.pos));
+                    s.file = *file;
+                    locations.insert((s.file,s.pos),i as u64);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `new`'s first step, the one that writes the program: binds the provided crates (their
@@ -354,7 +593,7 @@ impl Unit {
         // the program's own memory
         let syms = crate::syms::Syms::new(syms_base, rw_base, if w32 { crate::web32::alloc(crate::syms::SYM_CAP) } else { alloc_rw(crate::syms::SYM_CAP) });
         UnitTables {
-            no_codegen, w32, exec_base, exec_size, data_base, data_size, rw_base, rw_size,
+            staging_gate: None, no_codegen, w32, exec_base, exec_size, data_base, data_size, rw_base, rw_size,
             provided_types, provided_offsets, provided_layout_reasons, opaque_layouts, check_layouts, handles,
             slots, fns, fn_map, syms,
         }
@@ -370,13 +609,17 @@ impl Unit {
         let web_target = web_target_of(&prog, core_crate);
         let _mem = crate::memstat::tag(crate::memstat::Tag::Unit);
         let UnitTables {
-            no_codegen, w32, exec_base, exec_size, data_base, data_size, rw_base, rw_size,
+            staging_gate, no_codegen, w32, exec_base, exec_size, data_base, data_size, rw_base, rw_size,
             provided_types, provided_offsets, provided_layout_reasons, opaque_layouts, check_layouts, handles,
             slots, fns, fn_map, syms,
         } = tables;
         let misc = exec_base;
         let slots_ptr = relax_backend::rir::SlotsPtr(&*slots);
+        let staging = staging_gate.is_some();
         let unit = Unit {
+            staging,
+            hydrate: staging_gate.unwrap_or_else(|| crate::zone_alloc::kept_with(|| std::sync::Arc::new(HydrateGate::ready()))),
+            hydrate_fail_stub: 0,
             session: crate::zone_alloc::kept_with(|| prog.session.clone()),
             prog,
             tcx,
@@ -461,9 +704,9 @@ impl Unit {
             glue_end: 0,
             code_ended: crate::zone_alloc::kept_with(|| std::sync::Arc::new(AtomicBool::new(false))),
             #[cfg(windows)]
-            end_event: unsafe { os::win32::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) },
+            end_event: if staging { 0 } else { unsafe { os::win32::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) } },
             code_next: AtomicU64::new(misc),
-            code_end: exec_base + exec_size - os::mem::CODE_TAIL,
+            code_end: if staging { 0 } else { exec_base + exec_size - os::mem::CODE_TAIL },
             window_use: [const { AtomicU64::new(0) }; WIN_KINDS],
             first_code: AtomicU64::new(0),
             lean: AtomicBool::new(false),
@@ -496,7 +739,7 @@ impl Unit {
             sandbox: Default::default(),
             missing_stubs: Default::default(),
             global_asm: std::sync::OnceLock::new(),
-            tier1: {
+            tier1: if staging { None } else {
                 let t = Tier1Cfg::from_options(options);
                 TIER1_ENABLED.store(t.is_some(), Ordering::Relaxed);
                 t
@@ -513,7 +756,7 @@ impl Unit {
             devirt_unverified: HashMap::new(),
             hot_entry: 0,
             front: std::sync::Arc::new(FrontShared::new(&sess)),
-            wasm_export_id: crate::wasm_export::new_unit(),
+            wasm_export_id: if staging { 0 } else { crate::wasm_export::new_unit() },
             ctfe_fn_bodies: Default::default(),
             tier_regular_active: Default::default(),
             ahead_rss_cached: AtomicU64::new(0),
@@ -524,6 +767,14 @@ impl Unit {
             self_ptr: UnitPtr(std::ptr::null_mut()),
         };
         let mut u = crate::zone_alloc::kept_with(|| Box::new(unit));
+        if u.staging {
+            // A supplied Tcx can come from another unit. No executable provider or runtime
+            // pointers are available until the front is installed at the live address.
+            u.tcx.const_eval_provider = None;
+            u.check_provided_layouts(check_layouts, &handles);
+            u.initialize_type_context();
+            return u;
+        }
         #[cfg(unix)]
         crate::zone_alloc::kept_with(|| fork_locks::register(&u));
         if no_codegen {
@@ -590,6 +841,8 @@ impl Unit {
             let _ = (ps, pb, pi);
         } else {
             u.rt.panic_site = u.emit_code(&ps, "relax::panic_site");
+            let failure = panic_tramp(rt_hydrate_failed as *const () as usize as u64);
+            u.hydrate_fail_stub = u.emit_code(&failure, "relax::hydrate_failed");
             u.rt.panic_bounds = u.emit_code(&pb, "relax::panic_bounds");
             u.rt.panic_impl = u.emit_code(&pi, "relax::panic_impl");
             let rs = panic_tramp(rt_resume_unwind as *const () as usize as u64);
@@ -677,6 +930,22 @@ impl Unit {
         }
         // a call of a panic entry inlined into an invoked call's body unwinds into its pad
         relax_codegen::opt::set_unwind_hosts(vec![u.rs.panic_site, u.rs.panic_bounds, u.rs.panic_impl]);
+        u.check_provided_layouts(check_layouts, &handles);
+        u.self_ptr = UnitPtr(&mut *u as *mut Unit);
+        #[cfg(target_os = "android")]
+        u.slots.set_callable_hook(c_callable_hook, u.self_ptr.0 as usize);
+        u.initialize_type_context();
+        set_shared_front(&mut u, core_crate);
+        install_ice_hook();
+        ensure_altstack();
+        os::fault::install();
+        u
+    }
+
+    fn check_provided_layouts(
+        &mut self, check_layouts: Vec<(DefId, u32, u32, String, &'static [u64], &'static [u64])>,
+        handles: &HandleLayouts,
+    ) {
         // layouts normalize projections in field types (`struct P(<P as Flags>::Internal)`)
         // provided crates' trusted types: Relax's layout must be rustc's, else the type is used
         // through the crate's fns only (opaque) and the mismatch is reported
@@ -684,33 +953,32 @@ impl Unit {
             let probe = crate::layout::Layouts::new();
             let mut demoted = Vec::new();
             for (d, size, align, path, offs, enum_layout) in check_layouts {
-                let t = u.tcx.tys.intern(TyKind::Adt(d, crate::types::List::EMPTY, crate::types::RegionArgsId::EMPTY));
-                let l = probe.of(&crate::layout::LayoutCx::new(&u.prog), &u.tcx, t);
-                if let Some(reason) = crate::provided::layout_mismatch(&u.prog, &u.tcx, d, l, size, align, offs, enum_layout) {
+                let t = self.tcx.tys.intern(TyKind::Adt(d, crate::types::List::EMPTY, crate::types::RegionArgsId::EMPTY));
+                let l = probe.of(&crate::layout::LayoutCx::new(&self.prog), &self.tcx, t);
+                if let Some(reason) = crate::provided::layout_mismatch(&self.prog, &self.tcx, d, l, size, align, offs, enum_layout) {
                     eprintln!("relax: provided type {}: rustc lays it out in {} bytes (align {}, field offsets {:?}), Relax in {} (align {}, {:?}): opaque, used through the crate's fns only", path, size, align, offs, l.size, l.align, l.fields);
                     demoted.push((d, size, align));
-                    crate::zone_alloc::kept_with(|| u.provided_layout_reasons.insert(d, crate::zone_alloc::kept_clone(&reason)));
+                    crate::zone_alloc::kept_with(|| self.provided_layout_reasons.insert(d, crate::zone_alloc::kept_clone(&reason)));
                 }
             }
             for (d, size, align) in demoted {
-                u.lay.opaque.insert(d, (size, align));
-                crate::zone_alloc::kept_with(|| u.provided_types.insert(d, 0));
+                self.lay.opaque.insert(d, (size, align));
+                crate::zone_alloc::kept_with(|| self.provided_types.insert(d, 0));
             }
         }
-        u.rustc_laid_handles(&handles);
-        u.self_ptr = UnitPtr(&mut *u as *mut Unit);
-        #[cfg(target_os = "android")]
-        u.slots.set_callable_hook(c_callable_hook, u.self_ptr.0 as usize);
-        u.tcx.const_eval_provider = Some(relax_types::const_eval::ConstEvalProvider {
-            context: u.self_ptr.0 as usize, evaluate: const_eval_to_valtree,
+        self.rustc_laid_handles(handles);
+    }
+
+    fn initialize_type_context(&mut self) {
+        if !self.staging { self.bind_const_eval_provider(); }
+        self.prog.body_memos.store(true, Ordering::Relaxed);
+        self.tcx.publish_collected();
+    }
+
+    fn bind_const_eval_provider(&mut self) {
+        self.tcx.const_eval_provider = Some(relax_types::const_eval::ConstEvalProvider {
+            context: self.self_ptr.0 as usize, evaluate: const_eval_to_valtree,
         });
-        set_shared_front(&mut u, core_crate);
-        u.prog.body_memos.store(true, Ordering::Relaxed);
-        u.tcx.publish_collected();
-        install_ice_hook();
-        ensure_altstack();
-        os::fault::install();
-        u
     }
 
     /// The types of the provided crates `ks` whose values cross the boundary (provided::crossing_types).
@@ -795,6 +1063,26 @@ impl Unit {
         let at = tls_block_alloc(size, align);
         self.tls_next = self.tls_next.max(at + size);
         at
+    }
+
+    /// Reserve a snapshot's dynamic TLS places together. A boot can fall back if
+    /// another unit already occupies the required space in the process-wide block.
+    pub(crate) fn snapshot_tls_block(&mut self, size: u32, align: u32) -> Option<u32> {
+        let end = |cur: u32| {
+            let at = cur.checked_add(align - 1)? & !(align - 1);
+            at.checked_add(size).filter(|&n| n as usize <= runtime::TLS_CAP)
+        };
+        let mut cur = TLS_NEXT.load(Ordering::Relaxed);
+        let next = loop {
+            let next = end(cur)?;
+            match TLS_NEXT.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
+        TLS_USED.fetch_max(next, Ordering::Release);
+        self.tls_next = self.tls_next.max(next);
+        Some(next - size)
     }
 
     /// A `#[thread_local]` static's per-thread storage (Reference items/static-items: each thread
@@ -888,6 +1176,41 @@ impl Unit {
         self.env.tls_slow = self.emit_glue(&x64::tls_slow(rt_tls_block as *const () as usize as u64, off), "relax::tls_slow", x64::TLS_SLOW_FRAME);
     }
 
+    pub(crate) fn attach_snapshot_inlines(&mut self, id:u32, inlined:&[u32], kept:&[u32]) {
+        let options = &self.prog.session.options;
+        let guards = options.live && !relax_backend::stats::opt_off(options,"-guard");
+        let _slots = crate::zone_alloc::slots();
+        if self.fns[id as usize].o3.load(Ordering::Relaxed) {
+            unsafe { cached_tier1_with_copy(self,id,inlined,kept,true,|u,c,h| note_inlined_copy_fast(u,c,h,guards)); }
+        } else {
+            for &c in inlined { if c!=id { note_inlined_copy_fast(self,c,id,guards); } }
+        }
+    }
+
+    pub(crate) fn snapshot_static_initial(&self, def: DefId) -> Option<u64> {
+        self.rt_static_initials.get(&def).copied()
+    }
+
+    pub(crate) fn site_syms_raw(&self, file: u32, path: &str, pos: u32, line: u32, col: u32, msg: &str) -> relax_backend::rir::Sym {
+        let _keep = crate::zone_alloc::kept();
+        let mut ix = self.site_ix.lock().unwrap_or_else(|e| e.into_inner());
+        let id = *ix.entry(msg.into()).or_default().entry((file,pos)).or_insert_with(|| {
+            let mut sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+            let id = sites.len() as u64;
+            sites.push(Site { file, pos, msg:msg.into(), static_msg:Default::default(), file_bytes_with_nul:site_file(path), line, col });
+            id
+        });
+        self.syms.intern(crate::syms::SymKind::Site(id as u32),id)
+    }
+
+    pub(crate) fn snapshot_missing_foreign(&self, name: &str) -> relax_backend::rir::Sym {
+        let msg = format!("foreign function `{name}` is not available on this host");
+        let site = self.site_syms_raw(u32::MAX, "<foreign>", 0, 0, 0, &msg);
+        let addr = self.emit_code(&x64::jump_with_arg0(self.syms.value(site), self.rt.panic_site), "relax::missing_foreign_fn");
+        self.missing_stubs.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(),addr);
+        self.syms.intern(crate::syms::SymKind::Missing(name.into()),addr)
+    }
+
     pub fn site(&self, file: u32, pos: u32, msg: &str) -> u64 {
         let mut ix = self.site_ix.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&i) = ix.get(msg).and_then(|sites| sites.get(&(file, pos))) {
@@ -897,6 +1220,8 @@ impl Unit {
         let _k = crate::zone_alloc::kept();
         let (path, line, col) = match (self.prog.file_paths.get(file as usize), self.prog.files.get(file as usize)) {
             (Some(path), Some(src)) => {
+                #[cfg(test)]
+                crate::cache::front_read(crate::cache::FrontRead::Location);
                 let (line, col) = src.location(pos);
                 (path.as_str(), line as u32, col as u32)
             }
@@ -926,6 +1251,8 @@ impl Unit {
                 for (j, o) in out.iter_mut().enumerate() {
                     let (file, pos, _) = items[from + j];
                     if let Some(src) = files.0.files.get(file as usize) {
+                        #[cfg(test)]
+                        crate::cache::front_read(crate::cache::FrontRead::Location);
                         let (line, col) = src.location(pos);
                         *o = (line as u32, col as u32);
                     }
@@ -944,20 +1271,28 @@ impl Unit {
                 });
             }
         }
-        let mut ids = Vec::with_capacity(n);
+        self.intern_site_syms(items.iter().zip(lines).map(|(&(f, pos, msg), (line, col))| (f, pos, msg, line, col)))
+    }
+
+    pub(crate) fn site_syms_known(&mut self, known: &[(u32, u32, &str, u32, u32)]) -> Vec<relax_backend::rir::Sym> {
+        self.intern_site_syms(known.iter().copied())
+    }
+
+    fn intern_site_syms<'a>(&self, sites: impl ExactSizeIterator<Item = (u32, u32, &'a str, u32, u32)>) -> Vec<relax_backend::rir::Sym> {
+        let mut ids = Vec::with_capacity(sites.len());
         {
             let mut ix = self.site_ix.lock().unwrap_or_else(|e| e.into_inner());
             // identity state (panic sites are read by the program): the strings are the program's
             let _k = crate::zone_alloc::kept();
             let mut s = self.sites.lock().unwrap_or_else(|e| e.into_inner());
             let mut paths: crate::fxhash::HashMap<u32, &'static [u8]> = Default::default();
-            for (k, &(file, pos, msg)) in items.iter().enumerate() {
+            for (file, pos, msg, line, col) in sites {
                 if let Some(&i) = ix.get(msg).and_then(|sites| sites.get(&(file, pos))) {
                     ids.push(i);
                     continue;
                 }
                 let (path, (line, col)) = match (self.prog.file_paths.get(file as usize), self.prog.files.get(file as usize)) {
-                    (Some(path), Some(_)) => (path.as_str(), lines[k]),
+                    (Some(path), Some(_)) => (path.as_str(), (line, col)),
                     _ => ("<unknown>", (0, 0)),
                 };
                 let file_bytes_with_nul = *paths.entry(file).or_insert_with(|| site_file(path));
@@ -1794,6 +2129,12 @@ impl Unit {
     /// staged identities): the slot a lookup after their commit would find, without committing.
     pub(crate) fn fn_id_with<S: Fn(&FnKey) -> Option<u32>>(&self, key: FnKey, staged: &S) -> u32 {
         let key = self.slot_key_form(key);
+        // A snapshot encodes a detached parent from its recorded FnEntry.key, after
+        // constructor rewriting and mono folding. Restore that exact slot identity.
+        // Folding it again could request an executable const or a missing coroutine frame.
+        if self.staging {
+            return self.fn_map.get(&key).or_else(|| staged(&key)).unwrap_or_else(|| self.create_named_slot(&key));
+        }
         // instances that read only a type's layout share a slot (lower/mono_fold.rs). Only here:
         // name_slot gives a stored image's slot the key the image holds.
         let key = if crate::lower::mono_fold::enabled() { crate::lower::mono_fold::canonicalize_fn_key(self, key) } else { key };
@@ -1824,22 +2165,26 @@ impl Unit {
         if let Some(id) = self.fn_map.get(&key) {
             return id;
         }
+        self.create_named_slot(&key)
+    }
+
+    fn create_named_slot(&self, key: &FnKey) -> u32 {
         // fn_create is a leaf lock: nothing under it waits for a query, the owner or a pump
         // (owner::Leaf). The slot's name is made before it, its ahead work queued after it
         // (is_cold_def reads the signature: a query).
         let name = {
             let _k = crate::zone_alloc::kept();
-            fn_name(self, &key)
+            fn_name(self, key)
         };
         let id = {
             let _g = self.fn_create.lock().unwrap_or_else(|e| e.into_inner());
             let _leaf = crate::owner::Leaf::enter();
-            if let Some(id) = self.fn_map.get(&key) {
+            if let Some(id) = self.fn_map.get(key) {
                 return id;
             }
-            self.fn_create_locked(&key, name)
+            self.fn_create_locked(key, name)
         };
-        self.slot_ahead(id, &key);
+        if !self.staging { self.slot_ahead(id, key); }
         id
     }
 
@@ -1893,9 +2238,21 @@ impl Unit {
     /// fn_id's new slot `id` for `key` (the caller holds fn_create).
     pub(super) fn fn_create_locked(&self, key: &FnKey, name: String) -> u32 {
         let id = self.fns.len() as u32;
-        self.ensure_slots(id, 1);
         let map_key = crate::zone_alloc::kept_clone(key);
         let file = self.key_file(key);
+        let (stub_addr, stub_len) = if self.staging { (0, 0) } else { self.make_lazy_slot(id) };
+        self.slot_named(id, key);
+        self.fns.push(Self::new_entry(key, &name, file, stub_addr, stub_len));
+        if !self.staging && main_compile_log() { slot_note(&SLOT_BORN, id, |t| *t = wall_ns()); }
+        if let Some(index) = self.reload_slots.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            index.insert(key, id);
+        }
+        self.fn_map.insert(map_key, id);
+        id
+    }
+
+    fn make_lazy_slot(&self, id: u32) -> (u64, u32) {
+        self.ensure_slots(id, 1);
         let stub_addr = self.slots.stub(id);
         let stub = x64::stub(id, self.lazy_entry);
         let slot_addr = self.slots.table(id);
@@ -1908,14 +2265,7 @@ impl Unit {
             }
             self.init_slot_target(id, stub_addr);
         }
-        self.slot_named(id, key);
-        self.fns.push(Self::new_entry(key, &name, file, stub_addr, stub.len() as u32));
-        if main_compile_log() { slot_note(&SLOT_BORN, id, |t| *t = wall_ns()); }
-        if let Some(index) = self.reload_slots.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            index.insert(key, id);
-        }
-        self.fn_map.insert(map_key, id);
-        id
+        (stub_addr, stub.len() as u32)
     }
 
     pub(super) fn exec_context(&self, demand: bool) -> relax_codegen::exec_census::Context {
@@ -1996,6 +2346,7 @@ impl Unit {
     }
 
     fn note_slot_identity(&self, id: u32, key: &FnKey) {
+        if self.staging { return; }
         if relax_codegen::exec_census::active() {
             let mut owner = key;
             while let FnKey::Closure(_, _, parent) | FnKey::Sandbox(parent) | FnKey::Plain(parent) | FnKey::Ctfe(parent) = owner {
@@ -2247,6 +2598,9 @@ impl Unit {
     /// Names slot `id` by `key`, its name given (None: fn_name's).
     pub(crate) fn name_slot_as(&mut self, id: u32, key: FnKey, name: Option<&str>) -> bool {
         let mut slot = self.predecode_slot(id, key, name);
+        if !self.staging && !self.hydrate.is_ready() {
+            return self.commit_predecoded_hydrate(&mut slot);
+        }
         self.commit_predecoded(std::slice::from_mut(&mut slot)) == 0
     }
 
@@ -2265,6 +2619,7 @@ impl Unit {
     pub(crate) fn predecode_in_slots_with(&self, id: u32, key: FnKey, cached_name: Option<&str>, name_buf: &mut String) -> PredecodedSlot {
         let front_key = self.slot_key_form(key);
         let name = match cached_name {
+            _ if !self.staging && !self.hydrate.is_ready() => "",
             Some(name) => name,
             None => { crate::lower::fn_name_into(self, &front_key, name_buf); name_buf.as_str() }
         };
@@ -2278,16 +2633,30 @@ impl Unit {
     /// Name the slot when visited, including during recursive image decode. The maps
     /// are published later, in this same visit order.
     pub(crate) fn stage_predecoded(&mut self, slot: &mut PredecodedSlot) {
-        let f = &mut self.fns[slot.id as usize];
-        f.key = std::mem::replace(&mut slot.slot_key, unnamed_key());
-        f.name = std::mem::take(&mut slot.name);
-        f.file = slot.file;
+        // The owner is the sole writer to this slot's identity.
+        unsafe { self.stage_predecoded_shared(slot); }
+    }
+
+    /// The fault handler may be reading the snapshot's name. Borrow only the two
+    /// fields being installed, even when the owner stages this slot serially.
+    unsafe fn stage_predecoded_hydrate(&self, slot: &mut PredecodedSlot) {
+        let f = self.fns.element_ptr(slot.id as usize);
+        (*f).key = std::mem::replace(&mut slot.slot_key, unnamed_key());
+        (*f).file = slot.file;
+    }
+
+    fn commit_predecoded_hydrate(&mut self, slot: &mut PredecodedSlot) -> bool {
+        unsafe { self.stage_predecoded_hydrate(slot); }
+        self.commit_staged(std::slice::from_mut(slot)).0 == 0
     }
 
     /// `stage_predecoded` through a shared reference, for the startup image's helper threads.
     /// SAFETY: the caller holds the unit exclusively for the call's duration (the owner waits
     /// for its helpers) and no two calls name one slot.
     pub(crate) unsafe fn stage_predecoded_shared(&self, slot: &mut PredecodedSlot) {
+        if !self.staging && !self.hydrate.is_ready() {
+            return self.stage_predecoded_hydrate(slot);
+        }
         let f = &mut *self.fns.element_ptr(slot.id as usize);
         f.key = std::mem::replace(&mut slot.slot_key, unnamed_key());
         f.name = std::mem::take(&mut slot.name);
@@ -2306,13 +2675,19 @@ impl Unit {
 
     fn commit_predecoded_inner(&mut self, slots: &mut [PredecodedSlot], staged: bool) -> (usize, bool) {
         let Some(max_id) = slots.iter().map(|s| s.id).max() else { return (0, false) };
-        let tracing = relax_codegen::exec_census::active() || crate::why::enabled();
+        let tracing = !self.staging && (relax_codegen::exec_census::active() || crate::why::enabled());
         if tracing {
             for s in slots.iter() {
                 self.note_slot_identity(s.id, if staged { &self.fns[s.id as usize].key } else { &s.slot_key });
             }
         }
-        self.front.slot_keys.reserve_for_par((max_id as usize).saturating_add(1), if slots.len() >= 1024 { crate::cache::image_workers() } else { 1 });
+        let worker_hook = self.hydrate.worker_hook();
+        let hook = worker_hook.as_deref();
+        // reserve_for_par's allocation threads have no schedule hook. During hydration
+        // allocate the directory on the hydrator, before the two scheduled commit waves.
+        let reserve_workers = if slots.len() >= 1024 && hook.is_none() { crate::cache::image_workers() } else { 1 };
+        let keys = self.front.slot_keys.for_write();
+        keys.reserve_for_par((max_id as usize).saturating_add(1), reserve_workers);
         let parallel;
         let duplicates = {
             let _create = self.fn_create.lock().unwrap_or_else(|e| e.into_inner());
@@ -2331,12 +2706,12 @@ impl Unit {
             if parallel {
                 let workers = crate::cache::image_workers();
                 let width = slots.len().div_ceil(workers);
-                let keys = &self.front.slot_keys;
                 let stripes = map.stripe_count();
                 // Phase 1: each worker names its part's slots and sorts their map entries by
                 // stripe, keeping image order within a stripe.
                 let chunks = std::thread::scope(|scope| {
                     let handles: Vec<_> = slots.chunks_mut(width).map(|part| scope.spawn(move || {
+                        if let Some(start) = hook { start(); }
                         let cap = (part.len() / stripes).saturating_add(32);
                         let mut by_stripe: Vec<Vec<_>> = (0..stripes).map(|_| Vec::with_capacity(cap)).collect();
                         for s in part {
@@ -2367,6 +2742,7 @@ impl Unit {
                 }
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = ranges.into_iter().map(|range| scope.spawn(move || {
+                        if let Some(start) = hook { start(); }
                         range.into_iter().map(|(stripe, parts)| map.insert_batch_stripe_hashed(stripe, parts.into_iter().flatten())).sum::<usize>()
                     })).collect();
                     handles.into_iter().map(|h| h.join().unwrap()).sum()
@@ -2375,13 +2751,13 @@ impl Unit {
                 let mut dup = 0;
                 for s in slots.iter_mut() {
                     if let Some(index) = index.as_mut() { index.insert(&self.fns[s.id as usize].key, s.id); }
-                    self.front.slot_keys.insert(s.id, std::mem::replace(&mut s.front_key, unnamed_key()));
+                    keys.insert(s.id, std::mem::replace(&mut s.front_key, unnamed_key()));
                     dup += usize::from(!map.insert_if_absent_hashed(s.hash, std::mem::replace(&mut s.map_key, unnamed_key()), s.id));
                 }
                 dup
             }
         };
-        if !(self.front.linked_start.load(Ordering::Relaxed) && crate::reload::edited_crates().is_empty()) {
+        if self.hydrate.is_ready() && !(self.front.linked_start.load(Ordering::Relaxed) && crate::reload::edited_crates().is_empty()) {
             for s in slots { self.slot_ahead(s.id, &self.fns[s.id as usize].key); }
         }
         (duplicates, parallel)

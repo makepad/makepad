@@ -1019,6 +1019,7 @@ pub(super) unsafe fn settle_rearm_all(up: *mut Unit, keep_stored: bool) -> (u64,
 /// The startup released its workers (after the first present): the baseline slots sampled so far
 /// get their O2 builds, and the twins linked so far ask for their bases. Unit lock held.
 pub(super) unsafe fn release_base(up: *mut Unit) {
+    if !(*up).hydrate.is_ready() { return; }
     let (hit, twins) = {
         let mut g = BASE.lock().unwrap_or_else(|e| e.into_inner());
         g.released = true;

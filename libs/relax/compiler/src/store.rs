@@ -547,8 +547,25 @@ fn fresh_epoch() -> Option<u64> {
     *FRESH.get_or_init(|| std::env::var_os("RELAX_STORE_FRESH_EPOCH").map(|_| crate::pack::nonce() | 1))
 }
 
+/// MakepadOS publishes a whole file in one copy-on-write store commit.
+fn commits_whole() -> bool {
+    #[cfg(test)]
+    if tests::COMMITS_WHOLE.load(Ordering::SeqCst) { return true; }
+    cfg!(feature = "makepados")
+}
+
+fn checksum_workers(len: usize, requested: usize) -> usize {
+    if len < 1 << 20 || commits_whole() { 1 } else { requested }
+}
+
+#[cfg(feature = "makepados")]
+fn boot_identity() -> Option<Vec<u8>> {
+    const MAKEPADOS_STORE_EPOCH: &[u8; 32] = b"makepados-cow-atomic-store-epoch";
+    Some(MAKEPADOS_STORE_EPOCH.to_vec())
+}
+
 /// The machine's boot: an identity that changes at every kernel start.
-#[cfg(any(feature = "makepados", target_os = "linux", target_os = "android"))]
+#[cfg(all(not(feature = "makepados"), any(target_os = "linux", target_os = "android")))]
 fn boot_identity() -> Option<Vec<u8>> {
     let b = std::fs::read("/proc/sys/kernel/random/boot_id").ok()?;
     (b.len() >= 32).then_some(b)
@@ -842,7 +859,7 @@ fn mark_live(base: &Path, opened: Option<&Path>, stamp: Option<&Path>) {
         if let (Some(dir), Some(name)) = (base.parent(), base.file_name()) {
             note_in_pass(dir, Some(&name.to_string_lossy()));
         }
-        if let Some(file) = stamp {
+        if let Some(file) = stamp.filter(|_| !commits_whole()) {
             let _ = std::fs::File::options().write(true).open(file).and_then(|f| f.set_modified(std::time::SystemTime::now()));
         }
     }
@@ -1171,7 +1188,8 @@ impl Store {
             if (data.len() as u64) < s.end {
                 return None;
             }
-            let suspect = (s.tail, s.trusted_from(epoch(base.parent()?)));
+            let dir = base.parent()?;
+            let suspect = (s.tail, if commits_whole() { s.tail } else { s.trusted_from(epoch(dir)) });
             if k == h.active && suspect.0 < suspect.1 {
                 note_suspect(&file);
             }
@@ -1199,7 +1217,8 @@ impl Store {
             let s = h.slots[h.active as usize];
             if s.n != index.len() as u64 || s.n > h.cap as u64 || s.end > data.len() as u64 { return None; }
             // an earlier epoch's payloads are checked at their first read (get_at), as an open's are
-            let suspect = (s.tail, s.trusted_from(epoch(base.parent()?)));
+            let dir = base.parent()?;
+            let suspect = (s.tail, if commits_whole() { s.tail } else { s.trusted_from(epoch(dir)) });
             if suspect.0 < suspect.1 { note_suspect(&file); }
             Some(Self { path: base.clone(), file: file.clone(), build: u64_at(hb, BUILD_AT), index: crate::arena::Arena::Mapped(index), generation, data,
                 #[cfg(unix)] source: ReadSource::new(&file, &f),
@@ -1368,7 +1387,7 @@ impl Store {
         let i = self.index.binary_search_by_key(&key, |e| e.key).ok()?;
         if self.index[i].kind & KIND_LZ4 != 0 { return None; }
         let (kind, p) = self.get_unchecked_at(i, key)?;
-        let sum = if p.len() >= 1 << 20 { sum64_parallel(p, workers) } else { sum64(p) };
+        let sum = sum64_parallel(p, checksum_workers(p.len(), workers));
         (sum == self.index[i].sum).then_some((kind, p))
     }
 
@@ -1389,7 +1408,7 @@ impl Store {
         let Some(e) = self.index.get(i) else { return false };
         if e.off.checked_add(e.len as u64).is_none_or(|end| end > self.data_end) { return false; }
         #[cfg(unix)]
-        if let Some(file) = self.source.as_ref().and_then(ReadSource::open) {
+        if let Some(file) = self.source.as_ref().filter(|_| !commits_whole()).and_then(ReadSource::open) {
             // Do not fault every mapped payload page into this process just to hash it.
             // Only this verification holds a descriptor, not every pinned Store.
             let mut buf = [0u8; 64 * 1024];
@@ -2787,8 +2806,32 @@ pub(crate) fn set_epoch(e: u64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) static COMMITS_WHOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Simulate a whole-file store in an isolated test, including its pool workers.
+    pub(crate) fn whole_file_commits() -> impl Drop {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) { COMMITS_WHOLE.store(self.0, Ordering::SeqCst); }
+        }
+        Reset(COMMITS_WHOLE.swap(true, Ordering::SeqCst))
+    }
+
+    pub(crate) fn first_read_checks() -> u64 { CHECKS.n.load(Ordering::Relaxed) }
+
+    #[test]
+    fn whole_file_checksum_single_worker() {
+        isolated_test!(whole_file_checksum_single_worker);
+        assert_eq!(checksum_workers((1 << 20) - 1, 4), 1);
+        if !cfg!(feature = "makepados") {
+            assert_eq!(checksum_workers(1 << 20, 4), 4);
+        }
+        let _whole = whole_file_commits();
+        assert_eq!(checksum_workers(1 << 20, 4), 1);
+    }
 
     thread_local! {
         /// The payload reads this thread made (payload_matches, Store::verify_at)
@@ -3543,6 +3586,32 @@ mod tests {
         assert_eq!(reads(), 0, "a sealed store's reads check nothing");
         assert!(!suspects_pending(), "nothing left to seal");
         drop(st);
+        // A new reader of an atomic whole-file commit still tracks the generation in use.
+        set_epoch(A);
+        let fresh = d.join("core-00112233445566a4.rcs");
+        append(&fresh, vec![entry(1, 1), entry(2, 2)], false).unwrap();
+        let file = d.join("core-00112233445566a5.rcs");
+        std::fs::rename(&fresh, &file).unwrap(); // a base this process has never marked live
+        let (_, ix) = active(&file);
+        let f = std::fs::File::options().write(true).open(&file).unwrap();
+        write_at(&f, &[0; 5000], at(&ix, 2)).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86400)).unwrap();
+        let stamp = f.metadata().unwrap().modified().unwrap();
+        drop(f);
+        {
+            let _whole = whole_file_commits();
+            set_epoch(C);
+            reads();
+            let st = Store::open(&file).unwrap();
+            assert!(!suspects_pending());
+            assert_eq!(st.get(1).unwrap().1.as_ref(), &payload(1)[..]);
+            assert_eq!(reads(), 0, "an older whole-file commit needs no first-read checksum");
+            st.mark_used();
+            assert_eq!(st.modified(), Some(stamp));
+            assert!(live().contains(&file) && open_files().contains(&file));
+            assert!(!st.verify_at(ix.iter().position(|e| e.key == 2).unwrap()), "explicit mapping check detects damage");
+            assert_eq!(reads(), 1, "only the explicit check read a payload");
+        }
         // epoch C: B's payloads are an earlier epoch's now; the sealed ones are proven
         set_epoch(C);
         let st = Store::open(&q).unwrap();

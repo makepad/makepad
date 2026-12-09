@@ -581,6 +581,7 @@ impl Unit {
 
 impl Drop for Unit {
     fn drop(&mut self) {
+        if self.staging { return; }
         #[cfg(windows)]
         unsafe {
             os::win32::CloseHandle(self.end_event);
