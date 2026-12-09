@@ -1265,3 +1265,86 @@
         });
     }
 
+    #[test]
+    fn scrollbar_drag_continues_past_recycled_rows_and_horizontal_exit() {
+        crate::on_test_cx(|| {
+            let mut cx = test_cx();
+            let labels: Vec<String> = (0..40).map(|i| format!("Part row {i}")).collect();
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let mut rows = SpliceRows::new(&mut cx, &refs);
+            let list = rows.list(&cx);
+
+            let bar_rect = list.borrow().unwrap().scroll_bar.area().clipped_rect(&cx);
+            assert!(bar_rect.size.x > 0.0 && bar_rect.size.y > 40.0, "scrollbar track drawn: {bar_rect:?}");
+
+            let window_id = WindowId(1, 1);
+            let button = MouseButton::PRIMARY;
+            // Press near the top of the scrollbar thumb (overlapping row 0).
+            let down_pos = dvec2(bar_rect.center().x, bar_rect.pos.y + 8.0);
+            cx.fingers.first_mouse_button = Some((button, window_id));
+            rows.send(&mut cx, &Event::MouseDown(MouseDownEvent {
+                abs: down_pos,
+                button,
+                window_id,
+                time: 1.0,
+                modifiers: Default::default(),
+                handled: Cell::new(Area::Empty),
+            }));
+            assert!(list.borrow().unwrap().scroll_bar.is_dragging(), "scrollbar drag engaged on press");
+            assert!(list.borrow().unwrap().scroll_bar.is_area_captured(&cx), "scrollbar captured pointer");
+
+            // Drag downward in steps while moving far horizontally outside the narrow scrollbar track.
+            let mut prev_pos = list.borrow().unwrap().scroll_bar.get_scroll_pos();
+            for (step, (x_off, y_frac)) in [(-40.0, 0.25), (-120.0, 0.55), (-180.0, 0.85)].into_iter().enumerate() {
+                let t = 1.1 + step as f64 * 0.1;
+                let move_pos = dvec2(bar_rect.center().x + x_off, bar_rect.pos.y + bar_rect.size.y * y_frac);
+                rows.send(&mut cx, &Event::MouseMove(MouseMoveEvent {
+                    abs: move_pos,
+                    lock_delta: Default::default(),
+                    window_id,
+                    time: t,
+                    modifiers: Default::default(),
+                    handled: Cell::new(Area::Empty),
+                }));
+                rows.draw(&mut cx);
+                // Flush any queued FingerCancel events just like the platform event loop does.
+                let cancels = cx.fingers.take_pending_cancels(t + 0.01);
+                assert!(cancels.is_empty(), "scrollbar drag must not trigger row-recycle FingerCancel: {cancels:?}");
+                for cancel in cancels {
+                    rows.send(&mut cx, &Event::FingerCancel(cancel));
+                }
+                let inner = list.borrow().unwrap();
+                let pos = inner.scroll_bar.get_scroll_pos();
+                assert!(inner.scroll_bar.is_dragging(), "scrollbar stays dragging after step {step}");
+                assert!(inner.scroll_bar.is_area_captured(&cx), "scrollbar keeps capture after step {step}");
+                assert!(pos > prev_pos + 1.0, "scrollbar scrolled further at step {step}: {prev_pos} -> {pos}");
+                prev_pos = pos;
+            }
+            assert!(list.first_id() > 5, "initial rows scrolled well past top without aborting drag");
+
+            // Drag back upward while still horizontally outside the track.
+            let up_move = dvec2(bar_rect.center().x - 160.0, bar_rect.pos.y + 8.0);
+            rows.send(&mut cx, &Event::MouseMove(MouseMoveEvent {
+                abs: up_move,
+                lock_delta: Default::default(),
+                window_id,
+                time: 1.5,
+                modifiers: Default::default(),
+                handled: Cell::new(Area::Empty),
+            }));
+            rows.draw(&mut cx);
+            assert!(list.borrow().unwrap().scroll_bar.get_scroll_pos() < prev_pos, "scrollbar drags back up while outside track");
+
+            // Releasing ends the drag cleanly.
+            cx.fingers.first_mouse_button = None;
+            rows.send(&mut cx, &Event::MouseUp(MouseUpEvent {
+                abs: up_move,
+                button,
+                window_id,
+                time: 1.6,
+                modifiers: Default::default(),
+            }));
+            assert!(!list.borrow().unwrap().scroll_bar.is_dragging(), "release ends scrollbar drag");
+        });
+    }
+

@@ -948,6 +948,11 @@ impl ScrollBar {
         cx.fingers.is_area_captured(self.draw_bg.area())
     }
 
+    /// Whether the user is actively dragging the scrollbar thumb.
+    pub fn is_dragging(&self) -> bool {
+        self.drag_point.is_some()
+    }
+
     /// This bar's handle area. A host names it, along with its own content
     /// area, as one of "mine" when asking [`CxFingers::is_mouse_held_outside`]
     /// whether some other control holds the pointer: a press on a bar of its
@@ -1465,7 +1470,9 @@ impl ScrollBar {
                 }
                 Hit::FingerHoverOut(_) => {
                     self.pointer_over = false;
-                    self.animator_play(cx, ids!(hover.off));
+                    if self.drag_point.is_none() {
+                        self.animator_play(cx, ids!(hover.off));
+                    }
                     self.restart_hide_timer(cx);
                 }
                 Hit::FingerUp(fe) if fe.is_primary_hit() => {

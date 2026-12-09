@@ -323,7 +323,7 @@ script_mod! {
         }
     }
 
-    // Annotate: a marker pen, slanted; the lit one has the accent behind it.
+    // Annotate: a pen, slanted; the lit one has the accent behind it.
     let AnnotateButton = GlyphButton{
         draw_bg +: {
             pixel: fn() {
@@ -332,13 +332,21 @@ script_mod! {
                 sdf.fill(vec4(self.face_hover.xyz, self.face_hover.w * max(self.hover, self.down)))
                 let ink = mix(self.ink, self.ink_hover, self.hover)
                 let mid = self.rect_size * 0.5
-                // the barrel, from lower left to upper right, and its tip
-                sdf.move_to(mid.x - 5.5, mid.y + 5.5)
-                sdf.line_to(mid.x + 4.5, mid.y - 4.5)
-                sdf.stroke(ink, 4.0)
-                sdf.move_to(mid.x - 6.5, mid.y + 6.5)
-                sdf.line_to(mid.x - 5.0, mid.y + 5.0)
-                sdf.stroke(ink, 1.6)
+                // a pen, slanted, its nib at the lower left: the barrel's outline, the band
+                // under its cap and the nib's edge
+                sdf.move_to(mid.x - 5.66, mid.y + 5.66)
+                sdf.line_to(mid.x - 4.95, mid.y + 2.12)
+                sdf.line_to(mid.x + 2.83, mid.y - 5.66)
+                sdf.line_to(mid.x + 5.66, mid.y - 2.83)
+                sdf.line_to(mid.x - 2.12, mid.y + 4.95)
+                sdf.close_path()
+                sdf.stroke(ink, 1.2)
+                sdf.move_to(mid.x + 0.71, mid.y - 3.54)
+                sdf.line_to(mid.x + 3.54, mid.y - 0.71)
+                sdf.stroke(ink, 1.2)
+                sdf.move_to(mid.x - 4.95, mid.y + 2.12)
+                sdf.line_to(mid.x - 2.12, mid.y + 4.95)
+                sdf.stroke(ink, 1.2)
                 return sdf.result
             }
         }
@@ -352,37 +360,43 @@ script_mod! {
                 sdf.box(1., 1., self.rect_size.x - 2., self.rect_size.y - 2., self.border_radius)
                 sdf.fill(mix(self.accent, mix(self.accent, #xFFFFFFFF, 0.15), self.hover))
                 let mid = self.rect_size * 0.5
-                sdf.move_to(mid.x - 5.5, mid.y + 5.5)
-                sdf.line_to(mid.x + 4.5, mid.y - 4.5)
-                sdf.stroke(self.ink_on, 4.0)
-                sdf.move_to(mid.x - 6.5, mid.y + 6.5)
-                sdf.line_to(mid.x - 5.0, mid.y + 5.0)
-                sdf.stroke(self.ink_on, 1.6)
+                // a pen, slanted, its nib at the lower left: the barrel's outline, the band
+                // under its cap and the nib's edge
+                sdf.move_to(mid.x - 5.66, mid.y + 5.66)
+                sdf.line_to(mid.x - 4.95, mid.y + 2.12)
+                sdf.line_to(mid.x + 2.83, mid.y - 5.66)
+                sdf.line_to(mid.x + 5.66, mid.y - 2.83)
+                sdf.line_to(mid.x - 2.12, mid.y + 4.95)
+                sdf.close_path()
+                sdf.stroke(self.ink_on, 1.2)
+                sdf.move_to(mid.x + 0.71, mid.y - 3.54)
+                sdf.line_to(mid.x + 3.54, mid.y - 0.71)
+                sdf.stroke(self.ink_on, 1.2)
+                sdf.move_to(mid.x - 4.95, mid.y + 2.12)
+                sdf.line_to(mid.x - 2.12, mid.y + 4.95)
+                sdf.stroke(self.ink_on, 1.2)
                 return sdf.result
             }
         }
     }
 
-    // Send: an arrow on the accent; greyed while there is nothing to send.
+    // Send: an arrow in a ring, both in the accent; the meta ink while there is nothing to send.
+    // (the composer's glyphs all one size)
     let SendButton = GlyphButton{
-        width: 28
-        height: 28
         draw_bg +: {
             accent: uniform(theme.color_primary)
-            ink_on: uniform(theme.color_on_primary)
-            off: uniform(theme.color_u_2)
             pixel: fn() {
                 let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                 let mid = self.rect_size * 0.5
-                let face = mix(mix(self.accent, mix(self.accent, #xFFFFFFFF, 0.15), self.hover), self.off, self.disabled)
-                sdf.circle(mid.x, mid.y, min(mid.x, mid.y) - 1.0)
-                sdf.fill(face)
-                sdf.move_to(mid.x, mid.y + 5.)
-                sdf.line_to(mid.x, mid.y - 5.)
-                sdf.move_to(mid.x - 4.5, mid.y - 0.5)
-                sdf.line_to(mid.x, mid.y - 5.)
-                sdf.line_to(mid.x + 4.5, mid.y - 0.5)
-                sdf.stroke(mix(self.ink_on, self.ink, self.disabled), 1.6)
+                let ink = mix(mix(self.accent, mix(self.accent, #xFFFFFFFF, 0.2), self.hover), self.ink, self.disabled)
+                sdf.circle(mid.x, mid.y, min(mid.x, mid.y) - 1.5)
+                sdf.stroke(ink, 1.2)
+                sdf.move_to(mid.x, mid.y + 4.5)
+                sdf.line_to(mid.x, mid.y - 4.5)
+                sdf.move_to(mid.x - 4., mid.y - 0.5)
+                sdf.line_to(mid.x, mid.y - 4.5)
+                sdf.line_to(mid.x + 4., mid.y - 0.5)
+                sdf.stroke(ink, 1.4)
                 return sdf.result
             }
         }
@@ -390,8 +404,6 @@ script_mod! {
 
     // Stop the turn: a square on a ring, in place of Send while it runs.
     let StopButton = GlyphButton{
-        width: 28
-        height: 28
         draw_bg +: {
             ring: uniform(theme.color_u_3)
             pixel: fn() {
@@ -409,8 +421,6 @@ script_mod! {
 
     // Speak to the chat: a microphone. Listening turns it red and a click stops it.
     let MicButton = GlyphButton{
-        width: 28
-        height: 28
         draw_bg +: {
             live: uniform(theme.color_error)
             pixel: fn() {
@@ -437,8 +447,6 @@ script_mod! {
 
     // Stop listening: the microphone on a red disc, in place of the microphone while it listens.
     let MicLiveButton = GlyphButton{
-        width: 28
-        height: 28
         draw_bg +: {
             live: uniform(theme.color_error)
             pixel: fn() {

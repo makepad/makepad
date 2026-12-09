@@ -2296,6 +2296,89 @@ mod tests {
     }
 
     #[test]
+    fn fit_max_wrapping_row_hugs_natural_width_and_wraps_at_parent_inner_bound() {
+        let fit_parent_max = Walk {
+            width: Size::Fit {
+                min: None,
+                max: Some(FitBound::Rel {
+                    base: Base::Parent,
+                    factor: 1.0,
+                }),
+            },
+            height: Size::fit(),
+            ..Default::default()
+        };
+        let wrap_layout = Layout {
+            padding: Inset { left: 8.0, right: 8.0, top: 4.0, bottom: 4.0 },
+            spacing: 4.0,
+            wrap_spacing: 4.0,
+            flow: Flow::Right { wrap: true, row_align: RowAlign::Center },
+            ..Default::default()
+        };
+        // Parent is 300 wide with 40 left + 100 right padding => 160 inner width.
+        let parent_layout = Layout {
+            padding: Inset { left: 40.0, right: 100.0, top: 0.0, bottom: 0.0 },
+            flow: Flow::Down,
+            ..Default::default()
+        };
+        with_turtle(dvec2(300.0, 200.0), parent_layout, |cx| {
+            // Fits on one row: hugs natural width (8 + 50 + 4 + 50 + 8 = 120 < 160).
+            cx.begin_turtle(fit_parent_max, wrap_layout);
+            let a = cx.walk_turtle(Walk::fixed(50.0, 20.0));
+            let b = cx.walk_turtle(Walk::fixed(50.0, 20.0));
+            let single = cx.end_turtle();
+            assert_close(single.size.x, 120.0);
+            assert_close(single.size.y, 28.0);
+            assert_close(a.pos.y, b.pos.y);
+
+            // Exceeds max inner width (160 - 16 = 144): wraps cleanly onto 2 rows, never exceeds 160.
+            cx.begin_turtle(fit_parent_max, wrap_layout);
+            let c1 = cx.walk_turtle(Walk::fixed(60.0, 20.0));
+            let c2 = cx.walk_turtle(Walk::fixed(60.0, 20.0));
+            let c3 = cx.walk_turtle(Walk::fixed(60.0, 20.0));
+            let wrapped = cx.end_turtle();
+            assert!(wrapped.size.x <= 160.0 + 1e-6, "wrapped fit_max exceeded parent inner width: {wrapped:?}");
+            assert_close(wrapped.size.x, 8.0 + 60.0 + 4.0 + 60.0 + 8.0);
+            assert_close(c1.pos.y, c2.pos.y);
+            assert!(c3.pos.y >= c1.pos.y + 24.0 - 1e-6, "third item must wrap onto row 2: c1={c1:?} c3={c3:?}");
+            assert_close(wrapped.size.y, 4.0 + 20.0 + 4.0 + 20.0 + 4.0);
+
+            // A nested wrapping group using Base::Line inside the Fit{max} row also wraps to 144px.
+            let nested_line_max = Walk {
+                width: Size::Fit {
+                    min: None,
+                    max: Some(FitBound::Rel {
+                        base: Base::Line,
+                        factor: 1.0,
+                    }),
+                },
+                height: Size::fit(),
+                ..Default::default()
+            };
+            cx.begin_turtle(fit_parent_max, wrap_layout);
+            cx.walk_turtle(Walk::fixed(50.0, 20.0));
+            cx.begin_turtle(
+                nested_line_max,
+                Layout {
+                    spacing: 4.0,
+                    wrap_spacing: 4.0,
+                    flow: Flow::Right { wrap: true, row_align: RowAlign::Center },
+                    ..Default::default()
+                },
+            );
+            let n1 = cx.walk_turtle(Walk::fixed(60.0, 20.0));
+            let n2 = cx.walk_turtle(Walk::fixed(60.0, 20.0));
+            let n3 = cx.walk_turtle(Walk::fixed(60.0, 20.0));
+            let nested = cx.end_turtle();
+            let outer = cx.end_turtle();
+            assert!(nested.size.x <= 144.0 + 1e-6, "nested Base::Line group must respect Fit{{max}} row inner width: {nested:?}");
+            assert!(outer.size.x <= 160.0 + 1e-6, "outer Fit{{max}} row stays <= 160: {outer:?}");
+            assert_close(n1.pos.y, n2.pos.y);
+            assert!(n3.pos.y >= n1.pos.y + 24.0 - 1e-6, "nested group wraps its own items: n1={n1:?} n3={n3:?}");
+        });
+    }
+
+    #[test]
     fn center_and_bottom_rows_ignore_baselines_and_report_the_shifted_one() {
         let (box_a, text_a, used_a, reported_a) = aligned_row(RowAlign::Center, true);
         let (box_b, text_b, used_b, reported_b) = aligned_row(RowAlign::Center, false);
@@ -4671,15 +4754,27 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         // (icons, padding, spacing before this content) begins.
         let mut widget_origin_x = current.origin().x;
         let mut widget_margin_left = 0.0;
-        for turtle in outer_turtles.iter().rev() {
-            if !turtle.width().is_nan() {
+        for (index, turtle) in outer_turtles.iter().enumerate().rev() {
+            let line_inner = if !turtle.width().is_nan() {
                 let inner = turtle.inner_rect();
+                Some((inner.pos.x, inner.size.x))
+            } else {
+                self.content_bounds_for_turtle(&turtle.walk, Axis::Width, index)
+                    .max
+                    .map(|max_w| {
+                        (
+                            turtle.origin().x + turtle.padding().left,
+                            (max_w - turtle.padding().width()).max(0.0),
+                        )
+                    })
+            };
+            if let Some((inner_x, inner_w)) = line_inner {
                 let available = match turtle.layout().flow {
                     Flow::Right { wrap: false, .. } => {
-                        inner.pos.x + inner.size.x - start_x - trailing
+                        inner_x + inner_w - start_x - trailing
                     }
                     Flow::Right { wrap: true, .. } | Flow::Down | Flow::Overlay => {
-                        inner.size.x - widget_margin_left - (start_x - widget_origin_x) - trailing
+                        inner_w - widget_margin_left - (start_x - widget_origin_x) - trailing
                     }
                 };
                 return Some(available.max(0.0));
@@ -5361,6 +5456,22 @@ impl<'a, 'b> Cx2d<'a, 'b> {
         self.resolve_walk(walk, ResolveAt::BeforeBegin)
     }
 
+    /// Remaining inner width on the current row for `Flow::Right { wrap: true }`: uses the
+    /// turtle's definite inner width when known, or falls back to a `Fit { max }` turtle's max
+    /// inner width so bounded fit-width containers wrap cleanly instead of overflowing past `max`.
+    fn current_row_wrap_remaining(&self) -> f64 {
+        let turtle = self.turtle();
+        let remaining = turtle.unused_inner_width_for_current_row();
+        if remaining.is_finite() {
+            return remaining;
+        }
+        let Some(max_w) = self.current_turtle_max_width() else {
+            return f64::NAN;
+        };
+        let max_inner = (max_w - turtle.padding().width()).max(0.0);
+        max_inner - turtle.inner_used_width_current_row().min(max_inner)
+    }
+
     fn walk_turtle_internal(&mut self, walk: Walk, align_list_start: usize) -> Rect {
         let walk = self.resolve_walk(walk, ResolveAt::BeforeBegin);
         let walk = self.place_wrapped_fill(walk, align_list_start, IndefiniteRow::UseMinimum);
@@ -5416,12 +5527,13 @@ impl<'a, 'b> Cx2d<'a, 'b> {
             Rect { pos: origin, size }
         } else {
             let spacing = flow_spacing;
+            let wrap_remaining = self.current_row_wrap_remaining();
             let turtle = self.turtles.last_mut().unwrap();
 
             let outer_origin = match turtle.flow() {
                 Flow::Right { wrap: true, .. }
                     if current_row_has_in_flow_walks
-                        && spacing.x + outer_size.x > turtle.unused_inner_width_for_current_row() =>
+                        && spacing.x + outer_size.x > wrap_remaining =>
                 {
                     self.wrap_turtle(align_list_start);
                     let turtle = self.turtles.last_mut().unwrap();

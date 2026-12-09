@@ -1646,7 +1646,7 @@ impl PortalList {
         // programmatic reposition (set_first_id_and_scroll) instead of
         // lagging one frame; re-asserted after the draw once view_total is
         // known so the clamp is exact.
-        if !self.scroll_bar.animator_in_state(cx, ids!(hover.drag)) {
+        if !self.scroll_bar.is_dragging() && !self.scroll_bar.animator_in_state(cx, ids!(hover.drag)) {
             self.update_scroll_bar(cx);
         }
         match self.vec_index {
@@ -1670,7 +1670,7 @@ impl PortalList {
 
         // Update scroll bar position AFTER draw_scroll_bar sets view_total
         // This ensures the position is clamped correctly
-        if !self.scroll_bar.animator_in_state(cx, ids!(hover.drag)) {
+        if !self.scroll_bar.is_dragging() && !self.scroll_bar.animator_in_state(cx, ids!(hover.drag)) {
             self.update_scroll_bar(cx);
         }
 
@@ -1683,7 +1683,9 @@ impl PortalList {
             // its press is taken away: its captures are cancelled (the list
             // keeps its own) and a FingerCancel follows right after this
             // draw, which this list also hands to its recycled rows.
+            // Never cancel a digit currently dragging this list's own scroll bar.
             let area = self.area;
+            let bar_digit = cx.fingers.find_digit_for_captured_area(self.scroll_bar.area());
             let keep_selected = |id: &usize| {
                 selection_range.is_some_and(|(start, end)| *id >= start.0 && *id <= end.0)
             };
@@ -1693,7 +1695,9 @@ impl PortalList {
                 .partition(|(id, _)| items.contains_key(id) && !items.is_visible(id) && !keep_selected(id));
             self.pressed_rows = staying;
             for (_, digit) in leaving {
-                cx.fingers.cancel_digit_except(digit, area);
+                if bar_digit != Some(digit) {
+                    cx.fingers.cancel_digit_except(digit, area);
+                }
             }
             // Skipped items never stay around, even near the viewport.
             let skipped = &self.skipped;
@@ -1728,9 +1732,13 @@ impl PortalList {
             self.parked_items.sort_unstable_by_key(|parked| parked.item_id);
             // Parked rows never see a finger-up, so a press on one has to end now,
             // even if a selection or `keep_invisible` is what kept the row alive.
+            // Never cancel a digit currently dragging this list's own scroll bar.
+            let bar_digit = cx.fingers.find_digit_for_captured_area(self.scroll_bar.area());
             for (row, digit) in std::mem::take(&mut self.pressed_rows) {
                 if self.is_parked(row) {
-                    cx.fingers.cancel_digit_except(digit, self.area);
+                    if bar_digit != Some(digit) {
+                        cx.fingers.cancel_digit_except(digit, self.area);
+                    }
                 } else {
                     self.pressed_rows.push((row, digit));
                 }
@@ -2459,12 +2467,15 @@ impl PortalList {
             *id = new_id;
             true
         });
+        let bar_digit = cx.fingers.find_digit_for_captured_area(self.scroll_bar.area());
         self.pressed_rows.retain_mut(|(id, digit)| {
             if let Some(new_id) = remap(*id) {
                 *id = new_id;
                 true
             } else {
-                cx.fingers.cancel_digit_except(*digit, self.area);
+                if bar_digit != Some(*digit) {
+                    cx.fingers.cancel_digit_except(*digit, self.area);
+                }
                 false
             }
         });
@@ -4153,12 +4164,26 @@ impl PortalList {
         }
 
         // Which row a press lands in (see `pressed_rows`); a lift forgets it.
+        // A press already handled before reaching items — in particular a drag started on the
+        // list's own scroll bar overlaid on top of the rows — is never a pressed row; recording
+        // it would cancel the scroll bar's capture as soon as that row scrolls out of view.
+        let bar_digit = cx.fingers.find_digit_for_captured_area(self.scroll_bar.area());
         let presses: Vec<(DVec2, DigitId)> = match event {
-            Event::MouseDown(e) if e.button.is_primary() => vec![(e.abs, live_id!(mouse).into())],
+            Event::MouseDown(e)
+                if e.button.is_primary()
+                    && e.handled.get().is_empty()
+                    && bar_digit != Some(live_id!(mouse).into()) =>
+            {
+                vec![(e.abs, live_id!(mouse).into())]
+            }
             Event::TouchUpdate(e) => e
                 .touches
                 .iter()
-                .filter(|t| t.state == TouchState::Start)
+                .filter(|t| {
+                    t.state == TouchState::Start
+                        && t.handled.get().is_empty()
+                        && bar_digit != Some(live_id_num!(touch, t.uid).into())
+                })
                 .map(|t| (t.abs, live_id_num!(touch, t.uid).into()))
                 .collect(),
             _ => Vec::new(),

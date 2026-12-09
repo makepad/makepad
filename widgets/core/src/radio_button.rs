@@ -385,6 +385,14 @@ impl RadioButton {
     pub fn set_active(&mut self, cx: &mut Cx, value: bool, animate: Animate) {
         self.animator_toggle(cx, value, animate, ids!(active.on), ids!(active.off));
     }
+
+    pub fn draw_text_area(&self) -> Area {
+        self.draw_text.area()
+    }
+
+    pub fn draw_icon_area(&self) -> Area {
+        self.draw_icon.area()
+    }
 }
 
 impl Widget for RadioButton {

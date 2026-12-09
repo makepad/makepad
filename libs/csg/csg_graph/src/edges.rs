@@ -346,6 +346,27 @@ pub struct EdgeName {
     pub chain: bool,
 }
 
+/// A corner vertex by name: where the listed faces meet; `near` disambiguates when those faces
+/// meet at more than one vertex.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VertexName {
+    pub faces: Vec<FaceName>,
+    pub near: Option<P3>,
+}
+
+/// Corner vertices picked by face names or proximity (exact bodies only).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VertexSel {
+    pub named: Vec<VertexName>,
+    pub near: Vec<P3>,
+}
+
+impl VertexSel {
+    pub fn is_empty(&self) -> bool {
+        self.named.is_empty() && self.near.is_empty()
+    }
+}
+
 /// Edges picked by any of its filters or names; neither: every sharp edge. Names pick only on
 /// an exact body.
 #[derive(Clone, Debug, Default, PartialEq)]

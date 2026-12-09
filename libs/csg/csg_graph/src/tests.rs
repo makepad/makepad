@@ -824,7 +824,7 @@ fn tags_cross_the_exact_body_engine_boundary() {
     let mut ids = Vec::new();
     let mut source = tagged;
     for op in [
-        BrepOp::Fillet { radius: 0.1, edges: edges::EdgeSel::all() },
+        BrepOp::Fillet { radius: 0.1, edges: edges::EdgeSel::all(), mode: FilletMode::Round, tension: None },
         BrepOp::Chamfer { size: 0.1, edges: edges::EdgeSel::all() },
         BrepOp::Shell { thickness: 0.1, open: Open::Closed },
         BrepOp::Offset { distance: 0.1 },

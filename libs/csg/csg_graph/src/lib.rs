@@ -141,6 +141,45 @@ pub enum MirrorPlane {
     Xy,
 }
 
+/// Cross-section profile mode for an exact B-rep edge fillet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FilletMode {
+    /// Standard circular rolling-ball G1 fillet.
+    #[default]
+    Round,
+    /// Constant chordal width between rails (`ConstDist`).
+    Chordal,
+    /// Curvature-continuous G2 blend section (`GnSectionFsg`, order 2).
+    G2,
+    /// Torsion-continuous G3 blend section (`GnSectionFsg`, order 3).
+    G3,
+}
+
+impl FilletMode {
+    pub fn splash_name(self) -> &'static str {
+        match self {
+            Self::Round => "round",
+            Self::Chordal => "chordal",
+            Self::G2 => "g2",
+            Self::G3 => "g3",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().trim_start_matches('@').trim_matches('"') {
+            "round" | "g1" | "circular" => Some(Self::Round),
+            "chordal" => Some(Self::Chordal),
+            "g2" | "curvature" => Some(Self::G2),
+            "g3" => Some(Self::G3),
+            _ => None,
+        }
+    }
+
+    pub fn supports_tension(self) -> bool {
+        matches!(self, Self::G2 | Self::G3)
+    }
+}
+
 /// One operation of the exact B-rep engine. Its input bodies are the [`Op::Brep`] node's
 /// `inputs`, in order; frames and units are those of the other ops. Fillets and shells see
 /// the exact edges and faces.
@@ -161,8 +200,11 @@ pub enum BrepOp {
     Loft { sections: Vec<LoftSection>, plane: Plane },
     /// The first input combined with every other in order.
     Boolean { mode: BoolMode },
-    Fillet { radius: f64, edges: edges::EdgeSel },
+    Fillet { radius: f64, edges: edges::EdgeSel, mode: FilletMode, tension: Option<f64> },
     Chamfer { size: f64, edges: edges::EdgeSel },
+    /// Bevels corner vertices: planar chamfer (`round: false`) or smooth spherical dome
+    /// (`round: true`) with setback `size` mm along each incident edge.
+    BevelVertex { size: f64, round: bool, vertices: edges::VertexSel },
     /// Hollow, walls `thickness` inward.
     Shell { thickness: f64, open: Open },
     Offset { distance: f64 },
