@@ -24,7 +24,7 @@ use {
             geom::{Point, Rect as TextRect, Size, Transform},
             layouter::{
                 get_hyphen, BorrowedLayoutParams, LaidoutGlyph, LaidoutRow, LaidoutText,
-                LayoutOptions, Style,
+                LayoutOptions, Style, UncachedLayoutParams,
             },
             line_break::{FollowingContext, PrecedingContext},
             loader::{FontDefinition, FontFamilyDefinition},
@@ -1620,9 +1620,45 @@ impl DrawText {
         align: Align,
         text: &str,
     ) -> Rc<LaidoutText> {
+        let (indent, spacing) = (first_row_indent_in_lpxs, first_row_min_line_spacing_below_in_lpxs);
+        self.layout_with(cx, true, indent, spacing, max_width_in_lpxs, wrap, align, text)
+    }
+
+    /// Like [`Self::layout`], but the font system keeps neither the layout nor the shapes of its
+    /// text: for a text that changes on every draw (a live readout), which would only fill the
+    /// caches. Missing-glyph font discovery (system fallback or lazy font load) can still
+    /// invalidate existing caches so glyphs stay accurate. Keep the result to draw it again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_uncached(
+        &self,
+        cx: &mut Cx,
+        first_row_indent_in_lpxs: f32,
+        first_row_min_line_spacing_below_in_lpxs: f32,
+        max_width_in_lpxs: Option<f32>,
+        wrap: bool,
+        align: Align,
+        text: &str,
+    ) -> Rc<LaidoutText> {
+        let (indent, spacing) = (first_row_indent_in_lpxs, first_row_min_line_spacing_below_in_lpxs);
+        self.layout_with(cx, false, indent, spacing, max_width_in_lpxs, wrap, align, text)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_with(
+        &self,
+        cx: &mut Cx,
+        cached: bool,
+        first_row_indent_in_lpxs: f32,
+        first_row_min_line_spacing_below_in_lpxs: f32,
+        max_width_in_lpxs: Option<f32>,
+        wrap: bool,
+        align: Align,
+        text: &str,
+    ) -> Rc<LaidoutText> {
         let (fonts, pending_emoji) = self.text_style.font_family.ensure_fonts_for_text(cx, text);
         let laidout = self.layout_loaded(
             cx,
+            cached,
             first_row_indent_in_lpxs,
             first_row_min_line_spacing_below_in_lpxs,
             max_width_in_lpxs,
@@ -1637,6 +1673,7 @@ impl DrawText {
         let relayout = |cx: &mut Cx| {
             self.layout_loaded(
                 cx,
+                cached,
                 first_row_indent_in_lpxs,
                 first_row_min_line_spacing_below_in_lpxs,
                 max_width_in_lpxs,
@@ -1709,6 +1746,7 @@ impl DrawText {
     fn layout_loaded(
         &self,
         cx: &mut Cx,
+        cached: bool,
         first_row_indent_in_lpxs: f32,
         first_row_min_line_spacing_below_in_lpxs: f32,
         max_width_in_lpxs: Option<f32>,
@@ -1719,7 +1757,7 @@ impl DrawText {
         let fonts = cx.get_global::<Rc<RefCell<Fonts>>>().clone();
         let mut fonts = fonts.borrow_mut();
 
-        let laidout = fonts.get_or_layout(BorrowedLayoutParams {
+        let params = BorrowedLayoutParams {
             text,
             style: Style {
                 font_family_id: self.text_style.font_family.to_font_family_id(),
@@ -1746,7 +1784,12 @@ impl DrawText {
                 is_start_reserved: self.is_start_reserved,
                 following_room_in_lpxs: self.following_room_in_lpxs,
             },
-        });
+        };
+        let laidout = if cached {
+            fonts.get_or_layout(params)
+        } else {
+            fonts.get_or_layout(UncachedLayoutParams(params))
+        };
         drop(fonts);
         laidout
     }
