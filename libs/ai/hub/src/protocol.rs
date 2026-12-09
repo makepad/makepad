@@ -1057,6 +1057,11 @@ pub struct GenerateRequestJson {
     /// operator-configured `MAKEPAD_AI_PEER_SOURCES` when the fleet shares a
     /// transfer secret.
     pub peer_tickets: Option<Vec<String>>,
+
+    /// Music domain, audio-to-audio accompaniment models (`mrt3`): the
+    /// accompaniment controls (role, style, CFG, Mirror, sampling) for the
+    /// clip on `input_b64`, or for autonomous generation without one.
+    pub accompaniment: Option<crate::realtime_wire::AudioControlUpdateJson>,
 }
 
 /// One requested LoRA adapter (see `GenerateRequestJson::loras`).
@@ -1433,6 +1438,17 @@ pub struct LiveStatusJson {
 // it; `"none"` sends no output frames while JSON messages continue; default
 // is "h264" when the service was built with the `video` cargo feature,
 // "raw" otherwise - see `RealtimeRequestJson::output_encoding`).
+//
+// Audio sessions (a model whose live medium is audio, e.g. `mrt3`; `/health`
+// lists `"audio_stream"` in `realtime` when the build has one) keep the same
+// header with kind 4 (interleaved LE i16) or 5 (interleaved LE f32), and
+// bytes 5..12 read `channels:u8 (1|2), frames_per_ch:u16, sample_rate_hz:u32`
+// (see `realtime_wire::AudioFrameHeader`). Live input must be 48 kHz; mono is
+// duplicated to stereo. Input queues in order (never coalesced) up to
+// `audio.max_queue_ms` (default 320; whole 1920-sample codec frames drop from
+// the front past it; 0 = lossless). Encodings: "pcm16" (default) | "f32" |
+// "none"; a video frame or video encoding on an audio session (and the
+// reverse) is refused. See `crate::realtime_audio`.
 // `frame_index` is the session's output counter. When a NEW socket
 // connects to an H.264-output session, the encoder is asked for a fresh
 // keyframe (SPS/PPS + IDR) so the new client can start decoding
@@ -1513,7 +1529,8 @@ pub struct RealtimeRequestJson {
     /// "feed" (default): wait for client-pushed input frames. "feedback":
     /// the session's own previous output (camera-warped) is the next init.
     pub loop_mode: Option<String>,
-    /// "none" | "raw" | "png" | "h264" - output frame payload format.
+    /// "none" | "raw" | "png" | "h264" - output frame payload format
+    /// ("none" | "pcm16" | "f32" on an audio session, default "pcm16").
     /// "none" suppresses output frames while stats/aux/error/stopped continue
     /// and is refused with `loop_mode = "feedback"`. Default:
     /// "h264" when this service was built with the `video` cargo feature
@@ -1551,6 +1568,9 @@ pub struct RealtimeRequestJson {
     /// reads it (flux2-klein: 512). Fewer is less work every step. Set at
     /// open only; a backend without a text window reads the prompt as ever.
     pub text_rows: Option<u32>,
+    /// Audio sessions only (models whose live medium is audio): the initial
+    /// accompaniment controls. A malformed block is refused (400).
+    pub audio: Option<crate::realtime_wire::AudioControlUpdateJson>,
 }
 
 #[derive(Clone, Debug, SerJson, DeJson)]

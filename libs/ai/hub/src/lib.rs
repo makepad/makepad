@@ -149,6 +149,9 @@ mod progress_watch;
 pub mod providers;
 #[cfg(feature = "server")]
 pub mod realtime;
+// Audio live sessions: the input queue and the worker loop (no model crate).
+#[cfg(feature = "server")]
+pub mod realtime_audio;
 pub mod realtime_wire;
 pub mod model_store;
 pub mod ram;
@@ -191,6 +194,9 @@ pub mod talk;
 pub mod woosh_backend;
 #[cfg(feature = "server")]
 pub mod music3_backend;
+// Magenta RealTime 3 live and offline accompaniment (makepad-ai-music::mrt3).
+#[cfg(feature = "audio")]
+pub mod mrt3_backend;
 #[cfg(feature = "notes-native")]
 pub mod notes_backend;
 #[cfg(feature = "server")]

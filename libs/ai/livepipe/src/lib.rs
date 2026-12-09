@@ -1,26 +1,9 @@
-//! A live picture pipe to the ai-hub fleet: SOURCE -> ENCODER -> SESSION
-//! -> RESULTS, consumer-agnostic.
-//!
-//! - Source: the platform camera (a device picked by name) or a still fed
-//!   at ~10 Hz (tests, dark rooms), both through one [`FrameMailbox`]: the
-//!   sender asks for a frame, the source converts the next one, the sender
-//!   takes it. Nothing is converted that nobody sends.
-//! - Encoder: raw RGB8 or H.264 on the wire. ONE VideoToolbox encoder per
-//!   run, made at the first frame's size — a session per frame is the churn
-//!   that panics the Mac. An H.264 session the box never answers is reopened
-//!   in raw, so a consumer's switch never breaks on the codec.
-//! - Session: the hub's realtime session (POST /realtime + websocket,
-//!   `loop_mode: feed`) on a node chosen by DOMAIN: an explicit
-//!   `http://host:port`, else the first fleet node whose `/health` lists the
-//!   domain. Two frames in flight at most; the next one is grabbed as soon
-//!   as a result lands, so the box always has the following frame ready and
-//!   the result is as fresh as the model is fast.
-//! - Results: whatever the model puts on the `aux` channel, handed over as
-//!   text with its frame index and the box's own ms; the consumer parses its
-//!   packet (pose, text, boxes). Rate and status come as their own events.
-//!
-//! The compute is always on the box; nothing here runs a model locally.
-
+//! Live pictures to ai-hub, plus client-side lock-free stereo callback rings and bridge building blocks in [`audio_pipe`].
+//! - The sender requests camera or still frames through a [`FrameMailbox`]. Only requested pictures are converted.
+//! - ONE VideoToolbox encoder per run — a session per frame is the churn that panics the Mac. Failed H.264 sessions reopen in raw RGB.
+//! - HTTP and websocket sessions use an explicit host or discover a node by domain. Up to two frames are in flight.
+//! - The hub performs inference. Consumers receive indexed auxiliary results, server timing, rate and status.
+pub mod audio_pipe;
 pub mod pool;
 pub mod realtime_client;
 pub mod video_fx;

@@ -161,6 +161,169 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(FrameHeader, &[u8]), AssetAiError> 
     ))
 }
 
+/// Audio frame kinds on the same 16-byte `FRFL` header (kind byte 4 and 5;
+/// video keeps 0..=3). Bytes 5..12 carry the audio layout instead of the
+/// video reserved/width/height fields:
+/// `5: channels u8 | 6..8: frames_per_ch u16 | 8..12: sample_rate_hz u32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioFrameKind {
+    /// Interleaved little-endian i16 samples.
+    Pcm16 = 4,
+    /// Interleaved little-endian f32 samples.
+    F32 = 5,
+}
+
+impl AudioFrameKind {
+    fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            4 => Some(AudioFrameKind::Pcm16),
+            5 => Some(AudioFrameKind::F32),
+            _ => None,
+        }
+    }
+
+    pub fn bytes_per_sample(self) -> usize {
+        match self {
+            AudioFrameKind::Pcm16 => 2,
+            AudioFrameKind::F32 => 4,
+        }
+    }
+}
+
+/// The highest channel count an audio frame may carry (mono or stereo).
+pub const AUDIO_MAX_CHANNELS: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioFrameHeader {
+    pub kind: AudioFrameKind,
+    /// 1 (mono) or 2 (stereo).
+    pub channels: u8,
+    /// Sample positions per channel in this frame; never 0.
+    pub frames_per_ch: u16,
+    pub sample_rate_hz: u32,
+    pub frame_index: u32,
+}
+
+/// One decoded binary frame of either medium (see [`decode_wire_frame`]).
+pub enum WireFrame<'a> {
+    Video(FrameHeader, &'a [u8]),
+    Audio(AudioFrameHeader, &'a [u8]),
+}
+
+/// Encodes one binary audio frame: the 16-byte header plus `payload`
+/// (interleaved samples in `header.kind`'s format) verbatim.
+pub fn encode_audio_frame(header: AudioFrameHeader, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    out.extend_from_slice(&FRAME_MAGIC.to_le_bytes());
+    out.push(header.kind as u8);
+    out.push(header.channels);
+    out.extend_from_slice(&header.frames_per_ch.to_le_bytes());
+    out.extend_from_slice(&header.sample_rate_hz.to_le_bytes());
+    out.extend_from_slice(&header.frame_index.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn check_frame_magic(bytes: &[u8]) -> Result<(), AssetAiError> {
+    if bytes.len() < FRAME_HEADER_LEN {
+        return Err(AssetAiError::Params(format!(
+            "realtime frame: {} bytes, need at least {FRAME_HEADER_LEN} for the header",
+            bytes.len()
+        )));
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    if magic != FRAME_MAGIC {
+        return Err(AssetAiError::Params(format!(
+            "realtime frame: bad magic 0x{magic:08x}, expected 0x{FRAME_MAGIC:08x}"
+        )));
+    }
+    Ok(())
+}
+
+/// Decodes one binary audio frame: magic, kind (4 or 5), 1..=2 channels, a
+/// non-zero frame count and sample rate, and a payload of exactly
+/// `channels * frames_per_ch * bytes_per_sample` bytes.
+pub fn decode_audio_frame(bytes: &[u8]) -> Result<(AudioFrameHeader, &[u8]), AssetAiError> {
+    check_frame_magic(bytes)?;
+    let kind = AudioFrameKind::from_u8(bytes[4]).ok_or_else(|| {
+        AssetAiError::Params(format!(
+            "realtime audio frame: kind byte {} is not 4=pcm16 or 5=f32",
+            bytes[4]
+        ))
+    })?;
+    let channels = bytes[5];
+    if channels == 0 || channels > AUDIO_MAX_CHANNELS {
+        return Err(AssetAiError::Params(format!(
+            "realtime audio frame: {channels} channels, expected 1 or 2"
+        )));
+    }
+    let frames_per_ch = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
+    let sample_rate_hz = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if frames_per_ch == 0 || sample_rate_hz == 0 {
+        return Err(AssetAiError::Params(format!(
+            "realtime audio frame: {frames_per_ch} frames at {sample_rate_hz} Hz, both must be > 0"
+        )));
+    }
+    let frame_index = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let payload = &bytes[FRAME_HEADER_LEN..];
+    let expected = usize::from(channels) * usize::from(frames_per_ch) * kind.bytes_per_sample();
+    if payload.len() != expected {
+        return Err(AssetAiError::Params(format!(
+            "realtime audio frame: payload is {} bytes, expected {expected} for {channels} x {frames_per_ch} {kind:?}",
+            payload.len()
+        )));
+    }
+    Ok((AudioFrameHeader { kind, channels, frames_per_ch, sample_rate_hz, frame_index }, payload))
+}
+
+/// Decodes a binary frame of either medium by its kind byte: 4 and 5 are
+/// audio ([`decode_audio_frame`]), everything else goes to [`decode_frame`].
+pub fn decode_wire_frame(bytes: &[u8]) -> Result<WireFrame<'_>, AssetAiError> {
+    check_frame_magic(bytes)?;
+    if AudioFrameKind::from_u8(bytes[4]).is_some() {
+        let (header, payload) = decode_audio_frame(bytes)?;
+        Ok(WireFrame::Audio(header, payload))
+    } else {
+        let (header, payload) = decode_frame(bytes)?;
+        Ok(WireFrame::Video(header, payload))
+    }
+}
+
+/// An audio frame's payload as interleaved f32 samples (PCM16 scaled by
+/// 1/32768). The payload length was validated by [`decode_audio_frame`].
+pub fn audio_payload_to_f32(kind: AudioFrameKind, payload: &[u8]) -> Vec<f32> {
+    match kind {
+        AudioFrameKind::Pcm16 => payload
+            .chunks_exact(2)
+            .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0)
+            .collect(),
+        AudioFrameKind::F32 => payload
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+    }
+}
+
+/// Interleaved f32 samples as an audio frame payload. PCM16 clamps to
+/// [-1, 1] and rounds `s * 32767`; F32 carries the samples bit for bit.
+pub fn f32_to_audio_payload(kind: AudioFrameKind, samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * kind.bytes_per_sample());
+    match kind {
+        AudioFrameKind::Pcm16 => {
+            for s in samples {
+                let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        AudioFrameKind::F32 => {
+            for s in samples {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
 /// True when `bytes` starts with [`FRAME_MAGIC`] — the self-describing
 /// signature a client uses to tell a pushed output frame apart from a JSON
 /// message on the server -> client direction (see the module doc: the
@@ -237,8 +400,47 @@ pub struct ControlUpdateJson {
     pub noise_mode: Option<String>,
     pub drift: Option<DriftUpdateJson>,
     /// `true`: forget the previous output, so the next feedback frame is a
-    /// cold start (one full edit) from the current source.
+    /// cold start (one full edit) from the current source. An audio session
+    /// restarts its model stream (encoder, transformer state, decoder).
     pub reset: Option<bool>,
+    /// Audio sessions only: a partial update of the accompaniment controls.
+    pub audio: Option<AudioControlUpdateJson>,
+}
+
+/// Partial update of an audio session's accompaniment controls (live
+/// `control.audio`, the `audio` block of `POST /realtime`, and the
+/// `accompaniment` block of `POST /generate`). Every field is optional;
+/// only the fields present change anything.
+#[derive(Clone, Debug, Default, SerJson, DeJson)]
+pub struct AudioControlUpdateJson {
+    /// Stems to accompany with, `+`-joined in any order: "bass", "drums",
+    /// "other" (e.g. "bass+drums"), or "all" / "masked".
+    pub role: Option<String>,
+    /// "tokens:c0,...,c11", a preset name, or "masked".
+    pub style_prompt: Option<String>,
+    /// 12 style codes, each -1 (dropout) or a codebook index.
+    pub style_tokens: Option<Vec<i32>>,
+    /// A 768-d style embedding, quantized by the model.
+    pub style_embedding: Option<Vec<f64>>,
+    pub cfg_musiccoca: Option<f64>,
+    pub cfg_audio: Option<f64>,
+    pub cfg_role: Option<f64>,
+    pub mirror_enabled: Option<bool>,
+    /// [-1.5, 1.5], default 0.0.
+    pub mirror_coarse_style: Option<f64>,
+    /// [-1.5, 1.5], default 0.0.
+    pub mirror_fine_style: Option<f64>,
+    /// [0.0, 12.0], default 3.0.
+    pub mirror_cutoff: Option<f64>,
+    pub temperature: Option<f64>,
+    pub top_k: Option<u32>,
+    pub dad_alpha: Option<f64>,
+    /// Output delay in ms, [0, 320].
+    pub offset_ms: Option<f64>,
+    pub forced_silence: Option<bool>,
+    /// Catch-up watermark in ms. Default 320 ms for live sessions (drops stale 1920-sample
+    /// codec frames on overrun). Pass 0 for lossless no-drop queuing.
+    pub max_queue_ms: Option<u32>,
 }
 
 /// `{"type":"seed_output", "raw_b64":"...", "w":512, "h":512}` — or the same
@@ -695,3 +897,7 @@ mod tests {
         assert!(stopped.contains("cancelled"));
     }
 }
+
+#[cfg(test)]
+#[path = "realtime_wire_tests.rs"]
+mod audio_tests;

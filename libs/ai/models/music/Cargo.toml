@@ -15,3 +15,7 @@ makepad-ai-sfx = { path = "../sfx" }
 [[bin]]
 name = "yue2_render"
 path = "src/bin/yue2_render.rs"
+
+[[bin]]
+name = "mrt3_bench"
+path = "src/bin/mrt3_bench.rs"

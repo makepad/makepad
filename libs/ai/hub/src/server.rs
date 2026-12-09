@@ -902,13 +902,12 @@ fn route_loop(shared: Arc<ServiceShared>, request_rx: mpsc::Receiver<HttpServerR
                     .strip_prefix("/realtime/")
                     .and_then(|job_id| shared.realtime_sessions.lock().unwrap().get(job_id).cloned());
                 match session {
+                    // A session that ended meanwhile has already sent this socket its end
+                    // and a close; only a socket it took is tracked.
                     Some(session) => {
-                        session.add_socket(web_socket_id, response_sender);
-                        shared
-                            .ws_sessions
-                            .lock()
-                            .unwrap()
-                            .insert(web_socket_id, session.job_id.clone());
+                        if session.add_socket(web_socket_id, response_sender) {
+                            shared.ws_sessions.lock().unwrap().insert(web_socket_id, session.job_id.clone());
+                        }
                     }
                     None => {
                         let _ = response_sender.send(WebSocketOut::Close);
@@ -1326,10 +1325,7 @@ fn cancel_job_with_teardown(
         // socket a client opened while the session sat queued still
         // gets its `stopped` notice and a clean close.
         if let Some(session) = shared.realtime_sessions.lock().unwrap().remove(job_id) {
-            session.push_bytes(
-                crate::realtime_wire::encode_stopped_message("cancelled").into_bytes(),
-            );
-            session.close_all_sockets();
+            session.finish_and_close(vec![crate::realtime_wire::encode_stopped_message("cancelled").into_bytes()]);
         }
     }
     outcome
@@ -2589,7 +2585,10 @@ fn route_realtime_post(shared: &Arc<ServiceShared>, body: &[u8]) -> HttpServerRe
         Ok(policy) => policy,
         Err(e) => return error_json(400, e.to_string()),
     };
-    let live_params = match LiveParams::from_request(&request) {
+    // An audio model's session streams audio frames: its encodings and its
+    // `audio` block are checked here, before a job exists.
+    let media_kind = crate::backend::backend_live_media_kind(spec);
+    let live_params = match LiveParams::from_request_for(&request, media_kind) {
         Ok(params) => params,
         Err(e) => return error_json(400, e.to_string()),
     };
@@ -2705,7 +2704,15 @@ fn health_json(shared: &Arc<ServiceShared>) -> HealthJson {
         // What a live session on this build can be told. One entry today:
         // `seed_output`, a feed moving here from another box handing over the
         // trip it is on (see `crate::realtime_wire::SeedOutputMessageJson`).
-        realtime: Some(vec!["seed_output".to_string(), "anchor_follow".to_string()]),
+        // `audio_stream`: this build has an audio live backend (`mrt3`), whose
+        // sessions stream PCM16/F32 frames both ways (`crate::realtime_audio`).
+        realtime: Some({
+            let mut realtime = vec!["seed_output".to_string(), "anchor_follow".to_string()];
+            if cfg!(feature = "audio") {
+                realtime.push("audio_stream".to_string());
+            }
+            realtime
+        }),
         // Absent whenever no LLM is resident: a box with nothing loaded has no
         // lanes to describe, and "0 of 4 free" would read as busy rather than
         // as not serving this at all.
@@ -4078,18 +4085,17 @@ fn execute_live_job(
     // Tell every connected client why the session ended, then close their
     // sockets from the server side and forget the session (before touching
     // residency, so a slow eviction below can never delay that
-    // notification).
-    match &result {
-        Ok(()) => session.push_bytes(crate::realtime_wire::encode_stopped_message("stopped").into_bytes()),
-        Err(AssetAiError::Cancelled) => {
-            session.push_bytes(crate::realtime_wire::encode_stopped_message("cancelled").into_bytes())
-        }
-        Err(e) => {
-            session.push_bytes(crate::realtime_wire::encode_error_message(&e.to_string()).into_bytes());
-            session.push_bytes(crate::realtime_wire::encode_stopped_message("error").into_bytes());
-        }
-    }
-    session.close_all_sockets();
+    // notification). One lock covers the end and the close, so a client
+    // connecting meanwhile gets the same end at once.
+    let terminal = match &result {
+        Ok(()) => vec![crate::realtime_wire::encode_stopped_message("stopped").into_bytes()],
+        Err(AssetAiError::Cancelled) => vec![crate::realtime_wire::encode_stopped_message("cancelled").into_bytes()],
+        Err(e) => vec![
+            crate::realtime_wire::encode_error_message(&e.to_string()).into_bytes(),
+            crate::realtime_wire::encode_stopped_message("error").into_bytes(),
+        ],
+    };
+    session.finish_and_close(terminal);
     shared.realtime_sessions.lock().unwrap().remove(job_id);
 
     if let Some(backend) = backends.get_mut(&spec.id) {

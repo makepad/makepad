@@ -12,19 +12,66 @@ pub fn resample_channel(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> 
     if in_rate == out_rate || input.is_empty() {
         return input.to_vec();
     }
-    let g = gcd(in_rate as u64, out_rate as u64);
-    let up = out_rate as u64 / g; // L: phases
-    let down = in_rate as u64 / g; // M: input step per L outputs
+    let resampler = ChannelResampler::new(input.len(), in_rate, out_rate);
+    let mut out = Vec::with_capacity(resampler.out_len() as usize);
+    resampler.process(input, 1, 0, 0..resampler.out_len(), &mut out);
+    out
+}
 
-    // Windowed-sinc kernel, HALF taps each side, cutoff at the lower of the
-    // two Nyquists (with a little rolloff margin so the transition band stays
-    // inside).
-    const HALF: i64 = 16;
-    let cutoff = 0.5 * 0.92 * (out_rate.min(in_rate) as f64 / in_rate as f64);
+/// The output length of resampling `in_len` samples (floor(len * out_rate / in_rate)), or
+/// `None` when it does not fit a `u64`.
+pub fn resampled_len(in_len: usize, in_rate: u32, out_rate: u32) -> Option<u64> {
+    if in_rate == 0 {
+        return None;
+    }
+    u64::try_from(in_len as u128 * u128::from(out_rate) / u128::from(in_rate)).ok()
+}
 
-    // Per-phase FIR: phase p covers fractional offset p/up (in input samples).
-    let kernel = |phase: u64| {
-        let frac = phase as f64 / up as f64;
+/// Kernel taps each side of a phase.
+const HALF: i64 = 16;
+type Taps = [f64; (2 * HALF) as usize];
+
+/// [`resample_channel`] in pieces: one input channel, read at a stride from interleaved
+/// samples, produced over ranges of output samples. A caller doing a long clip checks for
+/// cancellation between ranges and writes each piece where it goes, with no planar copy;
+/// the pieces together equal `resample_channel` of that channel.
+pub struct ChannelResampler {
+    in_len: usize,
+    up: u64,
+    down: u64,
+    cutoff: f64,
+    out_len: u64,
+    cache: Option<Vec<Taps>>,
+}
+
+impl ChannelResampler {
+    /// For a channel of `in_len` samples. `in_rate`, `out_rate` > 0.
+    pub fn new(in_len: usize, in_rate: u32, out_rate: u32) -> Self {
+        assert!(in_rate > 0 && out_rate > 0);
+        let g = gcd(in_rate as u64, out_rate as u64);
+        let up = out_rate as u64 / g; // L: phases
+        let down = in_rate as u64 / g; // M: input step per L outputs
+        // Windowed-sinc kernel, HALF taps each side, cutoff at the lower of the
+        // two Nyquists (with a little rolloff margin so the transition band stays
+        // inside).
+        let cutoff = 0.5 * 0.92 * (out_rate.min(in_rate) as f64 / in_rate as f64);
+        let out_len = (in_len as u128 * up as u128 / down as u128).min(u64::MAX as u128) as u64;
+        let mut resampler = Self { in_len, up, down, cutoff, out_len, cache: None };
+        // Co-prime rates can have millions of phases even for a short clip. Cache the
+        // table only when its storage fits within the space needed for the output.
+        if up <= out_len / (4 * HALF as u64) {
+            resampler.cache = Some((0..up).map(|phase| resampler.kernel(phase)).collect());
+        }
+        resampler
+    }
+
+    pub fn out_len(&self) -> u64 {
+        self.out_len
+    }
+
+    /// Per-phase FIR: phase p covers fractional offset p/up (in input samples).
+    fn kernel(&self, phase: u64) -> Taps {
+        let frac = phase as f64 / self.up as f64;
         let mut taps = [0.0; (2 * HALF) as usize];
         let mut sum = 0.0f64;
         for (i, k) in (-HALF + 1..=HALF).enumerate() {
@@ -32,7 +79,7 @@ pub fn resample_channel(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> 
             let sinc = if t == 0.0 {
                 1.0
             } else {
-                let x = std::f64::consts::PI * 2.0 * cutoff * t;
+                let x = std::f64::consts::PI * 2.0 * self.cutoff * t;
                 x.sin() / x
             };
             // Blackman window over the tap span.
@@ -43,7 +90,7 @@ pub fn resample_channel(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> 
             } else {
                 0.0
             };
-            let tap = 2.0 * cutoff * sinc * window;
+            let tap = 2.0 * self.cutoff * sinc * window;
             sum += tap;
             taps[i] = tap;
         }
@@ -52,35 +99,34 @@ pub fn resample_channel(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> 
             *tap /= sum;
         }
         taps
-    };
-
-    let out_len = input.len() as u64 * up / down;
-    // Co-prime rates can have millions of phases even for a short clip. Cache the
-    // table only when its storage fits within the space needed for the output.
-    let cache = (up <= out_len / (4 * HALF as u64)).then(|| (0..up).map(kernel).collect::<Vec<_>>());
-    let mut out = Vec::with_capacity(out_len as usize);
-    for n in 0..out_len {
-        let num = n * down;
-        let base = (num / up) as i64;
-        let phase = num % up;
-        let computed;
-        let taps = match &cache {
-            Some(table) => &table[phase as usize],
-            None => {
-                computed = kernel(phase);
-                &computed
-            }
-        };
-        let mut acc = 0.0f64;
-        for (i, k) in (-HALF + 1..=HALF).enumerate() {
-            let idx = base + k;
-            if idx >= 0 && (idx as usize) < input.len() {
-                acc += input[idx as usize] as f64 * taps[i];
-            }
-        }
-        out.push(acc as f32);
     }
-    out
+
+    /// Appends output samples `range` (clipped to `out_len`) to `out`. The channel's sample `i`
+    /// is `interleaved[i * stride + offset]` (`stride` 1, `offset` 0 for a mono slice).
+    pub fn process(&self, interleaved: &[f32], stride: usize, offset: usize, range: std::ops::Range<u64>, out: &mut Vec<f32>) {
+        let sample = |i: usize| interleaved[i * stride + offset];
+        for n in range.start..range.end.min(self.out_len) {
+            let num = n as u128 * self.down as u128;
+            let base = (num / self.up as u128) as i64;
+            let phase = (num % self.up as u128) as u64;
+            let computed;
+            let taps = match &self.cache {
+                Some(table) => &table[phase as usize],
+                None => {
+                    computed = self.kernel(phase);
+                    &computed
+                }
+            };
+            let mut acc = 0.0f64;
+            for (i, k) in (-HALF + 1..=HALF).enumerate() {
+                let idx = base + k;
+                if idx >= 0 && (idx as usize) < self.in_len {
+                    acc += sample(idx as usize) as f64 * taps[i];
+                }
+            }
+            out.push(acc as f32);
+        }
+    }
 }
 
 /// Interleave two equal-length channels and quantize to i16 with clamping.
@@ -153,6 +199,25 @@ mod tests {
         }
         let rms = (err / count as f64).sqrt();
         assert!(rms < 2e-3, "sine rms error {rms}");
+    }
+
+    #[test]
+    fn ranged_strided_pieces_equal_the_whole_channel() {
+        let left: Vec<f32> = (0..3000).map(|n| (n as f32 * 0.013).sin()).collect();
+        let interleaved: Vec<f32> = left.iter().flat_map(|v| [*v, -0.5 * v]).collect();
+        for (in_rate, out_rate) in [(44_100, 48_000), (24_000, 48_000), (96_000, 48_000), (7_919, 48_000)] {
+            let whole = resample_channel(&left, in_rate, out_rate);
+            let resampler = ChannelResampler::new(left.len(), in_rate, out_rate);
+            assert_eq!(resampler.out_len(), whole.len() as u64);
+            assert_eq!(resampled_len(left.len(), in_rate, out_rate), Some(whole.len() as u64));
+            let mut pieces = Vec::new();
+            for start in (0..resampler.out_len()).step_by(777) {
+                resampler.process(&interleaved, 2, 0, start..start + 777, &mut pieces);
+            }
+            assert_eq!(pieces, whole, "{in_rate} -> {out_rate}: pieces from the left of interleaved stereo");
+        }
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(resampled_len(usize::MAX, 1, u32::MAX), None, "too long for a u64");
     }
 
     #[test]

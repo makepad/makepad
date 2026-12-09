@@ -6,6 +6,7 @@ use crate::error::AssetAiError;
 use crate::protocol::RealtimeRequestJson;
 use crate::registry::ModelSpec;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Live/realtime session (see crate::realtime, crate::realtime_wire, and the
@@ -148,6 +149,25 @@ impl NoiseMode {
     }
 }
 
+/// The medium a live session streams (see `ContentBackend::live_media_kind`):
+/// video frames through `live_step`, or audio frames through
+/// `live_audio_step` (`crate::realtime_audio`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LiveMediaKind {
+    #[default]
+    Video,
+    Audio,
+}
+
+impl LiveMediaKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LiveMediaKind::Video => "video",
+            LiveMediaKind::Audio => "audio",
+        }
+    }
+}
+
 /// Wire format for input AND output frames on a realtime session (see
 /// `realtime_wire::FrameKind`, which mirrors this 1:1 on the binary frame
 /// header — `Raw` = 0, `Png` = 1, `H264` = 2 (Annex-B), `Gray8` = 3). One
@@ -173,6 +193,10 @@ pub enum OutputEncoding {
     H264,
     /// Uncompressed single-channel frames, one grayscale or alpha byte per pixel.
     Gray8,
+    /// Audio sessions: interleaved little-endian i16 (`AudioFrameKind::Pcm16`).
+    Pcm16,
+    /// Audio sessions: interleaved little-endian f32 (`AudioFrameKind::F32`).
+    F32,
 }
 
 impl OutputEncoding {
@@ -182,9 +206,11 @@ impl OutputEncoding {
             "png" => Ok(OutputEncoding::Png),
             "h264" => Ok(OutputEncoding::H264),
             "gray8" => Ok(OutputEncoding::Gray8),
+            "pcm16" => Ok(OutputEncoding::Pcm16),
+            "f32" => Ok(OutputEncoding::F32),
             "none" => Ok(OutputEncoding::None),
             other => Err(AssetAiError::Params(format!(
-                "unknown output_encoding {other:?} (expected \"none\", \"raw\", \"png\", \"h264\" or \"gray8\")"
+                "unknown output_encoding {other:?} (expected \"none\", \"raw\", \"png\", \"h264\" or \"gray8\"; \"pcm16\" or \"f32\" for audio)"
             ))),
         }
     }
@@ -196,6 +222,8 @@ impl OutputEncoding {
             OutputEncoding::Png => "png",
             OutputEncoding::H264 => "h264",
             OutputEncoding::Gray8 => "gray8",
+            OutputEncoding::Pcm16 => "pcm16",
+            OutputEncoding::F32 => "f32",
         }
     }
 
@@ -205,7 +233,28 @@ impl OutputEncoding {
     pub fn is_supported_in_this_build(&self) -> bool {
         match self {
             OutputEncoding::None | OutputEncoding::Raw | OutputEncoding::Png | OutputEncoding::Gray8 => true,
+            OutputEncoding::Pcm16 | OutputEncoding::F32 => true,
             OutputEncoding::H264 => cfg!(feature = "video"),
+        }
+    }
+
+    /// True when a session of `kind` can carry this encoding: the picture
+    /// formats on video, PCM16/F32 on audio, "none" on either.
+    pub fn is_compatible_with(self, kind: LiveMediaKind) -> bool {
+        match self {
+            OutputEncoding::None => true,
+            OutputEncoding::Raw | OutputEncoding::Png | OutputEncoding::H264 | OutputEncoding::Gray8 => {
+                kind == LiveMediaKind::Video
+            }
+            OutputEncoding::Pcm16 | OutputEncoding::F32 => kind == LiveMediaKind::Audio,
+        }
+    }
+
+    /// The default input and output encoding of a session of `kind`.
+    pub fn default_for_media(kind: LiveMediaKind) -> Self {
+        match kind {
+            LiveMediaKind::Video => Self::default_for_this_build(),
+            LiveMediaKind::Audio => OutputEncoding::Pcm16,
         }
     }
 
@@ -383,6 +432,8 @@ pub struct LiveConfig {
     /// `RealtimeRequestJson::text_rows`); `None`, the whole window. Fixed
     /// when the session opens.
     pub text_rows: Option<usize>,
+    /// Audio sessions: the accompaniment controls (`control.audio`).
+    pub audio: LiveAudioConfig,
 }
 
 impl Default for LiveConfig {
@@ -405,6 +456,7 @@ impl Default for LiveConfig {
             drift: DriftParams::default(),
             arithmetic: Arithmetic::default(),
             text_rows: None,
+            audio: LiveAudioConfig::default(),
         }
     }
 }
@@ -485,6 +537,265 @@ pub fn merge_feedback_fields(
     }
 }
 
+/// Audio sessions: the accompaniment controls, kept as plain values (the
+/// model crate's types stay in its backend). Live-updatable through
+/// `control.audio` ([`merge_audio_fields`]); `max_queue_ms` also drives the
+/// session's input queue (`crate::realtime_audio`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveAudioConfig {
+    /// Canonical role name ([`canonical_audio_role`]).
+    pub role: String,
+    pub style_prompt: Option<String>,
+    pub style_tokens: Option<[i32; AUDIO_STYLE_TOKENS]>,
+    pub style_embedding: Option<Vec<f32>>,
+    pub cfg_musiccoca: f32,
+    pub cfg_audio: f32,
+    pub cfg_role: f32,
+    pub mirror_enabled: bool,
+    pub mirror_coarse_style: f32,
+    pub mirror_fine_style: f32,
+    pub mirror_cutoff: f32,
+    pub temperature: f32,
+    pub top_k: u32,
+    pub dad_alpha: f32,
+    pub offset_ms: f32,
+    pub forced_silence: bool,
+    /// Input catch-up watermark; 0 = lossless.
+    pub max_queue_ms: u32,
+}
+
+/// Style codes per frame (12 MuLan RVQ levels).
+pub const AUDIO_STYLE_TOKENS: usize = 12;
+/// Width of a style embedding (MusicCoCa).
+pub const AUDIO_STYLE_EMBEDDING_DIM: usize = 768;
+/// Style codes are -1 (dropout) or below this.
+pub const AUDIO_STYLE_CODEBOOK: i32 = 1024;
+/// Default input catch-up watermark: 8 codec frames, the model's causal offset.
+pub const DEFAULT_AUDIO_MAX_QUEUE_MS: u32 = 320;
+
+impl Default for LiveAudioConfig {
+    fn default() -> Self {
+        Self {
+            role: "bass+drums+other".to_string(),
+            style_prompt: None,
+            style_tokens: None,
+            style_embedding: None,
+            cfg_musiccoca: 1.0,
+            cfg_audio: 1.0,
+            cfg_role: 1.0,
+            mirror_enabled: false,
+            mirror_coarse_style: 0.0,
+            mirror_fine_style: 0.0,
+            mirror_cutoff: 3.0,
+            temperature: 1.0,
+            top_k: 30,
+            dad_alpha: 0.9,
+            offset_ms: 0.0,
+            forced_silence: false,
+            max_queue_ms: DEFAULT_AUDIO_MAX_QUEUE_MS,
+        }
+    }
+}
+
+/// The canonical name of an accompaniment role ("bass", "bass+drums",
+/// "bass+drums+other", "masked", ...), or `None` when `text` names none.
+/// Stems ("bass", "drums", "other") join with `+` in any order, each once;
+/// "all"/"full" mean all three, "masked"/"none" no role.
+pub fn canonical_audio_role(text: &str) -> Option<&'static str> {
+    let text = text.trim().to_ascii_lowercase();
+    match text.as_str() {
+        "all" | "full" => return Some("bass+drums+other"),
+        "masked" | "none" => return Some("masked"),
+        _ => {}
+    }
+    let mut stems = [false; 3];
+    for part in text.split('+') {
+        let index = match part.trim() {
+            "bass" => 0,
+            "drums" => 1,
+            "other" => 2,
+            _ => return None,
+        };
+        if std::mem::replace(&mut stems[index], true) {
+            return None;
+        }
+    }
+    Some(match stems {
+        [true, false, false] => "bass",
+        [false, true, false] => "drums",
+        [false, false, true] => "other",
+        [true, true, false] => "bass+drums",
+        [true, false, true] => "bass+other",
+        [false, true, true] => "drums+other",
+        [true, true, true] => "bass+drums+other",
+        [false, false, false] => return None,
+    })
+}
+
+fn audio_style_tokens(tokens: &[i32]) -> Option<[i32; AUDIO_STYLE_TOKENS]> {
+    let tokens: [i32; AUDIO_STYLE_TOKENS] = tokens.try_into().ok()?;
+    tokens.iter().all(|t| (-1..AUDIO_STYLE_CODEBOOK).contains(t)).then_some(tokens)
+}
+
+fn audio_style_embedding(values: &[f64]) -> Option<Vec<f32>> {
+    if values.len() != AUDIO_STYLE_EMBEDDING_DIM {
+        return None;
+    }
+    // Checked after narrowing: a finite f64 past f32's range becomes an f32 infinity.
+    let narrowed: Vec<f32> = values.iter().map(|v| *v as f32).collect();
+    narrowed.iter().all(|v| v.is_finite()).then_some(narrowed)
+}
+
+type AudioRange = (
+    &'static str,
+    f32,
+    f32,
+    fn(&crate::realtime_wire::AudioControlUpdateJson) -> Option<f64>,
+    fn(&mut LiveAudioConfig) -> &mut f32,
+);
+
+/// The numeric audio controls with their ranges.
+fn audio_ranges() -> [AudioRange; 9] {
+    [
+        ("cfg_musiccoca", -1.0, 4.0, |u| u.cfg_musiccoca, |c| &mut c.cfg_musiccoca),
+        ("cfg_audio", 0.0, 2.0, |u| u.cfg_audio, |c| &mut c.cfg_audio),
+        ("cfg_role", -1.0, 4.0, |u| u.cfg_role, |c| &mut c.cfg_role),
+        ("mirror_coarse_style", -1.5, 1.5, |u| u.mirror_coarse_style, |c| &mut c.mirror_coarse_style),
+        ("mirror_fine_style", -1.5, 1.5, |u| u.mirror_fine_style, |c| &mut c.mirror_fine_style),
+        ("mirror_cutoff", 0.0, 12.0, |u| u.mirror_cutoff, |c| &mut c.mirror_cutoff),
+        ("temperature", 0.0, 4.0, |u| u.temperature, |c| &mut c.temperature),
+        ("dad_alpha", 0.0, 1.0, |u| u.dad_alpha, |c| &mut c.dad_alpha),
+        ("offset_ms", 0.0, 320.0, |u| u.offset_ms, |c| &mut c.offset_ms),
+    ]
+}
+
+/// Refuses a malformed `audio` block of `POST /realtime` (or the
+/// `accompaniment` of `POST /generate`): an unknown role, style tokens that
+/// are not 12 codes in -1..1024, an embedding that is not 768 finite
+/// values, more than one style source, or a numeric control that is not
+/// finite or out of its range.
+pub fn validate_audio_open_fields(audio: &crate::realtime_wire::AudioControlUpdateJson) -> Result<(), AssetAiError> {
+    let bad = |message: String| Err(AssetAiError::Params(format!("audio: {message}")));
+    if let Some(role) = audio.role.as_deref() {
+        if canonical_audio_role(role).is_none() {
+            return bad(format!("unknown role {role:?} (stems bass, drums, other joined with '+', or \"all\" / \"masked\")"));
+        }
+    }
+    if let Some(tokens) = audio.style_tokens.as_deref() {
+        if audio_style_tokens(tokens).is_none() {
+            return bad(format!(
+                "style_tokens must be {AUDIO_STYLE_TOKENS} codes in -1..{AUDIO_STYLE_CODEBOOK}, got {} values",
+                tokens.len()
+            ));
+        }
+    }
+    if let Some(values) = audio.style_embedding.as_deref() {
+        if audio_style_embedding(values).is_none() {
+            return bad(format!(
+                "style_embedding must be {AUDIO_STYLE_EMBEDDING_DIM} finite values, got {}",
+                values.len()
+            ));
+        }
+    }
+    let sources = [audio.style_prompt.is_some(), audio.style_tokens.is_some(), audio.style_embedding.is_some()];
+    if sources.iter().filter(|given| **given).count() > 1 {
+        return bad("give one of style_prompt, style_tokens and style_embedding".to_string());
+    }
+    for (name, lo, hi, get, _) in audio_ranges() {
+        if let Some(value) = get(audio) {
+            if !value.is_finite() || value < f64::from(lo) || value > f64::from(hi) {
+                return bad(format!("{name} {value} is outside [{lo}, {hi}]"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Merges a partial audio control update: only present, well-formed values
+/// change anything; numbers clamp to their ranges. A malformed value from a
+/// live control message is ignored with a log line, never an error. The
+/// style source given last wins (a prompt, tokens or an embedding replaces
+/// the other two).
+pub fn merge_audio_fields(dst: &mut LiveAudioConfig, update: &crate::realtime_wire::AudioControlUpdateJson) {
+    if let Some(role) = update.role.as_deref() {
+        match canonical_audio_role(role) {
+            Some(role) => dst.role = role.to_string(),
+            None => eprintln!("realtime audio: ignoring unknown role {role:?}"),
+        }
+    }
+    if let Some(prompt) = update.style_prompt.as_ref() {
+        dst.style_prompt = Some(prompt.clone());
+        dst.style_tokens = None;
+        dst.style_embedding = None;
+    }
+    if let Some(tokens) = update.style_tokens.as_deref() {
+        match audio_style_tokens(tokens) {
+            Some(tokens) => {
+                dst.style_tokens = Some(tokens);
+                dst.style_prompt = None;
+                dst.style_embedding = None;
+            }
+            None => eprintln!("realtime audio: ignoring malformed style_tokens ({} values)", tokens.len()),
+        }
+    }
+    if let Some(values) = update.style_embedding.as_deref() {
+        match audio_style_embedding(values) {
+            Some(embedding) => {
+                dst.style_embedding = Some(embedding);
+                dst.style_prompt = None;
+                dst.style_tokens = None;
+            }
+            None => eprintln!("realtime audio: ignoring malformed style_embedding ({} values)", values.len()),
+        }
+    }
+    for (name, lo, hi, get, field) in audio_ranges() {
+        if let Some(value) = get(update) {
+            if value.is_finite() {
+                *field(dst) = (value as f32).clamp(lo, hi);
+            } else {
+                eprintln!("realtime audio: ignoring non-finite {name}");
+            }
+        }
+    }
+    if let Some(enabled) = update.mirror_enabled {
+        dst.mirror_enabled = enabled;
+    }
+    if let Some(top_k) = update.top_k {
+        dst.top_k = top_k;
+    }
+    if let Some(silence) = update.forced_silence {
+        dst.forced_silence = silence;
+    }
+    if let Some(ms) = update.max_queue_ms {
+        dst.max_queue_ms = ms;
+    }
+}
+
+/// The slowest paced live rate: one step per 1000 s. A positive `max_fps` under it is raised to
+/// it, so `1 / max_fps` is always a valid `Duration`.
+pub const MIN_PACED_FPS: f64 = 1e-3;
+/// The fastest paced live rate.
+pub const MAX_PACED_FPS: f64 = 240.0;
+
+/// A requested `max_fps` as a session keeps it: `None` for a non-finite value (ignored), 0 (as
+/// fast as it runs) for zero or less, else clamped to `MIN_PACED_FPS..=MAX_PACED_FPS`.
+pub fn live_max_fps(fps: f64) -> Option<f64> {
+    if !fps.is_finite() {
+        return None;
+    }
+    Some(if fps > 0.0 { fps.clamp(MIN_PACED_FPS, MAX_PACED_FPS) } else { 0.0 })
+}
+
+/// The time between paced live steps at `max_fps`; `None` = unpaced (0, or a value no clamp
+/// above produced: it never panics).
+pub fn pacing_interval(max_fps: f64) -> Option<Duration> {
+    if max_fps > 0.0 {
+        Duration::try_from_secs_f64(1.0 / max_fps.max(MIN_PACED_FPS)).ok()
+    } else {
+        None
+    }
+}
+
 /// Everything `POST /realtime` needs to start a live session: the target
 /// model plus the initial [`LiveConfig`] and the session-level (not
 /// per-frame-tunable via control messages the same way, though control CAN
@@ -506,6 +817,8 @@ pub struct LiveParams {
     /// Session ends (job -> done) after this many seconds with zero
     /// connected websockets. 0 = never.
     pub idle_timeout_s: u64,
+    /// What the session streams (the backend's `live_media_kind`).
+    pub media_kind: LiveMediaKind,
 }
 
 /// Clamps a live-session frame dimension to `16..=4096` AND rounds it down
@@ -523,6 +836,14 @@ impl LiveParams {
     /// Ranges are clamped the same way [`GenerateParams::from_request`]
     /// clamps `/generate` — see that function for the convention.
     pub fn from_request(request: &RealtimeRequestJson) -> Result<Self, AssetAiError> {
+        Self::from_request_for(request, LiveMediaKind::Video)
+    }
+
+    /// [`Self::from_request`] for a session of `media_kind`: encodings
+    /// default per medium ([`OutputEncoding::default_for_media`]) and an
+    /// encoding of the other medium is refused; an audio session validates
+    /// and merges the request's `audio` block (a video session ignores it).
+    pub fn from_request_for(request: &RealtimeRequestJson, media_kind: LiveMediaKind) -> Result<Self, AssetAiError> {
         if request.model.trim().is_empty() {
             return Err(AssetAiError::Params("realtime: model is required".to_string()));
         }
@@ -547,14 +868,22 @@ impl LiveParams {
         let seed_mode = SeedMode::parse(request.seed_mode.as_deref().unwrap_or(""))?;
         let arithmetic = Arithmetic::parse(request.arithmetic.as_deref().unwrap_or(""))?;
         let loop_mode = LoopMode::parse(request.loop_mode.as_deref().unwrap_or(""))?;
-        let input_encoding = match request.input_encoding.as_deref() {
-            None | Some("") => OutputEncoding::default_for_this_build(),
-            Some(text) => OutputEncoding::parse(text)?,
+        let encoding = |field: &str, text: Option<&str>| -> Result<OutputEncoding, AssetAiError> {
+            let encoding = match text {
+                None | Some("") => OutputEncoding::default_for_media(media_kind),
+                Some(text) => OutputEncoding::parse(text)?,
+            };
+            if !encoding.is_compatible_with(media_kind) {
+                return Err(AssetAiError::Params(format!(
+                    "{field} {:?} is not an encoding of a {} session",
+                    encoding.as_str(),
+                    media_kind.as_str()
+                )));
+            }
+            Ok(encoding)
         };
-        let output_encoding = match request.output_encoding.as_deref() {
-            None | Some("") => OutputEncoding::default_for_this_build(),
-            Some(text) => OutputEncoding::parse(text)?,
-        };
+        let input_encoding = encoding("input_encoding", request.input_encoding.as_deref())?;
+        let output_encoding = encoding("output_encoding", request.output_encoding.as_deref())?;
         if !output_encoding.is_supported_in_this_build() {
             return Err(AssetAiError::Params(format!(
                 "output_encoding {:?} needs a build with the 'video' cargo feature",
@@ -573,11 +902,7 @@ impl LiveParams {
                     .to_string(),
             ));
         }
-        let max_fps = request
-            .max_fps
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0)
-            .min(240.0);
+        let max_fps = request.max_fps.and_then(live_max_fps).unwrap_or(0.0);
         let idle_timeout_s = request.idle_timeout_s.unwrap_or(30).min(3600);
         let mut config = LiveConfig {
             width,
@@ -597,7 +922,12 @@ impl LiveParams {
             drift: DriftParams::default(),
             arithmetic,
             text_rows: request.text_rows.map(|rows| rows as usize),
+            audio: LiveAudioConfig::default(),
         };
+        if let (LiveMediaKind::Audio, Some(audio)) = (media_kind, request.audio.as_ref()) {
+            validate_audio_open_fields(audio)?;
+            merge_audio_fields(&mut config.audio, audio);
+        }
         if let Some(text) = request.noise_mode.as_deref().filter(|t| !t.is_empty()) {
             // Unlike a control message, a malformed open request is refused.
             NoiseMode::parse(text)?;
@@ -621,6 +951,7 @@ impl LiveParams {
             output_encoding,
             max_fps,
             idle_timeout_s,
+            media_kind,
         })
     }
 }
@@ -663,6 +994,38 @@ pub struct LiveFrameOut {
     pub text_encode_ms: f64,
     pub encode_ms: f64,
     pub denoise_ms: f64,
+    pub decode_ms: f64,
+}
+
+/// One `ContentBackend::live_audio_step` call's inputs (audio sessions,
+/// `crate::realtime_audio::run_live_audio`): the next queued input frame as
+/// 1920 interleaved 48 kHz stereo pairs, or `None` when an autonomous
+/// (`loop_mode = "feedback"`) session has none queued; the session's frame
+/// counter (0 starts a new stream); `reset` (a `{"reset":true}` control
+/// arrived: restart the model stream); the queue facts for the backend's
+/// telemetry; and the current (control-merged) config.
+pub struct LiveAudioIn<'a> {
+    pub pcm_stereo: Option<&'a [f32]>,
+    pub sample_rate_hz: u32,
+    pub frame_index: u64,
+    pub reset: bool,
+    pub buffered_in_ms: f64,
+    pub dropped_frames: u64,
+    pub overruns: u64,
+    pub config: &'a LiveConfig,
+}
+
+/// One `ContentBackend::live_audio_step` call's output: interleaved stereo
+/// samples at `sample_rate_hz`, an optional structured JSON packet sent
+/// before them (`aux`), and the backend's time split (`stats.stage_ms`:
+/// `model`, `encode`, `denoise` = the transformer, `decode`).
+pub struct LiveAudioOut {
+    pub pcm_stereo: std::sync::Arc<[f32]>,
+    pub sample_rate_hz: u32,
+    pub aux_json: Option<String>,
+    pub model_ms: f64,
+    pub encode_ms: f64,
+    pub transformer_ms: f64,
     pub decode_ms: f64,
 }
 
@@ -856,6 +1219,15 @@ pub fn backend_live_supported(spec: &ModelSpec) -> bool {
     }
 }
 
+/// The medium a live session of this model streams. Construction is cheap
+/// (see [`backend_live_supported`]); a model without a backend streams video.
+pub fn backend_live_media_kind(spec: &ModelSpec) -> LiveMediaKind {
+    match create_backend(spec) {
+        Ok(backend) => backend.live_media_kind(),
+        Err(_) => LiveMediaKind::Video,
+    }
+}
+
 /// True when this build contains an implementation for the given registry
 /// `backend` string. `/models` reports models with missing backends as
 /// unavailable instead of failing at generate time.
@@ -882,6 +1254,9 @@ pub fn backend_compiled(name: &str) -> bool {
         "woosh" => cfg!(feature = "audio"),
         "ace" => cfg!(feature = "audio"),
         "yue2" => cfg!(feature = "audio"),
+        // MRT3 live accompaniment; "mrt3-test" is its crate-internal
+        // synthetic tier (tests only, never in the registry).
+        "mrt3" | "mrt3-test" => cfg!(feature = "audio"),
         "beats" => cfg!(feature = "beats-native"),
         "stems" => cfg!(feature = "stems-native"),
         "trellis" => cfg!(feature = "mesh"),
@@ -950,6 +1325,9 @@ pub fn backend_provisioned(name: &str) -> bool {
         "yue2" => makepad_ai_common::backend::gpu_device_available(),
         #[cfg(not(feature = "audio"))]
         "yue2" => false,
+        // MRT3 runs on the CPU when no GPU kernel takes a matmul, so any box
+        // with the `audio` feature can serve it.
+        "mrt3" | "mrt3-test" => cfg!(feature = "audio"),
         // Both video backends load their weights onto the CUDA store.
         #[cfg(feature = "video")]
         "h3" | "fast" => makepad_ai_common::backend::gpu_device_available(),
@@ -1216,6 +1594,15 @@ pub fn create_backend(spec: &ModelSpec) -> Result<Box<dyn ContentBackend>, Asset
         "ace" => Ok(Box::new(crate::ace_backend::AceBackend::new_ace(&spec.id))),
         #[cfg(feature = "audio")]
         "yue2" => Ok(Box::new(crate::yue2_backend::Yue2Backend::new_native(&spec.id))),
+        #[cfg(feature = "audio")]
+        "mrt3" => Ok(Box::new(crate::mrt3_backend::Mrt3Backend::new_native(&spec.id))),
+        #[cfg(feature = "audio")]
+        "mrt3-test" => Ok(Box::new(crate::mrt3_backend::Mrt3Backend::new_synthetic_test(&spec.id))),
+        #[cfg(not(feature = "audio"))]
+        "mrt3" | "mrt3-test" => Err(AssetAiError::Unavailable(format!(
+            "model {} needs a build with the 'audio' cargo feature",
+            spec.id
+        ))),
         #[cfg(feature = "beats-native")]
         "beats" => Ok(Box::new(crate::beats_backend::BeatsBackend::new(&spec.id))),
         #[cfg(not(feature = "beats-native"))]

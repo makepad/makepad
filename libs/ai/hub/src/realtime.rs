@@ -7,15 +7,16 @@
 //! session wire protocol" doc block for the wire contract and
 //! `realtime_wire.rs` for the (de)serialization helpers this module calls.
 
-use makepad_network::http_server::WebSocketOut;
+use makepad_network::http_server::{WebSocketOut, WsInFlight};
 use crate::backend::{
-    merge_feedback_fields, BorderMode, CameraMotion, CancelToken, ContentBackend, DriftParams,
-    LiveConfig, LiveFrameIn, LiveParams, LoopMode, NoiseMode, OutputEncoding, RgbImage, SeedMode,
+    live_max_fps, merge_audio_fields, merge_feedback_fields, pacing_interval, BorderMode, CameraMotion, CancelToken, ContentBackend, DriftParams,
+    LiveConfig, LiveFrameIn, LiveMediaKind, LiveParams, LoopMode, NoiseMode, OutputEncoding, RgbImage, SeedMode,
 };
 use crate::error::AssetAiError;
-use crate::realtime_wire::{self, ClientMessage, FrameHeader, FrameKind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Condvar, Mutex};
+use crate::realtime_audio::AudioSessionChannel;
+use crate::realtime_wire::{self, ClientMessage, FrameHeader, FrameKind, WireFrame};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// H.264 input/output codec seam (`makepad-video`'s hardware
@@ -34,9 +35,42 @@ mod h264 {
 /// unbounded `std::sync::mpsc`, so pushing to it never blocks; a closed
 /// receiver (client gone) makes `send` return `Err`, which is how a dead
 /// socket is detected and dropped — never retried, never blocks the loop.
+/// An audio session also bounds what waits in that channel ([`MAX_AUDIO_IN_FLIGHT`]).
 struct SessionSocket {
     id: u64,
     sender: mpsc::Sender<WebSocketOut>,
+    /// Step messages sent as `WebSocketOut::TrackedBinary` and not yet written (or dropped) by
+    /// the connection's write thread.
+    in_flight: Arc<AtomicUsize>,
+    /// Audio steps this listener missed because its writer was behind.
+    skipped_steps: u64,
+}
+
+/// A session's listeners and, once it has ended, the messages that ended it. Both change under
+/// one lock, so a socket either joins before the end (and gets those messages with every other
+/// listener) or after it (and gets them at once from [`RealtimeSession::add_socket`]): none is
+/// left open on a session that will never write to it.
+#[derive(Default)]
+struct SocketPool {
+    list: Vec<SessionSocket>,
+    closed: Option<Vec<Vec<u8>>>,
+}
+
+/// Per listener of an audio session: at most this many step messages (aux, output frame,
+/// stats) wait for its connection's writer. A listener that falls this far behind misses whole
+/// steps (its `frame_index` jumps) until the writer catches up, so the worker never waits and a
+/// stalled connection holds at most this much; `stopped`, errors and `Close` always go out.
+pub(crate) const MAX_AUDIO_IN_FLIGHT: usize = 16;
+
+/// What one worker step reads from the session, under one lock (see
+/// [`RealtimeSession::snapshot_and_take_reset`]).
+pub(crate) struct StepSnapshot {
+    pub config: LiveConfig,
+    pub loop_mode: LoopMode,
+    pub output_encoding: OutputEncoding,
+    pub max_fps: f64,
+    /// A `reset` was pending and is consumed by this step.
+    pub reset: bool,
 }
 
 /// The session-level knobs a control message can also touch, alongside the
@@ -53,12 +87,17 @@ struct SessionState {
 pub struct RealtimeSession {
     pub job_id: String,
     pub model_id: String,
+    /// What this session streams, fixed at open: it decides the encodings a
+    /// control may pick and which binary frames `handle_binary` takes.
+    pub media_kind: LiveMediaKind,
+    /// Audio sessions: the FIFO input queue (`crate::realtime_audio`).
+    audio: Option<AudioSessionChannel>,
     state: Mutex<SessionState>,
     mailbox: Mutex<Option<RgbImage>>,
     mailbox_cv: Condvar,
-    sockets: Mutex<Vec<SessionSocket>>,
-    frames_in: AtomicU64,
-    frames_out: AtomicU64,
+    sockets: Mutex<SocketPool>,
+    pub(crate) frames_in: AtomicU64,
+    pub(crate) frames_out: AtomicU64,
     dropped: AtomicU64,
     /// H.264 input packets that failed to decode (see `handle_binary`) —
     /// surfaced as `stats.codec.dropped_decode`.
@@ -100,6 +139,9 @@ impl RealtimeSession {
         Self {
             job_id,
             model_id: params.model.clone(),
+            media_kind: params.media_kind,
+            audio: (params.media_kind == LiveMediaKind::Audio)
+                .then(|| AudioSessionChannel::new(params.config.audio.max_queue_ms)),
             state: Mutex::new(SessionState {
                 config: params.config.clone(),
                 loop_mode: params.loop_mode,
@@ -110,7 +152,7 @@ impl RealtimeSession {
             }),
             mailbox: Mutex::new(None),
             mailbox_cv: Condvar::new(),
-            sockets: Mutex::new(Vec::new()),
+            sockets: Mutex::new(SocketPool::default()),
             frames_in: AtomicU64::new(0),
             frames_out: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -128,11 +170,25 @@ impl RealtimeSession {
         }
     }
 
-    pub fn add_socket(&self, id: u64, sender: mpsc::Sender<WebSocketOut>) {
-        self.sockets.lock().unwrap().push(SessionSocket { id, sender });
+    /// Adds a listener and returns `true`; on a session that has already ended, sends the new
+    /// socket the messages that ended it and a close instead, and returns `false` (the caller
+    /// does not track it).
+    pub fn add_socket(&self, id: u64, sender: mpsc::Sender<WebSocketOut>) -> bool {
+        {
+            let mut pool = self.sockets.lock().unwrap();
+            if let Some(terminal) = &pool.closed {
+                for bytes in terminal {
+                    let _ = sender.send(WebSocketOut::Binary(bytes.clone()));
+                }
+                let _ = sender.send(WebSocketOut::Close);
+                return false;
+            }
+            pool.list.push(SessionSocket { id, sender, in_flight: Arc::new(AtomicUsize::new(0)), skipped_steps: 0 });
+        }
         // A feedback worker with no listener holds its loop on the mailbox
         // condvar; a consumer arriving is what it is waiting for.
         self.mailbox_cv.notify_all();
+        self.notify_audio();
         // A fresh socket has no decoder state at all — get it a keyframe
         // now instead of making it wait for the encoder's own GOP cadence.
         #[cfg(feature = "video")]
@@ -141,29 +197,71 @@ impl RealtimeSession {
                 encoder.request_keyframe();
             }
         }
+        true
     }
 
     pub fn remove_socket(&self, id: u64) {
-        self.sockets.lock().unwrap().retain(|socket| socket.id != id);
+        self.sockets.lock().unwrap().list.retain(|socket| socket.id != id);
     }
 
     pub fn socket_count(&self) -> usize {
-        self.sockets.lock().unwrap().len()
+        self.sockets.lock().unwrap().list.len()
     }
 
     /// Pushes bytes to every connected socket; a dead channel is dropped
     /// instead of retried (see [`SessionSocket`]'s doc). Never blocks.
     pub fn push_bytes(&self, bytes: Vec<u8>) {
-        let mut sockets = self.sockets.lock().unwrap();
-        sockets.retain(|socket| socket.sender.send(WebSocketOut::Binary(bytes.clone())).is_ok());
+        let mut pool = self.sockets.lock().unwrap();
+        pool.list.retain(|socket| socket.sender.send(WebSocketOut::Binary(bytes.clone())).is_ok());
     }
 
-    /// Closes every socket and forgets it.
-    pub fn close_all_sockets(&self) {
-        let mut sockets = self.sockets.lock().unwrap();
-        for socket in sockets.drain(..) {
+    /// Pushes one audio step's messages to every listener whose writer has room for them all
+    /// ([`MAX_AUDIO_IN_FLIGHT`]; an idle writer takes any step of up to that many). A listener
+    /// without room misses this step whole. Never blocks; a dead channel is dropped as in
+    /// `push_bytes`. The skips are logged after the lock is let go.
+    pub(crate) fn push_step(&self, messages: &[Vec<u8>]) {
+        let mut skipped = Vec::new();
+        let mut pool = self.sockets.lock().unwrap();
+        pool.list.retain_mut(|socket| {
+            let queued = socket.in_flight.load(Ordering::Acquire);
+            if queued.saturating_add(messages.len()) > MAX_AUDIO_IN_FLIGHT {
+                socket.skipped_steps += 1;
+                if socket.skipped_steps <= 3 || socket.skipped_steps % 100 == 0 {
+                    skipped.push((socket.id, queued, socket.skipped_steps));
+                }
+                return true;
+            }
+            messages.iter().all(|bytes| {
+                let guard = WsInFlight::new(&socket.in_flight);
+                socket.sender.send(WebSocketOut::TrackedBinary(bytes.clone(), guard)).is_ok()
+            })
+        });
+        drop(pool);
+        for (id, queued, steps) in skipped {
+            eprintln!("realtime {}: listener {id} is {queued} messages behind; skipped {steps} step(s)", self.job_id);
+        }
+    }
+
+    /// Ends the session's sockets under one lock: every listener gets `terminal` (the
+    /// `stopped` notice, after an `error` when there was one) and a close, and a socket that
+    /// connects later gets the same at once ([`Self::add_socket`]). The first end's messages
+    /// are the ones kept.
+    pub fn finish_and_close(&self, terminal: Vec<Vec<u8>>) {
+        let mut pool = self.sockets.lock().unwrap();
+        for socket in pool.list.drain(..) {
+            for bytes in &terminal {
+                let _ = socket.sender.send(WebSocketOut::Binary(bytes.clone()));
+            }
             let _ = socket.sender.send(WebSocketOut::Close);
         }
+        if pool.closed.is_none() {
+            pool.closed = Some(terminal);
+        }
+    }
+
+    /// Closes every socket and forgets it; one connecting later is closed at once.
+    pub fn close_all_sockets(&self) {
+        self.finish_and_close(Vec::new());
     }
 
     /// `{"type":"stop"}` — also wakes a `loop_mode = "feed"` iteration
@@ -171,6 +269,19 @@ impl RealtimeSession {
     pub fn request_stop(&self) {
         self.stop_requested.store(true, Ordering::Relaxed);
         self.mailbox_cv.notify_all();
+        self.notify_audio();
+    }
+
+    /// The input queue of an audio session.
+    pub(crate) fn audio(&self) -> Option<&AudioSessionChannel> {
+        self.audio.as_ref()
+    }
+
+    /// Wakes an audio worker parked on its input queue.
+    fn notify_audio(&self) {
+        if let Some(audio) = &self.audio {
+            audio.notify();
+        }
     }
 
     pub fn stop_requested(&self) -> bool {
@@ -194,8 +305,33 @@ impl RealtimeSession {
         self.mailbox.lock().unwrap().take()
     }
 
-    fn take_reset(&self) -> bool {
-        self.reset_requested.swap(false, Ordering::Relaxed)
+    /// Everything one worker step needs, read under the session lock, with a pending `reset`
+    /// consumed under that same lock: a control that sets `seed` and `reset` together (applied
+    /// under that lock too) is seen whole, never the new reset with the old seed.
+    pub(crate) fn snapshot_and_take_reset(&self) -> StepSnapshot {
+        self.step_snapshot(true).expect("a step with input always reads a snapshot")
+    }
+
+    /// [`Self::snapshot_and_take_reset`] for a step that may have no input: `None`, with
+    /// nothing consumed, when the session is in feed mode and `has_input` is false (a
+    /// feedback -> feed flip raced the worker; it waits for input instead).
+    pub(crate) fn step_snapshot(&self, has_input: bool) -> Option<StepSnapshot> {
+        let state = self.state.lock().unwrap();
+        if state.loop_mode == LoopMode::Feed && !has_input {
+            return None;
+        }
+        Some(StepSnapshot {
+            config: state.config.clone(),
+            loop_mode: state.loop_mode,
+            output_encoding: state.output_encoding,
+            max_fps: state.max_fps,
+            reset: self.reset_requested.swap(false, Ordering::AcqRel),
+        })
+    }
+
+    /// The paced feedback rate (0 = unpaced).
+    pub(crate) fn max_fps(&self) -> f64 {
+        self.state.lock().unwrap().max_fps
     }
 
     /// The trip carried in from another box, if one arrived since the last
@@ -237,18 +373,18 @@ impl RealtimeSession {
         let _ = self.mailbox_cv.wait_timeout(guard, timeout);
     }
 
-    fn idle_timeout_s(&self) -> u64 {
+    pub(crate) fn idle_timeout_s(&self) -> u64 {
         self.state.lock().unwrap().idle_timeout_s
     }
 
-    fn loop_mode(&self) -> LoopMode {
+    pub(crate) fn loop_mode(&self) -> LoopMode {
         self.state.lock().unwrap().loop_mode
     }
 
-    /// A cloned snapshot of everything `run_live` needs for one iteration
-    /// (cloning `LiveConfig` — including any reference images — up front so
-    /// the model call below never holds the session lock).
-    fn snapshot(&self) -> (LiveConfig, LoopMode, OutputEncoding, f64) {
+    /// The session's config and knobs (tests; the worker reads
+    /// [`Self::snapshot_and_take_reset`]).
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> (LiveConfig, LoopMode, OutputEncoding, f64) {
         let state = self.state.lock().unwrap();
         (
             state.config.clone(),
@@ -258,11 +394,18 @@ impl RealtimeSession {
         )
     }
 
-    fn codec_stats(&self) -> realtime_wire::CodecStatsJson {
-        let state = self.state.lock().unwrap();
+    pub(crate) fn codec_stats(&self) -> realtime_wire::CodecStatsJson {
+        let output = self.state.lock().unwrap().output_encoding;
+        self.codec_stats_for(output)
+    }
+
+    /// The codec stats of a step whose frame went out as `output` (the step's snapshot), so a
+    /// control update landing mid-step cannot make `stats.codec.output` disagree with it.
+    pub(crate) fn codec_stats_for(&self, output: OutputEncoding) -> realtime_wire::CodecStatsJson {
+        let input = self.state.lock().unwrap().input_encoding;
         realtime_wire::CodecStatsJson {
-            input: state.input_encoding.as_str().to_string(),
-            output: state.output_encoding.as_str().to_string(),
+            input: input.as_str().to_string(),
+            output: output.as_str().to_string(),
             dropped_decode: self.dropped_decode.load(Ordering::Relaxed),
         }
     }
@@ -275,6 +418,11 @@ impl RealtimeSession {
         update: &realtime_wire::ControlUpdateJson,
     ) -> Result<(), AssetAiError> {
         let mut state = self.state.lock().unwrap();
+        // An encoding this build cannot do, or of the other medium, is
+        // ignored like any malformed control value.
+        let usable = |encoding: &OutputEncoding| {
+            encoding.is_supported_in_this_build() && encoding.is_compatible_with(self.media_kind)
+        };
         let next_loop_mode = update
             .loop_mode
             .as_deref()
@@ -284,7 +432,7 @@ impl RealtimeSession {
             .output_encoding
             .as_deref()
             .and_then(|text| OutputEncoding::parse(text).ok())
-            .filter(OutputEncoding::is_supported_in_this_build)
+            .filter(usable)
             .unwrap_or(state.output_encoding);
         if next_loop_mode == LoopMode::Feedback
             && next_output_encoding == OutputEncoding::None
@@ -295,6 +443,11 @@ impl RealtimeSession {
             ));
         }
         apply_control_to_config(&mut state.config, update);
+        // The accompaniment controls are an audio session's; a video session keeps its
+        // `LiveConfig::audio` untouched.
+        if let Some(audio) = update.audio.as_ref().filter(|_| self.media_kind == LiveMediaKind::Audio) {
+            merge_audio_fields(&mut state.config.audio, audio);
+        }
         if let Some(mode) = update
             .loop_mode
             .as_deref()
@@ -308,13 +461,14 @@ impl RealtimeSession {
                 // mailbox waiting for input that will never come. Wake it so
                 // the flip takes effect now, not at the next timeout tick.
                 self.mailbox_cv.notify_all();
+                self.notify_audio();
             }
         }
         if let Some(encoding) = update
             .input_encoding
             .as_deref()
             .and_then(|text| OutputEncoding::parse(text).ok())
-            .filter(OutputEncoding::is_supported_in_this_build)
+            .filter(usable)
         {
             state.input_encoding = encoding;
         }
@@ -322,20 +476,25 @@ impl RealtimeSession {
             .output_encoding
             .as_deref()
             .and_then(|text| OutputEncoding::parse(text).ok())
-            .filter(OutputEncoding::is_supported_in_this_build)
+            .filter(usable)
         {
             state.output_encoding = encoding;
         }
-        if let Some(fps) = update.max_fps {
-            if fps.is_finite() {
-                state.max_fps = fps.max(0.0).min(240.0);
-            }
+        if let Some(audio) = &self.audio {
+            audio.set_max_queue_ms(state.config.audio.max_queue_ms);
+        }
+        if let Some(fps) = update.max_fps.and_then(live_max_fps) {
+            state.max_fps = fps;
+            // A paced audio worker waits on its queue; it re-reads the rate when woken.
+            self.notify_audio();
         }
         if let Some(timeout) = update.idle_timeout_s {
             state.idle_timeout_s = timeout.min(3600);
         }
         if update.reset == Some(true) {
-            self.reset_requested.store(true, Ordering::Relaxed);
+            // Under the state lock, with the rest of this update: see `snapshot_and_take_reset`.
+            self.reset_requested.store(true, Ordering::Release);
+            self.notify_audio();
         }
         Ok(())
     }
@@ -366,14 +525,38 @@ impl RealtimeSession {
     /// can corrupt/drop packets — so that is swallowed here: counted in
     /// `dropped_decode` and reported back only via `stats`, never as a hard
     /// per-message error to the client.
+    ///
+    /// The frame must be of the session's medium: an audio frame (kind 4 or
+    /// 5) on a video session, or a video frame on an audio session, is a
+    /// protocol error. An audio frame joins the FIFO input queue
+    /// (`crate::realtime_audio::AudioSessionChannel::push_wire_frame`).
     pub fn handle_binary(&self, bytes: &[u8]) -> Result<(), AssetAiError> {
-        let (header, payload) = realtime_wire::decode_frame(bytes)?;
-        match header.kind {
-            FrameKind::Raw | FrameKind::Gray8 | FrameKind::Png => {
-                let image = decode_frame_payload(header, payload)?;
-                self.push_input_frame(image);
+        match realtime_wire::decode_wire_frame(bytes)? {
+            WireFrame::Video(header, payload) => {
+                if self.media_kind != LiveMediaKind::Video {
+                    return Err(AssetAiError::Params(format!(
+                        "realtime: a {:?} video frame on an audio session (send kind 4 = pcm16 or 5 = f32)",
+                        header.kind
+                    )));
+                }
+                match header.kind {
+                    FrameKind::Raw | FrameKind::Gray8 | FrameKind::Png => {
+                        let image = decode_frame_payload(header, payload)?;
+                        self.push_input_frame(image);
+                    }
+                    FrameKind::H264 => self.handle_binary_h264(header, payload),
+                }
             }
-            FrameKind::H264 => self.handle_binary_h264(header, payload),
+            WireFrame::Audio(header, payload) => {
+                let Some(audio) = self.audio.as_ref() else {
+                    return Err(AssetAiError::Params(format!(
+                        "realtime: a {:?} audio frame on a video session",
+                        header.kind
+                    )));
+                };
+                audio.push_wire_frame(&header, payload)?;
+                self.frames_in.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
@@ -434,7 +617,17 @@ impl RealtimeSession {
 
     /// Handles one client -> server text message: control / reference / stop.
     pub fn handle_text(&self, text: &str) -> Result<(), AssetAiError> {
-        match realtime_wire::parse_client_message(text)? {
+        let message = realtime_wire::parse_client_message(text)?;
+        // Reference images and a carried-over output are pictures: an audio session refuses
+        // them before decoding anything or touching its state.
+        if self.media_kind == LiveMediaKind::Audio
+            && matches!(message, ClientMessage::Reference(_) | ClientMessage::SeedOutput(_))
+        {
+            return Err(AssetAiError::Params(
+                "realtime: reference and seed_output messages are for video sessions, not an audio session".to_string(),
+            ));
+        }
+        match message {
             ClientMessage::Control(update) => self.apply_control(&update)?,
             ClientMessage::Reference(reference) => {
                 let slot = reference.slot.unwrap_or(0) as usize;
@@ -461,7 +654,9 @@ impl RealtimeSession {
     fn encode_output(&self, image: &RgbImage, frame_index: u32) -> Vec<Vec<u8>> {
         let output_encoding = self.state.lock().unwrap().output_encoding;
         match output_encoding {
-            OutputEncoding::None => Vec::new(),
+            // The audio encodings never reach a video session (refused at
+            // open and filtered from control); send nothing if one did.
+            OutputEncoding::None | OutputEncoding::Pcm16 | OutputEncoding::F32 => Vec::new(),
             OutputEncoding::Raw | OutputEncoding::Gray8 | OutputEncoding::Png => {
                 vec![encode_output_frame(image, output_encoding, frame_index)]
             }
@@ -573,6 +768,7 @@ pub fn apply_control_to_config(config: &mut LiveConfig, update: &realtime_wire::
         update.camera.as_ref(),
         update.drift.as_ref(),
     );
+    // `update.audio` is merged by `RealtimeSession::apply_control`, for audio sessions only.
 }
 
 /// Decodes an RGB8, Gray8 or PNG input frame. `handle_binary` routes `H264` frames
@@ -618,7 +814,7 @@ fn encode_output_frame(image: &RgbImage, encoding: OutputEncoding, frame_index: 
                 }
             }
         }
-        OutputEncoding::H264 | OutputEncoding::None => {
+        OutputEncoding::H264 | OutputEncoding::None | OutputEncoding::Pcm16 | OutputEncoding::F32 => {
             eprintln!("realtime: encode_output_frame called with non-frame encoding (should route through encode_output) - using raw");
             (FrameKind::Raw, image.data.clone())
         }
@@ -1154,6 +1350,9 @@ pub fn run_live(
     cancel: &CancelToken,
     mut progress: impl FnMut(&str, u64, u64, f64),
 ) -> Result<(), AssetAiError> {
+    if session.media_kind == LiveMediaKind::Audio {
+        return crate::realtime_audio::run_live_audio(session, backend, cancel, progress);
+    }
     let started = Instant::now();
     {
         let codec = session.codec_stats();
@@ -1217,10 +1416,10 @@ pub fn run_live(
         }
 
         let frame_start = Instant::now();
-        let (mut config, loop_mode, _output_encoding, max_fps) = session.snapshot();
+        let StepSnapshot { mut config, loop_mode, max_fps, reset, .. } = session.snapshot_and_take_reset();
 
         let prep_start = Instant::now();
-        if session.take_reset() {
+        if reset {
             last_output = None;
         }
         // A feed that moved here from another box: its last frame becomes
@@ -1440,8 +1639,7 @@ pub fn run_live(
             );
         }
 
-        if max_fps > 0.0 {
-            let target = Duration::from_secs_f64(1.0 / max_fps);
+        if let Some(target) = pacing_interval(max_fps) {
             let elapsed = frame_start.elapsed();
             if elapsed < target {
                 std::thread::sleep(target - elapsed);
@@ -2131,6 +2329,7 @@ mod tests {
             output_encoding: OutputEncoding::Raw,
             max_fps: 200.0,
             idle_timeout_s: 0,
+            media_kind: LiveMediaKind::Video,
         }
     }
 
@@ -2331,6 +2530,7 @@ mod tests {
             output_encoding: OutputEncoding::Raw,
             max_fps: 0.0,
             idle_timeout_s: 30,
+            media_kind: LiveMediaKind::Video,
         };
         let session = RealtimeSession::new("job-1".to_string(), &params);
         session.push_input_frame(RgbImage::blank(2, 2));
@@ -2357,6 +2557,7 @@ mod tests {
             output_encoding: OutputEncoding::Raw,
             max_fps: 0.0,
             idle_timeout_s: 30,
+            media_kind: LiveMediaKind::Video,
         };
         let session = RealtimeSession::new("job-seed".to_string(), &params);
         // Nothing to carry until something is sent.
@@ -2405,6 +2606,7 @@ mod tests {
             output_encoding: OutputEncoding::Raw,
             max_fps: 0.0,
             idle_timeout_s: 30,
+            media_kind: LiveMediaKind::Video,
         };
         let session = RealtimeSession::new("job-1".to_string(), &params);
         let update = ControlUpdateJson {
@@ -2433,6 +2635,7 @@ mod tests {
             output_encoding: OutputEncoding::None,
             max_fps: 0.0,
             idle_timeout_s: 30,
+            media_kind: LiveMediaKind::Video,
         };
         let session = RealtimeSession::new("job-none".to_string(), &params);
         assert!(session.encode_output(&RgbImage::blank(16, 16), 0).is_empty());
@@ -2447,6 +2650,203 @@ mod tests {
         let (_, loop_mode, output_encoding, _) = session.snapshot();
         assert_eq!(loop_mode, LoopMode::Feed);
         assert_eq!(output_encoding, OutputEncoding::None);
+    }
+
+    #[test]
+    fn audio_session_media_kind_isolation_and_control_merge() {
+        use crate::backend::LiveAudioConfig;
+        use crate::protocol::RealtimeRequestJson;
+        use crate::realtime_wire::{AudioControlUpdateJson, AudioFrameHeader, AudioFrameKind};
+        let request = |output: Option<&str>, input: Option<&str>| RealtimeRequestJson {
+            model: "m".to_string(),
+            output_encoding: output.map(str::to_string),
+            input_encoding: input.map(str::to_string),
+            ..Default::default()
+        };
+        let audio = LiveParams::from_request_for(&request(None, None), LiveMediaKind::Audio).unwrap();
+        assert_eq!((audio.input_encoding, audio.output_encoding), (OutputEncoding::Pcm16, OutputEncoding::Pcm16), "audio defaults to pcm16");
+        assert_eq!(audio.media_kind, LiveMediaKind::Audio);
+        assert_eq!(audio.config.audio, LiveAudioConfig::default());
+        assert_eq!(audio.config.audio.max_queue_ms, 320, "bounded catch-up by default");
+        for (encoding, ok) in [("f32", true), ("none", true), ("pcm16", true), ("raw", false), ("png", false), ("h264", false), ("gray8", false)] {
+            for result in [
+                LiveParams::from_request_for(&request(Some(encoding), None), LiveMediaKind::Audio),
+                LiveParams::from_request_for(&request(None, Some(encoding)), LiveMediaKind::Audio),
+            ] {
+                assert_eq!(result.is_ok(), ok, "audio session, encoding {encoding}");
+                assert!(ok || matches!(result, Err(AssetAiError::Params(_))));
+            }
+        }
+        for encoding in ["pcm16", "f32"] {
+            assert!(matches!(LiveParams::from_request(&request(Some(encoding), None)), Err(AssetAiError::Params(_))), "video refuses output {encoding}");
+            assert!(matches!(LiveParams::from_request(&request(None, Some(encoding))), Err(AssetAiError::Params(_))), "video refuses input {encoding}");
+        }
+        let video = LiveParams::from_request(&request(Some("raw"), Some("raw"))).unwrap();
+        assert_eq!(video.media_kind, LiveMediaKind::Video);
+
+        // The open request's audio block is validated, then merged.
+        let mut open = request(None, None);
+        open.audio = Some(AudioControlUpdateJson {
+            role: Some("drums+bass".to_string()),
+            cfg_musiccoca: Some(2.0),
+            style_tokens: Some(vec![1; 12]),
+            max_queue_ms: Some(0),
+            ..Default::default()
+        });
+        let opened = LiveParams::from_request_for(&open, LiveMediaKind::Audio).unwrap().config.audio;
+        assert_eq!(opened.role, "bass+drums", "role canonicalised");
+        assert_eq!((opened.cfg_musiccoca, opened.max_queue_ms, opened.style_tokens), (2.0, 0, Some([1; 12])));
+        let bad_blocks = [
+            AudioControlUpdateJson { role: Some("piano".to_string()), ..Default::default() },
+            AudioControlUpdateJson { role: Some("bass+bass".to_string()), ..Default::default() },
+            AudioControlUpdateJson { cfg_audio: Some(3.0), ..Default::default() },
+            AudioControlUpdateJson { offset_ms: Some(f64::NAN), ..Default::default() },
+            AudioControlUpdateJson { style_tokens: Some(vec![0; 11]), ..Default::default() },
+            AudioControlUpdateJson { style_tokens: Some(vec![1024; 12]), ..Default::default() },
+            AudioControlUpdateJson { style_embedding: Some(vec![0.0; 767]), ..Default::default() },
+            AudioControlUpdateJson { style_embedding: Some(vec![1e300; 768]), ..Default::default() },
+            AudioControlUpdateJson { style_prompt: Some("x".to_string()), style_tokens: Some(vec![0; 12]), ..Default::default() },
+        ];
+        for (i, block) in bad_blocks.into_iter().enumerate() {
+            let mut bad = request(None, None);
+            bad.audio = Some(block);
+            assert!(matches!(LiveParams::from_request_for(&bad, LiveMediaKind::Audio), Err(AssetAiError::Params(_))), "bad open block {i}");
+            assert!(LiveParams::from_request_for(&bad, LiveMediaKind::Video).is_ok(), "a video session ignores the audio block ({i})");
+        }
+
+        // Live control: audio fields merge leniently, encodings filter by medium.
+        let session = RealtimeSession::new("job-audio".to_string(), &audio);
+        let control = |text: &str| match realtime_wire::parse_client_message(text).unwrap() {
+            ClientMessage::Control(update) => update,
+            _ => panic!("control"),
+        };
+        session
+            .apply_control(&control(
+                r#"{"type":"control","output_encoding":"raw","input_encoding":"png",
+                    "audio":{"role":"bass","offset_ms":999,"mirror_enabled":true,"style_tokens":[1,2,3],"max_queue_ms":80}}"#,
+            ))
+            .unwrap();
+        let (config, _, output_encoding, _) = session.snapshot();
+        assert_eq!(output_encoding, OutputEncoding::Pcm16, "a video encoding is ignored on an audio session");
+        assert_eq!(session.codec_stats().input, "pcm16");
+        assert_eq!(config.audio.role, "bass");
+        assert_eq!(config.audio.offset_ms, 320.0, "offset clamps to the delay line");
+        assert!(config.audio.mirror_enabled);
+        assert_eq!(config.audio.style_tokens, None, "malformed live tokens are ignored");
+        assert_eq!(config.audio.max_queue_ms, 80);
+        session.apply_control(&control(r#"{"type":"control","output_encoding":"f32","audio":{"role":"nonsense"}}"#)).unwrap();
+        let (config, _, output_encoding, _) = session.snapshot();
+        assert_eq!((output_encoding, config.audio.role.as_str()), (OutputEncoding::F32, "bass"), "f32 switch; unknown live role ignored");
+
+        let video_session = RealtimeSession::new("job-video".to_string(), &video);
+        video_session.apply_control(&control(r#"{"type":"control","output_encoding":"pcm16"}"#)).unwrap();
+        assert_eq!(video_session.snapshot().2, OutputEncoding::Raw, "an audio encoding is ignored on a video session");
+
+        // Cross-media binary frames are protocol errors; same-media frames land.
+        let audio_frame = realtime_wire::encode_audio_frame(
+            AudioFrameHeader { kind: AudioFrameKind::Pcm16, channels: 2, frames_per_ch: 4, sample_rate_hz: 48_000, frame_index: 0 },
+            &[0u8; 16],
+        );
+        let video_frame = realtime_wire::encode_frame(FrameHeader { kind: FrameKind::Raw, width: 16, height: 16, frame_index: 0 }, &[0u8; 768]);
+        assert!(matches!(session.handle_binary(&video_frame), Err(AssetAiError::Params(_))), "video frame on an audio session");
+        assert!(matches!(video_session.handle_binary(&audio_frame), Err(AssetAiError::Params(_))), "audio frame on a video session");
+        session.handle_binary(&audio_frame).unwrap();
+        video_session.handle_binary(&video_frame).unwrap();
+        assert_eq!(session.frames_in.load(Ordering::Relaxed), 1);
+        assert_eq!(session.audio().unwrap().buffered_ms(), 4.0 / 48.0);
+        let mut slow = audio_frame.clone();
+        slow[8..12].copy_from_slice(&44_100u32.to_le_bytes());
+        assert!(matches!(session.handle_binary(&slow), Err(AssetAiError::Params(_))), "live audio is 48 kHz only");
+
+        // Pictures are for video sessions: refused before any decoding, nothing kept.
+        for text in [
+            r#"{"type":"reference","slot":0,"png_b64":"not base64!"}"#,
+            r#"{"type":"seed_output","raw_b64":"not base64!","w":8,"h":8}"#,
+        ] {
+            let err = session.handle_text(text).unwrap_err();
+            assert!(err.to_string().contains("for video sessions"), "{err}");
+        }
+        assert!(session.snapshot().0.references.is_empty() && session.take_seed_output().is_none());
+        // A video session leaves its accompaniment controls alone.
+        video_session.apply_control(&control(r#"{"type":"control","audio":{"role":"drums","offset_ms":40}}"#)).unwrap();
+        assert_eq!(video_session.snapshot().0.audio, LiveAudioConfig::default(), "control.audio is not merged on video");
+
+        // A reset is read with the config it came with, under one lock; a feed
+        // step without input reads nothing and leaves the reset pending.
+        session.apply_control(&control(r#"{"type":"control","loop_mode":"feed","seed":77,"reset":true}"#)).unwrap();
+        assert!(session.step_snapshot(false).is_none(), "feed without input: no step");
+        let step = session.step_snapshot(true).unwrap();
+        assert!(step.reset && step.config.seed == 77, "the reset comes with its seed");
+        assert!(!session.snapshot_and_take_reset().reset, "a reset is consumed once");
+        session.apply_control(&control(r#"{"type":"control","loop_mode":"feedback"}"#)).unwrap();
+        assert!(session.step_snapshot(false).is_some(), "feedback steps without input");
+
+        // A video session whose encoding is an audio one sends no picture.
+        let mut odd = video.clone();
+        odd.output_encoding = OutputEncoding::Pcm16;
+        let odd = RealtimeSession::new("job-odd".to_string(), &odd);
+        assert!(odd.encode_output(&RgbImage::blank(16, 16), 0).is_empty());
+    }
+
+    #[test]
+    fn audio_listener_backlog_is_bounded_and_released_on_close() {
+        use crate::protocol::RealtimeRequestJson;
+        let request = RealtimeRequestJson { model: "m".to_string(), ..Default::default() };
+        let session = RealtimeSession::new("job-b".to_string(), &LiveParams::from_request_for(&request, LiveMediaKind::Audio).unwrap());
+        let in_flight = |session: &RealtimeSession| session.sockets.lock().unwrap().list[0].in_flight.clone();
+        let step = [vec![1u8; 8], vec![2u8; 64], vec![3u8; 16]];
+
+        // A stalled listener: 5 whole steps (15 messages) queue, the other 95 are skipped.
+        let (tx, rx) = mpsc::channel();
+        session.add_socket(1, tx);
+        for _ in 0..100 {
+            session.push_step(&step);
+        }
+        let counter = in_flight(&session);
+        assert_eq!(counter.load(Ordering::Acquire), 15, "backlog bounded by MAX_AUDIO_IN_FLIGHT");
+        assert_eq!(session.sockets.lock().unwrap().list[0].skipped_steps, 95);
+        // Its writer catches up a little: steps flow again.
+        drop(rx.try_iter().take(3).collect::<Vec<_>>());
+        session.push_step(&step);
+        assert_eq!(counter.load(Ordering::Acquire), 15);
+        // No batch passes the cap, even on an idle writer.
+        let (tx2, rx2) = mpsc::channel();
+        assert!(session.add_socket(2, tx2), "a live session takes listeners");
+        session.push_step(&vec![vec![0u8; 1]; MAX_AUDIO_IN_FLIGHT + 1]);
+        assert_eq!((rx2.try_iter().count(), session.sockets.lock().unwrap().list[1].skipped_steps), (0, 1), "an oversized batch is skipped");
+        session.remove_socket(2);
+
+        // A connection that closes with a backlog: its writer leaving drops the receiver,
+        // which releases everything queued at once; the next step forgets the listener.
+        let (tx3, rx3) = mpsc::channel();
+        session.add_socket(3, tx3);
+        for _ in 0..10 {
+            session.push_step(&step);
+        }
+        let counter3 = session.sockets.lock().unwrap().list[1].in_flight.clone();
+        assert_eq!(counter3.load(Ordering::Acquire), 15);
+        drop(rx3);
+        assert_eq!(counter3.load(Ordering::Acquire), 0, "a closed connection's backlog is released");
+        session.push_step(&step);
+        assert_eq!(session.socket_count(), 1, "a dead listener is forgotten");
+
+        // The end goes out even at the cap, under one lock with the close.
+        session.finish_and_close(vec![b"stopped".to_vec()]);
+        let tail: Vec<WebSocketOut> = rx.try_iter().collect();
+        assert_eq!(tail.len(), 17);
+        assert_eq!(&tail[15..], &[WebSocketOut::Binary(b"stopped".to_vec()), WebSocketOut::Close]);
+        drop(tail);
+        assert_eq!(counter.load(Ordering::Acquire), 0, "written messages give their count back");
+        assert_eq!(session.socket_count(), 0);
+        // A socket that connects after the end gets it at once and is not kept.
+        let (late, late_rx) = mpsc::channel();
+        assert!(!session.add_socket(4, late), "an ended session refuses the listener");
+        assert_eq!(late_rx.try_iter().collect::<Vec<_>>(), [WebSocketOut::Binary(b"stopped".to_vec()), WebSocketOut::Close]);
+        assert_eq!(session.socket_count(), 0);
+        session.close_all_sockets();
+        let (later, later_rx) = mpsc::channel();
+        assert!(!session.add_socket(5, later));
+        assert_eq!(later_rx.try_iter().collect::<Vec<_>>(), [WebSocketOut::Binary(b"stopped".to_vec()), WebSocketOut::Close], "the first end is kept");
     }
 
     /// The server-loop handshake: open in feed, push the source once, flip

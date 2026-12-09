@@ -1051,6 +1051,7 @@ pub(crate) mod tests {
             output_encoding: crate::backend::OutputEncoding::Raw,
             max_fps: 0.0,
             idle_timeout_s: 30,
+            media_kind: crate::backend::LiveMediaKind::Video,
         })
     }
 
@@ -1097,10 +1098,12 @@ pub(crate) mod tests {
             speed: 1.0,
             emotion: None,
             seconds: None,
+            requested_seconds: None,
             lyrics: String::new(),
             score: String::new(),
             score_mode: String::new(),
             score_only: false,
+            accompaniment: None,
             remesh_resolution: None,
             texture: None,
             decimation_target: None,

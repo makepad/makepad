@@ -2,8 +2,7 @@
 //! Shared by FLUX.2 and H3 NVFP4 so those crates do not cycle.
 
 use crate::error::{DiffusionError, Result};
-use crate::json::Json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 // --- dtype-agnostic safetensors header reader -----------------------------------
@@ -28,12 +27,285 @@ pub struct Flux2SafetensorsHeader {
     pub tensors: HashMap<String, Flux2TensorInfo>,
 }
 
+/// One JSON value of a safetensors header, numbers kept as their source text: a dim or an offset
+/// is read as an integer straight from its digits, never through an f64 (so `8.0000000000000001`
+/// is not 8, and every u64 is exact).
+enum HeaderValue<'a> {
+    Obj(Vec<(String, HeaderValue<'a>)>),
+    Arr(Vec<HeaderValue<'a>>),
+    Str(String),
+    Num(&'a str),
+    Lit,
+}
+
+impl HeaderValue<'_> {
+    /// A whole number written as plain decimal digits (no sign, fraction, exponent or leading
+    /// zero) that fits a u64.
+    fn exact_u64(&self) -> Option<u64> {
+        match self {
+            HeaderValue::Num(text) if text.bytes().all(|b| b.is_ascii_digit()) && (*text == "0" || !text.starts_with('0')) => {
+                text.parse().ok()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Nesting a header may use: a real one nests three deep (top, descriptor, shape); the bound only
+/// keeps a hostile header from exhausting the stack.
+const HEADER_MAX_DEPTH: usize = 64;
+
+/// A strict RFC 8259 reader for the header alone (the shared `Json` reads numbers as f64, which
+/// FLUX.2 and H3 keep using for everything else).
+struct HeaderParser<'a> {
+    text: &'a str,
+    pos: usize,
+    depth: usize,
+}
+
+type ParseResult<T> = std::result::Result<T, String>;
+
+impl<'a> HeaderParser<'a> {
+    fn parse(text: &'a str) -> ParseResult<HeaderValue<'a>> {
+        let mut p = Self { text, pos: 0, depth: 0 };
+        let value = p.value()?;
+        p.ws();
+        if p.pos != text.len() {
+            return Err(p.fail("text after the header object"));
+        }
+        Ok(value)
+    }
+
+    fn fail(&self, what: &str) -> String {
+        format!("safetensors header: {what} at byte {}", self.pos)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.pos).copied()
+    }
+
+    fn ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        let hit = self.peek() == Some(byte);
+        self.pos += usize::from(hit);
+        hit
+    }
+
+    fn digits(&mut self) -> usize {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        self.pos - start
+    }
+
+    fn value(&mut self) -> ParseResult<HeaderValue<'a>> {
+        self.ws();
+        match self.peek() {
+            Some(open @ (b'{' | b'[')) => {
+                if self.depth == HEADER_MAX_DEPTH {
+                    return Err(self.fail("nesting too deep"));
+                }
+                self.depth += 1;
+                self.pos += 1;
+                let value = if open == b'{' { self.object() } else { self.array() };
+                self.depth -= 1;
+                value
+            }
+            Some(b'"') => self.string().map(HeaderValue::Str),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            _ => {
+                let word = ["true", "false", "null"].into_iter().find(|w| self.text[self.pos..].starts_with(w));
+                let word = word.ok_or_else(|| self.fail("expected a value"))?;
+                self.pos += word.len();
+                Ok(HeaderValue::Lit)
+            }
+        }
+    }
+
+    fn object(&mut self) -> ParseResult<HeaderValue<'a>> {
+        let mut fields = Vec::new();
+        self.ws();
+        if self.eat(b'}') {
+            return Ok(HeaderValue::Obj(fields));
+        }
+        loop {
+            self.ws();
+            if self.peek() != Some(b'"') {
+                return Err(self.fail("expected a key"));
+            }
+            let key = self.string()?;
+            self.ws();
+            if !self.eat(b':') {
+                return Err(self.fail("expected ':'"));
+            }
+            fields.push((key, self.value()?));
+            self.ws();
+            if self.eat(b'}') {
+                return Ok(HeaderValue::Obj(fields));
+            }
+            if !self.eat(b',') {
+                return Err(self.fail("expected ',' or '}'"));
+            }
+        }
+    }
+
+    fn array(&mut self) -> ParseResult<HeaderValue<'a>> {
+        let mut items = Vec::new();
+        self.ws();
+        if self.eat(b']') {
+            return Ok(HeaderValue::Arr(items));
+        }
+        loop {
+            items.push(self.value()?);
+            self.ws();
+            if self.eat(b']') {
+                return Ok(HeaderValue::Arr(items));
+            }
+            if !self.eat(b',') {
+                return Err(self.fail("expected ',' or ']'"));
+            }
+        }
+    }
+
+    fn string(&mut self) -> ParseResult<String> {
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let run = self.pos;
+            while matches!(self.peek(), Some(b) if b != b'"' && b != b'\\' && b >= 0x20) {
+                self.pos += 1;
+            }
+            out.push_str(&self.text[run..self.pos]);
+            let escaped = match self.peek() {
+                Some(b'"') => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    self.pos += 1;
+                    self.peek()
+                }
+                _ => return Err(self.fail("unterminated string or raw control character")),
+            };
+            self.pos += 1;
+            out.push(match escaped {
+                Some(b'"') => '"',
+                Some(b'\\') => '\\',
+                Some(b'/') => '/',
+                Some(b'b') => '\u{8}',
+                Some(b'f') => '\u{c}',
+                Some(b'n') => '\n',
+                Some(b'r') => '\r',
+                Some(b't') => '\t',
+                Some(b'u') => self.unicode()?,
+                _ => return Err(self.fail("bad escape")),
+            });
+        }
+    }
+
+    fn hex4(&mut self) -> ParseResult<u32> {
+        let digits = self.text.get(self.pos..self.pos + 4).filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()));
+        let code = digits.and_then(|d| u32::from_str_radix(d, 16).ok()).ok_or_else(|| self.fail("bad \\u escape"))?;
+        self.pos += 4;
+        Ok(code)
+    }
+
+    /// After `\u`: one code point, a surrogate pair joined; a lone surrogate is refused.
+    fn unicode(&mut self) -> ParseResult<char> {
+        let high = self.hex4()?;
+        let code = if (0xd800..0xdc00).contains(&high) {
+            if !self.text[self.pos..].starts_with("\\u") {
+                return Err(self.fail("lone surrogate"));
+            }
+            self.pos += 2;
+            let low = self.hex4()?;
+            if !(0xdc00..0xe000).contains(&low) {
+                return Err(self.fail("lone surrogate"));
+            }
+            0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)
+        } else {
+            high
+        };
+        char::from_u32(code).ok_or_else(|| self.fail("lone surrogate"))
+    }
+
+    /// RFC 8259's number grammar, kept as text.
+    fn number(&mut self) -> ParseResult<HeaderValue<'a>> {
+        let start = self.pos;
+        self.eat(b'-');
+        let int = self.pos;
+        let n = self.digits();
+        if n == 0 || (n > 1 && self.text.as_bytes()[int] == b'0') {
+            return Err(self.fail("bad number"));
+        }
+        if self.eat(b'.') && self.digits() == 0 {
+            return Err(self.fail("bad number"));
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            let _ = self.eat(b'+') || self.eat(b'-');
+            if self.digits() == 0 {
+                return Err(self.fail("bad number"));
+            }
+        }
+        Ok(HeaderValue::Num(&self.text[start..self.pos]))
+    }
+}
+
+/// One tensor's descriptor: each key once, a `dtype` string, whole dims and a `[start, end]`
+/// byte span with `end >= start`. Unknown keys are allowed (and also must not repeat).
+fn tensor_info(name: &str, value: &HeaderValue) -> Result<Flux2TensorInfo> {
+    let HeaderValue::Obj(fields) = value else {
+        return Err(DiffusionError::model(format!("{name} is not a tensor descriptor object")));
+    };
+    let mut seen = HashSet::with_capacity(fields.len());
+    if let Some((key, _)) = fields.iter().find(|(key, _)| !seen.insert(key.as_str())) {
+        return Err(DiffusionError::model(format!("safetensors header gives {name} \"{key}\" twice")));
+    }
+    let field = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    let Some(HeaderValue::Str(dtype)) = field("dtype") else {
+        return Err(DiffusionError::model(format!("{name} has no dtype")));
+    };
+    let Some(HeaderValue::Arr(dims)) = field("shape") else {
+        return Err(DiffusionError::model(format!("{name} has no shape")));
+    };
+    let shape = dims
+        .iter()
+        .map(|dim| dim.exact_u64().ok_or_else(|| DiffusionError::model(format!("{name} has a non-integer dim"))))
+        .collect::<Result<Vec<u64>>>()?;
+    let Some(HeaderValue::Arr(offsets)) = field("data_offsets").filter(|v| matches!(v, HeaderValue::Arr(o) if o.len() == 2)) else {
+        return Err(DiffusionError::model(format!("{name} has no data_offsets")));
+    };
+    let (Some(start), Some(end)) = (offsets[0].exact_u64(), offsets[1].exact_u64()) else {
+        return Err(DiffusionError::model(format!(
+            "{name} has malformed data_offsets (whole, exact, non-negative integers only)"
+        )));
+    };
+    if end < start {
+        return Err(DiffusionError::model(format!("{name} has malformed data_offsets")));
+    }
+    Ok(Flux2TensorInfo { dtype: dtype.clone(), shape, data_offsets: (start, end) })
+}
+
 impl Flux2SafetensorsHeader {
+    /// Reads and checks the header: it must lie within the file (checked before it is
+    /// allocated), be strict JSON naming each tensor (and `__metadata__`) once, each descriptor
+    /// key once, and give every dim and offset as plain decimal digits that fit a u64.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         use std::io::Read;
         let path = path.as_ref().to_path_buf();
         let mut file = std::fs::File::open(&path)
             .map_err(|err| DiffusionError::io(&path, err.to_string()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|err| DiffusionError::io(&path, err.to_string()))?
+            .len();
         let mut len_bytes = [0_u8; 8];
         file.read_exact(&mut len_bytes)
             .map_err(|err| DiffusionError::io(&path, err.to_string()))?;
@@ -44,60 +316,36 @@ impl Flux2SafetensorsHeader {
                 path.display()
             )));
         }
+        if header_len > file_len.saturating_sub(8) {
+            return Err(DiffusionError::model(format!(
+                "safetensors header of {header_len} bytes runs past the end of {} ({file_len} bytes)",
+                path.display()
+            )));
+        }
         let mut header_bytes = vec![0_u8; header_len as usize];
         file.read_exact(&mut header_bytes)
             .map_err(|err| DiffusionError::io(&path, err.to_string()))?;
         let text = std::str::from_utf8(&header_bytes)
             .map_err(|err| DiffusionError::model(format!("header not utf-8: {err}")))?;
-        let root = Json::parse(text).map_err(|msg| DiffusionError::json(&path, msg))?;
-        let entries = root
-            .as_obj()
-            .ok_or_else(|| DiffusionError::model("safetensors header is not an object"))?;
-
+        let root = HeaderParser::parse(text).map_err(|msg| DiffusionError::json(&path, msg))?;
+        let HeaderValue::Obj(entries) = root else {
+            return Err(DiffusionError::model("safetensors header is not an object"));
+        };
         let mut tensors = HashMap::with_capacity(entries.len());
-        for (name, value) in entries {
-            if name == "__metadata__" {
-                continue;
-            }
-            let dtype = value
-                .get("dtype")
-                .and_then(Json::as_str)
-                .ok_or_else(|| DiffusionError::model(format!("{name} has no dtype")))?
-                .to_owned();
-            let shape = value
-                .get("shape")
-                .and_then(Json::as_arr)
-                .ok_or_else(|| DiffusionError::model(format!("{name} has no shape")))?
-                .iter()
-                .map(|dim| {
-                    dim.as_f64()
-                        .filter(|n| *n >= 0.0 && n.fract() == 0.0)
-                        .map(|n| n as u64)
-                        .ok_or_else(|| {
-                            DiffusionError::model(format!("{name} has a non-integer dim"))
-                        })
-                })
-                .collect::<Result<Vec<u64>>>()?;
-            let offsets = value
-                .get("data_offsets")
-                .and_then(Json::as_arr)
-                .filter(|arr| arr.len() == 2)
-                .ok_or_else(|| DiffusionError::model(format!("{name} has no data_offsets")))?;
-            let start = offsets[0].as_f64().unwrap_or(-1.0);
-            let end = offsets[1].as_f64().unwrap_or(-1.0);
-            if start < 0.0 || end < start {
+        let mut metadata = false;
+        for (name, value) in &entries {
+            // Any JSON value (typically string to string); read, never used, once at most.
+            let twice = if name == "__metadata__" {
+                std::mem::replace(&mut metadata, true)
+            } else {
+                tensors.insert(name.clone(), tensor_info(name, value)?).is_some()
+            };
+            if twice {
                 return Err(DiffusionError::model(format!(
-                    "{name} has malformed data_offsets"
+                    "safetensors header names tensor {name} twice in {}",
+                    path.display()
                 )));
             }
-            tensors.insert(
-                name.clone(),
-                Flux2TensorInfo {
-                    dtype,
-                    shape,
-                    data_offsets: (start as u64, end as u64),
-                },
-            );
         }
         Ok(Self {
             path,
