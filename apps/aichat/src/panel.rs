@@ -555,7 +555,7 @@ script_mod! {
                 new_chat := NewChatButton{}
             }
         }
-        SolidView{width: Fill height: 1 draw_bg +: { color: theme.color_outline_variant }}
+        header_rule := SolidView{width: Fill height: 1 draw_bg +: { color: theme.color_outline_variant }}
 
         // A desktop assistant is the provider: this app's tools are served to it.
         mcp_row := View{
@@ -1943,6 +1943,89 @@ impl AiChatPanel {
             }
         }
         self.view.redraw(cx);
+    }
+
+    /// Start a fresh conversation, clearing the current transcript and attached picture caches.
+    pub fn new_chat(&mut self, cx: &mut Cx) {
+        let now = Self::now(cx);
+        self.notice = None;
+        self.load_notices.clear();
+        self.ensure_engine().clear(now);
+        self.thumbs.clear();
+        self.share_pictures(cx);
+        self.pics_filled.clear();
+        self.result_pics.clear();
+        self.task_pics_filled.clear();
+        self.task_rows_filled.clear();
+        self.tool_lines.clear();
+        self.task_tracks.clear();
+        self.view.redraw(cx);
+    }
+
+    /// Give keyboard focus to the composer input field.
+    pub fn focus_input(&self, cx: &mut Cx) {
+        self.view.text_input(cx, ids!(input)).set_key_focus(cx);
+    }
+
+    /// Whether the composer currently has non-whitespace draft text.
+    pub fn has_draft_text(&self, cx: &Cx) -> bool {
+        !self.view.text_input(cx, ids!(input)).text().trim().is_empty()
+    }
+
+    /// Current engine status dot kind for host toolbars.
+    pub fn status_kind(&mut self) -> StatusKind {
+        let state = self.ensure_engine().state();
+        let silent = matches!(state.status, Status::Error(_)) || !state.has_model();
+        let working = state.status.is_busy();
+        if silent {
+            StatusKind::Error
+        } else if working {
+            StatusKind::InProgress
+        } else {
+            StatusKind::Success
+        }
+    }
+
+    /// Available provider rows `(slug, label, unavailable_reason)` and the currently active row index,
+    /// for hosts rendering their own model selector toolbar.
+    pub fn provider_menu(&mut self) -> (Vec<(String, String, Option<String>)>, usize) {
+        let state = self.ensure_engine().state().clone();
+        if self.provider_rows.is_empty() {
+            let label = if state.provider_label.is_empty() { "Model".to_string() } else { state.provider_label };
+            return (vec![(state.provider.slug().to_string(), label, None)], 0);
+        }
+        let at = self
+            .provider_rows
+            .iter()
+            .position(|r| r.choice == state.provider)
+            .or_else(|| self.provider_rows.iter().position(|r| r.choice.slug() == "none"))
+            .unwrap_or(0);
+        let rows = self
+            .provider_rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let label = match &r.unavailable {
+                    Some(why) => format!("{} — {why}", r.label),
+                    None if i == at && r.choice.is_local() && state.provider_label.starts_with("AI hub · ") => state.provider_label.clone(),
+                    None => r.label.clone(),
+                };
+                (r.choice.slug().to_string(), label, r.unavailable.clone())
+            })
+            .collect();
+        (rows, at)
+    }
+
+    /// Pick a provider row by index from [`Self::provider_menu`].
+    pub fn select_provider_row(&mut self, cx: &mut Cx, at: usize) {
+        if let Some(row) = self.provider_rows.get(at).cloned() {
+            if let Some(why) = &row.unavailable {
+                self.note(cx, format!("{}: {why}", row.label));
+                self.pick_shown = None;
+            } else {
+                self.set_provider(cx, &row.choice.slug());
+            }
+        }
     }
 
     /// Switch the model; the conversation restarts.
@@ -3449,33 +3532,13 @@ impl WidgetMatchEvent for AiChatPanel {
             }
         }
         if let Some(at) = self.view.drop_down(cx, ids!(provider_pick)).changed(actions) {
-            if let Some(row) = self.provider_rows.get(at).cloned() {
-                if let Some(why) = &row.unavailable {
-                    self.note(cx, format!("{}: {why}", row.label));
-                    // The menu goes back to the provider that answers.
-                    self.pick_shown = None;
-                } else {
-                    self.set_provider(cx, &row.choice.slug());
-                }
-            }
+            self.select_provider_row(cx, at);
         }
         if self.view.button(cx, ids!(mcp_connect)).clicked(actions) {
             self.connect_claude_desktop(cx);
         }
         if self.view.button(cx, ids!(new_chat)).clicked(actions) {
-            let now = Self::now(cx);
-            self.notice = None;
-            self.load_notices.clear();
-            self.ensure_engine().clear(now);
-            self.thumbs.clear();
-            self.share_pictures(cx);
-            self.pics_filled.clear();
-            self.result_pics.clear();
-            self.task_pics_filled.clear();
-            self.task_rows_filled.clear();
-            self.tool_lines.clear();
-            self.task_tracks.clear();
-            self.view.redraw(cx);
+            self.new_chat(cx);
         }
         // Turn buttons and tool cards in the transcript.
         let list = self.view.portal_list(cx, ids!(transcript));
