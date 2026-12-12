@@ -474,6 +474,22 @@ pub const INTERNATIONAL_FONT_ASSET_MANIFEST: &[u8; 536] = b"format=makepad.font-
 /// The Latin faces only: CJK, emoji and other scripts are the OS's.
 pub const SYSTEM_FONT_ASSET_MANIFEST: &[u8; 486] = b"format=makepad.font-assets.v1\nset=System\nasset=makepad_widgets/resources/IBMPlexSans-Text.ttf\nasset=makepad_widgets/resources/IBMPlexSans-SemiBold.ttf\nasset=makepad_widgets/resources/IBMPlexSans-Italic.ttf\nasset=makepad_widgets/resources/IBMPlexSans-BoldItalic.ttf\nasset=makepad_widgets/resources/LiberationMono-Regular.ttf\nasset=makepad_widgets/resources/fa-solid-900.ttf\nasset=makepad_widgets/resources/jetbrains_mono_variable.ttf\nasset=makepad_widgets/resources/NotoSans-Regular.ttf\n";
 
+// `app_main!` uses these when an app names no font set. They're picked here, where `makepad_os`
+// is a known cfg, so the macro never puts that cfg into the app's own crate.
+#[cfg(any(target_arch = "wasm32", makepad_os))]
+pub const DEFAULT_FONT_SET: FontSet = FontSet::Latin;
+#[cfg(all(not(makepad_os), any(target_os = "ios", target_os = "tvos")))]
+pub const DEFAULT_FONT_SET: FontSet = FontSet::System;
+#[cfg(not(any(target_arch = "wasm32", makepad_os, target_os = "ios", target_os = "tvos")))]
+pub const DEFAULT_FONT_SET: FontSet = FontSet::International;
+
+#[cfg(any(target_arch = "wasm32", makepad_os))]
+pub const DEFAULT_FONT_ASSET_MANIFEST: &[u8] = LATIN_FONT_ASSET_PACKAGE_MANIFEST;
+#[cfg(all(not(makepad_os), any(target_os = "ios", target_os = "tvos")))]
+pub const DEFAULT_FONT_ASSET_MANIFEST: &[u8] = SYSTEM_FONT_ASSET_MANIFEST;
+#[cfg(not(any(target_arch = "wasm32", makepad_os, target_os = "ios", target_os = "tvos")))]
+pub const DEFAULT_FONT_ASSET_MANIFEST: &[u8] = INTERNATIONAL_FONT_ASSET_MANIFEST;
+
 const fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
