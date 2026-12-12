@@ -14,7 +14,7 @@ use {
             rubber_band_bounce, soften_bounce_velocity, stretch_displayed, stretch_raw, Fling,
             FrameClock, MomentumStream, ScrollSample, CATCH_PRESS_WINDOW, FLING_BOOST_MAX_DWELL,
             FLING_DECEL_RATE_PER_MS, FLING_MIN_TOTAL_DELTA, PER_FRAME_TO_PER_SECOND,
-            RUBBER_BAND_TOUCH_RANGE,
+            rubber_band_touch_range,
         },
         widget::*,
         widget_async::CxSplashVmExt,
@@ -4483,7 +4483,7 @@ impl PortalList {
                     // velocity is softened against the headroom (huge flicks compress,
                     // gentle ones keep their feel), and the clamp below is a backstop.
                     let max_overscroll =
-                        self.area.rect(cx).size.index(self.vec_index) * RUBBER_BAND_TOUCH_RANGE;
+                        self.area.rect(cx).size.index(self.vec_index) * rubber_band_touch_range();
                     if clock.not_started() {
                         *v0 = soften_bounce_velocity(*v0, *x0, max_overscroll, *touch);
                     }
