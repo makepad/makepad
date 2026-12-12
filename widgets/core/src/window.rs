@@ -778,6 +778,10 @@ pub struct Window {
     restart_notice: Option<String>,
     #[rust]
     caption_centering_inputs: Option<(f64, f64)>,
+    /// The fewest letters of an ellipsized `Overlay` caption title worth showing, else it's left blank.
+    /// Zero shows whatever fits, even a lone ellipsis.
+    #[live(3)]
+    caption_title_min_letters: usize,
     /// How an `Overlay` caption label's title was last laid out.
     #[rust]
     caption_title_layout: Option<CaptionTitleLayout>,
@@ -1817,8 +1821,7 @@ impl Window {
                     }
                     // A label draws an empty text as a space anyway, so we show one directly,
                     // which keeps the label's text the same as the title we showed.
-                    // Fewer than three letters of a title read as noise: then none.
-                    shown_title = if low < 4 { " ".to_string() } else { truncated(low - 1) };
+                    shown_title = if low <= self.caption_title_min_letters { " ".to_string() } else { truncated(low - 1) };
                     title_width = measure(&inner, cx, &shown_title);
                 }
                 let title_left = (center - title_width / 2.0).clamp(left, (right - title_width).max(left));
