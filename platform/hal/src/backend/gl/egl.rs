@@ -491,6 +491,7 @@ impl Context {
         // a stretched blit leaves us unsure what any buffer of the surface holds, a missed frame what they lack
         let missed = std::mem::take(&mut w.missed);
         let damage = damage.filter(|_| size == out && !missed);
+        let present_hook = w.native.present_hook.as_deref();
         let history = &mut w.history;
         if damage.is_none() { history.clear(); }
         // what the back buffer is missing: this frame's damage and that of the frames since it last showed
@@ -530,11 +531,13 @@ impl Context {
                 None => (gl.glBlitFramebuffer)(0, 0, size[0] as i32, size[1] as i32, 0, out[1] as i32, out[0] as i32, 0, sys::COLOR_BUFFER_BIT, sys::NEAREST),
             }
             (gl.glBindFramebuffer)(sys::READ_FRAMEBUFFER, 0);
+            if let Some(hook) = present_hook { hook.before(); }
             // the compositor only redraws what changed, once the surface shows a frame of ours
             let swapped = match (damage, self.partial.swap_with_damage) {
                 (Some(rects), Some(swap)) if !history.is_empty() && !rects.is_empty() => swap(s.display, surface, egl_rects(rects).as_ptr(), rects.len() as i32),
                 _ => (s.egl.swap)(s.display, surface),
             };
+            if let Some(hook) = present_hook { hook.after(swapped != 0); }
             history.push_front(damage.map(<[_]>::to_vec));
             history.truncate(DAMAGE_HISTORY_LEN);
             if swapped == 0 {

@@ -50,6 +50,15 @@ pub trait Shell: Send {
 /// window frames (its parent, the host: `World::listeners`).
 pub type SessionNotify = std::sync::Arc<dyn Fn(u32, bool) + Send + Sync>;
 
+/// A shell's part in each present of its native window, run on the thread that presents.
+#[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "android"))]
+pub trait PresentHook: Send + Sync {
+    /// Right before the present, so Wayland's frame callback request rides on its commit.
+    fn before(&self);
+    /// `presented` is false when the present failed, so it committed nothing.
+    fn after(&self, presented: bool);
+}
+
 /// A frame of `kind` that is a window's (not a texture, pick, capture or snapshot pass): its
 /// completion is news for the window's compositor.
 #[cfg(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), target_os = "android"))]
