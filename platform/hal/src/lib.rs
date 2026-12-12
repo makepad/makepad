@@ -1476,6 +1476,9 @@ pub fn run_main_loop() {
     main_loop::run()
 }
 
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+pub use backend::apple::uikit::set_will_finish_launching;
+
 /// The app lives in the menu bar (macOS): it starts as an accessory app (no Dock icon, no menu
 /// bar) like a bundle whose Info.plist says `LSUIElement`, for a binary that is not such a bundle
 /// (a host a launcher bundle starts). Set before the window system starts. A host API.
@@ -1630,10 +1633,11 @@ pub fn ask_native_quit() -> bool {
 mod main_loop {
     pub use super::backend::apple::shell::{expect_main_loop as expect, screens};
     #[cfg(target_os = "macos")]
-    pub use super::backend::apple::appkit::{host_dark, run_main_loop as run, stop_main_loop as stop};
+    pub use super::backend::apple::appkit::{host_dark, launch, run_main_loop as run, stop_main_loop as stop};
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub use super::backend::apple::uikit::{host_dark, run_main_loop as run, stop_main_loop as stop};
 
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub fn launch() -> u32 {
         super::launch::NORMAL
     }

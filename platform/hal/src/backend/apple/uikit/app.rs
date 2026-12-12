@@ -36,6 +36,25 @@ unsafe impl Encode for CAFrameRateRange {
 /// The system appearance as the main thread last read it: 0 unknown, 1 light, 2 dark.
 static APPEARANCE: AtomicU8 = AtomicU8::new(0);
 
+/// `UIApplicationStateBackground`.
+const UI_APPLICATION_STATE_BACKGROUND: i64 = 2;
+
+/// The app's setup that has to exist before launch finishes (`set_will_finish_launching`).
+static WILL_FINISH_LAUNCHING: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Runs `f` on the main thread before launch finishes (`application:willFinishLaunchingWithOptions:`),
+/// where setup like a notification delegate goes. Set it before [`run_main_loop`].
+pub fn set_will_finish_launching(f: fn()) {
+    let _ = WILL_FINISH_LAUNCHING.set(f);
+}
+
+/// `application:willFinishLaunchingWithOptions:`.
+pub(super) fn will_finish_launching() {
+    if let Some(f) = WILL_FINISH_LAUNCHING.get() {
+        f();
+    }
+}
+
 /// Whether the system is in dark mode, as of the last look the main thread took (at launch and
 /// whenever the trait collection changed); `None` before the window system is up.
 pub fn host_dark() -> Option<bool> {
@@ -376,13 +395,17 @@ fn command(sid: u32, cmd: OsCmd, taken: u64) {
             let win = Win::create(sid, id, kind, parent, geom);
             win.send_geom();
             win.focus(a.active());
-            // the app is in the foreground while windows are made (a cold launch has no
-            // `willEnterForeground`), and UIKit may have announced the activation before the
-            // session had a window to hear it: the session's first window tells it
+            // a cold launch has no `willEnterForeground`, and UIKit may have announced the
+            // activation before the session had a window to hear it: the session's first window
+            // tells it, and in a launch iOS keeps in the background, that the app is there
             if !win.popup && !a.live_windows().iter().any(|w| w.sid.get() == sid && !std::ptr::eq(*w, win)) {
                 let active = a.active();
+                let state: i64 = unsafe {
+                    let ui_app: ObjcId = msg_send![class!(UIApplication), sharedApplication];
+                    msg_send![ui_app, applicationState]
+                };
                 Shared::global().push(sid, |q| {
-                    q.lifecycle(lifecycle::FOREGROUND);
+                    q.lifecycle(if state == UI_APPLICATION_STATE_BACKGROUND { lifecycle::BACKGROUND } else { lifecycle::FOREGROUND });
                     if active {
                         q.lifecycle(lifecycle::RESUME);
                     }

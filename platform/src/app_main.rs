@@ -99,6 +99,8 @@ pub fn run_app(app: fn()) {
                 makepad_hal::stop_main_loop();
             }
         }
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        makepad_hal::set_will_finish_launching(run_init_process);
         makepad_hal::expect_main_loop();
         let thread = std::thread::Builder::new()
             .name("makepad-app".into())
