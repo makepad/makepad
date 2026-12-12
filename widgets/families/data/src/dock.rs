@@ -186,6 +186,10 @@ pub struct Dock {
     /// one-tab panels hide their bar). Off, such a panel is no drop target.
     #[live]
     drop_on_hidden_tab_bars: bool,
+    /// Drops near the dock's own edges split the root, laying the newcomer across every panel.
+    /// Off, they land on whatever tab bar or panel is under the pointer instead.
+    #[live(true)]
+    drop_on_outer_edges: bool,
 
     #[rust]
     needs_save: bool,
@@ -1060,7 +1064,8 @@ impl Dock {
     ///    a tab-bar pass in front of this one meant a drop could take
     ///    the bottom half of the dock and never the top. Nothing is
     ///    lost by it — dropping in the middle of a panel joins that
-    ///    panel just as its bar does.
+    ///    panel just as its bar does. Skipped if `drop_on_outer_edges`
+    ///    is off.
     /// 3. The bar between two panels, which puts the newcomer between
     ///    them.
     /// 4. The empty part of a tab bar, which joins that panel.
@@ -1075,8 +1080,10 @@ impl Dock {
                 return Some(DropPosition { part: DropPart::Tab, id: tab_id, rect });
             }
         }
-        if let Some((part, rect)) = outer_band(self.area.rect(cx), abs) {
-            return Some(DropPosition { part, id: id!(root), rect });
+        if self.drop_on_outer_edges {
+            if let Some((part, rect)) = outer_band(self.area.rect(cx), abs) {
+                return Some(DropPosition { part, id: id!(root), rect });
+            }
         }
         if let Some(split_id) = self.bar_under(cx, abs) {
             if let Some(rect) = self.bar_slot(cx, split_id) {
