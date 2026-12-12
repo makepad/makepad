@@ -1,3 +1,6 @@
+use super::manifest_merge::{
+    check_makepad_classes, collect_manifest_requests, merge_manifest_requests, ManifestRequest,
+};
 use super::sdk::{AndroidSDKUrls, BUILD_TOOLS_DIR, BUNDLETOOL_JAR_REL, PLATFORMS_DIR};
 use crate::android::{AndroidConfig, AndroidTarget, AndroidVariant, HostOs, ManifestArgs};
 use crate::font_assets::{is_font_path, remove_existing_fonts, FontAssetManifest, FontPackage};
@@ -1116,6 +1119,8 @@ pub struct PrepareBuildOpts<'a> {
     pub hal_backend: Option<&'a str>,
     /// The app's `[package.metadata.makepad.android] surface_snapshots`.
     pub surface_snapshots: Option<bool>,
+    /// What the build's dependencies declare in `[package.metadata.android-manifest]`.
+    pub manifest_requests: &'a [ManifestRequest],
 }
 
 /// The app's `[package.metadata.makepad.android]` keys that the Activity or the HAL read as
@@ -1243,6 +1248,8 @@ fn prepare_build(opts: &PrepareBuildOpts<'_>) -> Result<BuildPaths, String> {
     };
     // a custom template gets them too, so the Cargo.toml lines are all an app needs
     let manifest_xml = with_app_meta_data(manifest_xml, opts.hal_backend, opts.surface_snapshots)?;
+    let manifest_xml = merge_manifest_requests(&manifest_xml, opts.manifest_requests)?;
+    check_makepad_classes(&manifest_xml, MAKEPAD_JAVA_CLASSES)?;
     let manifest_file = tmp_dir.join("AndroidManifest.xml");
     write_text(&manifest_file, &manifest_xml)?;
 
@@ -1308,6 +1315,34 @@ fn build_r_class(
     Ok(())
 }
 
+/// The classes in `src/android/java/dev/makepad/android`, each in its own `.java` file, which
+/// every APK and AAB ships.
+const MAKEPAD_JAVA_CLASSES: &[&str] = &[
+    "MakepadNative",
+    "MakepadA11yProvider",
+    "MakepadActivity",
+    "NativeLayerContainer",
+    "MakepadInputConnection",
+    "MakepadNetwork",
+    "MakepadSpeech",
+    "MakepadSocketStream",
+    "MakepadWebSocket",
+    "MakepadWebSocketReader",
+    "ByteArrayMediaDataSource",
+    "VideoPlayer",
+    "VideoPlayerRunnable",
+    "OesDecodeSurface",
+    "H264Encoder",
+    // makepad-network's P-256 and TLS server (fleet identity) over Java security, for every app
+    "FleetTls",
+    "MakepadFileProvider",
+    "MakepadReceiver",
+    "MakepadIntentActivity",
+    "MakepadKeepAliveService",
+    "MakepadJobService",
+    "MakepadBackground",
+];
+
 fn compile_java(
     sdk_dir: &Path,
     build_paths: &BuildPaths,
@@ -1327,35 +1362,14 @@ fn compile_java(
     let makepad_java_classes_dir = &cargo_manifest_dir
         .join("src/android/java/")
         .join(makepad_package_path);
-    let java_sources = vec![
-        r_class_path.clone(),
-        makepad_java_classes_dir.join("MakepadNative.java"),
-        makepad_java_classes_dir.join("MakepadA11yProvider.java"),
-        makepad_java_classes_dir.join("MakepadActivity.java"),
-        makepad_java_classes_dir.join("NativeLayerContainer.java"),
-        makepad_java_classes_dir.join("MakepadInputConnection.java"),
-        makepad_java_classes_dir.join("MakepadNetwork.java"),
-        makepad_java_classes_dir.join("MakepadSpeech.java"),
-        makepad_java_classes_dir.join("MakepadSocketStream.java"),
-        makepad_java_classes_dir.join("MakepadWebSocket.java"),
-        makepad_java_classes_dir.join("MakepadWebSocketReader.java"),
-        makepad_java_classes_dir.join("ByteArrayMediaDataSource.java"),
-        makepad_java_classes_dir.join("VideoPlayer.java"),
-        makepad_java_classes_dir.join("VideoPlayerRunnable.java"),
-        makepad_java_classes_dir.join("OesDecodeSurface.java"),
-        makepad_java_classes_dir.join("H264Encoder.java"),
-        // makepad-network's P-256 and TLS server (fleet identity) over Java security, for every app
-        makepad_java_classes_dir.join("FleetTls.java"),
-        makepad_java_classes_dir.join("MakepadFileProvider.java"),
-        makepad_java_classes_dir.join("MakepadReceiver.java"),
-        makepad_java_classes_dir.join("MakepadIntentActivity.java"),
-        makepad_java_classes_dir.join("MakepadKeepAliveService.java"),
-        makepad_java_classes_dir.join("MakepadJobService.java"),
-        makepad_java_classes_dir.join("MakepadBackground.java"),
-        build_paths.java_file.clone(),
-        build_paths.xr_file.clone(),
-    ];
-    let mut java_sources = java_sources;
+    let mut java_sources = vec![r_class_path];
+    java_sources.extend(
+        MAKEPAD_JAVA_CLASSES
+            .iter()
+            .map(|class| makepad_java_classes_dir.join(format!("{class}.java"))),
+    );
+    java_sources.push(build_paths.java_file.clone());
+    java_sources.push(build_paths.xr_file.clone());
     java_sources.extend(extra_sources.iter().cloned());
 
     let mut hasher = DefaultHasher::new();
@@ -2812,6 +2826,8 @@ pub fn build_aab(
         }
     }
 
+    // Read before the Rust build, so a bad declaration fails right away.
+    let manifest_requests = collect_manifest_requests(build_crate, android_targets, args)?;
     let font_manifest = rust_build(
         sdk_dir,
         host_os,
@@ -2841,6 +2857,7 @@ pub fn build_aab(
         extra_activities: "",
         hal_backend: resolved.hal_backend.as_deref(),
         surface_snapshots: resolved.surface_snapshots,
+        manifest_requests: &manifest_requests,
     };
     let build_paths = prepare_build(&prep_opts)?;
     let aab_paths = prepare_aab_paths(build_crate, &resolved.app_label)?;
@@ -2979,6 +2996,8 @@ pub fn build(
         }
     }
 
+    // Read before the Rust build, so a bad declaration fails right away.
+    let manifest_requests = collect_manifest_requests(build_crate, android_targets, args)?;
     let font_manifest = rust_build(
         sdk_dir,
         host_os,
@@ -3009,6 +3028,7 @@ pub fn build(
         extra_activities: "",
         hal_backend: resolved.hal_backend.as_deref(),
         surface_snapshots: resolved.surface_snapshots,
+        manifest_requests: &manifest_requests,
     };
     let build_paths = prepare_build(&prep_opts)?;
 
@@ -3483,6 +3503,7 @@ pub fn build_host(
         extra_activities,
         hal_backend: resolved.hal_backend.as_deref(),
         surface_snapshots: resolved.surface_snapshots,
+        manifest_requests: &[],
     };
     let build_paths = prepare_build(&prep_opts)?;
     println!(

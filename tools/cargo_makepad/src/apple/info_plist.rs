@@ -1,6 +1,7 @@
 use super::AppleOs;
-use crate::utils::run_command;
+use crate::utils::{get_linked_packages, is_plain_name, print_merge_summary, run_command};
 use makepad_micro_serde::{DeJson, DeJsonErr, DeJsonState, JsonValue};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -113,6 +114,114 @@ impl InfoPlist {
         }
         read_dictionary(&merged)
     }
+}
+
+/// The Info.plist arrays a crate can add to: its key in `[package.metadata.ios-info-plist]`,
+/// the plist's key, and what one entry is called.
+const PLIST_ARRAYS: [(&str, &str, &str); 2] = [
+    ("background-modes", "UIBackgroundModes", "background mode"),
+    ("background-task-ids", "BGTaskSchedulerPermittedIdentifiers", "background task id"),
+];
+
+/// One package's `[package.metadata.ios-info-plist]`.
+pub(super) struct InfoPlistRequest {
+    package: String,
+    /// What it lists for each of `PLIST_ARRAYS`, in that order.
+    values: [Vec<String>; PLIST_ARRAYS.len()],
+}
+
+/// The `[package.metadata.ios-info-plist]` of every package the build links for `target_triple`.
+pub(super) fn collect_requests(
+    build_crate: &str,
+    target_triple: &str,
+    cargo_args: &[String],
+) -> Result<Vec<InfoPlistRequest>, String> {
+    let mut requests = Vec::new();
+    for package in get_linked_packages(build_crate, &[target_triple], cargo_args)? {
+        let metadata_keys = PLIST_ARRAYS.map(|(metadata_key, _, _)| metadata_key);
+        let Some(values) = package.get_metadata_lists("ios-info-plist", metadata_keys)? else {
+            continue;
+        };
+        if values.iter().any(|list| !list.is_empty()) {
+            requests.push(InfoPlistRequest {
+                package: package.name,
+                values,
+            });
+        }
+    }
+    Ok(requests)
+}
+
+/// Unions what `requests` ask for into the plist's `UIBackgroundModes` and
+/// `BGTaskSchedulerPermittedIdentifiers`, with `{bundle_id}` standing for `bundle_id`.
+pub(super) fn merge_requests(
+    plist: &str,
+    requests: &[InfoPlistRequest],
+    bundle_id: &str,
+) -> Result<String, String> {
+    if requests.is_empty() {
+        return Ok(plist.to_string());
+    }
+    let temporary = TemporaryDirectory::new()?;
+    let path = temporary.0.join("Info.plist");
+    fs::write(&path, plist.trim_start())
+        .map_err(|e| format!("Cannot write temporary Info.plist: {e}"))?;
+
+    let plutil = |args: &[&str]| {
+        run_command(Command::new("/usr/bin/plutil").args(args).arg("--").arg(&path))
+    };
+    let mut added = Vec::new();
+    let mut added_for = BTreeSet::new();
+    for (index, (_, key, noun)) in PLIST_ARRAYS.into_iter().enumerate() {
+        let mut wanted = BTreeMap::<String, BTreeSet<&str>>::new();
+        for request in requests {
+            for value in &request.values[index] {
+                let value = value.replace("{bundle_id}", bundle_id);
+                if !is_plain_name(&value) {
+                    return Err(format!(
+                        "`{}` asks for `{value}` in Info.plist's {key}, which isn't a valid name",
+                        request.package
+                    ));
+                }
+                wanted.entry(value).or_default().insert(request.package.as_str());
+            }
+        }
+        if wanted.is_empty() {
+            continue;
+        }
+        // `plutil -type` only fails on a missing key, which is when the array gets created.
+        let present: Vec<String> = match plutil(&["-type", key]) {
+            Ok(kind) if kind.trim() == "array" => {
+                let json = plutil(&["-extract", key, "json", "-o", "-"])?;
+                JsonValue::deserialize_json_lenient(&json)
+                    .ok()
+                    .as_ref()
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| format!("Cannot read Info.plist's {key}"))?
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            }
+            Ok(_) => return Err(format!("Info.plist's {key} must be an array")),
+            Err(_) => {
+                plutil(&["-insert", key, "-array"])?;
+                Vec::new()
+            }
+        };
+        let mut count = 0;
+        for (value, packages) in wanted {
+            if !present.contains(&value) {
+                plutil(&["-insert", key, "-string", &value, "-append"])?;
+                count += 1;
+                added_for.extend(packages);
+            }
+        }
+        added.push((count, noun));
+    }
+
+    let asking = requests.iter().map(|request| request.package.as_str()).collect();
+    print_merge_summary("Info.plist", &added, &added_for, &asking);
+    read_dictionary(&path)
 }
 
 /// Apple builds already require macOS and its plist utilities. Let plutil parse

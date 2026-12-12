@@ -298,3 +298,52 @@ fn accepts_unchanged_bundle_identity_and_executable() {
     assert_eq!(raw(&merged, "CFBundleExecutable", "string"), "plist-test");
     assert_eq!(raw(&merged, "CFBundleDisplayName", "string"), "Custom App");
 }
+
+fn request(package: &str, background_modes: &[&str], background_task_ids: &[&str]) -> super::InfoPlistRequest {
+    let strings = |values: &[&str]| values.iter().map(|value| value.to_string()).collect();
+    super::InfoPlistRequest {
+        package: package.into(),
+        values: [strings(background_modes), strings(background_task_ids)],
+    }
+}
+
+fn extracted_json(path: &Path, key: &str) -> String {
+    checked_plutil(path, &["-extract", key, "json", "-o", "-"])
+}
+
+#[test]
+fn dependency_requests_union_into_background_arrays() {
+    let package = Package::new("");
+    let requests = [
+        request("first", &["processing"], &["{bundle_id}.pending-work"]),
+        request("second", &["fetch", "processing"], &[]),
+    ];
+    let created = super::merge_requests(&generated(AppleOs::Ios), &requests, "org.example.plist-test").unwrap();
+    let created = package.plist("Created.plist", &created, false);
+    assert_eq!(extracted_json(&created, "UIBackgroundModes"), r#"["fetch","processing"]"#);
+    assert_eq!(
+        extracted_json(&created, "BGTaskSchedulerPermittedIdentifiers"),
+        r#"["org.example.plist-test.pending-work"]"#
+    );
+    assert_eq!(raw(&created, "CFBundleIdentifier", "string"), "org.example.plist-test");
+
+    // The app's own entries stay first, and one it already has isn't added again.
+    let existing = one_entry("UIBackgroundModes", "<array><string>processing</string><string>remote-notification</string></array>");
+    let unioned = super::merge_requests(&existing, &requests, "org.example.plist-test").unwrap();
+    let unioned = package.plist("Unioned.plist", &unioned, false);
+    assert_eq!(extracted_json(&unioned, "UIBackgroundModes"), r#"["processing","remote-notification","fetch"]"#);
+}
+
+#[test]
+fn dependency_requests_reject_invalid_names_and_non_arrays() {
+    let generated = generated(AppleOs::Ios);
+    for (modes, task_ids) in [(&["-processing"][..], &[][..]), (&[], &["{bundle_id}.two words"])] {
+        let error = super::merge_requests(&generated, &[request("asking-crate", modes, task_ids)], "org.example.plist-test")
+            .unwrap_err();
+        assert!(error.contains("asking-crate") && error.contains("isn't a valid name"), "{error}");
+    }
+    let not_array = one_entry("UIBackgroundModes", "<string>processing</string>");
+    let error = super::merge_requests(&not_array, &[request("asking-crate", &["processing"], &[])], "org.example.plist-test")
+        .unwrap_err();
+    assert!(error.contains("UIBackgroundModes must be an array"), "{error}");
+}
