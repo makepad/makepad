@@ -36,13 +36,24 @@ use std::sync::OnceLock;
 /// path pays an atomic load. See the module docs for what this gates.
 pub fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        decide(
-            std::env::args().any(|a| a == "--devtools"),
-            std::env::var("MAKEPAD_DEVTOOLS").ok().as_deref(),
-            crate::remote::requested(),
-        )
+    *ENABLED.get_or_init(|| decide_for_process(crate::remote::requested()))
+}
+
+/// Whether this app is being developed: it asked for the overlays ([`enabled`]) or makepad's
+/// tooling runs it (`makepad run`, Studio). The window's own dev tools only exist then.
+pub fn developing() -> bool {
+    static DEVELOPING: OnceLock<bool> = OnceLock::new();
+    *DEVELOPING.get_or_init(|| {
+        decide_for_process(crate::remote::requested() || cfg!(relax) || crate::app_main::launched_by_host())
     })
+}
+
+fn decide_for_process(implied: bool) -> bool {
+    decide(
+        std::env::args().any(|a| a == "--devtools"),
+        std::env::var("MAKEPAD_DEVTOOLS").ok().as_deref(),
+        implied,
+    )
 }
 
 /// The whole decision, with the process pulled out so it can be tested.
@@ -51,12 +62,12 @@ pub fn enabled() -> bool {
 /// shell profile as `0` instead of having to be unset — and because it is the
 /// one explicit signal, an off spelling also overrides `--devtools` and
 /// `--remote`.
-fn decide(flag: bool, env: Option<&str>, remote: bool) -> bool {
+fn decide(flag: bool, env: Option<&str>, implied: bool) -> bool {
     if let Some(env) = env {
         let env = env.trim().to_ascii_lowercase();
         return !matches!(env.as_str(), "" | "0" | "off" | "false" | "no");
     }
-    flag || remote
+    flag || implied
 }
 
 #[cfg(test)]
