@@ -100,7 +100,6 @@ impl Theme {
                 return;
             }
             let Some(shape) = common::cursor_names(cursor)
-                .chain([c"left_ptr"])
                 .find_map(|name| (self.get)(theme, name.as_ptr()).as_ref())
                 .filter(|s| s.image_count > 0 && !s.images.is_null())
             else {
