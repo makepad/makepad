@@ -38,6 +38,29 @@ unsafe impl Encode for CAFrameRateRange {
     }
 }
 
+/// The leading fields of CoreVideo's `CVTimeStamp`, all a link's callback reads.
+#[repr(C)]
+struct CVTimeStamp {
+    _version: u32,
+    _video_time_scale: i32,
+    _video_time: i64,
+    host_time: u64,
+}
+
+type CVDisplayLinkOutputCallback = extern "C" fn(*mut c_void, *const CVTimeStamp, *const CVTimeStamp, u64, *mut u64, *mut c_void) -> i32;
+
+#[link(name = "CoreVideo", kind = "framework")]
+extern "C" {
+    fn CVDisplayLinkCreateWithCGDisplay(display: u32, link: *mut *mut c_void) -> i32;
+    fn CVDisplayLinkSetOutputCallback(link: *mut c_void, callback: CVDisplayLinkOutputCallback, context: *mut c_void) -> i32;
+    fn CVDisplayLinkSetCurrentCGDisplay(link: *mut c_void, display: u32) -> i32;
+    fn CVDisplayLinkStart(link: *mut c_void) -> i32;
+    fn CVDisplayLinkStop(link: *mut c_void) -> i32;
+    fn CVDisplayLinkIsRunning(link: *mut c_void) -> u8;
+    fn CVDisplayLinkRelease(link: *mut c_void);
+    fn CVGetHostClockFrequency() -> f64;
+}
+
 /// How long a requested frame may wait for the display link before it is delivered anyway (a
 /// window that is occluded or in the Dock gets no vsync).
 const FALLBACK_SECS: f64 = 0.1;
@@ -775,6 +798,11 @@ impl App {
             if link != nil {
                 let () = msg_send![link, invalidate];
                 let () = msg_send![link, release];
+            }
+            let cv_link = win.cv_link.replace(std::ptr::null_mut());
+            if !cv_link.is_null() {
+                CVDisplayLinkStop(cv_link);
+                CVDisplayLinkRelease(cv_link);
             }
             let timer = win.fallback.replace(nil);
             if timer != nil {
@@ -1551,12 +1579,23 @@ fn request_frame(win: &'static Win) {
         }
         if link != nil {
             let () = msg_send![link, setPaused: NO];
+        } else {
+            // before macOS 14 a CoreVideo link of the window's display ticks at its vsync instead
+            let mut cv_link = win.cv_link.get();
+            if cv_link.is_null() && CVDisplayLinkCreateWithCGDisplay(window_display(win), &mut cv_link) == 0 {
+                CVDisplayLinkSetOutputCallback(cv_link, cv_link_output, std::ptr::null_mut());
+                win.cv_link.set(cv_link);
+            }
+            if !cv_link.is_null() && CVDisplayLinkIsRunning(cv_link) == 0 {
+                CVDisplayLinkStart(cv_link);
+            }
         }
         // a window that gets no vsync (occluded, in the Dock) is announced anyway
         if win.fallback.get() == nil {
+            let vsync = link != nil || !win.cv_link.get().is_null();
             let timer: ObjcId = msg_send![
                 class!(NSTimer),
-                timerWithTimeInterval: if link != nil { FALLBACK_SECS } else { 1.0 / 60.0 }
+                timerWithTimeInterval: if vsync { FALLBACK_SECS } else { 1.0 / 60.0 }
                 target: app().pulse.get()
                 selector: sel!(receivedFallback:)
                 userInfo: nil
@@ -1567,6 +1606,32 @@ fn request_frame(win: &'static Win) {
             win.fallback.set(timer);
         }
     }
+}
+
+/// A CoreVideo link's vsync, on the link's own thread: `out` is when its frame shows.
+extern "C" fn cv_link_output(link: *mut c_void, _: *const CVTimeStamp, out: *const CVTimeStamp, _: u64, _: *mut u64, _: *mut c_void) -> i32 {
+    let target = unsafe { (*out).host_time as f64 / CVGetHostClockFrequency() };
+    let link = link as usize;
+    run_on_main(move || super::classes::shielded("display-link", std::panic::AssertUnwindSafe(|| {
+        let win = app().windows.borrow().iter().copied().find(|w| w.cv_link.get() as usize == link);
+        if let Some(win) = win {
+            link_fired(win, target);
+        }
+    })));
+    0
+}
+
+/// The `CGDirectDisplayID` of the window's display, the main one when it's on none.
+unsafe fn window_display(win: &Win) -> u32 {
+    let screen: ObjcId = msg_send![win.window, screen];
+    if screen != nil {
+        let description: ObjcId = msg_send![screen, deviceDescription];
+        let number: ObjcId = msg_send![description, objectForKey: str_to_nsstring("NSScreenNumber")];
+        if number != nil {
+            return msg_send![number, unsignedIntValue];
+        }
+    }
+    CGMainDisplayID()
 }
 
 /// Announces the frame the window asked for.
@@ -1592,17 +1657,28 @@ fn deliver_frame(win: &Win, next_ns: u64) {
 pub fn display_link_fired(link: ObjcId) {
     let win = app().windows.borrow().iter().copied().find(|w| w.link.get() == link);
     let Some(win) = win else { return };
+    let target: f64 = unsafe { msg_send![link, targetTimestamp] };
+    link_fired(win, target);
+}
+
+/// A vsync of the window's link, whose frame shows at media time `target`.
+fn link_fired(win: &Win, target: f64) {
     if !win.want_frame.get() {
         let idle = win.link_idle.get().saturating_add(1);
         win.link_idle.set(idle);
         if idle >= LINK_IDLE {
             unsafe {
-                let () = msg_send![link, setPaused: YES];
+                let link = win.link.get();
+                if link != nil {
+                    let () = msg_send![link, setPaused: YES];
+                } else {
+                    CVDisplayLinkStop(win.cv_link.get());
+                }
             }
         }
         return;
     }
-    let (target, media): (f64, f64) = unsafe { (msg_send![link, targetTimestamp], CACurrentMediaTime()) };
+    let media = unsafe { CACurrentMediaTime() };
     let next_ns = crate::clock_ns() + ((target - media).clamp(0.0, 0.1) * 1e9) as u64;
     deliver_frame(win, next_ns);
 }
@@ -1619,6 +1695,14 @@ pub fn display_links_changed() {
     let windows: Vec<&'static Win> = app().windows.borrow().iter().copied().filter(|w| !w.retired.get() && w.want_frame.get()).collect();
     for win in windows {
         request_frame(win);
+    }
+}
+
+/// The window moved to another display: its CoreVideo link follows (`NSView.displayLink` does so itself).
+pub fn window_changed_screen(win: &Win) {
+    let link = win.cv_link.get();
+    if !link.is_null() {
+        unsafe { CVDisplayLinkSetCurrentCGDisplay(link, window_display(win)) };
     }
 }
 
