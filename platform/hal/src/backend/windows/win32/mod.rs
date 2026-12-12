@@ -847,6 +847,18 @@ pub fn host_dark() -> Option<bool> {
     window::system_dark()
 }
 
+/// `hal_launch`: COM adds `-Embedding` when it starts us as a local server, as it does for a
+/// notification's button or reply, so there's no UI until the app asks for one.
+pub fn launch() -> u32 {
+    static LAUNCH: OnceLock<u32> = OnceLock::new();
+    *LAUNCH.get_or_init(|| {
+        let is_com_server_launch = std::env::args_os()
+            .skip(1)
+            .any(|arg| arg.eq_ignore_ascii_case("-Embedding") || arg.eq_ignore_ascii_case("/Embedding"));
+        if is_com_server_launch { launch::BACKGROUND } else { launch::NORMAL }
+    })
+}
+
 pub fn stop_main_loop() {
     let s = Shared::global();
     lock(&s.run).stopped = true;

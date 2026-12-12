@@ -1655,11 +1655,7 @@ mod main_loop {
 /// The Win32 shell runs the message loop on the main thread and owns every HWND.
 #[cfg(windows)]
 mod main_loop {
-    pub use super::backend::windows::win32::{expect_main_loop as expect, host_dark, run_main_loop as run, screens, stop_main_loop as stop};
-
-    pub fn launch() -> u32 {
-        super::launch::NORMAL
-    }
+    pub use super::backend::windows::win32::{expect_main_loop as expect, host_dark, launch, run_main_loop as run, screens, stop_main_loop as stop};
 }
 
 #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), windows)))]
