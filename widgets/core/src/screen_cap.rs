@@ -29,7 +29,8 @@
 //! so. There is never a Ctrl+Alt combination: Ctrl+Alt+F1..F12 switches
 //! virtual terminals on the Linux direct backend. One outside clash: GNOME
 //! maximizes a window on Alt+F10, which matters only on a GNOME desktop, not
-//! under the Makepad WM or on the Mac.
+//! under the Makepad WM or on the Mac. Shift+F10 and Alt+F10 only work while
+//! the app is being developed (`makepad_platform::devtools::developing`).
 //!
 //! Both halves come off platform seams added for this:
 //!
@@ -70,6 +71,7 @@ use crate::makepad_draw::audio::AudioBuffer;
 use crate::{makepad_derive_widget::*, makepad_draw::*, widget::*};
 
 use makepad_platform::audio_output_tap::{add_audio_output_tap, remove_audio_output_tap};
+use makepad_platform::devtools;
 use makepad_platform::screen_capture::{
     add_screen_capture, remove_screen_capture, FrameCapture, ScreenCaptureOptions,
 };
@@ -717,11 +719,15 @@ impl Widget for ScreenCap {
             // Shift+F10 toggles the in-window live annotation overlay (draw on
             // the UI and iterate live with AI or file an annotated issue). Seen
             // first so a hotkey set up without Ctrl never takes it for recording.
+            // Both keys are the app's unless it's being developed: Shift+F10 opens
+            // the context menu on Windows and Linux.
             if is_annotate_key(ke.key_code, &ke.modifiers, ke.is_repeat) {
-                self.annotate_requested = true;
+                self.annotate_requested = devtools::developing();
             // Alt+F10 starts/stops an instant issue video report directly.
             } else if is_report_key(ke.key_code, &ke.modifiers, ke.is_repeat) {
-                self.toggle_report(cx);
+                if devtools::developing() {
+                    self.toggle_report(cx);
+                }
             // Every Makepad app can record itself: the hotkey needs no dev
             // overlays.
             } else if ke.key_code == self.hotkey

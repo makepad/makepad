@@ -23,6 +23,7 @@ use crate::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use makepad_platform::devtools;
 use makepad_platform::remote::synthetic_cursor::{synthetic_cursor, SyntheticCursorStyle};
 
 /// The window chrome a theme declares for its windows (`chrome` on `Window`). A desktop
@@ -340,10 +341,10 @@ script_mod! {
         // inert and free until the key is pressed.
         screen_cap: ScreenCap {}
         // SHIFT+F10 in-window annotation overlay & live progress pill
-        // (widgets/core/src/live_annotate.rs). Zero cost while closed.
+        // (widgets/core/src/live_annotate.rs). Only built while the app is being developed.
         live_annotate: LiveAnnotate {}
         // The in-app soft keyboard of a touch browser (widgets/core/src/virtual_keyboard/):
-        // drawn over everything in the window's overlay, zero cost while closed.
+        // drawn over everything in the window's overlay, built the first time it's the input path.
         virtual_keyboard: VirtualKeyboard {}
         caption_bar := SolidView {
             visible: false
@@ -611,14 +612,15 @@ pub struct Window {
     hosted_controls_rect: Rect,
     #[live]
     cursor_draw_list: DrawList2d,
+    /// Only `LinuxDirect` draws a cursor of its own.
     #[live]
-    draw_cursor: DrawQuad,
+    draw_cursor: BuiltOnUse<DrawQuad>,
     /// The remote bridge's synthetic cursor (`/cursor`), drawn into this
     /// window's pass so grabs and captures show where input goes.
     #[live]
-    draw_synthetic_cursor: DrawQuad,
+    draw_synthetic_cursor: BuiltOnUse<DrawQuad>,
     #[live]
-    draw_synthetic_ripple: DrawQuad,
+    draw_synthetic_ripple: BuiltOnUse<DrawQuad>,
     #[new]
     synthetic_cursor_list: DrawList2d,
     #[new]
@@ -640,13 +642,13 @@ pub struct Window {
     #[live]
     screen_cap: ScreenCap,
     /// Shift+F10 in-window annotation overlay and live progress pill.
-    /// Zero draw/event overhead when closed.
+    /// Built only while the app is being developed (`devtools::developing`).
     #[live]
-    live_annotate: LiveAnnotate,
+    live_annotate: BuiltOnUse<LiveAnnotate>,
     /// The in-app (renderstack) soft keyboard: up while a text field has the focus on a touch
-    /// browser. Zero draw/event overhead while closed.
+    /// browser. Built the first time it's the input path.
     #[live]
-    virtual_keyboard: VirtualKeyboard,
+    virtual_keyboard: BuiltOnUse<VirtualKeyboard>,
     #[rust]
     managed_close_pending: bool,
     #[rust]
@@ -662,7 +664,7 @@ pub struct Window {
     #[live]
     draw_ssaa_resolve: DrawSsaaResolve,
     #[live]
-    draw_snapshot: DrawWindowSnapshot,
+    draw_snapshot: BuiltOnUse<DrawWindowSnapshot>,
     /// A line over the frozen picture while a crossfade waits on its change
     /// (`set_crossfade_note`, e.g. "Compiling shaders…"), centred in the
     /// caption bar; nothing unless an app sets one.
@@ -952,6 +954,80 @@ impl CaptionControls {
             // Only the caption reads this handle's visibility and area.
             None => self.missing.get_or_insert_with(WidgetRef::empty).clone(),
         })
+    }
+}
+
+/// A part of the window that's built from its template the first time it's used, so a window
+/// that never shows it never compiles its shaders. Once built, it's applied like any live field.
+struct BuiltOnUse<T> {
+    template: Option<ScriptObjectRef>,
+    built: Option<Box<T>>,
+}
+
+impl<T: ScriptApply + ScriptNew + 'static> BuiltOnUse<T> {
+    fn get(&mut self, cx: &mut Cx) -> &mut T {
+        let template = &self.template;
+        self.built.get_or_insert_with(|| {
+            Box::new(cx.with_vm(|vm| match template {
+                Some(template) => T::script_from_value(vm, template.as_object().into()),
+                None => T::script_new_with_default(vm),
+            }))
+        })
+    }
+
+    fn built(&self) -> Option<&T> {
+        self.built.as_deref()
+    }
+
+    fn built_mut(&mut self) -> Option<&mut T> {
+        self.built.as_deref_mut()
+    }
+}
+
+impl<T> ScriptHook for BuiltOnUse<T> {}
+
+impl<T: ScriptApply + ScriptNew + 'static> ScriptNew for BuiltOnUse<T> {
+    fn script_type_id_static() -> ScriptTypeId {
+        T::script_type_id_static()
+    }
+    fn script_type_check(heap: &ScriptHeap, value: ScriptValue) -> bool {
+        T::script_type_check(heap, value)
+    }
+    fn script_default(vm: &mut ScriptVm) -> ScriptValue {
+        T::script_default(vm)
+    }
+    fn script_reload_default(vm: &mut ScriptVm) -> ScriptValue {
+        T::script_reload_default(vm)
+    }
+    fn script_new(_vm: &mut ScriptVm) -> Self {
+        Self { template: None, built: None }
+    }
+    fn script_proto(vm: &mut ScriptVm) -> ScriptValue {
+        T::script_proto(vm)
+    }
+    fn script_proto_props(vm: &mut ScriptVm, object: ScriptObject, props: &mut ScriptTypeProps) {
+        T::script_proto_props(vm, object, props)
+    }
+}
+
+impl<T: ScriptApply + ScriptNew + 'static> ScriptApply for BuiltOnUse<T> {
+    fn script_type_id(&self) -> ScriptTypeId {
+        T::script_type_id_static()
+    }
+    fn script_apply(&mut self, vm: &mut ScriptVm, apply: &Apply, scope: &mut Scope, value: ScriptValue) {
+        if let Some(object) = value.as_object().filter(|_| apply.is_template_apply()) {
+            self.template = Some(vm.new_object_ref(object));
+        }
+        if let Some(built) = &mut self.built {
+            built.script_apply(vm, apply, scope, value);
+        }
+    }
+    fn script_to_value(&self, vm: &mut ScriptVm) -> ScriptValue {
+        match (&self.built, &self.template) {
+            (Some(built), _) => built.script_to_value(vm),
+            (None, Some(template)) => template.as_object().into(),
+            (None, None) => ScriptValue::NIL,
+        }
     }
 }
 
@@ -1360,13 +1436,15 @@ impl Window {
         if !self.fullscreen_caption
             && (self.window.handle.is_fullscreen(cx) || cx.hosted_fullscreen(self.window.window_id()))
         {
-            self.view(cx, ids!(caption_bar)).set_visible(cx, false);
+            self.view.child(id!(caption_bar)).set_visible(cx, false);
         }
     }
 
     fn sync_caption_bar_visibility(&mut self, cx: &mut Cx) {
         let has_content = self.caption_contains_app_content(cx);
         self.sync_jit_ring_gap(cx, has_content);
+        // This runs on every event, so we look up the caption's parts as the direct children they are.
+        let bar = self.view.child(id!(caption_bar));
         if cx.in_makepad_studio() || under_wm() {
             // Under the WM a makepad app draws its own caption, as on macOS: the WM draws
             // no title bar for it (`HostedChrome`), the app's caption carries the window
@@ -1400,10 +1478,10 @@ impl Window {
                     cx.push_unique_platform_op(if leaves { CxOsOp::ShowWindowButtons(id) } else { CxOsOp::HideWindowButtons(id) });
                 }
             }
-            self.view(cx, ids!(caption_bar)).set_visible(cx, stock);
-            self.view(cx, ids!(windows_buttons)).set_visible(cx, controls && chrome == ResolvedChrome::Buttons);
+            bar.set_visible(cx, stock);
+            bar.child(id!(windows_buttons)).set_visible(cx, controls && chrome == ResolvedChrome::Buttons);
             self.hosted_mac_controls = controls && chrome == ResolvedChrome::Lights;
-            self.view(cx, ids!(hosted_controls_gap)).set_visible(cx, self.hosted_mac_controls);
+            bar.child(id!(hosted_controls_gap)).set_visible(cx, self.hosted_mac_controls);
             // An app's own macOS gap (by the name apps give it) is room for the traffic
             // lights macOS draws itself: under the WM the window's own gap (above) keeps the
             // lights' room, so it is never wanted here.
@@ -1416,23 +1494,21 @@ impl Window {
         self.hosted_mac_controls = false;
         // A chromeless window has no caption anywhere.
         if self.chrome == WindowChrome::None {
-            self.view(cx, ids!(caption_bar)).set_visible(cx, false);
-            self.view(cx, ids!(hosted_controls_gap)).set_visible(cx, false);
+            bar.set_visible(cx, false);
+            bar.child(id!(hosted_controls_gap)).set_visible(cx, false);
             return;
         }
         match cx.os_type() {
             OsType::Windows => {
-                self.view(cx, ids!(caption_bar))
-                    .set_visible(cx, self.stock_caption());
-                self.view(cx, ids!(windows_buttons)).set_visible(cx, !lights);
+                bar.set_visible(cx, self.stock_caption());
+                bar.child(id!(windows_buttons)).set_visible(cx, !lights);
                 self.hosted_mac_controls = lights && self.stock_caption();
             }
             OsType::Macos => {
                 // Fullscreen supplies native traffic lights. Keep app controls
                 // as content, but omit a redundant title-only caption.
                 let is_fullscreen = self.window.handle.is_fullscreen(cx);
-                self.view(cx, ids!(caption_bar))
-                    .set_visible(cx, self.stock_caption() && (!is_fullscreen || has_content));
+                bar.set_visible(cx, self.stock_caption() && (!is_fullscreen || has_content));
             }
             OsType::LinuxWindow(params) => {
                 let custom_chrome = params.custom_window_chrome
@@ -1446,12 +1522,8 @@ impl Window {
                 // Our own chrome stays up in fullscreen too. The compositor draws none
                 // there, so dropping ours leaves no way back out -- the max button is the
                 // only path to RestoreWindow, and it lives in this bar.
-                self.view(cx, ids!(caption_bar)).set_visible(
-                    cx,
-                    self.stock_caption() && (custom_chrome || has_content),
-                );
-                self.view(cx, ids!(windows_buttons))
-                    .set_visible(cx, custom_chrome && !lights);
+                bar.set_visible(cx, self.stock_caption() && (custom_chrome || has_content));
+                bar.child(id!(windows_buttons)).set_visible(cx, custom_chrome && !lights);
                 self.hosted_mac_controls = custom_chrome && lights && self.stock_caption();
             }
             // No window chrome of our own here (the screen, the phone, the
@@ -1459,11 +1531,10 @@ impl Window {
             // but an app's caption controls are its only way to them, so they
             // stay as a content toolbar without window buttons.
             _ => {
-                self.view(cx, ids!(caption_bar))
-                    .set_visible(cx, self.stock_caption() && has_content);
+                bar.set_visible(cx, self.stock_caption() && has_content);
             }
         }
-        self.view(cx, ids!(hosted_controls_gap)).set_visible(cx, self.hosted_mac_controls);
+        bar.child(id!(hosted_controls_gap)).set_visible(cx, self.hosted_mac_controls);
         // An app's own gap for the traffic lights macOS draws over the caption's left
         // (`caption_window_gap`, by the name apps give it): only there, and not while
         // fullscreen hides them. Where the window draws the lights (`hosted_controls_gap`)
@@ -1540,6 +1611,27 @@ impl Window {
     /// theme's ground under itself (`grounded`), or it would show what is behind the window.
     fn see_through(&self, cx: &Cx) -> bool {
         !self.view.show_bg && cx.passes[self.pass.handle.draw_pass_id()].clear_color.w < 1.0
+    }
+
+    /// Only the caption shows the window's focus, and only with an unfocused colour on the bar
+    /// or its title, or with the traffic lights the window draws itself.
+    fn redraw_focus(&mut self, cx: &mut Cx) {
+        let bar = self.view.child(id!(caption_bar));
+        if !bar.visible() {
+            return;
+        }
+        let tinted = |cx: &mut Cx, draw_vars: &DrawVars| {
+            let mut color = [-1.0];
+            draw_vars.get_uniform(cx, live_id!(color_unfocused), &mut color);
+            color[0] >= 0.0
+        };
+        let shows_focus = self.hosted_mac_controls
+            || bar.borrow::<View>().is_some_and(|view| tinted(cx, &view.draw_bg.draw_vars))
+            || bar.child(id!(caption_label)).child(id!(label)).borrow::<Label>()
+                .is_some_and(|label| tinted(cx, &label.draw_text.draw_vars));
+        if shows_focus {
+            bar.redraw(cx);
+        }
     }
 
     /// Tells the platform the caption this window drew (the strip that drags it), the window
@@ -1705,18 +1797,16 @@ impl Window {
         areas
     }
 
-    fn sync_caption_bar_height(&mut self, cx: &mut Cx) {
+    fn sync_caption_bar_height(&mut self) {
         // Explicit DSL override takes priority, then system-calculated.
         let height = self
             .window
             .caption_bar_height_override
             .or(self.system_caption_bar_height);
         if let Some(h) = height {
-            let caption_bar = self.view(cx, ids!(caption_bar));
-            if let Some(mut bar) = caption_bar.borrow_mut() {
+            if let Some(mut bar) = self.view.child(id!(caption_bar)).borrow_mut::<View>() {
                 bar.walk.height = Size::Fixed(h);
             }
-            drop(caption_bar);
         }
     }
 
@@ -1992,7 +2082,7 @@ impl Window {
         }
 
         self.sync_caption_bar_state(cx);
-        self.sync_caption_bar_height(cx);
+        self.sync_caption_bar_height();
         self.sync_caption_title(cx);
         self.sync_restart_notice(cx);
         self.sync_system_bar_appearance(cx);
@@ -2048,11 +2138,12 @@ impl Window {
 
         let focus = if self.has_focus || !self.focus_known { 1.0 } else { 0.0 };
         let grounded = if self.see_through(cx) { 1.0 } else { 0.0 };
-        if let Some(mut bar) = self.view(cx, ids!(caption_bar)).borrow_mut() {
-            bar.draw_bg.draw_vars.set_dyn_instance(cx, id!(window_focus), &[focus]);
-            bar.draw_bg.draw_vars.set_dyn_instance(cx, id!(grounded), &[grounded]);
+        let bar = self.view.child(id!(caption_bar));
+        if let Some(mut view) = bar.borrow_mut::<View>() {
+            view.draw_bg.draw_vars.set_dyn_instance(cx, id!(window_focus), &[focus]);
+            view.draw_bg.draw_vars.set_dyn_instance(cx, id!(grounded), &[grounded]);
         }
-        if let Some(mut label) = self.widget(cx, ids!(caption_bar.caption_label)).child(id!(label)).as_label().borrow_mut() {
+        if let Some(mut label) = bar.child(id!(caption_label)).child(id!(label)).borrow_mut::<Label>() {
             label.draw_text.draw_vars.set_dyn_instance(cx, id!(window_focus), &[focus]);
         }
 
@@ -2135,10 +2226,9 @@ impl Window {
                 pos: ev.abs - crate::cursor::hotspot(cx.mouse_cursor(), self.mouse_cursor_size),
                 size: self.mouse_cursor_size,
             };
-            if self.draw_cursor.draw_vars.area.is_valid(cx) {
-                self.draw_cursor.update_abs(cx, rect);
-            } else {
-                self.main_draw_list.redraw(cx);
+            match self.draw_cursor.built_mut() {
+                Some(draw_cursor) if draw_cursor.draw_vars.area.is_valid(cx) => draw_cursor.update_abs(cx, rect),
+                _ => self.main_draw_list.redraw(cx),
             }
             trace!("input.cursor", "direct cursor position=({}, {}) shape={:?}", ev.abs.x, ev.abs.y, cx.mouse_cursor());
         }
@@ -2157,18 +2247,21 @@ impl Window {
             .caption_reported
             .map(|(c, b, _)| (c, b))
             .unwrap_or_default();
-        self.live_annotate
-            .set_caption_geometry(overlay_size, cap_rect, btn_rect);
-        self.live_annotate.draw_overlay(
-            cx,
-            Rect {
-                pos: dvec2(0.0, 0.0),
-                size: overlay_size,
-            },
-        );
+        if let Some(live_annotate) = self.live_annotate.built_mut() {
+            live_annotate.set_caption_geometry(overlay_size, cap_rect, btn_rect);
+            live_annotate.draw_overlay(
+                cx,
+                Rect {
+                    pos: dvec2(0.0, 0.0),
+                    size: overlay_size,
+                },
+            );
+        }
         // The soft keyboard: over the body and every overlay, under the cursor and the REC dot.
         let safe_bottom = self.safe_bottom(cx);
-        self.virtual_keyboard.draw_overlay(cx, overlay_size, safe_bottom);
+        if let Some(keyboard) = self.virtual_keyboard_in_use(cx) {
+            keyboard.draw_overlay(cx, overlay_size, safe_bottom);
+        }
 
         // Only the direct display owner draws a cursor, above every child (suppressed on
         // touch-first screens or when the cursor is explicitly hidden).
@@ -2176,9 +2269,10 @@ impl Window {
             if let OsType::LinuxDirect = cx.os_type() {
                 let shape = cx.mouse_cursor();
                 if shape != MouseCursor::Hidden {
-                    crate::cursor::set_shape(&mut self.draw_cursor, cx, shape);
+                    let draw_cursor = self.draw_cursor.get(cx);
+                    crate::cursor::set_shape(draw_cursor, cx, shape);
                     self.cursor_draw_list.begin_overlay_last(cx);
-                    self.draw_cursor.draw_abs(cx, Rect {
+                    draw_cursor.draw_abs(cx, Rect {
                         pos: self.last_mouse_pos - crate::cursor::hotspot(shape, self.mouse_cursor_size),
                         size: self.mouse_cursor_size,
                     });
@@ -2261,9 +2355,8 @@ impl Window {
         self.drag_query_cache = None;
         self.drag_query_layout_valid = true;
         self.report_caption(cx);
-        if let Some((cap_rect, btn_rect, _)) = self.caption_reported {
-            self.live_annotate
-                .set_caption_geometry(pass_size, cap_rect, btn_rect);
+        if let (Some((cap_rect, btn_rect, _)), Some(live_annotate)) = (self.caption_reported, self.live_annotate.built_mut()) {
+            live_annotate.set_caption_geometry(pass_size, cap_rect, btn_rect);
         }
         self.main_draw_list.end(cx);
         cx.end_pass(&self.pass.handle);
@@ -2350,8 +2443,9 @@ impl Window {
         self.synthetic_cursor_list.begin_overlay_last(cx);
         if let Some(progress) = cursor.ripple_progress(cx.seconds_since_app_start()) {
             let size = self.mouse_cursor_size.x.max(self.mouse_cursor_size.y) * 2.0;
-            self.draw_synthetic_ripple.draw_vars.set_dyn_instance(cx, id!(progress), &[progress as f32]);
-            self.draw_synthetic_ripple.draw_abs(
+            let ripple = self.draw_synthetic_ripple.get(cx);
+            ripple.draw_vars.set_dyn_instance(cx, id!(progress), &[progress as f32]);
+            ripple.draw_abs(
                 cx,
                 Rect {
                     pos: cursor.pos - dvec2(size, size) * 0.5,
@@ -2360,8 +2454,9 @@ impl Window {
             );
             self.synthetic_cursor_frame = cx.new_next_frame();
         }
-        crate::cursor::set_shape(&mut self.draw_synthetic_cursor, cx, shape);
-        self.draw_synthetic_cursor.draw_abs(
+        let draw_cursor = self.draw_synthetic_cursor.get(cx);
+        crate::cursor::set_shape(draw_cursor, cx, shape);
+        draw_cursor.draw_abs(
             cx,
             Rect {
                 pos: cursor.pos - crate::cursor::hotspot(shape, self.mouse_cursor_size),
@@ -3000,6 +3095,15 @@ impl Window {
         cx.windows[self.window.handle.window_id()].window_geom.safe_area_insets.bottom
     }
 
+    /// The soft keyboard, built the first time it's the input path.
+    fn virtual_keyboard_in_use(&mut self, cx: &mut Cx) -> Option<&mut VirtualKeyboard> {
+        if cx.keyboard.uses_renderstack_keyboard() {
+            Some(self.virtual_keyboard.get(cx))
+        } else {
+            self.virtual_keyboard.built_mut()
+        }
+    }
+
     /// Freeze what the window shows now, then fade from it to what is drawn
     /// next over `secs`. Make the change on [`WindowAction::CrossfadeReady`]
     /// ([`WindowRef::crossfade_ready`]). With `hold` the frozen frame stays
@@ -3086,7 +3190,7 @@ impl Window {
         let alpha = match &self.crossfade {
             Some(Crossfade { texture, secs, ready_at: Some(_), started, .. }) => {
                 let t = started.map(|started| ((now - started) / secs).clamp(0.0, 1.0)).unwrap_or(0.0);
-                self.draw_snapshot.draw_vars.set_texture(0, texture);
+                self.draw_snapshot.get(cx).draw_vars.set_texture(0, texture);
                 Some((1.0 - t * t * (3.0 - 2.0 * t)) as f32)
             }
             _ => None,
@@ -3101,12 +3205,13 @@ impl Window {
         }
         self.crossfade_list.begin_always(cx);
         if let Some(alpha) = alpha {
-            self.draw_snapshot.draw_vars.set_uniform(cx, live_id!(snapshot_alpha), &[alpha]);
+            let snapshot = self.draw_snapshot.get(cx);
+            snapshot.draw_vars.set_uniform(cx, live_id!(snapshot_alpha), &[alpha]);
             // Above the overlays' depth ladder (at most 64 + their content's
             // 20), under the near plane at 100.
-            self.draw_snapshot.draw_depth = 40.0;
+            snapshot.draw_depth = 40.0;
             let size = cx.current_pass_size();
-            self.draw_snapshot.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size });
+            snapshot.draw_abs(cx, Rect { pos: dvec2(0.0, 0.0), size });
             if note {
                 let bar = self.view(cx, ids!(caption_bar)).area().rect(cx);
                 let h = if bar.size.y > 1.0 { bar.size.y } else { 28.0 };
@@ -3514,24 +3619,29 @@ impl Widget for Window {
             }
         }
         self.screen_cap.handle_event(cx, event, scope);
-        let win_title = if self.window.title.is_empty() {
-            cx.windows[self.window.handle.window_id()].create_title.clone()
-        } else {
-            self.window.title.clone()
-        };
-        self.live_annotate.ensure_app_watcher(cx, &win_title);
         let annotate_toggled = self.screen_cap.take_annotate_request();
-        if annotate_toggled {
-            let geom = cx.windows[self.window.handle.window_id()].window_geom.clone();
-            self.live_annotate.toggle(cx, &win_title, geom.dpi_factor, geom.inner_size);
+        if devtools::developing() {
+            let live_annotate = self.live_annotate.get(cx);
+            let title = if self.window.title.is_empty() {
+                &cx.windows[self.window.handle.window_id()].create_title
+            } else {
+                &self.window.title
+            };
+            live_annotate.ensure_app_watcher(cx, title);
+            if annotate_toggled {
+                let title = title.clone();
+                let geom = cx.windows[self.window.handle.window_id()].window_geom.clone();
+                live_annotate.toggle(cx, &title, geom.dpi_factor, geom.inner_size);
+            }
+            if live_annotate.needs_background_events() || matches!(event, Event::Signal) {
+                live_annotate.handle_background_event(cx, event);
+            }
+            if let Some((png, note)) = live_annotate.take_ready_issue() {
+                self.screen_cap.submit_annotated_issue(cx, png, note);
+            }
         }
-        if self.live_annotate.needs_background_events() || matches!(event, Event::Signal) {
-            self.live_annotate.handle_background_event(cx, event);
-        }
-        if let Some((png, note)) = self.live_annotate.take_ready_issue() {
-            self.screen_cap.submit_annotated_issue(cx, png, note);
-        }
-        if self.screen_cap.take_redraw_request() || self.live_annotate.take_redraw_request() {
+        let annotate_redraw = self.live_annotate.built_mut().is_some_and(LiveAnnotate::take_redraw_request);
+        if self.screen_cap.take_redraw_request() || annotate_redraw {
             // The REC dot or annotation overlay appearing/updating is a change
             // to the draw lists, so it needs a real redraw.
             self.view.redraw(cx);
@@ -3563,7 +3673,9 @@ impl Widget for Window {
         if let Event::WindowGeomChange(ev) = event {
             if ev.window_id == self.window.window_id() {
                 let (viewport, safe_bottom) = (ev.new_geom.inner_size, ev.new_geom.safe_area_insets.bottom);
-                self.virtual_keyboard.sync_ime_visibility(cx, viewport, safe_bottom);
+                if let Some(keyboard) = self.virtual_keyboard_in_use(cx) {
+                    keyboard.sync_ime_visibility(cx, viewport, safe_bottom);
+                }
             }
         }
         let is_for_other_window = match event {
@@ -3662,7 +3774,7 @@ impl Widget for Window {
                     // When the annotation overlay, open AI popover, or active top-right
                     // AI star hit target owns the pointer, answer Client immediately so
                     // clicks reach LiveAnnotate instead of initiating a window drag.
-                    if self.live_annotate.owns_pointer(dq.abs) {
+                    if self.live_annotate.built().is_some_and(|live_annotate| live_annotate.owns_pointer(dq.abs)) {
                         dq.response.set(WindowDragQueryResponse::Client);
                         break 'dq;
                     }
@@ -3737,7 +3849,7 @@ impl Widget for Window {
                     // focused at all. The chrome buttons need no clause of their own: a point
                     // over them is already the client's by the classification below.
                     let over_content = content_toolbar
-                        || self.live_annotate.is_active()
+                        || self.live_annotate.built().is_some_and(LiveAnnotate::is_active)
                         || WidgetHooks::tweaker(cx)
                             .is_some_and(|tweaker| (tweaker.panel_owns_pointer)(dq.abs));
                     // And a control that already holds the mouse keeps it: this query arrives
@@ -3819,7 +3931,7 @@ impl Widget for Window {
                     self.has_focus = true;
                     self.focus_known = true;
                     cx.unpark_key_focus(*window_id);
-                    self.redraw(cx);
+                    self.redraw_focus(cx);
                 }
 
                 *window_id != self.window.window_id()
@@ -3829,7 +3941,7 @@ impl Widget for Window {
                     self.has_focus = false;
                     self.focus_known = true;
                     cx.park_key_focus(*window_id);
-                    self.redraw(cx);
+                    self.redraw_focus(cx);
                 }
 
                 *window_id != self.window.window_id()
@@ -3848,7 +3960,8 @@ impl Widget for Window {
             // its open pane (the ai family, ai_slot.rs). Each is a hook the
             // family installs; without it the event goes straight on.
             let window_id = self.window.window_id();
-            let annotated = annotate_toggled || self.live_annotate.intercept_event(cx, event, scope);
+            let annotated = annotate_toggled
+                || self.live_annotate.built_mut().is_some_and(|live_annotate| live_annotate.intercept_event(cx, event, scope));
             // The soft keyboard sits over everything: its touches and clicks are its own, and a
             // touch update that also holds fingers elsewhere goes on without the keyboard's.
             let keyboard = if annotated {
@@ -3856,7 +3969,10 @@ impl Widget for Window {
             } else {
                 let viewport = cx.windows[self.window.handle.window_id()].window_geom.inner_size;
                 let safe_bottom = self.safe_bottom(cx);
-                self.virtual_keyboard.handle_window_event(cx, event, viewport, safe_bottom)
+                match self.virtual_keyboard_in_use(cx) {
+                    Some(keyboard) => keyboard.handle_window_event(cx, event, viewport, safe_bottom),
+                    None => InterceptResult::NotHandled,
+                }
             };
             let keyboard_took = matches!(keyboard, InterceptResult::Consumed);
             let filtered = match &keyboard {
@@ -3865,10 +3981,11 @@ impl Widget for Window {
             };
             let event = filtered.unwrap_or(event);
             if annotated {
-                if let Some((png, note)) = self.live_annotate.take_ready_issue() {
+                let live_annotate = self.live_annotate.get(cx);
+                if let Some((png, note)) = live_annotate.take_ready_issue() {
                     self.screen_cap.submit_annotated_issue(cx, png, note);
                 }
-                if self.live_annotate.take_redraw_request() || self.screen_cap.take_redraw_request() {
+                if live_annotate.take_redraw_request() || self.screen_cap.take_redraw_request() {
                     self.view.redraw(cx);
                 }
             }
