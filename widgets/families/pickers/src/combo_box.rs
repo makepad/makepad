@@ -1745,11 +1745,7 @@ impl Widget for ComboBox {
                 .map(|transform| transform.rect(trigger))
                 .unwrap_or(trigger);
             let pass = cx.current_pass_size();
-            if self.error_hint.is_some() {
-                self.draw_list.begin_popup_overlay(cx);
-            } else {
-                self.draw_list.begin_overlay_reuse(cx);
-            }
+            self.draw_list.begin_popup_overlay(cx);
             cx.begin_root_turtle(pass, Layout::flow_overlay());
             let trigger = self.draw_hint(cx, trigger);
             if self.is_open {
