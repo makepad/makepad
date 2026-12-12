@@ -261,11 +261,6 @@ impl Device {
             None => {
                 let mut devices = unsafe { instance.enumerate_physical_devices() }
                     .map_err(|e| format!("vkEnumeratePhysicalDevices: {e:?}"))?;
-                devices.sort_by_key(|p| match unsafe { instance.get_physical_device_properties(*p) }.device_type {
-                    vk::PhysicalDeviceType::DISCRETE_GPU => 0,
-                    vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
-                    _ => 2,
-                });
                 source.order_devices(&instance, &mut devices)?;
                 devices
             }
@@ -287,6 +282,11 @@ impl Device {
         Ok(device)
     }
 
+    /// The queue family a device's work runs on: its first one with graphics.
+    pub(crate) fn graphics_queue(queues: &[vk::QueueFamilyProperties]) -> Option<(usize, &vk::QueueFamilyProperties)> {
+        queues.iter().enumerate().find(|(_, q)| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+    }
+
     /// A logical device on `physical`; `None` when that GPU does not qualify.
     fn open(life: &Arc<InstanceLife>, physical: vk::PhysicalDevice, wanted_by: &Wanted) -> Result<Option<Arc<Self>>, String> {
         let instance = &life.0;
@@ -299,7 +299,7 @@ impl Device {
             return Ok(None);
         }
         let queues = unsafe { instance.get_physical_device_queue_family_properties(physical) };
-        let Some((family, queue)) = queues.iter().enumerate().find(|(_, q)| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::GRAPHICS)) else {
+        let Some((family, queue)) = Self::graphics_queue(&queues) else {
             if log_enabled() { eprintln!("[hal-vulkan] skipping {name:?}: no graphics queue"); }
             return Ok(None);
         };
