@@ -68,12 +68,11 @@ impl PipeSrc {
     /// The program map's key (collisions are told apart by `same_program`).
     pub fn hash_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
-        use crate::buffers::Wire;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.code.hash(&mut h);
         self.bindings.hash(&mut h);
         self.layout.hash(&mut h);
-        if let Some(rs) = self.render_state { rs.wire_bytes().hash(&mut h); }
+        self.render_state.hash(&mut h);
         self.desc.color_formats.hash(&mut h);
         (self.desc.blend, self.desc.flags, self.desc.instance_stride, self.desc.outputs).hash(&mut h);
         h.finish()
