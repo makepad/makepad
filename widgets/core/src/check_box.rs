@@ -1270,17 +1270,7 @@ impl CheckBox {
             laid_out_label = Self::draw_label(cx, &mut self.draw_text, label_walk, self.label_align, text, 0.0);
         }
         self.draw_bg.end(cx);
-        // We line the mark box up with the label's first line, not the middle of a wrapped label.
-        if let Some((text, label_area)) = laid_out_label {
-            // A one-line label leaves the mark box in our middle, even when we're taller than the label.
-            if let [first_row, _, ..] = &text.rows[..] {
-                let first_row_height = (first_row.ascender_in_lpxs - first_row.descender_in_lpxs) * self.draw_text.font_scale;
-                let rect = self.draw_bg.area().rect(cx);
-                let label_rect = label_area.rect(cx);
-                let mark_box_offset_y = label_rect.pos.y + first_row_height as f64 * 0.5 - (rect.pos.y + rect.size.y * 0.5);
-                self.draw_bg.set_instance_on_area(cx, live_id!(mark_box_offset_y), &[mark_box_offset_y as f32]);
-            }
-        }
+        Self::line_up_mark_with_label(cx, &mut self.draw_bg, &self.draw_text, laid_out_label);
         self.draw_knob_icons(cx);
         // A disabled box is no Tab stop, unless it still holds the focus,
         // since Tab can't move on from a focus that isn't a stop.
@@ -1290,7 +1280,8 @@ impl CheckBox {
         DrawStep::done()
     }
 
-    fn draw_label(
+    /// Shared with `RadioButton`, which wraps its label the same way.
+    pub(crate) fn draw_label(
         cx: &mut Cx2d,
         draw_text: &mut DrawText,
         walk: Walk,
@@ -1328,6 +1319,24 @@ impl CheckBox {
         } else {
             draw_text.draw_walk(cx, walk, align, text);
             None
+        }
+    }
+
+    /// Lines the mark up with the label's first line, not the middle of a wrapped label.
+    /// A one-line label leaves it in our middle, even when we're taller than the label.
+    pub(crate) fn line_up_mark_with_label(
+        cx: &mut Cx2d,
+        draw_bg: &mut DrawQuad,
+        draw_text: &DrawText,
+        laid_out_label: Option<(Rc<LaidoutText>, Area)>,
+    ) {
+        let Some((text, label_area)) = laid_out_label else { return };
+        if let [first_row, _, ..] = &text.rows[..] {
+            let first_row_height = (first_row.ascender_in_lpxs - first_row.descender_in_lpxs) * draw_text.font_scale;
+            let rect = draw_bg.area().rect(cx);
+            let label_rect = label_area.rect(cx);
+            let mark_box_offset_y = label_rect.pos.y + first_row_height as f64 * 0.5 - (rect.pos.y + rect.size.y * 0.5);
+            draw_bg.set_instance_on_area(cx, live_id!(mark_box_offset_y), &[mark_box_offset_y as f32]);
         }
     }
 
