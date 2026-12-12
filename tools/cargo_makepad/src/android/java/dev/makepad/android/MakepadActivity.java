@@ -1765,6 +1765,7 @@ public class MakepadActivity
         // The app starts as soon as it sees this activity, so its params have to be there first.
         sendAndroidParams();
         sendDisplayRotation();
+        MakepadNative.onProcessStart(getApplicationContext());
         MakepadNative.activityOnCreate(this);
         registerPhysicalKeyboardListener();
 

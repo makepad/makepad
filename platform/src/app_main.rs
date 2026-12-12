@@ -67,7 +67,21 @@ pub unsafe fn android_on_load(vm: *mut std::ffi::c_void, app: fn(), init_process
             set(activity);
         }
     }
-    makepad_hal::android::standalone::on_load(vm, app, activity_ready)
+    use crate::os::hal::android_background;
+    let result = makepad_hal::android::standalone::on_load(vm, app, activity_ready, android_background::process_start);
+    if result == makepad_jni_sys::JNI_ERR {
+        return result;
+    }
+    let vm = vm as *mut makepad_jni_sys::JavaVM;
+    let mut env: *mut makepad_jni_sys::JNIEnv = std::ptr::null_mut();
+    if ((**vm).GetEnv.unwrap())(vm, &mut env as *mut _ as _, makepad_jni_sys::JNI_VERSION_1_6) != 0 {
+        return makepad_jni_sys::JNI_ERR;
+    }
+    if let Err(error) = android_background::register_natives(env) {
+        crate::error!("Android background natives: {error}");
+        return makepad_jni_sys::JNI_ERR;
+    }
+    result
 }
 
 /// `app` is the whole of the app's main: it creates its `Cx` itself.

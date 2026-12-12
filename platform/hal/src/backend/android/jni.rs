@@ -3,9 +3,11 @@
 use super::{shell::{lock, AndroidParams, Shared}, state::{self, Pointer}, surface::Window};
 use crate::{backend::exec::OsCmd, buffers::Wire, clipboard::ClipboardData, clock_ns, input, lifecycle};
 use makepad_jni_sys::{registration as reg, *};
-use std::{ffi::{c_long, c_void, CStr}, sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, Mutex, OnceLock}, time::Duration};
+use std::{ffi::{c_long, c_void, CStr}, sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, Condvar, Mutex, OnceLock}, time::Duration};
 
 static ACTIVITY: Mutex<usize> = Mutex::new(0);
+/// Notified when an Activity is created.
+static ACTIVITY_CREATED: Condvar = Condvar::new();
 static VM: AtomicUsize = AtomicUsize::new(0);
 static CHOREOGRAPHER: AtomicUsize = AtomicUsize::new(0);
 static FRAME_POSTED: AtomicBool = AtomicBool::new(false);
@@ -215,6 +217,19 @@ unsafe fn void(env: *mut JNIEnv, object: jobject, name: &CStr, sig: &CStr, args:
 /// The app's Android state, which gets each new Activity (a global reference it keeps). The host
 /// sets it before the first Activity exists.
 pub(super) static ACTIVITY_READY: std::sync::OnceLock<unsafe fn(jobject)> = std::sync::OnceLock::new();
+/// What the app does when one of its components starts in a process, with the Application
+/// context: the activity, or a receiver, service or job that runs without one.
+pub(super) static PROCESS_START: std::sync::OnceLock<unsafe fn(*mut JNIEnv, jobject)> = std::sync::OnceLock::new();
+unsafe extern "system" fn process_start(env: *mut JNIEnv, _: jclass, context: jobject) {
+    if let Some(start) = PROCESS_START.get() { start(env, context); }
+}
+/// Blocks until an Activity exists.
+pub(super) fn wait_for_activity() {
+    let mut activity = lock(&ACTIVITY);
+    while *activity == 0 {
+        activity = ACTIVITY_CREATED.wait(activity).unwrap_or_else(|e| e.into_inner());
+    }
+}
 unsafe extern "system" fn create(env: *mut JNIEnv, _: jclass, activity: jobject) {
     let mut vm = std::ptr::null_mut();
     ((**env).GetJavaVM.unwrap())(env, &mut vm);
@@ -222,6 +237,7 @@ unsafe extern "system" fn create(env: *mut JNIEnv, _: jclass, activity: jobject)
     let new = ((**env).NewGlobalRef.unwrap())(env, activity);
     if new.is_null() { return; }
     let old = std::mem::replace(&mut *lock(&ACTIVITY), new as usize);
+    ACTIVITY_CREATED.notify_all();
     if old != 0 { ((**env).DeleteGlobalRef.unwrap())(env, old as _); }
     if let Some(ready) = ACTIVITY_READY.get() { ready(((**env).NewGlobalRef.unwrap())(env, activity)); }
     emit_lifecycle(lifecycle::FOREGROUND);
@@ -775,6 +791,7 @@ pub unsafe fn register_natives(env: *mut JNIEnv, class: jclass) -> Result<Vec<St
 /// Names and ABI checks, never a second source of Java's reflected registration descriptors.
 pub fn native_methods() -> Vec<(&'static str, &'static str, *mut c_void)> {
     let mut methods = vec![
+        ("onProcessStart", "(Landroid/content/Context;)V", process_start as *mut c_void),
         ("activityOnCreate", "(Ljava/lang/Object;)V", create as *mut c_void),
         ("activityOnStart", "()V", start as *mut c_void),
         ("activityOnResume", "()V", resume as *mut c_void),

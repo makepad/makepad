@@ -590,6 +590,8 @@ impl CxMediaApi for Cx {
 mod android_socket;
 #[cfg(target_os = "android")]
 pub(crate) mod android_fleet;
+#[cfg(all(target_os = "android", not(relax)))]
+pub(crate) mod android_background;
 
 impl crate::cx_api::CxOsApi for Cx {
     fn xr_eye_matrices(&self) -> Option<[(crate::makepad_math::Mat4f, crate::makepad_math::Mat4f); 2]> {
