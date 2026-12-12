@@ -40,7 +40,10 @@ const CLASS: &str = "MakepadHalWindow";
 const DISPATCH_CLASS: &str = "MakepadHalDispatch";
 /// the resize band of a client-sized window, in points
 const RESIZE_EDGE: f64 = 8.0;
-const WM_ENDSESSION: u32 = 0x0016;
+pub(super) const WM_ENDSESSION: u32 = 0x0016;
+/// How long WM_ENDSESSION waits for the apps to finish their `Shutdown`, since Windows only
+/// gives an app a few seconds there.
+const END_SESSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub(super) struct Press {
@@ -130,6 +133,8 @@ thread_local! {
     static OLE: Cell<bool> = const { Cell::new(false) };
     /// the app is the active one (popups are dismissed once when it stops being)
     static APP_ACTIVE: Cell<bool> = const { Cell::new(true) };
+    /// when WM_ENDSESSION stops waiting for the apps, set by the first one
+    static END_SESSION_DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
 pub(super) fn win_of(hwnd: HWND) -> Option<Rc<Win>> {
@@ -1213,6 +1218,46 @@ unsafe fn route_to_layer(w: &Rc<Win>, msg: u32, wparam: WPARAM, lparam: LPARAM) 
     Some(LRESULT(if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP) { 1 } else { 0 }))
 }
 
+/// A shutdown, restart or sign-out. Windows can end this process once WM_ENDSESSION returns, so we tell
+/// every app to shut down and wait for the app thread to end, still dispatching messages since it may need them.
+pub(super) fn end_session() {
+    let s = Shared::global();
+    let deadline = match END_SESSION_DEADLINE.get() {
+        Some(deadline) => deadline,
+        None => {
+            let deadline = std::time::Instant::now() + END_SESSION_WAIT;
+            END_SESSION_DEADLINE.set(Some(deadline));
+            // Windows skips the exit handlers that remove the makepad-remote endpoint's files
+            makepad_remote_core::carrier::unix::withdraw();
+            let mut sids: Vec<u32> = APP.with_borrow(|a| a.wins.values().flat_map(|w| [w.own.0, w.recipient.get().0]).collect());
+            sids.extend(tray::sessions());
+            sids.sort_unstable();
+            sids.dedup();
+            for sid in sids {
+                s.push((sid, Id::NONE), |q, _| q.lifecycle(lifecycle::SHUTDOWN));
+            }
+            deadline
+        }
+    };
+    let mut quit = None;
+    while !lock(&s.run).stopped {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            eprintln!("[hal-win32] the apps didn't shut down within {END_SESSION_WAIT:?} of WM_ENDSESSION");
+            break;
+        }
+        // `stop_main_loop` posts a message once the app thread ends, which wakes this wait
+        if !super::wait_and_dispatch(None, left.as_millis().max(1) as u32, &mut quit) {
+            eprintln!("[hal-win32] WM_ENDSESSION's wait could not dispatch: it waits without");
+            let _ = s.ready.wait_timeout_while(lock(&s.run), left, |run| !run.stopped);
+            break;
+        }
+    }
+    if let Some(code) = quit {
+        unsafe { PostQuitMessage(code) };
+    }
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
@@ -1415,9 +1460,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             w.push(|q, id| q.close_requested(id));
             return LRESULT(0);
         }
-        // the session ends: Windows ends this process once we return, skipping the exit handlers
-        // that remove the makepad-remote endpoint's files
-        WM_ENDSESSION if wparam.0 != 0 => makepad_remote_core::carrier::unix::withdraw(),
+        WM_ENDSESSION if wparam.0 != 0 => {
+            end_session();
+            return LRESULT(0);
+        }
         WM_DESTROY => {
             let key = w.recipient.get();
             a11y::unregister(crate::a11y::window_key(key.0, key.1.index));

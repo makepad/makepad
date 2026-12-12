@@ -1166,6 +1166,9 @@ pub mod lifecycle {
     pub const FOCUS_LOST: u32 = 7;
     pub const SURFACE_LOST: u32 = 8;
     pub const SURFACE_AVAILABLE: u32 = 9;
+    /// The OS is ending the app (Windows: a shutdown, restart or sign-out), so unlike
+    /// `QUIT_REQUESTED` it's not a request the app can hold.
+    pub const SHUTDOWN: u32 = 10;
 }
 
 /// One range of a grouped buffer read, in request order.
