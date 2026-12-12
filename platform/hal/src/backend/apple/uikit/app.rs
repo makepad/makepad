@@ -11,6 +11,7 @@ use makepad_apple_sys::*;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
@@ -76,6 +77,9 @@ pub struct App {
     pub pulse: Cell<ObjcId>,
     /// the app is active (between `didBecomeActive` and `willResignActive`): the GPU may be used
     active: Cell<bool>,
+    /// the UIKit background task that keeps the app running while the sessions handle going to
+    /// the background (0, UIBackgroundTaskInvalid, while there is none)
+    background_task: Cell<usize>,
 }
 
 /// SAFETY: the app is only ever touched on the main thread.
@@ -95,6 +99,7 @@ pub fn app() -> &'static App {
             root: Cell::new(nil),
             pulse: Cell::new(nil),
             active: Cell::new(false),
+            background_task: Cell::new(0),
         })
     })
     .0
@@ -293,13 +298,19 @@ impl App {
         self.active.get()
     }
 
-    /// Every session with a live window hears of the app's lifecycle.
+    /// Every session with a live window hears of the app's lifecycle. UIKit is held for going to
+    /// the background and for the app's end until the sessions handled them.
     fn broadcast(&self, kind: u32) {
         let mut sids: Vec<u32> = self.live_windows().iter().map(|w| w.sid.get()).collect();
         sids.sort();
         sids.dedup();
+        let held = matches!(kind, lifecycle::BACKGROUND | lifecycle::DESTROYED);
         for sid in sids {
-            Shared::global().push(sid, |q| q.lifecycle(kind));
+            if held {
+                Shared::global().push_held(sid, kind);
+            } else {
+                Shared::global().push(sid, |q| q.lifecycle(kind));
+            }
         }
     }
 
@@ -337,6 +348,50 @@ pub(super) fn lifecycle(kind: u32) {
         _ => {}
     }
     a.broadcast(kind);
+    match kind {
+        // iOS suspends the app soon after this returns
+        lifecycle::BACKGROUND => begin_background_task(),
+        // and ends the process once this returns
+        lifecycle::DESTROYED => Shared::global().wait_handled(TERMINATE_WAIT),
+        _ => {}
+    }
+}
+
+/// How long `applicationWillTerminate:` waits for the sessions: iOS kills an app that takes
+/// about five seconds to return.
+const TERMINATE_WAIT: Duration = Duration::from_secs(4);
+
+/// Keeps the app running in the background while a session still has to handle what UIKit is
+/// held for.
+fn begin_background_task() {
+    let a = app();
+    if a.background_task.get() != 0 || !Shared::global().holding() {
+        return;
+    }
+    unsafe {
+        let ui_app: ObjcId = msg_send![class!(UIApplication), sharedApplication];
+        // iOS ends an app whose task outlives the time it gives
+        let expired = objc_block!(move || {
+            end_background_task(true);
+        });
+        let task: usize = msg_send![ui_app, beginBackgroundTaskWithExpirationHandler: &expired];
+        a.background_task.set(task);
+    }
+}
+
+/// Ends the background task once the sessions handled what UIKit was held for, or when its time
+/// ran out (`expired`).
+pub(super) fn end_background_task(expired: bool) {
+    let a = app();
+    let task = a.background_task.get();
+    if task == 0 || (!expired && Shared::global().holding()) {
+        return;
+    }
+    a.background_task.set(0);
+    unsafe {
+        let ui_app: ObjcId = msg_send![class!(UIApplication), sharedApplication];
+        let () = msg_send![ui_app, endBackgroundTask: task];
+    }
 }
 
 // ------------------------------------------------------------------ ops
