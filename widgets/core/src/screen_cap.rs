@@ -1,7 +1,8 @@
 //! ScreenCap — CTRL+F10 records the window to an mp4, picture and sound.
 //!
 //! The hotkey works in every app, shipped or not; an app that wants its own
-//! recording key as well calls [`ScreenCap::toggle`].
+//! recording key as well calls [`ScreenCap::toggle`], and one that wants none
+//! sets `screen_cap.hotkey_enabled: false` on its `Window`.
 //!
 //! One widget, hardcoded into [`crate::window::Window`] the way the tweaker
 //! and the nav control are, so every Makepad app can record itself without
@@ -126,6 +127,7 @@ script_mod! {
         hotkey: KeyCode.F10
         hotkey_shift: false
         hotkey_ctrl: true
+        hotkey_enabled: true
         dot_size: 24.0
         dot_margin: 7.0
         max_fps: 60.0
@@ -229,6 +231,10 @@ pub struct ScreenCap {
     /// recorder sits beside the AI's bare F10 without stealing it.
     #[live(true)]
     hotkey_ctrl: bool,
+    /// Whether the hotkey records at all. An app that turns it off can still
+    /// record on its own terms with `toggle`.
+    #[live(true)]
+    hotkey_enabled: bool,
     #[live(24.0)]
     dot_size: f64,
     #[live(7.0)]
@@ -730,7 +736,8 @@ impl Widget for ScreenCap {
                 }
             // Every Makepad app can record itself: the hotkey needs no dev
             // overlays.
-            } else if ke.key_code == self.hotkey
+            } else if self.hotkey_enabled
+                && ke.key_code == self.hotkey
                 && ke.modifiers.control == self.hotkey_ctrl
                 && !ke.is_repeat
             {
