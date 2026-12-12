@@ -1,4 +1,5 @@
 use super::AppleOs;
+use crate::utils::run_command;
 use makepad_micro_serde::{DeJson, DeJsonErr, DeJsonState, JsonValue};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -93,7 +94,7 @@ impl InfoPlist {
         // nested dictionaries and arrays. Capture its duplicate-key notices.
         // Fixed filenames in a private directory avoid interpolating app paths
         // into PlistBuddy's command language; the source file is never modified.
-        run(Command::new("/usr/libexec/PlistBuddy")
+        run_command(Command::new("/usr/libexec/PlistBuddy")
             .current_dir(&temporary.0)
             .args(["-c", "Merge defaults.plist", "merged.plist"]))?;
 
@@ -101,7 +102,7 @@ impl InfoPlist {
             // Compare typed, canonical XML so e.g. a boolean cannot pass as a
             // string. Check after merging so absent custom keys need no special
             // handling, and all command failures remain errors.
-            let extract = |path: &Path| run(Command::new("/usr/bin/plutil")
+            let extract = |path: &Path| run_command(Command::new("/usr/bin/plutil")
                 .args(["-extract", key, "xml1", "-o", "-", "--"])
                 .arg(path));
             if extract(&merged)? != extract(&defaults)? {
@@ -118,7 +119,7 @@ impl InfoPlist {
 /// both XML and binary input; only inspect its normalized XML to check the root
 /// type, without implementing a general XML or binary plist parser.
 fn read_dictionary(path: &Path) -> Result<String, String> {
-    let xml = run(Command::new("/usr/bin/plutil")
+    let xml = run_command(Command::new("/usr/bin/plutil")
         .args(["-convert", "xml1", "-o", "-", "--"])
         .arg(path))?;
     let root = xml.split_once("<plist")
@@ -131,24 +132,13 @@ fn read_dictionary(path: &Path) -> Result<String, String> {
     Ok(xml)
 }
 
-fn run(command: &mut Command) -> Result<String, String> {
-    let output = command.output()
-        .map_err(|e| format!("Cannot run {}: {e}", command.get_program().to_string_lossy()))?;
-    if !output.status.success() {
-        return Err(format!("{} failed ({}): {}{}",
-            command.get_program().to_string_lossy(), output.status,
-            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
-    }
-    String::from_utf8(output.stdout).map_err(|e| format!("Tool output is not UTF-8: {e}"))
-}
-
 struct TemporaryDirectory(PathBuf);
 
 impl TemporaryDirectory {
     fn new() -> Result<Self, String> {
         // mktemp creates a private directory atomically, including for parallel
         // builds. Drop cleans it up on both successful and failed merges.
-        let path = run(Command::new("/usr/bin/mktemp")
+        let path = run_command(Command::new("/usr/bin/mktemp")
             .args(["-d", "-t", "makepad-info-plist"]))?;
         Ok(Self(PathBuf::from(path.trim_end_matches('\n'))))
     }

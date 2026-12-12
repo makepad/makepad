@@ -333,6 +333,18 @@ pub fn get_crate_dep_dirs(
     dependencies
 }
 
+/// Runs `command` and returns what it printed to stdout.
+pub fn run_command(command: &mut Command) -> Result<String, String> {
+    let output = command.output()
+        .map_err(|e| format!("Cannot run {}: {e}", command.get_program().to_string_lossy()))?;
+    if !output.status.success() {
+        return Err(format!("{} failed ({}): {}{}",
+            command.get_program().to_string_lossy(), output.status,
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)));
+    }
+    String::from_utf8(output.stdout).map_err(|e| format!("Tool output is not UTF-8: {e}"))
+}
+
 /// Result of reading Cargo.toml metadata that's relevant to Android packaging.
 /// All fields are optional — callers fall back to CLI flags / built-in defaults.
 #[derive(Debug, Default, Clone)]
@@ -551,20 +563,12 @@ fn resolve_wasm_binary_name_from_metadata(
 pub fn get_wasm_binary_name(build_crate: &str, args: &[String]) -> Result<String, String> {
     let cwd = std::env::current_dir()
         .map_err(|err| format!("Unable to determine current directory: {err}"))?;
-    let output = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .current_dir(cwd)
-        .output()
-        .map_err(|err| format!("Unable to run cargo metadata: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let metadata_json = std::str::from_utf8(&output.stdout)
-        .map_err(|err| format!("cargo metadata returned invalid UTF-8: {err}"))?;
-    resolve_wasm_binary_name_from_metadata(metadata_json, build_crate, args)
+    let metadata_json = run_command(
+        Command::new("cargo")
+            .args(["metadata", "--format-version", "1", "--no-deps"])
+            .current_dir(cwd),
+    )?;
+    resolve_wasm_binary_name_from_metadata(&metadata_json, build_crate, args)
 }
 
 #[cfg(test)]
