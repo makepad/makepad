@@ -334,14 +334,16 @@ fn host_bin_name(host_os: HostOs, bin_filename: &str, windows_extension: &str) -
 /// The `RUSTFLAGS` an Android `cargo rustc` for `android_target` runs with:
 /// the caller's flags, `-C prefer-dynamic` when asked, the
 /// `--cfg android_target="<arch>"` the platform crate reads, and
-/// `-Z allow-features=`: the workspace's `RUSTC_BOOTSTRAP=1` (.cargo/config.toml)
-/// reaches this build too, and RUSTFLAGS replaces the config's flags.
+/// `-Z allow-features=` when the build runs under `RUSTC_BOOTSTRAP` (makepad's own workspace sets
+/// it in .cargo/config.toml, and RUSTFLAGS replaces the config's flags). A stable rustc without it,
+/// as in an app's own workspace, rejects every `-Z` flag.
 pub fn android_rustflags(
     existing: Option<&str>,
     android_target: &AndroidTarget,
     prefer_dynamic: bool,
 ) -> String {
     let cfg_flag = format!("--cfg android_target=\"{}\"", android_target.to_str());
+    let allow_features = runs_under_rustc_bootstrap();
     match android_target {
         // armeabi-v7a: every device of the ABI has NEON, and the NDK's C and C++ builds use it by
         // default, but rustc's armv7-linux-androideabi target turns it off. It goes in front of the
@@ -353,10 +355,14 @@ pub fn android_rustflags(
                 Some(flags) => format!("{ARMV7_NEON_FLAG} {flags}"),
                 None => ARMV7_NEON_FLAG.to_string(),
             };
-            compose_android_rustflags(Some(&with_neon), &cfg_flag, prefer_dynamic)
+            compose_android_rustflags(Some(&with_neon), &cfg_flag, prefer_dynamic, allow_features)
         }
-        _ => compose_android_rustflags(existing, &cfg_flag, prefer_dynamic),
+        _ => compose_android_rustflags(existing, &cfg_flag, prefer_dynamic, allow_features),
     }
+}
+
+fn runs_under_rustc_bootstrap() -> bool {
+    std::env::var_os("RUSTC_BOOTSTRAP").is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 const ARMV7_NEON_FLAG: &str = "-C target-feature=+neon";
@@ -911,7 +917,7 @@ fn rust_build(
 /// prebuilt copy of that library is only 4 KB-page aligned, which fails Google
 /// Play's 16 KB page-size requirement for apps targeting Android 15+. Static
 /// `std` keeps the app a single self-contained, NDK-linked (16 KB-aligned) `.so`.
-fn compose_android_rustflags(existing: Option<&str>, cfg_flag: &str, prefer_dynamic: bool) -> String {
+fn compose_android_rustflags(existing: Option<&str>, cfg_flag: &str, prefer_dynamic: bool, allow_features: bool) -> String {
     let mut rustflags = existing.unwrap_or_default().trim().to_string();
     if prefer_dynamic {
         let has_prefer_dynamic = rustflags
@@ -937,7 +943,7 @@ fn compose_android_rustflags(existing: Option<&str>, cfg_flag: &str, prefer_dyna
         rustflags.push_str(cfg_flag.trim());
     }
     // the caller's own allow list (`-Z allow-features=a,b` or `-Zallow-features=..`) stands
-    if !rustflags.split_whitespace().any(|token| token.starts_with("allow-features=") || token.starts_with("-Zallow-features=")) {
+    if allow_features && !rustflags.split_whitespace().any(|token| token.starts_with("allow-features=") || token.starts_with("-Zallow-features=")) {
         if !rustflags.is_empty() {
             rustflags.push(' ');
         }
@@ -3911,8 +3917,8 @@ pub fn adb_tcp(
 mod tests {
     use super::{
         android_rustflags, compose_android_rustflags, host_key_statics_check, host_min_sdk,
-        parse_adb_devices, parse_ip_addr_show, parse_ip_route, stage_makepad_assets_subdir,
-        thread_local_owner, with_app_meta_data, AndroidTarget,
+        parse_adb_devices, parse_ip_addr_show, parse_ip_route, runs_under_rustc_bootstrap,
+        stage_makepad_assets_subdir, thread_local_owner, with_app_meta_data, AndroidTarget,
     };
     use crate::font_assets::{FontAssetManifest, FontPackage};
     use std::{fs, sync::atomic::{AtomicU64, Ordering}};
@@ -4155,7 +4161,7 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
     #[test]
     fn compose_android_rustflags_adds_prefer_dynamic() {
         assert_eq!(
-            compose_android_rustflags(None, "--cfg android_target=\"aarch64\"", true),
+            compose_android_rustflags(None, "--cfg android_target=\"aarch64\"", true, true),
             "-C prefer-dynamic --cfg android_target=\"aarch64\" -Z allow-features="
         );
     }
@@ -4163,7 +4169,7 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
     #[test]
     fn compose_android_rustflags_preserves_existing_flags() {
         assert_eq!(
-            compose_android_rustflags(Some("-C debuginfo=1"), "--cfg android_target=\"aarch64\"", true),
+            compose_android_rustflags(Some("-C debuginfo=1"), "--cfg android_target=\"aarch64\"", true, true),
             "-C debuginfo=1 -C prefer-dynamic --cfg android_target=\"aarch64\" -Z allow-features="
         );
     }
@@ -4174,6 +4180,7 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
             compose_android_rustflags(
                 Some("-C prefer-dynamic -C debuginfo=1"),
                 "--cfg android_target=\"aarch64\"",
+                true,
                 true,
             ),
             "-C prefer-dynamic -C debuginfo=1 --cfg android_target=\"aarch64\" -Z allow-features="
@@ -4187,6 +4194,7 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
                 Some("-C debuginfo=1"),
                 "--cfg android_target=\"aarch64\"",
                 false,
+                true,
             ),
             "-C debuginfo=1 --cfg android_target=\"aarch64\" -Z allow-features="
         );
@@ -4194,7 +4202,8 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
 
     #[test]
     fn android_rustflags_enable_neon_on_armv7_only_and_ahead_of_the_callers_flags() {
-        let cfg = |arch: &str| format!("--cfg android_target=\"{arch}\" -Z allow-features=");
+        let z = if runs_under_rustc_bootstrap() { " -Z allow-features=" } else { "" };
+        let cfg = |arch: &str| format!("--cfg android_target=\"{arch}\"{z}");
         // armv7: NEON first, so a caller's `-neon` later in the line wins
         assert_eq!(
             android_rustflags(None, &AndroidTarget::armv7, false),
@@ -4214,7 +4223,7 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
                 for prefer_dynamic in [false, true] {
                     assert_eq!(
                         android_rustflags(existing, &target, prefer_dynamic),
-                        compose_android_rustflags(existing, &cfg_flag, prefer_dynamic),
+                        compose_android_rustflags(existing, &cfg_flag, prefer_dynamic, runs_under_rustc_bootstrap()),
                         "{arch} with {existing:?}, prefer_dynamic {prefer_dynamic}"
                     );
                 }
@@ -4226,8 +4235,16 @@ default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.42 metric 303\n\
     #[test]
     fn compose_android_rustflags_keeps_the_callers_allow_list() {
         assert_eq!(
-            compose_android_rustflags(Some("-Z allow-features=test"), "--cfg android_target=\"aarch64\"", false),
+            compose_android_rustflags(Some("-Z allow-features=test"), "--cfg android_target=\"aarch64\"", false, true),
             "-Z allow-features=test --cfg android_target=\"aarch64\""
+        );
+    }
+
+    #[test]
+    fn compose_android_rustflags_leaves_out_allow_features_without_the_bootstrap() {
+        assert_eq!(
+            compose_android_rustflags(Some("-C debuginfo=1"), "--cfg android_target=\"aarch64\"", false, false),
+            "-C debuginfo=1 --cfg android_target=\"aarch64\""
         );
     }
 }
