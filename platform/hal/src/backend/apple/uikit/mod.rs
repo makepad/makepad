@@ -29,7 +29,7 @@ mod text;
 mod test_rotate;
 mod window;
 
-pub use app::{host_dark, run_main_loop, stop_main_loop};
+pub use app::{host_dark, run_main_loop, set_will_finish_launching, stop_main_loop};
 use super::shell::{lock, log_enabled, Op, Shared};
 
 /// What `super::shell` needs of UIKit.

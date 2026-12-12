@@ -1145,6 +1145,37 @@ impl Win {
         self.send_geom();
     }
 
+    /// Brings the window to the front as the key window. It never calls `restore`, which would
+    /// take a fullscreen window out of fullscreen; activating the app moves to its Space instead.
+    pub fn activate(&self) {
+        // A --remote or hidden run never takes focus, same as window creation.
+        if !focus_allowed() {
+            return;
+        }
+        unsafe {
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let is_hidden: BOOL = msg_send![ns_app, isHidden];
+            if is_hidden != NO {
+                let () = msg_send![ns_app, unhideWithoutActivation];
+            }
+            let is_miniaturized: BOOL = msg_send![self.window, isMiniaturized];
+            if is_miniaturized != NO {
+                let () = msg_send![self.window, deminiaturize: nil];
+            }
+            let () = msg_send![self.window, makeKeyAndOrderFront: nil];
+            if self.nonactivating_panel() {
+                return;
+            }
+            // `activate` is the macOS 14 replacement for activateIgnoringOtherApps:.
+            let has_activate: BOOL = msg_send![ns_app, respondsToSelector: sel!(activate)];
+            if has_activate != NO {
+                let () = msg_send![ns_app, activate];
+            } else {
+                let () = msg_send![ns_app, activateIgnoringOtherApps: YES];
+            }
+        }
+    }
+
     /// Position and outer size of the window.
     pub fn set_geom(&self, geom: [f32; 4]) {
         let [x, y, w, h] = geom.map(|v| v as f64);

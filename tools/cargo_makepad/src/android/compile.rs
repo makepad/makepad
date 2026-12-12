@@ -1347,6 +1347,11 @@ fn compile_java(
         // makepad-network's P-256 and TLS server (fleet identity) over Java security, for every app
         makepad_java_classes_dir.join("FleetTls.java"),
         makepad_java_classes_dir.join("MakepadFileProvider.java"),
+        makepad_java_classes_dir.join("MakepadReceiver.java"),
+        makepad_java_classes_dir.join("MakepadIntentActivity.java"),
+        makepad_java_classes_dir.join("MakepadKeepAliveService.java"),
+        makepad_java_classes_dir.join("MakepadJobService.java"),
+        makepad_java_classes_dir.join("MakepadBackground.java"),
         build_paths.java_file.clone(),
         build_paths.xr_file.clone(),
     ];

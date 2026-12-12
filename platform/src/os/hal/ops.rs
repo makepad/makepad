@@ -556,6 +556,12 @@ impl Cx {
                 CxOsOp::ActivateApp => {
                     if self.hal.hosted.is_none() { self.hal.frames.w.activate_app(); }
                 }
+                CxOsOp::ActivateWindow { window_id, activation_token } => {
+                    if self.hal.hosted.is_none() {
+                        let token = activation_token.as_deref().unwrap_or_default();
+                        self.hal.frames.w.activate_window(hal_window_id(window_id), token.as_bytes());
+                    }
+                }
                 CxOsOp::LockMousePointer(lock) => {
                     let w = self.hal_target_window();
                     self.hal.frames.w.pointer_lock(w, if lock { pointer::LOCK } else { pointer::UNLOCK })

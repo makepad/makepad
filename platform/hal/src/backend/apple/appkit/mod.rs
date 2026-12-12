@@ -33,7 +33,7 @@ mod test_resize;
 mod tray;
 mod window;
 
-pub use app::{end_unseen_activity, host_dark, resume_unseen_activity, run_main_loop, stop_main_loop, stop_main_loop_with};
+pub use app::{end_unseen_activity, host_dark, launch, resume_unseen_activity, run_main_loop, stop_main_loop, stop_main_loop_with};
 pub(crate) use app::ask_terminate;
 /// A process restart's stacking handover (restack.rs).
 pub use restack::handover as restack_handover;
