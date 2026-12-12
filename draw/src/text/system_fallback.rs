@@ -6,7 +6,8 @@
 //! ([`makepad_font_core::system_fonts`]). The face found joins the end of every
 //! family ([`super::loader::Loader::add_system_fallback`]), memory-mapped, and
 //! the text lays out again with real glyphs. Nothing is read before such a
-//! miss, and each character is looked up at most once per weight.
+//! miss, and each character is looked up once per weight (once more when the
+//! installed-font index is built, if nothing covered it before).
 
 use {
     super::{
@@ -46,12 +47,16 @@ fn needs_no_glyph(ch: char) -> bool {
 pub(crate) struct SystemFallback {
     /// (character, heavy) pairs looked up already.
     attempted: FxHashSet<(char, bool)>,
+    /// The attempted pairs nothing covered before the index was built.
+    index_retries: Vec<(char, bool)>,
     /// The OS comes before the bundled CJK and emoji faces (a `System`
     /// font set): a miss here is not the end of the chain.
     pub(crate) bundled_after: bool,
-    /// A glyph of this `Cx`'s text waited for the installed-font index
-    /// ([`Self::index_ready`] said no): the index's arrival redraws.
+    /// A glyph of this `Cx`'s text waited for the installed-font index: the
+    /// index's arrival redraws.
     pub(crate) index_waited: bool,
+    /// A lookup asked for the installed-font index to be built.
+    pub(crate) index_wanted: bool,
 }
 
 impl SystemFallback {
@@ -69,11 +74,11 @@ impl SystemFallback {
         if text.is_ascii() || !layouter.is_font_family_known(family_id) {
             return false;
         }
-        // The installed-font index is still being built in the background
-        // (Linux, Windows, Android): asked again on the redraw it brings,
-        // never waited for here.
-        if !self.index_ready() {
-            return false;
+        let index_ready = system_fonts::index_ready();
+        if index_ready && !self.index_retries.is_empty() {
+            for key in self.index_retries.drain(..) {
+                self.attempted.remove(&key);
+            }
         }
         let family = layouter.get_or_load_font_family(family_id);
         let Some(primary) = family.fonts().first() else {
@@ -104,6 +109,7 @@ impl SystemFallback {
         if groups.is_empty() {
             return false;
         }
+        self.index_wanted |= !index_ready && system_fonts::index_ranks_first();
         groups.sort_by_key(|(script, _)| *script == Script::Common);
         let diagnostics = family.diagnostics().clone();
 
@@ -160,8 +166,15 @@ impl SystemFallback {
                 break;
             }
             for ch in chars.chars() {
-                let covered = found.as_ref().is_some_and(|face| face.with_ttf_parser_face(|f| f.glyph_index(ch).is_some()));
-                if !covered && mark_missing_glyph_for_warning(&WARNED_MISSING_GLYPHS, ch) {
+                if found.as_ref().is_some_and(|face| face.with_ttf_parser_face(|f| f.glyph_index(ch).is_some())) {
+                    continue;
+                }
+                if !index_ready {
+                    // The index may have it, so this waits for it and asks again.
+                    self.index_retries.push((ch, bold));
+                    self.index_waited = true;
+                    self.index_wanted = true;
+                } else if mark_missing_glyph_for_warning(&WARNED_MISSING_GLYPHS, ch) {
                     if self.bundled_after {
                         log!("{} (no system font; the bundled faces are next)", missing_glyph_message(ch, &diagnostics));
                     } else {
