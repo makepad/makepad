@@ -2984,6 +2984,16 @@ impl PortalList {
         self.at_end
     }
 
+    /// Returns how far the end of the list is past the end of the viewport, in pixels.
+    ///
+    /// This is `0.0` once the end of the list is on screen. Items that haven't been drawn yet
+    /// count with the average size of the ones that have, so it's an estimate when such items
+    /// are between the viewport and the end. Returns `None` before the first draw.
+    pub fn distance_to_end(&self) -> Option<f64> {
+        let end = self.item_top_from_height_tree(self.range_end)?;
+        Some((end - self.viewport_size()).max(0.0))
+    }
+
     /// Whether the items don't all fit in the viewport, so the list has somewhere to scroll.
     pub fn is_scrollable(&self) -> bool {
         let is_at_start = self.first_id <= self.range_start && self.first_scroll > -0.5;
@@ -5366,6 +5376,11 @@ impl PortalListRef {
             return false;
         };
         inner.is_at_end()
+    }
+
+    /// See [`PortalList::distance_to_end()`].
+    pub fn distance_to_end(&self) -> Option<f64> {
+        self.borrow()?.distance_to_end()
     }
 
     /// See [`PortalList::visible_items()`].
