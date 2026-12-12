@@ -100,6 +100,7 @@ struct Native {
     available: AtomicBool,
     presented: AtomicBool,
     transparent: AtomicBool,
+    present_hook: Option<Arc<dyn super::PresentHook>>,
 }
 
 impl Drop for Native {
@@ -336,7 +337,7 @@ impl Shared {
         }
         closed
     }
-    fn register(&'static self, key: Key, protocol: Protocol, display: usize, window: usize) -> u64 {
+    fn register(&'static self, key: Key, protocol: Protocol, display: usize, window: usize, present_hook: Option<Arc<dyn super::PresentHook>>) -> u64 {
         let token = self.next.fetch_add(1, Ordering::Relaxed);
         let native = Arc::new(Native {
             shared: self,
@@ -348,6 +349,7 @@ impl Shared {
             available: AtomicBool::new(false),
             presented: AtomicBool::new(false),
             transparent: AtomicBool::new(false),
+            present_hook,
         });
         let old = lock(&self.surfaces).insert(key, native);
         if log_enabled() {
@@ -395,7 +397,7 @@ impl super::gl::surface::EglSurfaceSource for EglSurfaceSource {
         let native = lock(&self.0.surfaces).get(&(sid, id)).filter(|n| n.available.load(Ordering::Acquire)).cloned();
         let Some(n) = native else { return SurfaceState::Lost };
         let size = n.pixels.load(Ordering::Acquire);
-        SurfaceState::Native(NativeSurface { generation: n.token, window: n.window, size: [(size >> 32) as u32, size as u32], _keep: n })
+        SurfaceState::Native(NativeSurface { generation: n.token, window: n.window, size: [(size >> 32) as u32, size as u32], present_hook: n.present_hook.clone(), _keep: n })
     }
 }
 impl VkSurfaceSource for SurfaceSource {
@@ -472,6 +474,7 @@ impl VkSurfaceSource for SurfaceSource {
         }
         Ok(NativeSurface {
             handle,
+            present_hook: native.present_hook.clone(),
             _keep: native,
         })
     }
