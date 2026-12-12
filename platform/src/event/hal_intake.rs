@@ -220,6 +220,13 @@ impl Cx {
                 if !self.window_accepts_input(window_id) {
                     return true;
                 }
+                if button == MouseButton::PRIMARY.bits() {
+                    self.hal.caption_press = None;
+                    if self.hal.caption_query.take() == Some((window, x, y)) {
+                        self.hal.caption_press = Some(window);
+                        return true;
+                    }
+                }
                 self.activate_window_on_pointer_down(window_id);
                 let mut abs = dvec2(x, y);
                 if mods & input::MOD_LAYOUT_POINTS == 0 { self.dpi_override_scale(&mut abs, window_id); }
@@ -283,6 +290,10 @@ impl Cx {
             HalEvent::MouseUp { window, x, y, button, mods } => {
                 let window_id = window_id(window);
                 if !self.window_accepts_input(window_id) {
+                    return true;
+                }
+                if button == MouseButton::PRIMARY.bits() && self.hal.caption_press == Some(window) {
+                    self.hal.caption_press = None;
                     return true;
                 }
                 let mut abs = dvec2(x, y);
@@ -758,7 +769,9 @@ impl Cx {
                 self.call_event_handler(&Event::PopupDismissed(PopupDismissedEvent { window_id: window_id(window), reason: PopupDismissReason::FocusLost }));
             }
             HalEvent::DragQuery { window, x, y } => {
-                if let Some(answer) = self.hal_drag_query(window, x, y) {
+                let answer = self.hal_drag_query(window, x, y);
+                self.hal.caption_query = (answer == Some(input::drag_query::CAPTION)).then_some((window, x, y));
+                if let Some(answer) = answer {
                     // what a double click there does: the window's own declaration (a host WM reads it)
                     let fullscreen = self.windows[window_id(window)].double_click_fullscreen;
                     self.hal.frames.w.drag_reply(window, input::reply::QUERY, answer, fullscreen);
