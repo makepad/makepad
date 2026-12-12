@@ -966,6 +966,11 @@ pub struct PortalList {
     /// Whether a horizontal list also scrolls sideways on vertical scrolls, like a mouse wheel's.
     #[live]
     use_vertical_finger_scroll: bool,
+    /// Whether the move that takes a drag scrolls by all the travel since the press (less
+    /// Android's touch slop), so the content catches up with the finger. Off, the content
+    /// only follows the finger from there on, so it doesn't jump when the drag starts.
+    #[live(true)]
+    drag_catches_up: bool,
     /// The minimum distance (in pixels) a finger/mouse must move before a drag is
     /// "committed" and treated as a scroll gesture rather than a tap/click.
     /// This prevents accidental micro-scrolling when tapping interactive items.
@@ -5090,10 +5095,10 @@ impl PortalList {
                 if *has_traveled && !self.hide_keyboard_on_scroll {
                     cx.fingers.mark_press_as_keeping_key_focus(e.digit_id);
                 }
-                // The claiming move scrolls by the travel since the
-                // press (on Android less the touch slop, so the
-                // content doesn't jump and stays under the finger).
-                let from = if just_claimed {
+                // With `drag_catches_up`, the claiming move scrolls by the
+                // travel since the press (on Android less the touch slop, so
+                // the content doesn't jump and stays under the finger).
+                let from = if just_claimed && self.drag_catches_up {
                     let slop = touch_drag_slop(self.drag_scroll_threshold, e.device.is_touch());
                     drag_origin(*initial_abs, new_abs, slop, e.device.is_touch())
                 } else {
