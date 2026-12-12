@@ -18,13 +18,14 @@
 //! **A modal dropped while it is open lets go.** A page rebuilt under an
 //! open modal (a theme or a story switch) takes the modal with it, and the
 //! lock and the scroll block it held would otherwise stop the pointer and
-//! the wheel for good; the next event releases them.
+//! the wheel for good; the next event releases them. So does an open modal
+//! that isn't drawn, like one on a hidden page, until it's drawn again.
 
 use crate::{
     makepad_derive_widget::*,
     makepad_draw::*,
     makepad_platform::KeyCode,
-    overlay_place::orphan_sweep_locks,
+    overlay_place::{names_nothing_drawn, orphan_sweep_locks},
     view::*,
     widget::*,
 };
@@ -189,15 +190,26 @@ fn orphan_scroll_blocks(areas: &[Area]) {
     let _ = ORPHANED_BLOCKS.try_with(|orphans| orphans.borrow_mut().extend_from_slice(areas));
 }
 
-/// Release every scroll block a dropped modal left behind. The window does
-/// this as each event reaches it, before anything can scroll; a modal does
-/// it too, for a tree with no window above it.
+/// Release every scroll block a dropped modal left behind, or one that isn't
+/// drawn any more. The window does this as each event reaches it, before
+/// anything can scroll; a modal does it too, for a tree with no window above it.
 pub(crate) fn release_orphaned_scroll_blocks(cx: &mut Cx) {
     let orphans = ORPHANED_BLOCKS
         .try_with(|orphans| std::mem::take(&mut *orphans.borrow_mut()))
         .unwrap_or_default();
     for area in orphans {
         cx.unblock_scrolling_within_area(area);
+    }
+    // Taken apart and the drawn ones put back in their order, as the sweep locks are.
+    let mut held = Vec::new();
+    while let Some(top) = cx.fingers.blocked_scrolling_exception_area() {
+        held.push(top);
+        cx.unblock_scrolling();
+    }
+    for area in held.into_iter().rev() {
+        if !names_nothing_drawn(cx, area) {
+            cx.block_scrolling_except_within(area);
+        }
     }
 }
 
@@ -544,10 +556,11 @@ impl Modal {
         self.take_lock(cx);
     }
 
-    /// Take the sweep lock, once there is an area to take it with.
+    /// Take the sweep lock, once there is an area to take it with, and again
+    /// if a frame that left this modal out let go of it. A held lock keeps its level.
     fn take_lock(&mut self, cx: &mut Cx) {
         let area = self.draw_bg.area();
-        if self.is_open && !self.locked && area.is_valid(cx) {
+        if self.is_open && area.is_valid(cx) {
             cx.sweep_lock(area);
             self.locked = true;
         }
@@ -1134,6 +1147,83 @@ mod tests {
         assert_ne!(under.area(), kept);
         assert_eq!(area_after_redraws(&cx, kept), under.area());
         assert_eq!(area_after_redraws(&cx, Area::Empty), Area::Empty);
+        });
+    }
+
+    /// An open modal on a page that gets hidden isn't drawn, so the next event gives the
+    /// pointer and the wheel back. Shown again, it takes them back.
+    #[test]
+    fn an_open_modal_on_a_hidden_page_lets_go_until_it_is_drawn_again() {
+        crate::on_test_cx(|| {
+        let mut cx = cx();
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{
+                    width: Fill
+                    height: Fill
+                    flow: Overlay
+                    View{
+                        width: Fill
+                        height: Fill
+                        flow: Down
+                        first := Button{width: Fill height: 100. text: "first"}
+                        second := Button{width: Fill height: 100. text: "second"}
+                    }
+                    page := View{
+                        width: Fill
+                        height: Fill
+                        modal := Modal{
+                            content := View{
+                                width: 300.
+                                height: 200.
+                                inner := Button{width: Fill height: Fill text: "inner"}
+                            }
+                        }
+                    }
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        // What the window does as each event reaches it.
+        let start_event = |cx: &mut Cx| {
+            crate::overlay_place::release_orphaned_sweep_locks(cx);
+            release_orphaned_scroll_blocks(cx);
+        };
+        let walk = |cx: &mut Cx, event: &Event| cx.capture_actions(|cx| root.handle_event(cx, event, &mut Scope::empty()));
+        let mut target = Target::new(&mut cx);
+        target.draw(&mut cx, &root);
+        let modal = root.widget(&cx, ids!(modal));
+        let page = root.widget(&cx, ids!(page));
+        modal.as_modal().open(&mut cx);
+        target.draw(&mut cx, &root);
+        start_event(&mut cx);
+        let first = root.widget(&cx, ids!(first));
+        assert!(cx.sweep_lock_area().is_some(), "a drawn modal keeps the pointer");
+        assert!(!cx.is_scrolling_allowed_within(&first.area()), "and the wheel");
+
+        // No release after the press, so nothing reaches the hidden modal before it's shown again.
+        page.set_visible(&mut cx, false);
+        target.draw(&mut cx, &root);
+        start_event(&mut cx);
+        assert!(modal.as_modal().is_open(), "hiding the page doesn't close the modal");
+        assert_eq!(cx.sweep_lock_area(), None, "the hidden modal still holds the pointer");
+        assert!(cx.is_scrolling_allowed_within(&first.area()), "the hidden modal still blocks the wheel");
+        let on_first = middle(&cx, &first);
+        let actions = walk(&mut cx, &press(on_first));
+        assert!(pressed(&actions, &first), "the page beside the hidden modal didn't hear the press");
+
+        page.set_visible(&mut cx, true);
+        target.draw(&mut cx, &root);
+        start_event(&mut cx);
+        // A button that hasn't been pressed, since nothing here lets go of a press's capture.
+        let second = root.widget(&cx, ids!(second));
+        assert!(cx.sweep_lock_area().is_some(), "shown again, it takes the pointer back");
+        assert!(!cx.is_scrolling_allowed_within(&second.area()), "and the wheel");
+        let on_second = middle(&cx, &second);
+        let actions = walk(&mut cx, &press(on_second));
+        assert!(!pressed(&actions, &second), "the page under the modal heard a press through it");
         });
     }
 }
