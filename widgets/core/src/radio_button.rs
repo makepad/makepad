@@ -1,5 +1,6 @@
 use crate::{
     animator::{Animate, Animator, AnimatorImpl},
+    check_box::CheckBox,
     makepad_derive_widget::*,
     makepad_draw::*,
     widget::*,
@@ -34,6 +35,8 @@ script_mod! {
             down: instance(0.0)
             active: instance(0.0)
             disabled: instance(0.0)
+            /** the circle's offset down from our middle, which lines it up with the label's first line */
+            mark_box_offset_y: instance(0.0)
 
             size: uniform(15.0)
             border_size: uniform(theme.beveling)
@@ -63,7 +66,7 @@ script_mod! {
 
                 let sz_px = self.size
                 let radius_px = sz_px * 0.5
-                let center_px = vec2(radius_px, self.rect_size.y * 0.5)
+                let center_px = vec2(radius_px, self.rect_size.y * 0.5 + self.mark_box_offset_y)
 
                 // Draw background circle
                 sdf.circle(center_px.x, center_px.y, radius_px - self.border_size)
@@ -348,9 +351,9 @@ impl RadioButton {
     pub fn draw_radio_button(&mut self, cx: &mut Cx2d, walk: Walk) -> DrawStep {
         self.draw_bg.begin(cx, walk, self.layout);
         self.draw_icon.draw_walk(cx, self.icon_walk);
-        self.draw_text
-            .draw_walk(cx, self.label_walk, self.label_align, self.text.as_ref());
+        let laid_out_label = CheckBox::draw_label(cx, &mut self.draw_text, self.label_walk, self.label_align, self.text.as_ref(), 0.0);
         self.draw_bg.end(cx);
+        CheckBox::line_up_mark_with_label(cx, &mut self.draw_bg, &self.draw_text, laid_out_label);
         // A radio standing on its own is a tab stop. A row inside a group
         // is not: the group is the one stop, and five rows would otherwise
         // be five stops to walk past. Nor is a DISABLED one — it draws no
