@@ -114,6 +114,9 @@ pub(crate) struct PipeState {
     failure: OnceLock<String>,
     name: String,
     epoch: AtomicU64,
+    /// a frame draws it while it compiles (`Gpu::pipeline_wanted`), so it compiles ahead of the rest
+    #[cfg(target_os = "android")]
+    wanted: std::sync::atomic::AtomicBool,
     queue: Queue,
 }
 
@@ -668,7 +671,8 @@ impl Gpu for GlBackend {
         for v in [blob.desc.blend, blob.desc.instance_stride, blob.desc.outputs, texture_slots] { key.extend_from_slice(&v.to_le_bytes()); }
         for f in blob.desc.color_formats { key.extend_from_slice(&f.to_le_bytes()); }
         let state = self.programs.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let state = Arc::new(PipeState { key: self.prog_keys.alloc(), texture_slots: texture_slots as usize, code, desc: blob.desc, render_state: blob.render_state, linked: OnceLock::new(), failure: OnceLock::new(), name: s.string(blob.desc.name).unwrap_or("unnamed").to_owned(), epoch: AtomicU64::new(0), queue: self.queue.clone() });
+            let state = Arc::new(PipeState { key: self.prog_keys.alloc(), texture_slots: texture_slots as usize, code, desc: blob.desc, render_state: blob.render_state, linked: OnceLock::new(), failure: OnceLock::new(), name: s.string(blob.desc.name).unwrap_or("unnamed").to_owned(), epoch: AtomicU64::new(0),
+                #[cfg(target_os = "android")] wanted: Default::default(), queue: self.queue.clone() });
             let job = state.clone();
             self.queue.push(move |r| r.compile(&job));
             self.programs.insert(key, Arc::downgrade(&state));
@@ -677,6 +681,14 @@ impl Gpu for GlBackend {
         // a program linked for an earlier pipeline is announced at the next drain like a new one
         self.pipe.insert(s.id, id.index, Pipe { gen: id.gen, state, epoch: 0, announced: false });
         PipeStatus::Pending
+    }
+    /// Without parallel compiles, it goes ahead of the programs no frame draws (`worker.rs`).
+    #[cfg(target_os = "android")]
+    fn pipeline_wanted(&mut self, sid: u32, id: Id) {
+        let Some(p) = self.pipe.get(sid, id.index).filter(|p| p.gen == id.gen) else { return };
+        if self.caps.parallel_compile || p.state.linked.get().is_some() || p.state.wanted.swap(true, Ordering::Relaxed) { return; }
+        let state = Arc::downgrade(&p.state);
+        self.queue.push_urgent(move |r| if let Some(state) = state.upgrade() { r.want(&state) });
     }
     fn pipeline_destroy(&mut self, sid: u32, id: Id) -> bool {
         if self.pipe.get(sid, id.index).is_some_and(|p| p.gen <= id.gen) {

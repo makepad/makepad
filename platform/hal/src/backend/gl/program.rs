@@ -168,7 +168,7 @@ impl Renderer {
         }
         let key = Key::of(&state.code.vertex, &state.code.fragment);
         #[cfg(target_os = "android")]
-        if self.compile_on_worker(state, key) { return; }
+        if self.compile_later(state, key) { return; }
         self.compile_here(state, key);
     }
 
