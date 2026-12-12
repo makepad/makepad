@@ -49,6 +49,11 @@ pub(super) mod native {
         super::app::wake_event_loop()
     }
 
+    /// The sessions handled the lifecycle events UIKit was held for.
+    pub fn lifecycle_handled() {
+        super::app::run_on_main(|| super::app::end_background_task(false))
+    }
+
     pub fn window_view(sid: u32, id: Id) -> Option<ObjcId> {
         super::app::app().window_view(sid, id)
     }
