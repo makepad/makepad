@@ -5,10 +5,10 @@
 //! widgets that the event is walked through before it, so a press claimed
 //! when it reaches the modal has already been taken by whatever lay under
 //! it: a list beside the page chose a row through the scrim. While it is
-//! open the modal holds the sweep lock, which turns every other hit test
-//! away, and lifts it only around its own content and scrim, the pairing
+//! open the modal holds the sweep lock, which turns every hit test under
+//! it away, and lifts it only around its own content and scrim, the pairing
 //! every popup in this crate uses. An overlay opened inside the content
-//! stays above it.
+//! stays above it, as does a popup drawn after the modal.
 //!
 //! **The keyboard goes back where it was.** A handle to an area goes stale
 //! the moment its list is drawn again, and the page under a modal is drawn
@@ -732,6 +732,7 @@ mod tests {
     use crate::button::ButtonAction;
     use crate::makepad_draw::cx_draw::CxDraw;
     use crate::popover::PopoverWidgetRefExt;
+    use crate::popup_notification::PopupNotificationWidgetRefExt;
     use std::cell::Cell;
 
     fn cx() -> crate::PooledCx {
@@ -990,6 +991,73 @@ mod tests {
             });
         }
         assert!(pop.as_popover().is_open(), "with the modal gone the press opens it");
+        });
+    }
+
+    /// A popup drawn after an open modal paints over its backdrop, so its button hears the press and
+    /// the modal stays open. One drawn before the modal lies under the backdrop and stays deaf.
+    #[test]
+    fn a_popup_drawn_after_the_modal_hears_the_pointer() {
+        crate::on_test_cx(|| {
+        let mut cx = cx();
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{
+                    width: Fill
+                    height: Fill
+                    flow: Overlay
+                    below := PopupNotification{
+                        align: Align{x: 0.0 y: 0.0}
+                        content := View{
+                            width: 200.
+                            height: 60.
+                            below_button := Button{width: Fill height: Fill text: "below"}
+                        }
+                    }
+                    modal := Modal{
+                        content := View{
+                            width: 300.
+                            height: 200.
+                            inner := Button{width: Fill height: Fill text: "inner"}
+                        }
+                    }
+                    above := PopupNotification{
+                        content := View{
+                            width: 200.
+                            height: 60.
+                            above_button := Button{width: Fill height: Fill text: "above"}
+                        }
+                    }
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut target = Target::new(&mut cx);
+        target.draw(&mut cx, &root);
+        for popup in [ids!(below), ids!(above)] {
+            root.widget(&cx, popup).as_popup_notification().open(&mut cx);
+        }
+        let modal = root.widget(&cx, ids!(modal));
+        modal.as_modal().open(&mut cx);
+        target.draw(&mut cx, &root);
+
+        // Walked last child first, as a View walks them, so the popup over the modal comes first.
+        let walk = |cx: &mut Cx, event: &Event| cx.capture_actions(|cx| root.handle_event(cx, event, &mut Scope::empty()));
+        let above_button = root.widget(&cx, ids!(above_button));
+        let on_above = middle(&cx, &above_button);
+        let actions = walk(&mut cx, &press(on_above));
+        assert!(pressed(&actions, &above_button), "the popup over the modal did not hear its press");
+        walk(&mut cx, &release(on_above));
+        assert!(modal.as_modal().is_open(), "the press was the popup's, not the backdrop's");
+
+        let below_button = root.widget(&cx, ids!(below_button));
+        let on_below = middle(&cx, &below_button);
+        let actions = walk(&mut cx, &press(on_below));
+        assert!(!pressed(&actions, &below_button), "the popup under the backdrop heard a press through it");
+        walk(&mut cx, &release(on_below));
+        assert!(!modal.as_modal().is_open(), "that press was the backdrop's, and dismissed");
         });
     }
 
