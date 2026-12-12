@@ -43,8 +43,11 @@ pub const DRAW_CALL_DYN_INSTANCES: usize = 32;
 /// shifts every one of those fields by a lane. On wasm32 (4-byte pointers and
 /// usize) the 8-byte-aligned struct ended 4 bytes past the array: the shader
 /// read `char_index` where `texture_index` was, and web text drew as boxes.
-/// With the fields before it as they are, no target needs a lane (the
-/// assert below names a layout change that does).
+/// With the fields before it as they are, only 32-bit native targets (armv7
+/// Android) need a lane (the assert below names a layout change that does).
+#[cfg(all(target_pointer_width = "32", not(target_arch = "wasm32")))]
+const DRAW_VARS_TAIL_PAD: usize = 1;
+#[cfg(not(all(target_pointer_width = "32", not(target_arch = "wasm32"))))]
 const DRAW_VARS_TAIL_PAD: usize = 0;
 
 #[derive(Clone, Script, Debug)]
