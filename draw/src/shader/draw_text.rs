@@ -574,12 +574,16 @@ impl ScriptHook for DrawText {}
 
 /// The glyphs looked up since the last call go to the draw list being recorded: while that list
 /// is alive (painted again from its kept instances or not) they stay in use (`CxDrawList::glyph_uses`).
+/// One still on its way redraws that list once it arrives.
 fn note_glyph_uses(cx: &mut Cx2d) {
     let Some(list) = cx.draw_list_stack.last().copied() else { return };
     let fonts = cx.fonts.clone();
     let fonts = fonts.borrow();
     let mut rasterizer = fonts.rasterizer().borrow_mut();
-    rasterizer.take_glyph_uses(&mut cx.cx.draw_lists[list].glyph_uses);
+    if rasterizer.take_glyph_uses(&mut cx.cx.draw_lists[list].glyph_uses) {
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.hal_redraw_list_after_glyphs(list);
+    }
 }
 
 /// How a laid-out glyph draws at `dpxs_per_em`: slug curves for outline glyphs (unless the

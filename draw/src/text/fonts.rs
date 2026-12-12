@@ -641,6 +641,9 @@ impl Fonts {
             cx.hal_glyph_request_background(*local, *kind, glyphs);
         }
         cx.hal_glyphs_pending(&outbox.pending);
+        if outbox.awaited_without_list {
+            cx.hal_redraw_all_after_glyphs();
+        }
         if !outbox.releases.is_empty() {
             cx.hal_glyph_release(&outbox.releases);
         }

@@ -74,7 +74,9 @@ impl Rasterizer {
     }
 
     /// Glyphs here never leave the atlas while drawn: nothing to record per draw list.
-    pub fn take_glyph_uses(&mut self, _into: &mut Vec<[u32; 3]>) {}
+    pub fn take_glyph_uses(&mut self, _into: &mut Vec<[u32; 3]>) -> bool {
+        false
+    }
 
     pub(crate) fn export_glyph(&self, glyph: RasterizedGlyph) -> Option<PublishedGlyph> {
         let key = self.cached_slots.iter().find_map(|(key, slot)| {
