@@ -10,7 +10,7 @@ use {
         scroll_bar::{ScrollAxis, ScrollBar, ScrollBarAction},
         scroll_motion::{
             drag_origin, estimate_release_velocity, press_settles_finger_scroll, push_sample,
-            touch_drag_slop, touch_fling_limits,
+            push_lift_sample, touch_drag_slop, touch_fling_limits,
             rubber_band_bounce, soften_bounce_velocity, stretch_displayed, stretch_raw, Fling,
             FrameClock, MomentumStream, ScrollSample, CATCH_PRESS_WINDOW, FLING_BOOST_MAX_DWELL,
             FLING_DECEL_RATE_PER_MS, FLING_MIN_TOTAL_DELTA, PER_FRAME_TO_PER_SECOND,
@@ -5193,7 +5193,7 @@ impl PortalList {
                 // rested (or was cancelled) before it let go ages the
                 // earlier samples out and releases at rest, as a
                 // native velocity tracker does with the up event.
-                push_sample(samples, fe.abs.index(vi), fe.time);
+                push_lift_sample(samples, fe.abs.index(vi), fe.time);
                 // Taken away: no fling, any overscroll settles from rest.
                 let (release_velocity, total_delta) = if fe.cancelled || is_tap {
                     (0.0, 0.0)
