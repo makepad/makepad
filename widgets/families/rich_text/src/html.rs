@@ -642,14 +642,25 @@ impl Html {
             }
             some_id!(tbody) => {}
             some_id!(tr) => {
-                if tf.in_table_header {
-                    tf.begin_table_header_row(cx);
-                } else {
-                    tf.begin_table_row(cx);
+                // A row with a `<th>` of its own is a header row, whose ground goes down before its cells.
+                let mut is_header = tf.in_table_header;
+                let end = node.close_index().or(node.end_index()).unwrap_or(node.nodes.len());
+                let mut i = node.index + 1;
+                while !is_header && i < end {
+                    if let HtmlNode::OpenTag { lc, .. } = &node.nodes[i] {
+                        if *lc == live_id!(th) {
+                            is_header = true;
+                        } else if *lc == live_id!(td) || *lc == live_id!(table) {
+                            // A `<th>` in a `<td>` or in a nested table belongs to another row.
+                            i = node.at(i).end_index().unwrap_or(i + 1);
+                            continue;
+                        }
+                    }
+                    i += 1;
                 }
+                tf.begin_any_table_row(cx, is_header);
             }
             some_id!(th) => {
-                tf.table_row_is_header = true;
                 tf.begin_table_cell(cx, cell_align_x(node));
                 tf.bold.push();
             }

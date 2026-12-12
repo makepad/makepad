@@ -1104,6 +1104,9 @@ pub struct TextFlow {
     /// The row each table we're in has open, whose cells all start on its first line.
     #[rust]
     open_table_rows: SmallVec<[Option<TableRowLines>; 2]>,
+    /// The ground of each row we're in, `None` for one that isn't a header row.
+    #[rust]
+    open_row_grounds: SmallVec<[Option<Area>; 2]>,
     #[live]
     pub inline_code_padding: Inset,
     #[live]
@@ -1901,6 +1904,7 @@ impl TextFlow {
         self.table_row_is_header = false;
         self.table_is_first_row = false;
         self.open_table_rows.clear();
+        self.open_row_grounds.clear();
         self.tables_begun = 0;
         self.cell_washes.clear();
         self.cell_text_align_x = 0.0;
@@ -2902,7 +2906,8 @@ impl TextFlow {
         self.begin_any_table_row(cx, false);
     }
 
-    fn begin_any_table_row(&mut self, cx: &mut Cx2d, is_header: bool) {
+    /// Begins a row, a header row when `is_header`, and leaves `in_table_header` as it is.
+    pub(crate) fn begin_any_table_row(&mut self, cx: &mut Cx2d, is_header: bool) {
         if self.skip_block_if_cut() {
             return;
         }
@@ -2916,6 +2921,7 @@ impl TextFlow {
             *row = Some(TableRowLines { start_lines_drawn: self.lines_drawn, max_lines_drawn: self.lines_drawn });
         }
         if !is_header {
+            self.open_row_grounds.push(None);
             cx.begin_turtle(self.table_row_walk, self.table_row_layout);
             return;
         }
@@ -2933,6 +2939,7 @@ impl TextFlow {
         self.draw_block.table_border_color = Vec4f::default();
         self.draw_block.begin(cx, self.table_row_walk, self.table_row_layout);
         self.draw_block.table_border_color = border;
+        self.open_row_grounds.push(Some(self.draw_block.draw_vars.area));
     }
 
     pub fn end_table_row(&mut self, cx: &mut Cx2d) {
@@ -2944,7 +2951,9 @@ impl TextFlow {
         }
         // The rules take the finished row's height: before the row ends a
         // fitted turtle's height is NaN, and rules drawn with it never show.
-        let ended = if self.table_row_is_header {
+        let ended = if let Some(Some(ground)) = self.open_row_grounds.pop() {
+            // Code boxes and lines in the cells draw with this block too, so we point it back at the ground.
+            self.draw_block.draw_vars.area = ground;
             self.draw_block.end(cx);
             self.draw_block.draw_vars.area.rect(cx)
         } else {
@@ -4113,6 +4122,7 @@ mod tests {
         use mod.widgets.*
 
         mod.widgets.HighlightSpan = #(HighlightSpan::register_widget(vm)) {}
+        mod.widgets.BlockProbe = #(BlockProbe::register_widget(vm)) {}
     }
 
     /// Draws its text through TextFlow in a code box, like a span with a background color.
@@ -4161,6 +4171,38 @@ mod tests {
 
         fn set_text(&mut self, _cx: &mut Cx, v: &str) {
             self.text.as_mut_empty().push_str(v);
+        }
+    }
+
+    /// Notes the last block TextFlow drew before it, and where that block was right then.
+    #[derive(Script, ScriptHook, Widget)]
+    pub struct BlockProbe {
+        #[uid]
+        uid: WidgetUid,
+        #[source]
+        source: ScriptObjectRef,
+        #[redraw]
+        #[area]
+        area: Area,
+        #[walk]
+        walk: Walk,
+        #[layout]
+        layout: Layout,
+        #[rust]
+        block: Area,
+        #[rust]
+        block_rect: Rect,
+    }
+
+    impl Widget for BlockProbe {
+        fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
+
+        fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, _walk: Walk) -> DrawStep {
+            if let Some(tf) = scope.data.get_mut::<TextFlow>() {
+                self.block = tf.draw_block.draw_vars.area;
+                self.block_rect = self.block.rect(cx);
+            }
+            DrawStep::done()
         }
     }
 
@@ -4230,6 +4272,7 @@ mod tests {
                         wide := View{width: 400 height: 10}
                         mark := mod.widgets.HighlightSpan{}
                         spoiler := mod.widgets.HighlightSpan{reason: " [Spoiler]  "}
+                        probe := mod.widgets.BlockProbe{}
                     }
                 });
                 Html::script_from_value(vm, value)
@@ -4313,6 +4356,21 @@ mod tests {
                 .map(|run| (run.text.clone(), run.laidout_text.rows.iter().map(|row| row.glyphs.len()).collect()))
                 .collect();
             (glyph_counts, self.html.text_flow.is_content_truncated())
+        }
+
+        /// Returns the block each probe we drew saw, in the order we drew them, with where it was then.
+        fn get_probed_blocks(&self) -> Vec<(Area, Rect)> {
+            let items = self.html.text_flow.items.as_ref().unwrap();
+            let mut probes: Vec<(u64, Area, Rect)> = items
+                .iter()
+                .filter_map(|(id, (widget, _))| {
+                    let probe = widget.borrow::<BlockProbe>()?;
+                    Some((id.0, probe.block, probe.block_rect))
+                })
+                .collect();
+            // Html keys its widgets by where they are in the document.
+            probes.sort_by_key(|probe| probe.0);
+            probes.into_iter().map(|(_, block, rect)| (block, rect)).collect()
         }
 
         /// Opens or closes every `<details>` we drew, like a click on its summary does.
@@ -4762,6 +4820,27 @@ mod tests {
             let texts: Vec<&str> = runs.iter().map(|run| run.text.as_str()).collect();
             assert_eq!(texts, shown, "{body:?}");
             assert!(drawer.html.text_flow.is_content_truncated(), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn header_rows_end_the_ground_they_began() {
+        let mut drawer = HtmlDrawer::new();
+        // The first probe sees the ground of the first row to end, and the second a block drawn after it.
+        for body in [
+            "<table><thead><tr><th><probe></probe>aaaa <code>bb</code><probe></probe></th><th>cc</th></tr></thead></table>",
+            // A `<th>` makes its row a header row outside `<thead>` too.
+            "<table><tr><td><probe></probe>aaaa <u>bb</u><probe></probe></td><th>cc</th></tr><tr><td>dd</td></tr></table>",
+            // A row holding a table with a header row is still a body row.
+            "<table><tr><td><table><thead><tr><th><probe></probe>aaaa</th></tr></thead></table><probe></probe></td></tr></table>",
+        ] {
+            drawer.draw(body, 300.0);
+            let blocks = drawer.get_probed_blocks();
+            let ground = blocks[0].0.rect(&drawer.cx);
+            let row = drawer.html.text_flow.table_rows[0].clone();
+            assert!(ground.size.x > 0.0, "{body:?}: {ground:?}");
+            assert_eq!((ground.pos.y, ground.pos.y + ground.size.y), (row.start, row.end), "{body:?}");
+            assert_eq!(blocks[1].0.rect(&drawer.cx), blocks[1].1, "{body:?}");
         }
     }
 
