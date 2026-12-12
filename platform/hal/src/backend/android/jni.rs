@@ -462,6 +462,10 @@ unsafe extern "system" fn clipboard_paste(env: *mut JNIEnv, _: jclass, content: 
     let text = reg::string(env, content);
     if !text.is_empty() { Shared::global().emit(clock_ns(), |q, id| q.text(id, input::text::PASTE, text.as_bytes(), 0)); }
 }
+unsafe extern "system" fn app_open(env: *mut JNIEnv, _: jclass, item: jstring, path: jboolean, _: jboolean) {
+    let kind = if path != 0 { input::drag_item::FILE } else { input::drag_item::STRING };
+    Shared::global().app_open((kind, reg::string(env, item)));
+}
 
 /// The config of the soft keyboard last asked for, while it is up: a focused text input re-sends
 /// its show on every draw, and each one reaches Android's IME tracker (a show/cancel loop).
@@ -807,6 +811,7 @@ pub fn native_methods() -> Vec<(&'static str, &'static str, *mut c_void)> {
         ("onSelectionHandleDrag", "(IIFFJ)V", selection_handle as *mut c_void),
         ("onClipboardAction", "(Ljava/lang/String;)V", clipboard_action as *mut c_void),
         ("onClipboardPaste", "(Ljava/lang/String;)V", clipboard_paste as *mut c_void),
+        ("onAppOpen", "(Ljava/lang/String;ZZ)V", app_open as *mut c_void),
     ];
     methods.extend(super::a11y::native_methods());
     methods
