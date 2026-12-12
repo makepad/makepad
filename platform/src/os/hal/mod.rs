@@ -166,6 +166,9 @@ pub struct HalClient {
     pub(crate) input_ns: u64,
     /// a composition is in flight (`Ime` start / update seen, not yet committed or cancelled)
     pub(crate) composing: bool,
+    /// the last middle-button press landed on the key focus, the only place the primary
+    /// selection it pastes (`input::text::PRIMARY_PASTE`) may go
+    pub(crate) middle_press_on_key_focus: bool,
     /// the soft keyboard is up and its height (layout points), to drop repeated reports
     pub(crate) ime_visible: bool,
     pub(crate) ime_height: f64,
@@ -306,6 +309,7 @@ impl Default for HalClient {
             shader_compile_screen_requested: false,
             input_ns: 0,
             composing: false,
+            middle_press_on_key_focus: false,
             ime_visible: false,
             ime_height: 0.0,
             #[cfg(target_os = "android")]

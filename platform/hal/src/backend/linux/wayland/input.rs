@@ -167,7 +167,7 @@ impl State {
         }
         if common::shortcut(mods) {
             if keycode == makepad_key_code::KeyCode::KeyV {
-                self.read_clipboard(selection::Purpose::Paste(recipient), false);
+                self.read_clipboard(selection::Purpose::Paste(recipient, raw::text::PASTE), false);
             }
             return;
         }
@@ -287,7 +287,7 @@ impl State {
             }
         });
         if down && button == 0x112 {
-            self.read_clipboard(selection::Purpose::Paste(w.recipient), true);
+            self.read_clipboard(selection::Purpose::Paste(w.recipient, raw::text::PRIMARY_PASTE), true);
         }
         self.apply_selection();
     }

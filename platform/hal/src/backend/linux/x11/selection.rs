@@ -93,7 +93,7 @@ pub(super) fn property(
 
 pub(super) enum Purpose {
     Reply(u32, u64),
-    Paste(Key),
+    Paste(Key, u32),
     Preview(Key, x::Window, u64),
 }
 type Format = (x::Atom, &'static str);
@@ -271,7 +271,7 @@ impl Selections {
                         q.clipboard(req, true, &content);
                     });
                 }
-                Purpose::Paste(key) => {
+                Purpose::Paste(key, text_kind) => {
                     // The paste chord inserts text; files remain available through ClipRead.
                     for (_, text) in read
                         .data
@@ -279,7 +279,7 @@ impl Selections {
                         .iter()
                         .filter(|(kind, _)| *kind == raw::drag_item::STRING)
                     {
-                        shared.push(key, |q, id| q.text(id, raw::text::PASTE, text.as_bytes(), 0));
+                        shared.push(key, |q, id| q.text(id, text_kind, text.as_bytes(), 0));
                     }
                 }
                 Purpose::Preview(key, target, transfer) => {
@@ -997,7 +997,7 @@ impl Selections {
             .iter()
             .filter(|(_, r)| match r.purpose {
                 Purpose::Reply(s, _) => s == sid,
-                Purpose::Paste(k) | Purpose::Preview(k, ..) => k.0 == sid,
+                Purpose::Paste(k, _) | Purpose::Preview(k, ..) => k.0 == sid,
             })
             .map(|(k, _)| *k)
             .collect();
