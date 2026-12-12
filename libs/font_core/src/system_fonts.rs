@@ -10,8 +10,9 @@
 //! - macOS / iOS: CoreText's own cascade (`CTFontCreateForString` on the system
 //!   UI font), the font file found through its URL, the face of a collection by
 //!   PostScript name.
-//! - Linux / BSD: an installed-font scan, with optional fontconfig (opened at
-//!   runtime) only when the scan finds no face covering the text.
+//! - Linux / BSD: an installed-font scan, built in the background from the
+//!   first miss on; until then, and when the scan finds no face covering the
+//!   text, optional fontconfig (opened at runtime).
 //! - Windows: the fonts Windows' own fallback uses per script, in the system
 //!   font folder, followed by scanned installed fonts.
 //! - Android: the system font folder's Noto faces for the script, followed
@@ -83,23 +84,26 @@ pub fn needs_prewarm() -> bool {
 
 /// Builds the installed-font index (names, styles and every face's
 /// character coverage) on the calling thread. Called from a background
-/// thread after the first frame, so the first by-name lookup or OS fallback
-/// does not wait for the scan.
+/// thread, so no lookup on the UI thread waits for the scan.
 pub fn prewarm() {
     #[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32")))]
     font_scan::prewarm();
 }
 
-/// Whether a lookup now answers without scanning the font folders: false
-/// until [`prewarm`] has run once, so the UI thread can come back later
-/// instead of waiting for the scan.
+/// Whether the installed-font index is built (false on Linux, Windows and
+/// Android until [`prewarm`] ran). Until then lookups offer only fontconfig
+/// or the per-script faces, never a scan.
 pub fn index_ready() -> bool {
-    // Windows and Android answer from their own per-script table first and
-    // add scanned faces only once the index is there.
-    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    #[cfg(all(any(unix, target_os = "windows"), not(target_vendor = "apple")))]
     return font_scan::prewarmed();
-    #[cfg(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+    #[cfg(not(all(any(unix, target_os = "windows"), not(target_vendor = "apple"))))]
     return true;
+}
+
+/// Whether lookups offer the index's faces first (Linux), so any miss is worth
+/// building it for; Windows and Android add them after their per-script faces.
+pub fn index_ranks_first() -> bool {
+    cfg!(all(unix, not(target_vendor = "apple"), not(target_os = "android")))
 }
 
 /// The face of `data` (a font or a collection) named `postscript_name`.
@@ -658,9 +662,12 @@ mod imp {
     }
 
     pub(super) fn fallback_candidates(text: &str, bold: bool) -> Vec<SystemFont> {
-        let scanned = super::font_scan::covering(text, bold, 4);
-        if !scanned.is_empty() {
-            return scanned;
+        // fontconfig answers on the spot until the background index is built.
+        if super::font_scan::prewarmed() {
+            let scanned = super::font_scan::covering(text, bold, 4);
+            if !scanned.is_empty() {
+                return scanned;
+            }
         }
         let Some(fc) = FC.get_or_init(|| unsafe { load() }.map(Mutex::new)) else {
             return Vec::new();

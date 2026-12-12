@@ -88,7 +88,7 @@ fn layout_settled(cx: &mut Cx, draw: &DrawText, text: &str) -> Rc<text::layouter
         }
         last = now;
         std::thread::sleep(std::time::Duration::from_millis(50));
-        // the index build the first frame would start
+        // the index build a draw would start for a miss
         makepad_font_core_prewarm();
     }
 }
