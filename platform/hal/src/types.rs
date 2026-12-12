@@ -861,6 +861,8 @@ pub mod input {
         pub const TYPED: u32 = 0;
         /// the text of the pasteboard, made by the HAL on the paste chord
         pub const PASTE: u32 = 1;
+        /// the text of the primary selection, made by the HAL on a middle-button press
+        pub const PRIMARY_PASTE: u32 = 2;
     }
 
     /// `Pinch::phase`
