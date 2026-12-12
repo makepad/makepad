@@ -2514,7 +2514,7 @@ impl Cx {
     /// Whether `area` may scroll at all: not shut out by `block_scrolling_except_within`,
     /// or by an open popup's sweep lock (which keeps what's drawn under the popup still).
     pub fn is_scroll_area_unblocked(&mut self, area: Area) -> bool {
-        self.is_scrolling_allowed_within(&area) && !self.fingers.test_sweep_lock(area)
+        self.is_scrolling_allowed_within(&area) && !self.sweep_lock_turns_away(area, area)
     }
 
     /// Call before passing a scroll event to your children, with whether you'd take a new scroll along x and y,
