@@ -3,8 +3,8 @@
 //! We walk the pass's draw lists in paint order and compare each draw call with what it drew last frame,
 //! so a backend that keeps the rest of the last frame on screen only repaints those rects.
 //!
-//! This is off by default: a frame repaints in full until an app calls `Cx::set_partial_repainting(true)`.
-//! Only the Vulkan and GLES backends repaint partially.
+//! It's on by default on Android only, where full repaints of a mostly still window cost the most;
+//! `Cx::set_partial_repainting` changes that. Only the Vulkan and GLES backends repaint partially.
 
 use crate::{
     cx::Cx,
@@ -145,7 +145,7 @@ struct UnboundedCall {
 /// What each pass showed last frame, so we can tell which of its pixels the next frame changes.
 #[derive(Default)]
 pub struct CxDrawDamage {
-    /// Off until an app opts in with `Cx::set_partial_repainting(true)`.
+    /// On by default on Android only (see `Cx::set_partial_repainting`).
     pub(crate) is_enabled: bool,
     walk_id: u64,
     passes: Vec<PassRecord>,
@@ -249,6 +249,10 @@ impl DamageWalk<'_> {
 }
 
 impl CxDrawDamage {
+    pub(crate) fn new() -> Self {
+        Self { is_enabled: cfg!(target_os = "android"), ..Default::default() }
+    }
+
     /// Turning partial repaints on or off forgets every frame, so the next one repaints in full.
     pub(crate) fn set_enabled(&mut self, is_enabled: bool) {
         if self.is_enabled != is_enabled {

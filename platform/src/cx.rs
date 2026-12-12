@@ -1206,7 +1206,7 @@ impl Cx {
             sploded: Default::default(),
             pick: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
-            draw_damage: Default::default(),
+            draw_damage: crate::draw_damage::CxDrawDamage::new(),
             nesting_depth: 0,
             nesting_depth_max: 0,
 
