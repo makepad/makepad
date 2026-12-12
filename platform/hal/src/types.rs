@@ -419,7 +419,16 @@ impl OpenReq {
     /// Native apps and their host choose the same device and window mode.
     pub fn from_env(app_key: u64, window_flags: u32, dpi_hint: f32) -> Self {
         let hidden = std::env::var_os("MAKEPAD_HIDE_WINDOWS").is_some();
-        let (backend, flags) = match std::env::var("MAKEPAD_HAL_BACKEND").as_deref() {
+        // desktop Linux also takes MAKEPAD_GPU=gl|vulkan|auto, as `RendererChoice::gpu_env_value` sets it
+        let requested = std::env::var("MAKEPAD_HAL_BACKEND").or_else(|unset| match std::env::var("MAKEPAD_GPU") {
+            Ok(gpu) if cfg!(all(target_os = "linux", not(makepad_os))) => match gpu.trim().to_ascii_lowercase().as_str() {
+                "gl" | "opengl" | "gles" | "opengles" => Ok("gl".to_string()),
+                "vulkan" | "vk" => Ok("vulkan".to_string()),
+                _ => Err(unset),
+            },
+            _ => Err(unset),
+        });
+        let (backend, flags) = match requested.as_deref() {
             Ok("headless") => (backend_id::HEADLESS, 0),
             Ok("offscreen") if cfg!(target_vendor = "apple") => (backend_id::METAL, open_flags::OFFSCREEN_WINDOWS),
             Ok("offscreen") if cfg!(all(target_os = "linux", not(makepad_os))) => (backend_id::AUTO, open_flags::OFFSCREEN_WINDOWS),
