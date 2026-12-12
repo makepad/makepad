@@ -89,6 +89,8 @@ pub(super) struct Win {
     /// fullscreen: maximized over the whole monitor (taskbar covered) with no frame inset;
     /// a restore puts back the rect it had before
     fullscreen: Cell<bool>,
+    /// the window buttons the app draws in its caption (window points), kept out of the resize band
+    caption_buttons: Cell<[f64; 4]>,
     /// Alt went down alone: its release opens the menu
     alt_tap: Cell<bool>,
     /// keys whose press reached the app (their release goes too), a bit per virtual key
@@ -472,6 +474,7 @@ fn create(s: &'static Shared, sid: u32, id: Id, kind: u32, parent: Id, geom: [f3
         drop_target: RefCell::new(None),
         chromeless_when_max: Cell::new(false),
         fullscreen: Cell::new(false),
+        caption_buttons: Cell::new([0.0; 4]),
         alt_tap: Cell::new(false),
         forwarded: Cell::new([0; 4]),
     });
@@ -743,6 +746,12 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
                 set_visuals(&w, visuals, params[0]);
             }
         }
+        OsCmd::WindowCaption { id, height, buttons } => {
+            if let Some(w) = target(id) {
+                // a window without a caption draws no window buttons
+                w.caption_buttons.set(if height > 0.0 { buttons.map(f64::from) } else { [0.0; 4] });
+            }
+        }
         OsCmd::ChromelessWhenMax { id, on } => {
             if let Some(w) = target(id) {
                 if w.chromeless_when_max.replace(on) != on {
@@ -796,6 +805,7 @@ pub(super) fn handles(cmd: &OsCmd) -> bool {
             | OsCmd::WindowTopmost { .. }
             | OsCmd::WindowVisuals { .. }
             | OsCmd::WindowDpiOverride { .. }
+            | OsCmd::WindowCaption { .. }
             | OsCmd::ChromelessWhenMax { .. }
             | OsCmd::Cursor { .. }
             | OsCmd::PointerLock { .. }
@@ -1273,7 +1283,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             let (sx, sy) = lparam_point(lparam);
             let mut r = RECT::default();
             let _ = GetWindowRect(hwnd, &mut r);
-            let edge = (RESIZE_EDGE * w.dpi.get()) as i32;
+            let dpi = w.dpi.get();
+            // the app's window buttons take their clicks right up to the window's edge
+            let [bx, by, bw, bh] = w.caption_buttons.get();
+            let (x, y) = ((sx - r.left) as f64 / dpi, (sy - r.top) as f64 / dpi);
+            if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
+                return LRESULT(HTCLIENT as isize);
+            }
+            let edge = (RESIZE_EDGE * dpi) as i32;
             let (l, rt, t, b) = (sx < r.left + edge, sx >= r.right - edge, sy < r.top + edge, sy >= r.bottom - edge);
             let hit = match (l, rt, t, b) {
                 (true, _, true, _) => HTTOPLEFT,
