@@ -31,7 +31,8 @@ pub(super) struct ProgramCache {
     dir: Option<PathBuf>,
     /// the driver has binary formats and hasn't refused one it made in this process
     pub binaries: bool,
-    /// binaries go to disk but this launch found none, so it compiles every program
+    /// binaries go to disk but this launch found none or, on Android, is this app build's first,
+    /// so its first frame compiles programs
     pub cold: bool,
     /// a binary of this driver loaded, so its binaries come back
     verified: bool,
@@ -55,6 +56,18 @@ impl ProgramCache {
         sweep(&parent, &dir);
         if dir.join(REJECTED).exists() { return none(false); }
         let cold = !std::fs::read_dir(&dir).into_iter().flatten().flatten().any(|e| e.path().extension().is_some_and(|x| x == "bin"));
+        // An app update's first launch compiles the programs it changed, so it's cold too. The folder
+        // is the app's own here, so it notes the last build that opened it.
+        #[cfg(target_os = "android")]
+        let cold = {
+            let build = crate::backend::android::AndroidBackend::params().app_build;
+            let noted = dir.join("app-build");
+            let new_build = std::fs::read(&noted).ok().is_none_or(|seen| seen != build.as_bytes());
+            if new_build {
+                if let Err(e) = std::fs::write(&noted, build) { eprintln!("[hal-gl] program cache {}: {e}", noted.display()); }
+            }
+            cold || new_build
+        };
         Self { dir: Some(dir), binaries: true, cold, verified: false }
     }
 

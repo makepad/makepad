@@ -69,7 +69,7 @@ pub(super) struct Caps {
     pub software: bool,
     /// frames carry their GPU time (`timer.rs`)
     pub gpu_timer: bool,
-    /// the program cache keeps binaries but has none yet (`info_flags::PIPELINE_CACHE_COLD`)
+    /// the program cache keeps binaries but has none yet, or on Android is new to this app build (`info_flags::PIPELINE_CACHE_COLD`)
     pub program_cache_cold: bool,
     /// the EGL display, config and context of the share group (the `GlShare` event)
     #[cfg(target_os = "linux")]
