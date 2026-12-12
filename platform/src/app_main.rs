@@ -169,6 +169,26 @@ pub fn set_menu_bar_app(on: bool) {
     let _ = on;
 }
 
+/// Which asks open the app's makepad-remote endpoint ([`AppMain::remote_endpoint`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemoteEndpoint {
+    /// A launch for an agent (`--remote`, `MAKEPAD_REMOTE=1`), and in a debug build or under
+    /// `makepad run` also `local` (`MAKEPAD_REMOTE=local` or the per-user setting).
+    #[default]
+    AsAsked,
+    /// Only a launch for an agent, never `local`.
+    AgentOnly,
+    /// Never, whatever asks.
+    Never,
+}
+
+pub(crate) static REMOTE_ENDPOINT: std::sync::OnceLock<RemoteEndpoint> = std::sync::OnceLock::new();
+
+/// `app_main!` records [`AppMain::remote_endpoint`] here before anything asks for the endpoint.
+pub fn set_remote_endpoint(endpoint: RemoteEndpoint) {
+    let _ = REMOTE_ENDPOINT.set(endpoint);
+}
+
 /// This process is a window manager: it never becomes a client of another one.
 pub fn is_window_manager() -> bool {
     WINDOW_MANAGER.load(std::sync::atomic::Ordering::Acquire)
@@ -427,6 +447,15 @@ pub trait AppMain {
         Self: Sized,
     {
         None
+    }
+
+    /// Which asks open the app's makepad-remote endpoint, which lets the user's other processes
+    /// read its windows and drive its input. Asked once, before the `Cx`.
+    fn remote_endpoint() -> RemoteEndpoint
+    where
+        Self: Sized,
+    {
+        RemoteEndpoint::AsAsked
     }
 
     fn script_mod(_vm: &mut ScriptVm) -> ScriptValue
@@ -870,6 +899,7 @@ macro_rules! app_main {
             }
             $crate::app_meta::set_app_build_meta($crate::_app_build_meta!());
             $crate::confine::enter(<$app as AppMain>::confine());
+            $crate::set_remote_endpoint(<$app as AppMain>::remote_endpoint());
         }
 
         #[cfg(not(target_arch = "wasm32"))]
