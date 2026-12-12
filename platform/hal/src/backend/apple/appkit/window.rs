@@ -847,10 +847,9 @@ impl Win {
     }
 
     /// The app's answer to the drag query of the last press. A caption starts the window drag
-    /// while the button is still down (the app has seen the press, the shell ends it with a
-    /// synthesized up). A double click on the caption does what Desktop & Dock says, unless the
-    /// window declares its own double click (`fullscreen`): then the app toggles it and AppKit
-    /// does nothing.
+    /// while the button is still down (the press went to the app ahead of this answer, so the
+    /// shell ends it with a synthesized up). A double click on the caption does what Desktop & Dock
+    /// says, unless the window declares its own double click (`fullscreen`), which makes it fullscreen.
     pub fn caption_answer(&self, answer: u32, fullscreen: bool) {
         let event = self.caption_event.replace(nil);
         if event == nil {
@@ -860,7 +859,9 @@ impl Win {
             if answer == input::drag_query::CAPTION {
                 let clicks: i64 = msg_send![event, clickCount];
                 if clicks == 2 {
-                    if !fullscreen {
+                    if fullscreen {
+                        self.set_state(window_state::FULLSCREEN);
+                    } else {
                         let defaults: ObjcId = msg_send![class!(NSUserDefaults), standardUserDefaults];
                         let action: ObjcId = msg_send![defaults, stringForKey: str_to_nsstring("AppleActionOnDoubleClick")];
                         let action = if action == nil { String::new() } else { nsstring_to_string(action) };

@@ -156,6 +156,11 @@ pub struct HalClient {
     /// a window drag started by the app (`CxOsOp::StartDragging`): the in-window drag protocol
     /// synthesises Drag / Drop events from mouse move and up
     pub(crate) internal_drag_items: Option<Arc<Vec<DragItem>>>,
+    /// The press the app last answered `Caption` (window, position). It's the window system's drag
+    /// or zoom, so its down (macOS sends it ahead of the answer) and its up never reach the widgets.
+    pub(crate) caption_query: Option<(makepad_hal::Id, f64, f64)>,
+    /// The window whose caption press is still down, so its up gets dropped too.
+    pub(crate) caption_press: Option<makepad_hal::Id>,
     /// the color last given to the Activity to show in place of its surface
     #[cfg(target_os = "android")]
     pub(crate) app_background_argb: Option<u32>,
@@ -300,6 +305,8 @@ impl Default for HalClient {
             xr_remote_seen: false,
             sources_seen: 0,
             internal_drag_items: None,
+            caption_query: None,
+            caption_press: None,
             #[cfg(target_os = "android")]
             app_background_argb: None,
             #[cfg(target_os = "android")]
