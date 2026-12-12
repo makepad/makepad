@@ -239,11 +239,17 @@ pub(super) fn start(s: &'static Shared) -> Result<(), String> {
         let dpi = super::system_dpi();
         let instance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
         let class = wide(CLASS);
+        // the exe's embedded icon (resource 1, where winresource puts it) until an `AppIcon`
+        // replaces it, which a packaged app never sends
+        let exe_icon = |w, h| LoadImageW(Some(HINSTANCE(instance.0)), PCWSTR(1 as _), IMAGE_ICON, GetSystemMetrics(w), GetSystemMetrics(h), LR_DEFAULTCOLOR)
+            .map_or(HICON::default(), |icon| HICON(icon.0));
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: WNDCLASS_STYLES(0),
             lpfnWndProc: Some(window_proc),
             hInstance: HINSTANCE(instance.0),
+            hIcon: exe_icon(SM_CXICON, SM_CYICON),
+            hIconSm: exe_icon(SM_CXSMICON, SM_CYSMICON),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(class.as_ptr()),
             ..Default::default()
