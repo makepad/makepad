@@ -183,6 +183,12 @@ pub struct HalClient {
     pub(crate) no_surface: bool,
     #[cfg(target_os = "android")]
     pub(crate) activity_paused: bool,
+    /// the Activity's window has input focus
+    #[cfg(target_os = "android")]
+    pub(crate) window_focused: bool,
+    /// The session started and the app hasn't heard `Startup` yet, which a background
+    /// launch holds back until it wants a UI (`Cx::hal_launch_step`).
+    pub(crate) startup_pending: bool,
     /// a window announced a frame (`FrameReady`)
     pub(crate) beat: bool,
     /// the flip (HAL ns, 0: unknown) the last `FrameReady` aims at, until a beat takes it
@@ -316,6 +322,9 @@ impl Default for HalClient {
             no_surface: false,
             #[cfg(target_os = "android")]
             activity_paused: false,
+            #[cfg(target_os = "android")]
+            window_focused: false,
+            startup_pending: false,
             beat: false,
             ready_flip: None,
             frame_trace: crate::frame_trace::FrameTrace::new(),

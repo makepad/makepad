@@ -3,6 +3,7 @@ use crate::event::Event;
 use crate::font_policy::FontSet;
 use crate::ui_runner::UiRunner;
 use makepad_script::{ScriptValue, ScriptVm};
+use std::sync::{Once, OnceLock};
 
 /// Windows desktop apps are linked as windowed programs (no console of
 /// their own when started from Explorer). Started from a terminal, such a
@@ -31,10 +32,10 @@ pub fn attach_parent_console() {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! android_jni_entry {
-    ($app:path) => {
+    ($app:path, $init_process:expr) => {
         #[no_mangle]
         pub unsafe extern "system" fn JNI_OnLoad(vm: *mut std::ffi::c_void, _reserved: *mut std::ffi::c_void) -> i32 {
-            $crate::android_on_load(vm, $app)
+            $crate::android_on_load(vm, $app, $init_process)
         }
     };
 }
@@ -43,7 +44,7 @@ macro_rules! android_jni_entry {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! android_jni_entry {
-    ($app:path) => {};
+    ($app:path, $init_process:expr) => {};
 }
 
 /// The process entry of a native app. Under the HAL on macOS/iOS/tvOS/Linux/Windows the HAL owns the
@@ -56,8 +57,9 @@ macro_rules! android_jni_entry {
 /// Called by ART with its JavaVM, once per process.
 #[cfg(all(target_os = "android", not(relax)))]
 #[doc(hidden)]
-pub unsafe fn android_on_load(vm: *mut std::ffi::c_void, app: fn()) -> i32 {
+pub unsafe fn android_on_load(vm: *mut std::ffi::c_void, app: fn(), init_process: fn()) -> i32 {
     makepad_android_state::jni_on_load(vm);
+    set_init_process(init_process);
     unsafe fn activity_ready(activity: makepad_jni_sys::jobject) {
         // The setter is handed out only once, and each later Activity needs it too.
         static SET_ACTIVITY: std::sync::OnceLock<Option<unsafe fn(makepad_jni_sys::jobject)>> = std::sync::OnceLock::new();
@@ -525,6 +527,84 @@ pub trait AppMain {
         // This assumes there is only one `AppMain`, and that `0` is reserved for it.
         UiRunner::new(0)
     }
+
+    /// Runs once per process before any UI, including a process the OS started without one.
+    /// It can't use `Cx`; keep it quick, since it runs on the main thread, which on desktop
+    /// is also the thread that creates every window.
+    fn init_process()
+    where
+        Self: Sized,
+    {
+    }
+}
+
+static INIT_PROCESS: OnceLock<fn()> = OnceLock::new();
+static INIT_PROCESS_ONCE: Once = Once::new();
+
+/// Records the app's `init_process` for `run_init_process`.
+#[doc(hidden)]
+pub fn set_init_process(init_process: fn()) {
+    let _ = INIT_PROCESS.set(init_process);
+}
+
+/// Runs the recorded `init_process` the first time this is called in the process.
+#[doc(hidden)]
+pub fn run_init_process() {
+    let Some(init_process) = INIT_PROCESS.get().copied() else {
+        return;
+    };
+    INIT_PROCESS_ONCE.call_once(|| {
+        #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+        raise_open_file_limit();
+        // JNI and Objective-C frames can sit above us, so a panic is logged here, never unwound.
+        if std::panic::catch_unwind(init_process).is_err() {
+            crate::error!("AppMain::init_process panicked");
+        }
+    });
+}
+
+/// iOS and macOS start apps with a soft limit of 256 open files, which a database or two can
+/// use up, so we raise it to 4096 (or the hard limit, if that's lower) before any app code runs.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn raise_open_file_limit() {
+    use std::ffi::c_int;
+    #[cfg(any(target_vendor = "apple", target_env = "musl", target_env = "ohos"))]
+    type RlimT = u64;
+    #[cfg(not(any(target_vendor = "apple", target_env = "musl", target_env = "ohos")))]
+    type RlimT = std::ffi::c_ulong;
+    const RLIMIT_NOFILE: c_int = if cfg!(target_vendor = "apple") {
+        8
+    } else if cfg!(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+    )) {
+        5
+    } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+        6
+    } else {
+        7
+    };
+    const WANTED_OPEN_FILES: RlimT = 4096;
+
+    #[repr(C)]
+    struct Rlimit {
+        rlim_cur: RlimT,
+        rlim_max: RlimT,
+    }
+    extern "C" {
+        fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
+        fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
+    }
+
+    let mut limit = Rlimit { rlim_cur: 0, rlim_max: 0 };
+    unsafe {
+        if getrlimit(RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < WANTED_OPEN_FILES {
+            limit.rlim_cur = WANTED_OPEN_FILES.min(limit.rlim_max);
+            setrlimit(RLIMIT_NOFILE, &limit);
+        }
+    }
 }
 
 /// Internal helper for [`app_main!`]. Emits the boxed event-handler
@@ -849,7 +929,7 @@ macro_rules! app_main {
         }
 
         // A standalone Android app's entry (decided in this crate, which knows the `relax` cfg).
-        $crate::android_jni_entry!(app_main);
+        $crate::android_jni_entry!(app_main, <$app as AppMain>::init_process);
 
         #[cfg(not(target_arch = "wasm32"))]
         pub fn app_main() {
@@ -870,6 +950,11 @@ macro_rules! app_main {
             }
             $crate::app_meta::set_app_build_meta($crate::_app_build_meta!());
             $crate::confine::enter(<$app as AppMain>::confine());
+            Cx::init_log();
+            $crate::set_init_process(<$app as AppMain>::init_process);
+            // iOS runs it from the app delegate, before launch finishes.
+            #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+            $crate::run_init_process();
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -935,6 +1020,8 @@ macro_rules! app_main {
         #[cfg(target_arch = "wasm32")]
         pub extern "C" fn create_wasm_app() -> u32 {
             Cx::init_log();
+            $crate::set_init_process(<$app as AppMain>::init_process);
+            $crate::run_init_process();
             let mut cx = Box::new($crate::new_cx_with_font_set(
                 $crate::_app_main_event_closure!($app, $configure),
                 $font_set,

@@ -799,6 +799,35 @@ impl WindowHandle {
         cx.push_unique_platform_op(CxOsOp::MinimizeWindow(self.window_id()));
     }
 
+    /// Brings the window to the front with focus, creating it if it was never created or was closed;
+    /// maximized and fullscreen states never change. Call it right as you handle the user's request
+    /// (a notification click), with its token if it had one, since tokens go stale fast.
+    pub fn activate(&self, cx: &mut Cx, activation_token: Option<String>) {
+        if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
+            return;
+        }
+        let window_id = self.window_id();
+        let window = &cx.windows[window_id];
+        if !window.is_created {
+            // Popups are left to their owner, who knows where they go.
+            if window.is_popup {
+                return;
+            }
+            let is_create_queued = cx
+                .platform_ops
+                .iter()
+                .any(|request| matches!(request, CxOsOp::CreateWindow(id) if *id == window_id));
+            if !is_create_queued {
+                cx.platform_ops.push_back(CxOsOp::CreateWindow(window_id));
+            }
+            // A new window shows with focus, but stricter desktops only let it take focus with the token.
+            if activation_token.is_none() {
+                return;
+            }
+        }
+        cx.push_unique_platform_op(CxOsOp::ActivateWindow { window_id, activation_token });
+    }
+
     pub fn maximize(&mut self, cx: &mut Cx) {
         if !cx.script_data.std.has_grant(HostGrants::DESKTOP_SHELL) {
             return;

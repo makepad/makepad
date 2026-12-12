@@ -75,6 +75,11 @@ pub enum Event {
     /// * This event is always sent exactly once (before any other event)
     ///   at the very beginning of the application lifecycle.
     /// * This is a good point for one-time initialization of application state, resources, tasks, etc.
+    /// * On desktop, a process the OS started to deliver something in the background gets this
+    ///   only once the app calls [`Cx::request_ui`], so on every platform it means a UI exists.
+    /// * The process's command-line arguments still include what the OS added, like COM's
+    ///   `-Embedding` on Windows, so argument parsing has to tolerate them.
+    /// * Actions posted with [`Cx::post_action`] before this event are dropped, on every platform.
     ///
     /// | Platform | Lifecycle Function/Callback |
     /// |----------|-----------------------------|
@@ -171,6 +176,8 @@ pub enum Event {
     ///
     /// [`onPause`]: https://developer.android.com/reference/android/app/Activity#onPause()
     Pause,
+    /// [`Cx::is_app_active`] changed.
+    AppActiveChanged(bool),
 
     Draw(DrawEvent),
     LiveEdit,
@@ -445,6 +452,7 @@ impl Event {
 
             5 => "Resume",
             6 => "Pause",
+            104 => "AppActiveChanged",
 
             7 => "Draw",
             8 => "LiveEdit",
@@ -565,6 +573,7 @@ impl Event {
 
             Self::Resume => 5,
             Self::Pause => 6,
+            Self::AppActiveChanged(_) => 104,
 
             Self::Draw(_) => 7,
             Self::LiveEdit => 8,

@@ -9,9 +9,11 @@ use std::fmt;
 use crate::makepad_network::mpsc::Sender;
 use std::fmt::Debug;
 
-use std::sync::{Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
 
 pub(crate) static ACTION_SENDER_GLOBAL: Mutex<Option<Sender<ActionSend>>> = Mutex::new(None);
+/// Whether the live `Cx` sent `Event::Startup`, since `Cx::post_action` drops actions posted before it.
+pub(crate) static IS_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub trait ActionTrait: 'static {
     fn debug_fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
@@ -184,7 +186,17 @@ impl Cx {
     /// action is silently discarded. A background thread (a tokio task, a
     /// `robius-*` crate callback, etc.) racing app teardown is normal and
     /// must not panic the whole process.
+    ///
+    /// Actions posted before `Event::Startup` are dropped too, on every platform,
+    /// so the app never gets one from before its UI existed.
     pub fn post_action(action: impl ActionTrait + Send) {
+        if IS_STARTED.load(Ordering::Acquire) {
+            Self::send_action(Box::new(action));
+        }
+    }
+
+    /// Enqueues one of makepad's own actions, which waits for `Event::Startup` (`Event::AppOpen`).
+    pub(crate) fn send_action(action: ActionSend) {
         let Ok(mut sender_guard) = ACTION_SENDER_GLOBAL.lock() else {
             // The mutex is poisoned (a thread panicked while holding it).
             // Nothing useful we can do — drop the action.
@@ -196,7 +208,7 @@ impl Cx {
         };
         // `send` fails once the `Cx`'s receiver has been dropped at shutdown.
         // Only signal the UI when the action was actually enqueued.
-        if sender.send(Box::new(action)).is_ok() {
+        if sender.send(action).is_ok() {
             SignalToUI::set_action_signal();
         }
     }

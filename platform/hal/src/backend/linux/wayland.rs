@@ -861,6 +861,7 @@ impl State {
                     self.activate(k);
                 }
             }
+            OsCmd::ActivateWindow { .. } => {}
             OsCmd::WindowVisuals { id, visuals, .. } => {
                 if let Some(k) = self.resolve((sid, id)) {
                     self.shared

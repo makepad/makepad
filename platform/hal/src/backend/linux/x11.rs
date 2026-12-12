@@ -1579,6 +1579,7 @@ impl Shell for App {
                         }
                     }
                 }
+                OsCmd::ActivateWindow { .. } => {}
                 OsCmd::NativeAppearance { value } => {
                     for n in self
                         .windows

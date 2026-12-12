@@ -1532,6 +1532,13 @@ pub fn host_dark() -> Option<bool> {
     main_loop::host_dark()
 }
 
+/// How the OS launched this process ([`launch`]), readable from any thread. Each session's
+/// pump gets a `Wake` when it changes. An op: the launch is the process's, not a run's.
+#[relax_api]
+pub fn hal_launch() -> u32 {
+    main_loop::launch()
+}
+
 /// Announces that the host will run [`run_main_loop`] on its main thread (call it before the
 /// threads that open sessions start): a backend that wants windows without it fails at once
 /// instead of waiting for a main thread that never comes. An op, as [`run_main_loop`] is.
@@ -1626,6 +1633,10 @@ mod main_loop {
     pub use super::backend::apple::appkit::{host_dark, run_main_loop as run, stop_main_loop as stop};
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub use super::backend::apple::uikit::{host_dark, run_main_loop as run, stop_main_loop as stop};
+
+    pub fn launch() -> u32 {
+        super::launch::NORMAL
+    }
 }
 
 /// The Linux shell owns the display connection and all native window objects.
@@ -1634,12 +1645,17 @@ mod main_loop {
     pub use super::backend::linux::{expect_main_loop as expect, run_main_loop as run, stop_main_loop as stop};
     pub use super::backend::linux::host_dark;
     pub fn screens() -> Vec<super::ScreenInfo> { super::backend::linux::screens() }
+    pub fn launch() -> u32 { super::launch::NORMAL }
 }
 
 /// The Win32 shell runs the message loop on the main thread and owns every HWND.
 #[cfg(windows)]
 mod main_loop {
     pub use super::backend::windows::win32::{expect_main_loop as expect, host_dark, run_main_loop as run, screens, stop_main_loop as stop};
+
+    pub fn launch() -> u32 {
+        super::launch::NORMAL
+    }
 }
 
 #[cfg(not(any(target_vendor = "apple", all(target_os = "linux", not(makepad_os)), windows)))]
@@ -1656,6 +1672,10 @@ mod main_loop {
 
     pub fn screens() -> Vec<super::ScreenInfo> {
         Vec::new()
+    }
+
+    pub fn launch() -> u32 {
+        super::launch::NORMAL
     }
 
     pub fn run() {

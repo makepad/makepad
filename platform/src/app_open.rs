@@ -67,7 +67,11 @@ impl Cx {
 /// Queue an `Event::AppOpen` for the UI thread. Callable from any thread
 /// once the `Cx` exists.
 pub(crate) fn post(items: Vec<AppOpenItem>, source: AppOpenSource) {
-    Cx::post_action(AppOpenPosted(AppOpenEvent { items, source }));
+    // A later launch wants the app's UI, also while a background launch has none yet.
+    if source == AppOpenSource::SecondInstance {
+        Cx::request_ui();
+    }
+    Cx::send_action(Box::new(AppOpenPosted(AppOpenEvent { items, source })));
 }
 
 /// What a command line asks to open: its positional arguments (everything

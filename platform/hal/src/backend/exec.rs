@@ -66,6 +66,8 @@ pub enum OsCmd {
     #[cfg(target_os = "macos")]
     RequestAttention,
     ActivateApp,
+    /// `HalCmd::ActivateWindow`.
+    ActivateWindow { id: Id, token: Option<String> },
     ImeShow { id: Id, area: [f32; 4], config: u32 },
     ImeHide { id: Id },
     ImeSync { id: Id, selection: [u32; 2], composition: [u32; 2], text: String },
@@ -1736,6 +1738,10 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
         }
         HalCmd::ActivateApp {} => {
             os_cmd(gpu, sid, OsCmd::ActivateApp);
+        }
+        HalCmd::ActivateWindow { id, token } => {
+            let token = (!token.is_empty()).then(|| String::from_utf8_lossy(token).into_owned());
+            os_window(gpu, s, id, OsCmd::ActivateWindow { id, token });
         }
         HalCmd::MenuSet { count, items } => {
             let items: Vec<(MenuItem, String)> = read_items::<MenuItem>(items, count).map(|i| (i, s.string(i.str).unwrap_or("").to_string())).collect();

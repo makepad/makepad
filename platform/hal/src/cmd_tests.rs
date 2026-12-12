@@ -24,14 +24,15 @@ fn every_command_round_trips() {
     // HostedPresented 29, HostedNativeBridge 33, HostedNativeIn 34), 2 GPU profiler readout (GpuProfQuery 35, GpuProfStop 37),
     // 1 hosted focus for accessibility (WindowA11yActive 36), 1 refresh rate (FrameRateBoost 165), 1 working-set reclaim (GpuReclaim 166),
     // 1 PDF print request (PrintPdf 167), 2 notifications (NotifyPost 169, NotifyRemove 170),
-    // 1 notice window placement (WindowAtCorner 174), 1 app icon badge (AppBadge 176), 1 attention request (RequestAttention 177).
+    // 1 notice window placement (WindowAtCorner 174), 1 app icon badge (AppBadge 176), 1 attention request (RequestAttention 177),
+    // 1 window activation (ActivateWindow 182).
     // The media section (tags 120-129, backend/apple/media) has its own budget.
     let media = CMD_TABLE.iter().filter(|t| (120..130).contains(&t.0)).count();
     let fonts = CMD_TABLE.iter().filter(|t| (130..133).contains(&t.0)).count();
     assert_eq!(media, 9);
     assert_eq!(fonts, 3);
     assert!(media <= 15, "the media section is budgeted at 15 commands, it has {media}");
-    assert_eq!(CMD_TABLE.len(), 62 + 6 + 4 + media + fonts + 8 + 2 + 4 + 1 + 3 + 3 + 3 + 4 + 1 + 4 + 2 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 1 + 1 + 4);
+    assert_eq!(CMD_TABLE.len(), 62 + 6 + 4 + media + fonts + 8 + 2 + 4 + 1 + 3 + 3 + 3 + 4 + 1 + 4 + 2 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 1 + 1 + 4 + 1);
     for ((cmd, want), (tag, name, _)) in w.cmds().iter().zip(&expected).zip(CMD_TABLE) {
         assert_eq!(cmd.tag, *tag, "{name}");
         let got = cmd.decode(w.arena()).unwrap_or_else(|| panic!("{name} does not decode"));

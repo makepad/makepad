@@ -511,6 +511,8 @@ fn command(sid: u32, cmd: OsCmd, taken: u64) {
         | OsCmd::ShareText { .. }
         | OsCmd::DragReply { .. }
         | OsCmd::WindowDpiOverride { .. } => {}
+        // iOS brings the app forward itself on a notification tap.
+        OsCmd::ActivateWindow { .. } => {}
     }
 }
 

@@ -1351,6 +1351,7 @@ fn command(sid: u32, cmd: OsCmd) {
                 }
             }
         },
+        OsCmd::ActivateWindow { .. } => {}
         OsCmd::ImeShow { id, area, .. } => {
             if let Some(win) = window_of(id) {
                 win.set_ime(true, area.map(|v| v as f64));

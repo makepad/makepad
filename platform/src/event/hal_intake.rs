@@ -204,6 +204,16 @@ impl Cx {
                 _ => {}
             }
         }
+        // The app is active between the activity's resume and pause while its window has focus,
+        // which the notification shade takes away without pausing it.
+        #[cfg(target_os = "android")]
+        if let HalEvent::Focus { focused, .. } = event {
+            self.hal.window_focused = focused;
+        }
+        #[cfg(target_os = "android")]
+        if matches!(event, HalEvent::Focus { .. } | HalEvent::Lifecycle { kind: makepad_hal::lifecycle::PAUSE | makepad_hal::lifecycle::RESUME }) {
+            self.set_app_active(!self.hal.activity_paused && self.hal.window_focused);
+        }
         match event {
             HalEvent::NativeLayerState { id, what, a, b, data } => self.hal_native_layer_state(id, what, a, b, data),
             HalEvent::GpuProfRecording { bytes } => match makepad_gpu_trace::Recording::decode(bytes) {
@@ -664,6 +674,8 @@ impl Cx {
                     self.hal_cancel_internal_drag();
                     self.call_event_handler(&Event::WindowLostFocus(window_id));
                 }
+                #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+                self.on_window_focus_changed(window_id, focused);
             }
             HalEvent::Geom { window, x, y, w, h, dpi, state } => self.hal_window_geom(window_id(window), dvec2(x, y), dvec2(w, h), dpi as f64, state),
             HalEvent::Display { window, dpi, refresh: _ } => {
@@ -728,6 +740,8 @@ impl Cx {
                 self.a11y.close_window(window_id);
                 self.hal_cancel_internal_drag();
                 self.call_event_handler(&Event::WindowClosed(WindowClosedEvent { window_id }));
+                #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+                self.on_window_focus_changed(window_id, false);
                 self.windows[window_id].is_created = false;
                 if user_closed {
                     crate::remote::note_user_closed_window(window_id.id(), &title);
@@ -755,7 +769,11 @@ impl Cx {
                 }
             }
             HalEvent::PopupDismissed { window } => {
-                self.call_event_handler(&Event::PopupDismissed(PopupDismissedEvent { window_id: window_id(window), reason: PopupDismissReason::FocusLost }));
+                let window_id = window_id(window);
+                self.call_event_handler(&Event::PopupDismissed(PopupDismissedEvent { window_id, reason: PopupDismissReason::FocusLost }));
+                // A popup that loses its focus says so with this instead.
+                #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+                self.on_window_focus_changed(window_id, false);
             }
             HalEvent::DragQuery { window, x, y } => {
                 if let Some(answer) = self.hal_drag_query(window, x, y) {
@@ -848,28 +866,10 @@ impl Cx {
             HalEvent::NotifyClick { id } => self.call_event_handler(&Event::NotificationClick(crate::notification::NotificationClickEvent { id: LiveId(id) })),
 
             // ---- app
-            // (every backend paints its windows once after the app started)
+            // The session started; a background launch's app hears `Startup` once it wants a UI.
             HalEvent::Startup {} => {
-                #[cfg(target_os = "android")]
-                self.hal_update_android_os_type();
-                if self.hal.hosted.is_some() {
-                    Self::send_studio_message(crate::studio::AppToStudio::BeforeStartup);
-                    self.set_physical_keyboard_state(true);
-                }
-                self.call_event_handler(&Event::Startup);
-                // (their pipelines compile while the windows open and the first frame is drawn)
-                self.hal_startup_shaders();
-                self.redraw_all();
-                if crate::app_open::shown_for_person() {
-                    self.open_for_shown_launch();
-                }
-                if self.hal.hosted.is_some() {
-                    use crate::studio::AppToStudio;
-                    Self::send_studio_message(AppToStudio::AfterStartup);
-                    for json in crate::ime::connect_announcements() {
-                        Self::send_studio_message(AppToStudio::Custom(json));
-                    }
-                }
+                self.hal.startup_pending = true;
+                self.hal_launch_step();
             }
             HalEvent::Lifecycle { kind } => match kind {
                 makepad_hal::lifecycle::FOREGROUND => {
@@ -883,8 +883,14 @@ impl Cx {
                     self.hal.in_background = true;
                     self.call_event_handler(&Event::Background);
                 }
-                makepad_hal::lifecycle::PAUSE => self.call_event_handler(&Event::Pause),
+                makepad_hal::lifecycle::PAUSE => {
+                    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+                    self.set_app_active(false);
+                    self.call_event_handler(&Event::Pause);
+                }
                 makepad_hal::lifecycle::RESUME => {
+                    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+                    self.set_app_active(true);
                     // Java may cover the surface across a pause, and only a present lifts that.
                     #[cfg(target_os = "android")]
                     self.redraw_all();
@@ -1510,9 +1516,12 @@ impl Cx {
         if internal_signal || ui_signal {
             #[cfg(any(all(target_os = "linux", not(makepad_os)), target_os = "macos", target_os = "windows"))]
             self.handle_termination_signal();
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "tvos")))]
+            self.flush_app_active_change();
             self.handle_script_signals();
             did = true;
         }
+        self.hal_launch_step();
         if ui_signal {
             // the signal hooks run first in it
             self.call_event_handler(&Event::Signal);
@@ -1527,7 +1536,8 @@ impl Cx {
             self.redraw_all();
             did = true;
         }
-        if SignalToUI::check_and_clear_action_signal() {
+        // A background launch's `AppOpen`s wait for its UI (`hal_start_ui` looks again).
+        if SignalToUI::check_and_clear_action_signal() && !self.hal.startup_pending {
             self.handle_action_receiver();
             did = true;
         }
@@ -1539,6 +1549,32 @@ impl Cx {
         self.poll_texture_readbacks();
         self.handle_actions();
         did
+    }
+
+    /// Sends `Event::Startup` and draws (every backend paints its windows once after the app started).
+    pub(crate) fn hal_start_ui(&mut self) {
+        #[cfg(target_os = "android")]
+        self.hal_update_android_os_type();
+        if self.hal.hosted.is_some() {
+            Self::send_studio_message(crate::studio::AppToStudio::BeforeStartup);
+            self.set_physical_keyboard_state(true);
+        }
+        self.call_event_handler(&Event::Startup);
+        // (their pipelines compile while the windows open and the first frame is drawn)
+        self.hal_startup_shaders();
+        self.redraw_all();
+        if crate::app_open::shown_for_person() {
+            self.open_for_shown_launch();
+        }
+        if self.hal.hosted.is_some() {
+            use crate::studio::AppToStudio;
+            Self::send_studio_message(AppToStudio::AfterStartup);
+            for json in crate::ime::connect_announcements() {
+                Self::send_studio_message(AppToStudio::Custom(json));
+            }
+        }
+        // the `AppOpen`s that waited for the UI
+        SignalToUI::set_action_signal();
     }
 
     /// The time the app clock reads, for events the loop makes itself.
