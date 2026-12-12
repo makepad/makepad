@@ -29,7 +29,7 @@ pub struct Win {
     pub want_frame: Cell<bool>,
     /// what the app last heard: x, y, w, h, dpi, safe-area top, right, bottom, left, refresh
     last_geom: Cell<Option<[f64; 10]>>,
-    focused: Cell<Option<bool>>,
+    focused: Cell<bool>,
     /// the touches on the view: the UITouch (UIKit keeps it for the whole gesture) and the
     /// point the app knows it by
     #[cfg(target_os = "ios")]
@@ -128,7 +128,7 @@ impl Win {
             link: Cell::new(nil),
             want_frame: Cell::new(false),
             last_geom: Cell::new(None),
-            focused: Cell::new(None),
+            focused: Cell::new(false),
             #[cfg(target_os = "ios")]
             touches: RefCell::new(Vec::new()),
             #[cfg(target_os = "ios")]
@@ -153,11 +153,11 @@ impl Win {
         self.id.set(id);
         self.want_frame.set(false);
         self.last_geom.set(None);
-        self.focused.set(None);
+        self.focused.set(false);
         #[cfg(target_os = "ios")]
         self.touches.borrow_mut().clear();
         self.send_geom();
-        self.focus(app().active());
+        self.focus();
     }
 
     pub(super) fn push(&self, f: impl FnOnce(&mut crate::buffers::EventQueue)) -> u64 {
@@ -202,13 +202,14 @@ impl Win {
         self.push(|q| q.geom(id, x, y, now[2], now[3], dpi as f32, state));
     }
 
-    /// The app became active or not: the window has the focus while it is.
-    pub fn focus(&self, focused: bool) {
-        if self.popup || self.focused.replace(Some(focused)) == Some(focused) {
+    /// Tells the app the window has the focus, which it keeps while the app is inactive (Control
+    /// Center, a call, a system alert): UIKit keeps the first responder through those.
+    pub fn focus(&self) {
+        if self.popup || self.focused.replace(true) {
             return;
         }
         let id = self.id.get();
-        self.push(|q| q.focus(id, focused));
+        self.push(|q| q.focus(id, true));
     }
 
     /// A popup moves and resizes within its parent; a full-screen window keeps the screen.
