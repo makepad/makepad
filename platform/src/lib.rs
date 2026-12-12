@@ -282,6 +282,7 @@ pub use {
         display_context::{DisplayContext, NativeAppearance, ScreenOrientation, SystemBarAppearance},
         font_policy::{
             extend_font_asset_manifest, font_asset_manifest_len, FontAsset, FontChain, FontPolicy,
+            DEFAULT_FONT_ASSET_MANIFEST, DEFAULT_FONT_SET,
             FontRole, FontSet, LazyFontAsset, LazyFontFamily, FONT_ASSET_MANIFEST_SECTION, LAZY_FONT_FACES, LAZY_FONT_FALLBACKS,
             INTERNATIONAL_FONT_ASSET_MANIFEST, LATIN_FONT_ASSET_MANIFEST,
             LATIN_FONT_ASSET_PACKAGE_MANIFEST, SYSTEM_FONT_ASSET_MANIFEST, MATH_VIEW_FONT_ASSET, INTER_FONT_ASSET,

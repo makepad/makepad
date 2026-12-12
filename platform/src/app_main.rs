@@ -737,27 +737,13 @@ macro_rules! app_main {
         $crate::app_main!($app, configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, configure: $configure:expr ) => {
-        #[cfg(any(target_arch = "wasm32", makepad_os))]
-        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, $crate::LATIN_FONT_ASSET_PACKAGE_MANIFEST, [], $configure);
-        // iOS and tvOS draw CJK, emoji and the other scripts with the OS's fonts: an app bundle
-        // there carries the Latin faces alone
-        #[cfg(all(not(makepad_os), any(target_os = "ios", target_os = "tvos")))]
-        $crate::app_main!(@impl $app, $crate::FontSet::System, $crate::FontSet::Latin, $crate::SYSTEM_FONT_ASSET_MANIFEST, [], $configure);
-        #[cfg(not(any(target_arch = "wasm32", makepad_os, target_os = "ios", target_os = "tvos")))]
-        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::Latin, $crate::INTERNATIONAL_FONT_ASSET_MANIFEST, [], $configure);
+        $crate::app_main!(@impl $app, $crate::DEFAULT_FONT_SET, $crate::FontSet::Latin, $crate::DEFAULT_FONT_ASSET_MANIFEST, [], $configure);
     };
     ( $app:ident, font_assets: [$($asset:expr),* $(,)?] ) => {
         $crate::app_main!($app, font_assets: [$($asset),*], configure: |_cx: &mut Cx| {});
     };
     ( $app:ident, font_assets: [$($asset:expr),* $(,)?], configure: $configure:expr ) => {
-        #[cfg(any(target_arch = "wasm32", makepad_os))]
-        $crate::app_main!(@impl $app, $crate::FontSet::Latin, $crate::FontSet::Latin, $crate::LATIN_FONT_ASSET_PACKAGE_MANIFEST, [$($asset),*], $configure);
-        // iOS and tvOS draw CJK, emoji and the other scripts with the OS's fonts: an app bundle
-        // there carries the Latin faces alone
-        #[cfg(all(not(makepad_os), any(target_os = "ios", target_os = "tvos")))]
-        $crate::app_main!(@impl $app, $crate::FontSet::System, $crate::FontSet::Latin, $crate::SYSTEM_FONT_ASSET_MANIFEST, [$($asset),*], $configure);
-        #[cfg(not(any(target_arch = "wasm32", makepad_os, target_os = "ios", target_os = "tvos")))]
-        $crate::app_main!(@impl $app, $crate::FontSet::International, $crate::FontSet::Latin, $crate::INTERNATIONAL_FONT_ASSET_MANIFEST, [$($asset),*], $configure);
+        $crate::app_main!(@impl $app, $crate::DEFAULT_FONT_SET, $crate::FontSet::Latin, $crate::DEFAULT_FONT_ASSET_MANIFEST, [$($asset),*], $configure);
     };
     ( $app:ident, font_set: Latin ) => {
         $crate::app_main!($app, font_set: Latin, configure: |_cx: &mut Cx| {});
