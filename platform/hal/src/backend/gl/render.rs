@@ -293,6 +293,9 @@ pub(super) fn start(source: Box<dyn EglSurfaceSource>, mailbox: Mailbox, pools: 
     let own = queue.clone();
     let (ready, made) = mpsc::sync_channel(1);
     let thread = std::thread::Builder::new().name("makepad-gl-render".into()).spawn(move || {
+        // the frames' GL work runs here, so it shares the drawing thread's performance hint
+        #[cfg(target_os = "android")]
+        let _hinted = crate::backend::android::performance_hint::FrameHelper::register();
         match Renderer::new(source, mailbox, pools, tex_recycled, buf_recycled, prog_recycled, #[cfg(target_os = "android")] own) {
             Ok(r) => {
                 let _ = ready.send(Ok(r.caps.clone()));
