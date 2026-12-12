@@ -2061,6 +2061,7 @@ impl Cx {
             // The workers boot now, before the app exists, so the first job
             // never waits for a thread (a Web Worker takes hundreds of ms).
             self.warm_task_pool();
+            crate::action::IS_STARTED.store(true, std::sync::atomic::Ordering::Release);
         }
         if !matches!(event, Event::Shutdown) {
             crate::thread::service_scheduler(self, event);

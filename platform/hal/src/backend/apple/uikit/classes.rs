@@ -49,6 +49,10 @@ pub(super) fn win_of(this: &Object) -> Option<&'static Win> {
 // ------------------------------------------------------------------ application
 
 fn define_app_delegate() -> *const Class {
+    extern "C" fn will_finish_launching(_: &Object, _: Sel, _: ObjcId, _: ObjcId) -> BOOL {
+        shielded("launch", app::will_finish_launching);
+        YES
+    }
     extern "C" fn did_finish_launching(_: &Object, _: Sel, _: ObjcId, _: ObjcId) -> BOOL {
         shielded("launch", app::did_finish_launching);
         YES
@@ -82,6 +86,7 @@ fn define_app_delegate() -> *const Class {
     }
     let mut decl = ClassDecl::new("HalAppDelegate", class!(NSObject)).unwrap();
     unsafe {
+        decl.add_method(sel!(application:willFinishLaunchingWithOptions:), will_finish_launching as extern "C" fn(&Object, Sel, ObjcId, ObjcId) -> BOOL);
         decl.add_method(sel!(application:didFinishLaunchingWithOptions:), did_finish_launching as extern "C" fn(&Object, Sel, ObjcId, ObjcId) -> BOOL);
         decl.add_method(sel!(application:openURL:options:), open_url as extern "C" fn(&Object, Sel, ObjcId, ObjcId, ObjcId) -> BOOL);
         decl.add_method(sel!(applicationWillEnterForeground:), will_enter_foreground as extern "C" fn(&Object, Sel, ObjcId));

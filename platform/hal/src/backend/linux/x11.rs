@@ -11,7 +11,7 @@ use crate::types::{
     input as raw, open_flags, pointer_lock, window_kind, window_state, window_style,
 };
 use std::collections::HashMap;
-use std::ffi::{c_int, c_long, c_ulong, c_void, CStr};
+use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CStr};
 use std::ptr;
 use std::time::{Duration, Instant};
 use sys as x;
@@ -68,6 +68,8 @@ pub(super) struct App {
     keyboard: input::Keyboard,
     touch: Option<touch::Touch>,
     focus: Option<x::Window>,
+    /// The X time of the user's last button or key press in one of our windows.
+    last_user_time: x::Time,
     selection: selection::Selections,
     dpi: f32,
     /// every window's visual and depth: 32-bit TrueColor where the server has one
@@ -134,6 +136,7 @@ impl App {
                 cursors: HashMap::new(),
                 keyboard,
                 focus: None,
+                last_user_time: 0,
                 touch: touch::Touch::new(display),
                 selection,
                 dpi: 1.0,
@@ -608,6 +611,89 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+    /// Asks the window manager to bring the window forward with focus, un-minimizing it.
+    /// `activation_token` is the startup id the user's request came with, if any.
+    fn activate(&mut self, native: x::Window, activation_token: Option<&str>) {
+        // With the startup id set, the window manager applies that startup's own rules.
+        if let Some(token) = activation_token {
+            self.property(native, "_NET_STARTUP_ID", "UTF8_STRING", 8, token.as_bytes());
+        }
+        // Mapping an iconic window brings it back to Normal, and a hidden one shows again.
+        if self.windows.get(&native).is_some_and(|w| !w.mapped) {
+            self.state(native, window_state::SHOW);
+        } else {
+            unsafe {
+                x::XMapWindow(self.display, native);
+            }
+        }
+        // The click's own X time, from the startup id's `_TIME<n>` as GTK reads it.
+        let token_time = activation_token
+            .and_then(|token| token.rfind("_TIME").map(|i| &token[i + 5..]))
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok())
+            .filter(|time| *time != 0);
+        let time = token_time.map_or(self.last_user_time, x::Time::from);
+        // Source 1 means an app asks, which the window manager weighs against `time`.
+        self.message(native, "_NET_ACTIVE_WINDOW", [1, time as c_long, 0, 0, 0]);
+        if let Some(token) = activation_token {
+            // The startup-notification spec's "remove" message ends the startup, so the desktop's
+            // launch feedback stops now rather than at its timeout.
+            let mut message = String::from("remove: ID=");
+            for c in token.chars() {
+                if matches!(c, ' ' | '"' | '\\') {
+                    message.push('\\');
+                }
+                message.push(c);
+            }
+            // The message goes out with its NUL, in 20-byte pieces, the last one zero-padded.
+            let mut message = message.into_bytes();
+            message.push(0);
+            let (begin, more) = (self.atom("_NET_STARTUP_INFO_BEGIN"), self.atom("_NET_STARTUP_INFO"));
+            unsafe {
+                // libsn sends from a throwaway window too, so receivers can't mix our pieces up.
+                let mut attributes: x::XSetWindowAttributes = std::mem::zeroed();
+                attributes.override_redirect = 1;
+                attributes.event_mask = PROPERTY_CHANGE | x::StructureNotifyMask as c_long;
+                let sender = x::XCreateWindow(
+                    self.display,
+                    self.root,
+                    -100,
+                    -100,
+                    1,
+                    1,
+                    0,
+                    x::CopyFromParent as c_int,
+                    x::CopyFromParent,
+                    ptr::null_mut(),
+                    (x::CWOverrideRedirect | x::CWEventMask) as c_ulong,
+                    &mut attributes,
+                );
+                let mut message_type = begin;
+                for piece in message.chunks(20) {
+                    let mut bytes = [0 as c_char; 20];
+                    for (byte, source) in bytes.iter_mut().zip(piece) {
+                        *byte = *source as c_char;
+                    }
+                    let mut event: x::XEvent = std::mem::zeroed();
+                    event.xclient = x::XClientMessageEvent {
+                        type_: x::ClientMessage as c_int,
+                        serial: 0,
+                        send_event: 1,
+                        display: self.display,
+                        window: sender,
+                        message_type,
+                        format: 8,
+                        data: x::XClientMessageEvent__bindgen_ty_1 { b: bytes },
+                    };
+                    x::XSendEvent(self.display, self.root, 0, PROPERTY_CHANGE, &mut event);
+                    message_type = more;
+                }
+                x::XDestroyWindow(self.display, sender);
+            }
+        }
+        unsafe {
+            x::XFlush(self.display);
         }
     }
     fn set_cursor(&mut self, native: x::Window, cursor: u32) {
@@ -1212,7 +1298,10 @@ impl App {
                 return;
             }
             match kind {
-                x::KeyPress => self.key(ev.xkey, true, false),
+                x::KeyPress => {
+                    self.last_user_time = ev.xkey.time;
+                    self.key(ev.xkey, true, false)
+                }
                 x::KeyRelease => {
                     if x::XPending(self.display) > 0 {
                         let mut next: x::XEvent = std::mem::zeroed();
@@ -1230,6 +1319,9 @@ impl App {
                     self.key(ev.xkey, false, false);
                 }
                 x::ButtonPress | x::ButtonRelease => {
+                    if kind == x::ButtonPress {
+                        self.last_user_time = ev.xbutton.time;
+                    }
                     self.button(ev.xbutton, kind == x::ButtonPress)
                 }
                 x::MotionNotify => {
@@ -1576,6 +1668,13 @@ impl Shell for App {
                                 .map(|w| w.native)
                         }) {
                             self.message(n, "_NET_ACTIVE_WINDOW", [1, 0, 0, 0, 0]);
+                        }
+                    }
+                }
+                OsCmd::ActivateWindow { id, token } => {
+                    if self.shared.flags() & open_flags::NO_FOCUS == 0 {
+                        if let Some(n) = self.find((sid, id)) {
+                            self.activate(n, token.as_deref());
                         }
                     }
                 }

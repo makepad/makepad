@@ -96,11 +96,13 @@ pub mod linux_input;
 #[cfg(all(target_os = "linux", not(makepad_os)))]
 pub use makepad_hal::wide_desktop as linux_wide_desktop;
 
+mod app_activity;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod app_icon;
 pub mod app_meta;
 pub mod app_open;
 mod area;
+mod background_launch;
 pub mod component;
 mod component_list;
 mod component_map;
@@ -216,7 +218,8 @@ pub fn host_dark() -> Option<bool> {
 pub use crate::app_main::android_on_load;
 pub use crate::app_main::{
     attach_parent_console, hosted_by_window_manager, is_window_manager, launched_by_host, launched_by_window_manager, set_menu_bar_app, set_outlives_window_manager,
-    new_cx_with_font_set, resolve_studio_http, run_app, set_window_manager, should_run_stdin_loop_from_env, name_for_window_manager,
+    new_cx_with_font_set, resolve_studio_http, run_app, run_init_process, set_init_process, set_window_manager, should_run_stdin_loop_from_env,
+    name_for_window_manager,
 };
 // Working-tree startup instrumentation (`MAKEPAD_TRACE=startup`).
 pub use crate::cx::{
