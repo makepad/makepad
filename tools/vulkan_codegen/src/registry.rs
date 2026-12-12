@@ -71,7 +71,7 @@ pub fn rust_type(name: &str) -> String {
         "uint8_t" => "u8".into(), "int8_t" => "i8".into(),
         "uint16_t" => "u16".into(), "int16_t" => "i16".into(),
         "size_t" => "usize".into(), "float" => "f32".into(), "double" => "f64".into(),
-        "Display" => "core::ffi::c_void".into(), "Window" => "core::ffi::c_ulong".into(),
+        "Display" => "core::ffi::c_void".into(), "Window" | "VisualID" => "core::ffi::c_ulong".into(),
         "wl_display" => "WlDisplay".into(), "wl_surface" => "WlSurface".into(),
         _ if name.starts_with("PFN_vk") => format!("Pfn{}", &name[6..]),
         _ => name.strip_prefix("Vk").unwrap_or(name).replace("FlagBits", "Flags"),
