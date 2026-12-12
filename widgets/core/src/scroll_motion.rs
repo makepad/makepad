@@ -512,6 +512,18 @@ pub fn push_sample(samples: &mut Vec<ScrollSample>, abs: f64, time: f64) {
     }
 }
 
+/// Append a drag's lift, unless it just repeats the last move: right where that move left
+/// off, within [`FLING_VELOCITY_SPAN`] of it, it adds no motion and would only slow the
+/// release. Android's LSQ2 always gets it, since it handles that lift itself.
+pub fn push_lift_sample(samples: &mut Vec<ScrollSample>, abs: f64, time: f64) {
+    let repeats_last_move = samples
+        .last()
+        .is_some_and(|last| last.abs == abs && time - last.time <= FLING_VELOCITY_SPAN);
+    if NATIVE_ANDROID_TOUCH || !repeats_last_move {
+        push_sample(samples, abs, time);
+    }
+}
+
 /// Estimate the release velocity (pixels/second) and total travel (pixels) across the
 /// retained samples, like a native `VelocityTracker`: oldest→newest over their time span.
 ///
