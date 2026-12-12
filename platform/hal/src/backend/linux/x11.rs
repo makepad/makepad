@@ -1,5 +1,6 @@
 //! Xlib shell, ported from xlib_app/xlib_window. Vulkan uses this Display after XInitThreads;
 //! all window requests, XIM callbacks and input dispatch remain on the HAL main thread.
+mod randr;
 mod selection;
 mod sys;
 mod touch;
@@ -35,6 +36,7 @@ struct Window {
     geom: [f64; 4],
     state: u32,
     dpi: f32,
+    refresh: f32,
     closed: bool,
     retired: bool,
     mapped: bool,
@@ -72,6 +74,8 @@ pub(super) struct App {
     dpi: f32,
     /// every window's visual and depth: 32-bit TrueColor where the server has one
     visual: (*mut x::Visual, c_int),
+    randr: Option<randr::Randr>,
+    crtcs: Vec<randr::Crtc>,
 }
 
 impl App {
@@ -138,6 +142,8 @@ impl App {
                 selection,
                 dpi: 1.0,
                 visual,
+                randr: randr::Randr::new(display, root),
+                crtcs: Vec::new(),
             };
             x::XSelectInput(
                 display,
@@ -145,6 +151,7 @@ impl App {
                 PROPERTY_CHANGE | x::StructureNotifyMask as c_long,
             );
             app.update_display();
+            app.update_crtcs();
             Ok(app)
         }
     }
@@ -159,10 +166,13 @@ impl App {
             .find(|w| !w.closed && (w.recipient == key || w.owner == key))
             .map(|w| w.native)
     }
-    fn publish(&self, native: x::Window) {
+    fn publish(&mut self, native: x::Window) {
         let Some(w) = self.windows.get(&native).filter(|w| !w.closed) else {
             return;
         };
+        let refresh = self.refresh_at(w.geom, w.dpi).unwrap_or(w.refresh);
+        let w = self.windows.get_mut(&native).unwrap();
+        let refresh_changed = std::mem::replace(&mut w.refresh, refresh) != refresh;
         let [px, py, width, height] = w.geom;
         self.shared.geometry(
             w.owner,
@@ -173,9 +183,36 @@ impl App {
             w.mapped,
         );
         self.shared.push(w.recipient, |q, id| {
+            if refresh_changed {
+                q.display(id, w.dpi, w.refresh);
+            }
             q.chrome(id, 0.0, 0.0, 0.0, 0.0, w.topmost);
             q.geom(id, px, py, width, height, w.dpi, w.state);
         });
+    }
+    /// The refresh rate of the monitor showing most of `geom` (logical units at `dpi`), or
+    /// `None` when no monitor RandR knows shows any of it.
+    fn refresh_at(&self, geom: [f64; 4], dpi: f32) -> Option<f32> {
+        let [x, y, w, h] = geom.map(|v| v * dpi as f64);
+        self.crtcs
+            .iter()
+            .map(|c| {
+                let [cx, cy, cw, ch] = c.rect;
+                let width = (x + w).min(cx + cw) - x.max(cx);
+                let height = (y + h).min(cy + ch) - y.max(cy);
+                (width.max(0.0) * height.max(0.0), c.refresh)
+            })
+            .filter(|(area, _)| *area > 0.0)
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, refresh)| refresh)
+    }
+    fn update_crtcs(&mut self) {
+        if let Some(randr) = self.randr.as_ref() {
+            self.crtcs = randr.crtcs(self.display, self.root);
+        }
+        for id in self.windows.keys().copied().collect::<Vec<_>>() {
+            self.publish(id);
+        }
     }
     fn fit(&self, mut geom: [f64; 4]) -> [f64; 4] {
         // The native X11 path exposes one root-screen work area. Preserve already-visible
@@ -321,6 +358,7 @@ impl App {
             hints.input = (self.shared.flags() & open_flags::NO_FOCUS == 0
                 && kind & window_style::NON_ACTIVATING == 0) as c_int;
             x::XSetWMHints(self.display, native, &mut hints);
+            let refresh = self.refresh_at(geom, self.dpi).unwrap_or(60.0);
             let ic = xim::create_xim_input_context(self.font, self.xim, native);
             let token =
                 self.shared
@@ -338,6 +376,7 @@ impl App {
                     geom,
                     state: window_state::RESTORE,
                     dpi: self.dpi,
+                    refresh,
                     closed: false,
                     retired: false,
                     mapped: true,
@@ -386,7 +425,7 @@ impl App {
             }
             self.publish(native);
             self.shared.push(key, |q, id| {
-                q.display(id, self.dpi, 60.0);
+                q.display(id, self.dpi, refresh);
                 q.frame_ready(id, 0);
             });
             x::XFlush(self.display);
@@ -881,7 +920,7 @@ impl App {
                 }
                 w.dpi = dpi;
                 self.shared
-                    .push(w.recipient, |q, id| q.display(id, dpi, 60.0));
+                    .push(w.recipient, |q, id| q.display(id, dpi, w.refresh));
             }
         }
         for id in self.windows.keys().copied().collect::<Vec<_>>() {
@@ -1171,7 +1210,9 @@ impl App {
                 return;
             }
             if native == self.root {
-                if kind == x::ConfigureNotify
+                if self.randr.as_ref().is_some_and(|r| r.notifies(ev.type_)) {
+                    self.update_crtcs();
+                } else if kind == x::ConfigureNotify
                     || (kind == 28
                         && ["RESOURCE_MANAGER", "_NET_WORKAREA", "_NET_CURRENT_DESKTOP"]
                             .into_iter()
@@ -1559,7 +1600,7 @@ impl Shell for App {
                         let w = self.windows.get_mut(&n).unwrap();
                         if w.frame.is_none() {
                             w.frame = Some(
-                                (w.last_frame + Duration::from_nanos(16_666_667))
+                                (w.last_frame + Duration::from_secs_f64(1.0 / w.refresh as f64))
                                     .max(Instant::now()),
                             );
                         }
@@ -1703,7 +1744,7 @@ impl Shell for App {
                 w.frame = None;
                 w.last_frame = now;
                 self.shared.push(w.recipient, |q, id| {
-                    q.frame_ready(id, crate::clock_ns() + 16_666_667)
+                    q.frame_ready(id, crate::clock_ns() + (1e9 / w.refresh as f64) as u64)
                 });
             }
         }
