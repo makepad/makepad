@@ -49,7 +49,7 @@ impl Classes {
 
 /// A panic must not unwind across an Objective-C boundary: it aborts the whole app with a
 /// message that hides the real one. Catch at the edge, say what happened, keep the loop alive.
-fn shielded(name: &str, call: impl FnOnce() + std::panic::UnwindSafe) {
+pub(super) fn shielded(name: &str, call: impl FnOnce() + std::panic::UnwindSafe) {
     if std::panic::catch_unwind(call).is_err() {
         eprintln!("makepad-hal: PANIC contained at the {name} callback boundary; the shell goes on");
     }
@@ -330,6 +330,13 @@ fn define_window_delegate() -> *const Class {
     extern "C" fn geom_changed(this: &Object, _: Sel, _: ObjcId) {
         shielded("geom", std::panic::AssertUnwindSafe(|| win_of(this).send_geom()));
     }
+    extern "C" fn window_did_change_screen(this: &Object, _: Sel, _: ObjcId) {
+        shielded("screen", std::panic::AssertUnwindSafe(|| {
+            let win = win_of(this);
+            app::window_changed_screen(win);
+            win.send_geom();
+        }));
+    }
     extern "C" fn window_did_change_backing_properties(this: &Object, _: Sel, _: ObjcId) {
         shielded("backing", std::panic::AssertUnwindSafe(|| {
             let win = win_of(this);
@@ -421,7 +428,7 @@ fn define_window_delegate() -> *const Class {
         decl.add_method(sel!(windowDidEndLiveResize:), window_did_end_live_resize as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(windowDidResize:), geom_changed as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(windowDidMove:), geom_changed as extern "C" fn(&Object, Sel, ObjcId));
-        decl.add_method(sel!(windowDidChangeScreen:), geom_changed as extern "C" fn(&Object, Sel, ObjcId));
+        decl.add_method(sel!(windowDidChangeScreen:), window_did_change_screen as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(windowDidChangeBackingProperties:), window_did_change_backing_properties as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(windowDidBecomeKey:), window_did_become_key as extern "C" fn(&Object, Sel, ObjcId));
         decl.add_method(sel!(windowDidResignKey:), window_did_resign_key as extern "C" fn(&Object, Sel, ObjcId));
