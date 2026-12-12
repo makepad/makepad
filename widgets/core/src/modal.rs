@@ -428,7 +428,14 @@ impl Widget for Modal {
             // which is the one we pan along with.
             let ime_scope = std::mem::take(&mut cx.ime_scope);
             let content = self.view.widget(cx, ids!(content));
+            let focus_before = cx.next_key_focus();
             let _ = content.draw_all(cx, scope);
+            // If something in the content took the key focus itself, e.g., a form
+            // focusing its first field, we leave it there.
+            let focus = cx.next_key_focus();
+            if focus != focus_before && !focus.is_empty() {
+                self.wants_focus = false;
+            }
             cx.ime_scope = ime_scope;
             self.draw_bg.end(cx);
         }
