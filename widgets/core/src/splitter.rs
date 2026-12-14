@@ -582,6 +582,10 @@ pub struct Splitter {
     /// draw, because a host that wrote an ask wants to know what it got.
     #[live(false)]
     pub exact_floors: bool,
+    /// Whether the layout keeps a host's align inside the panes' floors, as it does a drag.
+    /// Off, the floors only stop a hand, so a host can animate a pane shut by moving the bar.
+    #[live(true)]
+    pub clamp_align_to_floors: bool,
     /// Points one arrow key press moves the bar. Nothing, which is the
     /// default, keeps the bar off the keyboard altogether: no focus stop,
     /// and a press does not take the focus from whatever had it. Anything
@@ -1111,7 +1115,7 @@ impl Splitter {
         if self.exact_floors {
             self.law().resolve(asked, self.collapse)
         } else {
-            let (min_a, min_b) = self.axis_min_max();
+            let (min_a, min_b) = if self.clamp_align_to_floors { self.axis_min_max() } else { (0.0, 0.0) };
             resolve_split_position(asked, self.room(), min_a, min_b, self.collapse, self.size)
         }
     }
