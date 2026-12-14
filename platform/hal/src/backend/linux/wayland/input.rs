@@ -143,8 +143,12 @@ impl State {
             return;
         };
         let recipient = w.recipient;
+        if down && !repeat {
+            self.input.keyboard.pressed(code);
+        }
         let symbol = self.input.keyboard.sym(code);
-        let keycode = common::keycode(symbol);
+        // Its repeats and its key_up keep the code it went down with, though its keysym may not.
+        let keycode = self.input.keyboard.code(code);
         let mods = self.input.keyboard.mods;
         self.shared.push(recipient, |q, id| {
             if down {
@@ -153,12 +157,8 @@ impl State {
                 q.key_up(id, keycode.to_index(), mods)
             }
         });
-        if down && !repeat {
-            self.input.keyboard.pressed(code);
-        } else if !down {
-            self.input.keyboard.released(code);
-        }
         if !down {
+            self.input.keyboard.released(code);
             return;
         }
         if keycode == makepad_key_code::KeyCode::Escape && w.popup.is_some() {
