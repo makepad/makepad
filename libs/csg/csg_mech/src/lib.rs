@@ -23,6 +23,7 @@ pub mod geom;
 pub mod hulls;
 pub mod joint;
 mod keep_out;
+pub mod kinematics;
 pub mod mass;
 pub mod runner;
 pub mod sim;

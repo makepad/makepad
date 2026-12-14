@@ -7,12 +7,15 @@
 //! * [`cpu_ref::CpuTracer`] — the CPU twin that gates the GPU.
 //! * [`env_map`] — environment-map radiance and importance sampling.
 
+pub mod bsdf;
 pub mod building;
 pub mod bvh;
 pub mod cpu_ref;
 pub mod env_map;
+pub mod exr;
 pub mod glb;
 pub mod gpu;
+pub mod lights;
 pub mod pack;
 pub mod png;
 pub mod rng;
@@ -20,7 +23,8 @@ pub mod scene;
 pub mod sky;
 
 pub use env_map::{EnvironmentFrame, EnvironmentLight, EnvironmentMap};
-pub use gpu::{DisplayCurve, RayTracer, RenderSettings, RenderStats};
+pub use gpu::{Capture, CaptureKind, DisplayCurve, RayTracer, RenderSettings, RenderStats};
+pub use lights::{Light, LightKind};
 pub use scene::{Camera, Image, Material, SceneInput, Sun};
 
 use makepad_draw::*;

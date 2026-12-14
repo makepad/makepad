@@ -212,6 +212,18 @@ pub enum BrepOp {
     /// 0): its outline swept into a prism, joined on or cut away. The moved face keeps the
     /// face's names.
     Pull { face: edges::FaceName, by: f64 },
+    /// Moves, tilts, or scales the face named `face` directly on the B-rep solid while
+    /// extending/trimming adjacent faces (and re-applying tangent blends where present).
+    TransformFace {
+        face: edges::FaceName,
+        translate: P3,
+        origin: P3,
+        axis: P3,
+        angle: f64,
+        scale: [f64; 2],
+        u: P3,
+        v: P3,
+    },
     /// Drill from each point along `dir`, to `depth` or through the body. With `on`, project
     /// the points onto that named flat face and default to its inward normal.
     Hole { kind: HoleKind, diameter: f64, depth: Option<f64>, at: Vec<P3>, dir: Option<P3>, on: Option<edges::FaceName> },

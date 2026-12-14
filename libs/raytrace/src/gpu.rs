@@ -79,6 +79,25 @@ script_mod! {
     }
     let PtLightSample = mod.draw.PtLightSample
 
+    mod.draw.PtAreaSample = struct {
+        dir: vec3
+        dist: f32
+        radiance: vec3
+        pdf: f32
+        is_delta: f32
+        valid: f32
+    }
+    let PtAreaSample = mod.draw.PtAreaSample
+
+    mod.draw.PtAreaHit = struct {
+        index: f32
+        t: f32
+        radiance: vec3
+        pdf: f32
+        hit: f32
+    }
+    let PtAreaHit = mod.draw.PtAreaHit
+
     mod.draw.PtTrace = mod.std.set_type_default() do #(DrawTrace::script_shader(vm)){
         ..mod.draw.DrawQuad
         draw_call_always: true
@@ -98,6 +117,8 @@ script_mod! {
         moment_tex: texture_2d(float)
         rejected_tex: texture_2d(float)
         env_tex: texture_2d(float)
+        area_light_tex: texture_2d(float)
+        light_tree_tex: texture_2d(float)
 
         res: uniform(vec2f)
         inv_res: uniform(vec2f)
@@ -111,6 +132,10 @@ script_mod! {
         bvh_inv: uniform(vec2f)
         mat_inv: uniform(vec2f)
         light_inv: uniform(vec2f)
+        area_light_inv: uniform(vec2f)
+        light_tree_inv: uniform(vec2f)
+        n_area_lights: uniform(0.0)
+        has_distant_lights: uniform(0.0)
         jitter: uniform(vec2f)
         seed: uniform(1.0)
         tile: uniform(vec4f)
@@ -132,6 +157,10 @@ script_mod! {
         n_nodes: uniform(0.0)
         max_bounces: uniform(8.0)
         max_diffuse: uniform(4.0)
+        max_glossy: uniform(16.0)
+        max_transmission: uniform(16.0)
+        clamp_direct: uniform(0.0)
+        clamp_indirect: uniform(0.0)
         preview_clamp: uniform(0.0)
         shadow_skin: uniform(0.0)
         // Bounds diagonal and its cached square (PackedScene, CPU twin).
@@ -246,7 +275,10 @@ script_mod! {
         fetch_attr: fn(i: u32) -> vec4 { return self.attr_tex.sample_nearest(self.tx(i, self.attr_inv)) }
         fetch_bvh: fn(i: u32) -> vec4 { return self.bvh_tex.sample_nearest(self.tx(i, self.bvh_inv)) }
         fetch_mat: fn(i: u32) -> vec4 { return self.mat_tex.sample_nearest(self.tx(i, self.mat_inv)) }
+        fetch_mat_row: fn(mi: u32, row: u32) -> vec4 { return self.fetch_mat(mi * u32(#(crate::pack::MATERIAL_ROWS as f32)) + row) }
         fetch_light: fn(i: u32) -> vec4 { return self.light_tex.sample_nearest(self.tx(i, self.light_inv)) }
+        fetch_area_light: fn(li: u32, row: u32) -> vec4 { return self.area_light_tex.sample_nearest(self.tx(li * 6u + row, self.area_light_inv)) }
+        fetch_light_tree: fn(ni: u32, row: u32) -> vec4 { return self.light_tree_tex.sample_nearest(self.tx(ni * 4u + row, self.light_tree_inv)) }
 
         hit_tie_eps: fn(t: f32) -> f32 {
             return self.scene_scale.x * 0.00001 + abs(t) * 0.000002
@@ -315,9 +347,8 @@ script_mod! {
                 if near <= far {
                     if n0.w < 0.0 {
                         let first = u32(n1.w)
-                        let count = u32(0.0 - n0.w)
-                        for k in 0..8 {
-                            if k >= count { break }
+                        let count = min(u32(0.0 - n0.w), 8u)
+                        for k in 0..count {
                             let ti = first + k
                             var do_tri = 1.0
                             if skip >= 0.0 && f32(ti) == skip { do_tri = 0.0 }
@@ -493,10 +524,22 @@ script_mod! {
                 * self.sky_strength
         }
 
-        // ---- BSDF: Lambert + GGX (height-correlated Smith), Schlick Fresnel ----
+        // ---- Principled multi-layer BSDF + anisotropic GGX VNDF + rough dielectric + SSS ----
         // cross as written: the backend builtin may fuse its products, the CPU twin does not
         cross3: fn(a: vec3, b: vec3) -> vec3 {
             return vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+        }
+        frame_tangent: fn(n: vec3, rot: f32) -> vec3 {
+            let sgn = if n.z >= 0.0 { 1.0 } else { -1.0 }
+            let a = (0.0 - 1.0) / (sgn + n.z)
+            let b = n.x * n.y * a
+            let t0 = vec3(1.0 + sgn * n.x * n.x * a, sgn * b, (0.0 - sgn) * n.x)
+            let b0 = vec3(b, sgn + n.y * n.y * a, 0.0 - n.y)
+            if abs(rot) > 0.000001 {
+                let ang = rot * 6.28318530718
+                return t0 * cos(ang) + b0 * sin(ang)
+            }
+            return t0
         }
         to_world: fn(n: vec3, l: vec3) -> vec3 {
             let sgn = if n.z >= 0.0 { 1.0 } else { -1.0 }
@@ -506,55 +549,273 @@ script_mod! {
             let bt = vec3(b, sgn + n.y * n.y * a, 0.0 - n.y)
             return t * l.x + bt * l.y + n * l.z
         }
+        to_local_rot: fn(n: vec3, t: vec3, w: vec3) -> vec3 {
+            let bt = self.cross3(n, t)
+            return vec3(dot(w, t), dot(w, bt), dot(w, n))
+        }
+        to_world_rot: fn(n: vec3, t: vec3, l: vec3) -> vec3 {
+            let bt = self.cross3(n, t)
+            return t * l.x + bt * l.y + n * l.z
+        }
         sample_cos: fn(n: vec3, r: vec2) -> vec3 {
             let rr = sqrt(r.x)
             let phi = 6.28318530718 * r.y
             return self.to_world(n, vec3(rr * cos(phi), rr * sin(phi), sqrt(max(1.0 - r.x, 0.0))))
         }
-        sample_ggx: fn(n: vec3, v: vec3, alpha: f32, r: vec2) -> vec3 {
-            let a2 = alpha * alpha
-            let ct = sqrt((1.0 - r.x) / (1.0 + (a2 - 1.0) * r.x))
+        aniso_alphas: fn(rough: f32, aniso: f32, min_r: f32) -> vec2 {
+            let r = clamp(rough, min_r, 1.0)
+            let r2 = max(r * r, 0.0009)
+            let an = clamp(aniso, 0.0, 0.99)
+            if an <= 0.0 { return vec2(r2, r2) }
+            let aspect = sqrt(1.0 - 0.9 * an)
+            return vec2(clamp(r2 / aspect, 0.0009, 1.0), clamp(r2 * aspect, 0.0009, 1.0))
+        }
+        ggx_d_aniso: fn(h: vec3, ax: f32, ay: f32) -> f32 {
+            if h.z <= 0.0 { return 0.0 }
+            let hx = h.x / ax
+            let hy = h.y / ay
+            let d = hx * hx + hy * hy + h.z * h.z
+            return 1.0 / max(3.14159265 * ax * ay * d * d, 0.000000000001)
+        }
+        ggx_g1: fn(w: vec3, ax: f32, ay: f32) -> f32 {
+            let az = abs(w.z)
+            if az <= 0.000001 { return 0.0 }
+            let tx = ax * w.x
+            let ty = ay * w.y
+            return 2.0 * az / max(az + sqrt(tx * tx + ty * ty + az * az), 0.000001)
+        }
+        ggx_lambda: fn(w: vec3, ax: f32, ay: f32) -> f32 {
+            let az = abs(w.z)
+            if az <= 0.000001 { return 1000000.0 }
+            let tx = ax * w.x
+            let ty = ay * w.y
+            return 0.5 * (sqrt(1.0 + (tx * tx + ty * ty) / (az * az)) - 1.0)
+        }
+        ggx_g2: fn(v: vec3, l: vec3, ax: f32, ay: f32) -> f32 {
+            return 1.0 / (1.0 + self.ggx_lambda(v, ax, ay) + self.ggx_lambda(l, ax, ay))
+        }
+        ggx_vis_aniso: fn(v: vec3, l: vec3, ax: f32, ay: f32) -> f32 {
+            let nv = max(abs(v.z), 0.0001)
+            let nl = max(abs(l.z), 0.0001)
+            let vtx = ax * v.x
+            let vty = ay * v.y
+            let ltx = ax * l.x
+            let lty = ay * l.y
+            let gv = nl * sqrt(vtx * vtx + vty * vty + nv * nv)
+            let gl = nv * sqrt(ltx * ltx + lty * lty + nl * nl)
+            return 0.5 / max(gv + gl, 0.000001)
+        }
+        sample_ggx_vndf: fn(v_loc: vec3, ax: f32, ay: f32, r: vec2) -> vec3 {
+            let vh = normalize(vec3(ax * v_loc.x, ay * v_loc.y, max(v_loc.z, 0.000001)))
+            let phi = 6.28318530718 * r.x
+            let z = (1.0 - r.y) * (1.0 + vh.z) - vh.z
+            let st = sqrt(clamp(1.0 - z * z, 0.0, 1.0))
+            let nh = vec3(st * cos(phi), st * sin(phi), z) + vh
+            return normalize(vec3(ax * nh.x, ay * nh.y, max(nh.z, 0.0)))
+        }
+        pdf_ggx_vndf_reflect: fn(v_loc: vec3, h_loc: vec3, ax: f32, ay: f32) -> f32 {
+            if v_loc.z <= 0.000001 || h_loc.z <= 0.0 { return 0.0 }
+            return self.ggx_g1(v_loc, ax, ay) * self.ggx_d_aniso(h_loc, ax, ay) / (4.0 * v_loc.z)
+        }
+        fresnel_schlick: fn(f0: vec3, cos_t: f32) -> vec3 {
+            let om = clamp(1.0 - cos_t, 0.0, 1.0)
+            let om5 = om * om * om * om * om
+            return f0 + (vec3(1.0, 1.0, 1.0) - f0) * om5
+        }
+        fresnel_conductor_f82: fn(f0: vec3, edge_tint: vec3, cos_t: f32) -> vec3 {
+            let mu = clamp(cos_t, 0.0, 1.0)
+            let one = vec3(1.0, 1.0, 1.0)
+            let om = 1.0 - mu
+            let om5 = om * om * om * om * om
+            let schlick = f0 + (one - f0) * om5
+            let f_at_82 = f0 + (one - f0) * 0.46266434
+            let a = f_at_82 * (one - edge_tint) * 17.651386
+            return clamp(schlick - a * (mu * om5 * om), vec3(0.0, 0.0, 0.0), one)
+        }
+        charlie_d: fn(nh: f32, rough: f32) -> f32 {
+            let r = clamp(rough, 0.07, 1.0)
+            let inv_r = 1.0 / r
+            let sin2h = max(1.0 - nh * nh, 0.0001)
+            return (2.0 + inv_r) * pow(sin2h, 0.5 * inv_r) / 6.28318530718
+        }
+        sheen_vis: fn(nv: f32, nl: f32) -> f32 {
+            return 1.0 / (4.0 * max(nv + nl - nv * nl, 0.0001))
+        }
+        sheen_albedo: fn(cos_t: f32, rough: f32) -> f32 {
+            let r = clamp(rough, 0.07, 1.0)
+            let mu = clamp(cos_t, 0.0, 1.0)
+            let grazing = pow(1.0 - mu, 1.5 + 2.0 * (1.0 - r))
+            return clamp(0.18 * r + 0.72 * grazing, 0.0, 0.95)
+        }
+        sss_alpha: fn(a: vec3) -> vec3 {
+            let c = clamp(a, vec3(0.0, 0.0, 0.0), vec3(0.999, 0.999, 0.999))
+            let ex = c * (vec3(0.0 - 5.09406, 0.0 - 5.09406, 0.0 - 5.09406) + c * (vec3(2.61188, 2.61188, 2.61188) - c * 4.31805))
+            return clamp(vec3(1.0, 1.0, 1.0) - exp(ex), vec3(0.0, 0.0, 0.0), vec3(0.999, 0.999, 0.999))
+        }
+        sample_hg: fn(dir: vec3, g_in: f32, r: vec2) -> vec3 {
+            let g = clamp(g_in, 0.0 - 0.9, 0.9)
+            var ct = 1.0 - 2.0 * r.x
+            if abs(g) >= 0.001 {
+                let sqr = (1.0 - g * g) / (1.0 - g + 2.0 * g * r.x)
+                ct = clamp((1.0 + g * g - sqr * sqr) / (2.0 * g), 0.0 - 1.0, 1.0)
+            }
             let st = sqrt(max(1.0 - ct * ct, 0.0))
             let phi = 6.28318530718 * r.y
-            let h = self.to_world(n, vec3(st * cos(phi), st * sin(phi), ct))
-            return h * (2.0 * dot(v, h)) - v
-        }
-        ggx_d: fn(nh: f32, a2: f32) -> f32 {
-            let d = nh * nh * (a2 - 1.0) + 1.0
-            return a2 / (3.14159265 * d * d)
+            return self.to_world(dir, vec3(st * cos(phi), st * sin(phi), ct))
         }
         // The GGX lobe's directional albedo E and Schlick share B, the raster's fit.
         ggx_split_sum: mod.draw.ggx_split_sum
-        // The GGX lobe scatters once: with `ms` 1 the light that bounces between microfacets comes
-        // back as 1 + f0 (1 / E - 1), E the lobe's albedo at F0 = 1 (roughness sqrt(alpha)), so
-        // rough metals keep their brightness. CPU twin: cpu_ref.rs `bsdf_eval`.
-        bsdf_eval: fn(n: vec3, v: vec3, l: vec3, kd: vec3, f0: vec3, alpha: f32, ms_on: f32) -> vec3 {
-            let h = normalize(v + l)
-            let nl = max(dot(n, l), 0.0001)
-            let nv = max(dot(n, v), 0.0001)
-            let nh = max(dot(n, h), 0.0)
+        // Returns (p_coat, p_spec, p_diff, p_sss) summing to 1.0.
+        principled_probs: fn(nv: f32, p_base: vec4, p_spec: vec4, p_rough: vec4, p_coat: vec4, p_cs: vec4, p_ss: vec4) -> vec4 {
+            let one = vec3(1.0, 1.0, 1.0)
+            let nv_c = clamp(nv, 0.0, 1.0)
+            let om = 1.0 - nv_c
+            let om5 = om * om * om * om * om
+            var coat_f = 0.0
+            if p_coat.w > 0.0 {
+                let fc = (p_cs.y - 1.0) / (p_cs.y + 1.0)
+                let f0c = clamp(fc * fc, 0.0, 1.0)
+                coat_f = p_coat.w * (f0c + (1.0 - f0c) * om5)
+            }
+            let under_coat = 1.0 - coat_f
+            let fd = (p_rough.z - 1.0) / (p_rough.z + 1.0)
+            let f0d = clamp(p_spec.xyz * clamp(fd * fd * 2.0 * p_spec.w, 0.0, 1.0), vec3(0.0, 0.0, 0.0), one)
+            let f0_mix = mix(f0d, p_base.xyz, p_base.w)
+            let fr = f0_mix + (one - f0_mix) * om5
+            let w_spec = under_coat * max(max(fr.x, fr.y), fr.z)
+            let kd = p_base.xyz * (1.0 - p_base.w)
+            let diff_luma = under_coat * max(max(kd.x, kd.y), kd.z)
+            let sss_w = clamp(p_ss.w, 0.0, 1.0)
+            let w_sss = diff_luma * sss_w
+            let w_diff = diff_luma * (1.0 - sss_w) + p_cs.z * 0.25
+            let total = coat_f + w_spec + w_diff + w_sss
+            if total <= 0.000001 { return vec4(0.0, 0.5, 0.5, 0.0) }
+            let p_c = if p_coat.w > 0.0 { clamp(coat_f / total, 0.05, 0.85) } else { 0.0 }
+            let rem = 1.0 - p_c
+            let sub_total = w_spec + w_diff + w_sss
+            if sub_total <= 0.000001 { return vec4(p_c, 0.5 * rem, 0.5 * rem, 0.0) }
+            let p_s3 = if w_sss > 0.0 { clamp(rem * (w_sss / sub_total), 0.05 * rem, 0.90 * rem) } else { 0.0 }
+            let rem2 = rem - p_s3
+            let refl_total = w_spec + w_diff
+            var p_sp = 0.5 * rem2
+            if refl_total > 0.000001 {
+                if w_diff <= 0.000001 {
+                    p_sp = rem2
+                } else {
+                    p_sp = clamp(rem2 * (w_spec / refl_total), 0.05 * rem2, 0.95 * rem2)
+                }
+            }
+            let p_df = max(rem2 - p_sp, 0.0)
+            return vec4(p_c, p_sp, p_df, p_s3)
+        }
+        principled_eval: fn(v: vec3, l: vec3, p_base: vec4, p_spec: vec4, p_rough: vec4, p_coat: vec4, p_cs: vec4, p_ss: vec4) -> vec3 {
+            if v.z <= 0.00001 || l.z <= 0.00001 { return vec3(0.0, 0.0, 0.0) }
+            let h_raw = v + l
+            if length(h_raw) <= 0.000001 { return vec3(0.0, 0.0, 0.0) }
+            let h = normalize(h_raw)
+            let nv = max(v.z, 0.0001)
+            let nl = max(l.z, 0.0001)
+            let nh = max(h.z, 0.0)
             let vh = max(dot(v, h), 0.0)
-            let a2 = alpha * alpha
-            let fr = f0 + (vec3(1.0, 1.0, 1.0) - f0) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0)
-            let gv = nl * sqrt(nv * nv * (1.0 - a2) + a2)
-            let gl = nv * sqrt(nl * nl * (1.0 - a2) + a2)
-            let vis = 0.5 / max(gv + gl, 0.000001)
-            let ms = vec3(1.0, 1.0, 1.0) + f0 * (ms_on * (1.0 / self.ggx_split_sum(nv, sqrt(alpha)).x - 1.0))
-            return kd * (vec3(1.0, 1.0, 1.0) - fr) * 0.31830988618 + fr * (self.ggx_d(nh, a2) * vis) * ms
+            let one = vec3(1.0, 1.0, 1.0)
+            let ax = p_rough.x
+            let ay = p_rough.y
+            let r_eff = sqrt(sqrt(ax * ay))
+            let d_base = self.ggx_d_aniso(h, ax, ay)
+            let vis_base = self.ggx_vis_aniso(v, l, ax, ay)
+            let e_ggx = max(self.ggx_split_sum(nv, r_eff).x, 0.05)
+            let fd = (p_rough.z - 1.0) / (p_rough.z + 1.0)
+            let f0_d = clamp(p_spec.xyz * clamp(fd * fd * 2.0 * p_spec.w, 0.0, 1.0), vec3(0.0, 0.0, 0.0), one)
+            let fr_d = self.fresnel_schlick(f0_d, vh)
+            let ms_d = one + f0_d * (p_rough.w * (1.0 / e_ggx - 1.0))
+            let surf_diff = 1.0 - clamp(p_ss.w, 0.0, 1.0)
+            var layered = p_base.xyz * (one - fr_d) * (0.31830988618 * surf_diff) + fr_d * (d_base * vis_base) * ms_d
+            if p_base.w > 0.0 {
+                let fr_m = self.fresnel_conductor_f82(p_base.xyz, p_spec.xyz, vh)
+                let ms_m = one + p_base.xyz * (p_rough.w * (1.0 / e_ggx - 1.0))
+                let base_metal = fr_m * (d_base * vis_base) * ms_m
+                layered = mix(layered, base_metal, p_base.w)
+            }
+            if p_coat.w > 0.0 {
+                let fc = (p_cs.y - 1.0) / (p_cs.y + 1.0)
+                let f0c = clamp(fc * fc, 0.0, 1.0)
+                let fc_h = f0c + (1.0 - f0c) * pow(clamp(1.0 - vh, 0.0, 1.0), 5.0)
+                let fc_v = f0c + (1.0 - f0c) * pow(clamp(1.0 - nv, 0.0, 1.0), 5.0)
+                let fc_l = f0c + (1.0 - f0c) * pow(clamp(1.0 - nl, 0.0, 1.0), 5.0)
+                let d_coat = self.ggx_d_aniso(h, p_cs.x, p_cs.x)
+                let vis_coat = self.ggx_vis_aniso(v, l, p_cs.x, p_cs.x)
+                let coat_spec = one * (p_coat.w * fc_h * d_coat * vis_coat)
+                let coat_tint = mix(one, p_coat.xyz, p_coat.w)
+                let atten = 1.0 - p_coat.w * max(fc_v, fc_l)
+                layered = layered * coat_tint * atten + coat_spec
+            }
+            if p_cs.z > 0.0 {
+                let d_s = self.charlie_d(nh, p_cs.w)
+                let v_s = self.sheen_vis(nv, nl)
+                let sheen_brdf = p_ss.xyz * (p_cs.z * d_s * v_s)
+                let e_max = max(self.sheen_albedo(nv, p_cs.w), self.sheen_albedo(nl, p_cs.w))
+                let tint_peak = max(max(p_ss.x, p_ss.y), p_ss.z)
+                let atten = clamp(1.0 - p_cs.z * tint_peak * e_max, 0.0, 1.0)
+                layered = layered * atten + sheen_brdf
+            }
+            return layered
         }
-        bsdf_pdf: fn(n: vec3, v: vec3, l: vec3, alpha: f32, ps: f32) -> f32 {
-            let h = normalize(v + l)
-            let nh = max(dot(n, h), 0.0)
-            let vh = max(dot(v, h), 0.0001)
-            let nl = max(dot(n, l), 0.0)
-            let a2 = alpha * alpha
-            return ps * self.ggx_d(nh, a2) * nh / (4.0 * vh) + (1.0 - ps) * nl * 0.31830988618
+        principled_pdf: fn(v: vec3, l: vec3, p_base: vec4, p_spec: vec4, p_rough: vec4, p_coat: vec4, p_cs: vec4, p_ss: vec4) -> f32 {
+            if v.z <= 0.00001 || l.z <= 0.00001 { return 0.0 }
+            let h_raw = v + l
+            if length(h_raw) <= 0.000001 { return 0.0 }
+            let h = normalize(h_raw)
+            let pr = self.principled_probs(v.z, p_base, p_spec, p_rough, p_coat, p_cs, p_ss)
+            var pdf = pr.z * l.z * 0.31830988618
+            if pr.y > 0.0 { pdf = pdf + pr.y * self.pdf_ggx_vndf_reflect(v, h, p_rough.x, p_rough.y) }
+            if pr.x > 0.0 { pdf = pdf + pr.x * self.pdf_ggx_vndf_reflect(v, h, p_cs.x, p_cs.x) }
+            return pdf
         }
-        spec_prob: fn(f0: vec3, kd: vec3, nv: f32) -> f32 {
-            let fr = f0 + (vec3(1.0, 1.0, 1.0) - f0) * pow(clamp(1.0 - nv, 0.0, 1.0), 5.0)
-            let lf = max(max(fr.x, fr.y), fr.z)
-            let lk = max(max(kd.x, kd.y), kd.z)
-            return clamp(lf / (lf + lk + 0.0001), 0.05, 0.95)
+        eval_rough_dielectric: fn(v: vec3, l: vec3, eta: f32, ax: f32, ay: f32, trans: f32) -> f32 {
+            if v.z <= 0.00001 || abs(l.z) <= 0.00001 { return 0.0 }
+            if l.z > 0.0 {
+                let h_raw = v + l
+                if length(h_raw) <= 0.000001 { return 0.0 }
+                let h = normalize(h_raw)
+                let vh = max(dot(v, h), 0.0)
+                let fr = self.solid_fresnel(vh, eta)
+                return fr * self.ggx_d_aniso(h, ax, ay) * self.ggx_vis_aniso(v, l, ax, ay)
+            }
+            let h_raw = vec3(0.0, 0.0, 0.0) - (v * eta + l)
+            if length(h_raw) <= 0.000001 { return 0.0 }
+            var h = normalize(h_raw)
+            if h.z < 0.0 { h = -h }
+            let vh = dot(v, h)
+            let lh = dot(l, h)
+            if vh <= 0.0 || lh >= 0.0 { return 0.0 }
+            let fr = self.solid_fresnel(vh, eta)
+            let d = self.ggx_d_aniso(h, ax, ay)
+            let g2 = self.ggx_g2(v, vec3(l.x, l.y, 0.0 - l.z), ax, ay)
+            let denom = eta * vh + lh
+            let denom2 = max(denom * denom, 0.00000001)
+            return trans * (1.0 - fr) * d * g2 * vh * (0.0 - lh) / (v.z * (0.0 - l.z) * denom2)
+        }
+        pdf_rough_dielectric: fn(v: vec3, l: vec3, eta: f32, ax: f32, ay: f32) -> f32 {
+            if v.z <= 0.00001 || abs(l.z) <= 0.00001 { return 0.0 }
+            if l.z > 0.0 {
+                let h_raw = v + l
+                if length(h_raw) <= 0.000001 { return 0.0 }
+                let h = normalize(h_raw)
+                let vh = max(dot(v, h), 0.0)
+                let fr = self.solid_fresnel(vh, eta)
+                return fr * self.pdf_ggx_vndf_reflect(v, h, ax, ay)
+            }
+            let h_raw = vec3(0.0, 0.0, 0.0) - (v * eta + l)
+            if length(h_raw) <= 0.000001 { return 0.0 }
+            var h = normalize(h_raw)
+            if h.z < 0.0 { h = -h }
+            let vh = dot(v, h)
+            let lh = dot(l, h)
+            if vh <= 0.0 || lh >= 0.0 { return 0.0 }
+            let fr = self.solid_fresnel(vh, eta)
+            let d_v = self.ggx_g1(v, ax, ay) * vh * self.ggx_d_aniso(h, ax, ay) / v.z
+            let denom = eta * vh + lh
+            return (1.0 - fr) * d_v * (0.0 - lh) / max(denom * denom, 0.00000001)
         }
         // Shader twin of scene::thin_glass_haze.
         thin_glass_haze: fn(roughness: f32) -> f32 {
@@ -627,8 +888,8 @@ script_mod! {
                 let n = normalize(self.cross3(t1.xyz - t0.xyz, t2.xyz - t0.xyz))
                 if dot(n, rd) <= 0.0 { return h }
                 // A real solid exit must survive even inside the neighbour band.
-                let m2 = self.fetch_mat(u32(t0.w) * 5u + 2u)
-                let m4 = self.fetch_mat(u32(t0.w) * 5u + 4u)
+                let m2 = self.fetch_mat_row(u32(t0.w), 2u)
+                let m4 = self.fetch_mat_row(u32(t0.w), 4u)
                 if m4.w > 0.5 && m2.y > 0.0 { return h }
                 let plane = abs(dot(n, p - t0.xyz)) / max(abs(dot(n, rd)), 0.000001)
                 tmin = max(plane, h.x) + self.ray_error(p)
@@ -664,10 +925,10 @@ script_mod! {
                 if hit.y < 0.0 { return hit }
                 let ti = u32(hit.y)
                 let t0 = self.fetch_tri(ti * 3u)
-                let m2 = self.fetch_mat(u32(t0.w) * 5u + 2u)
+                let m2 = self.fetch_mat_row(u32(t0.w), 2u)
                 if m2.y <= 0.0 { return hit }
                 if layer == 8u { break }
-                let m4 = self.fetch_mat(u32(t0.w) * 5u + 4u)
+                let m4 = self.fetch_mat_row(u32(t0.w), 4u)
                 let t1 = self.fetch_tri(ti * 3u + 1u)
                 let t2 = self.fetch_tri(ti * 3u + 2u)
                 let ng = normalize(self.cross3(t1.xyz - t0.xyz, t2.xyz - t0.xyz))
@@ -691,6 +952,381 @@ script_mod! {
             if v.x != v.x || v.y != v.y || v.z != v.z { return 0.0 }
             if abs(v.x) >= 1000000000000000000000000000000.0 || abs(v.y) >= 1000000000000000000000000000000.0 || abs(v.z) >= 1000000000000000000000000000000.0 { return 0.0 }
             return 1.0
+        }
+        clamp_contrib: fn(c: vec3, lim: f32) -> vec3 {
+            if lim <= 0.0 { return c }
+            let pk = max(max(c.x, c.y), c.z)
+            if self.finite3(c) > 0.5 && pk > lim { return c * (lim / pk) }
+            return c
+        }
+        // ---- analytical studio lights & spatial Light Tree (lights.rs twin) ----
+        light_node_importance: fn(ni: u32, p: vec3, n: vec3) -> f32 {
+            let n0 = self.fetch_light_tree(ni, 0u)
+            if n0.w <= 0.0 { return 0.0 }
+            let n1 = self.fetch_light_tree(ni, 1u)
+            let n2 = self.fetch_light_tree(ni, 2u)
+            let center = (n0.xyz + n1.xyz) * 0.5
+            let extent = (n1.xyz - n0.xyz) * 0.5
+            let r2 = dot(extent, extent)
+            let to_c = center - p
+            let d2 = dot(to_c, to_c)
+            let dist_sq = max(max(d2, r2 * 0.25), 0.0001)
+            var dir = n
+            if d2 > 0.00000001 { dir = to_c / sqrt(d2) }
+            let sin_u = sqrt(min(r2 / max(d2, r2 + 0.000001), 1.0))
+            let cos_i = clamp(dot(n, dir) + sin_u, 0.05, 1.0)
+            var cos_e = 1.0
+            if n1.w > (0.0 - 0.99) {
+                let emit_cos = dot(vec3(0.0, 0.0, 0.0) - dir, n2.xyz) + sin_u
+                if emit_cos >= n1.w - 0.1 { cos_e = clamp(emit_cos, 0.05, 1.0) } else { cos_e = 0.02 }
+            }
+            return n0.w * cos_i * cos_e / dist_sq
+        }
+        sample_light_tree: fn(p: vec3, n: vec3, u_in: f32) -> vec2 {
+            var idx = 0u
+            var pdf = 1.0
+            var u = u_in
+            let max_steps = 24u
+            for step in 0..max_steps {
+                let n2 = self.fetch_light_tree(idx, 2u)
+                if n2.w < 0.0 {
+                    let li = floor((0.0 - n2.w) - 1.0 + 0.5)
+                    return vec2(li, pdf)
+                }
+                let n3 = self.fetch_light_tree(idx, 3u)
+                let li = u32(n2.w + 0.5)
+                let ri = u32(n3.x + 0.5)
+                let wl = self.light_node_importance(li, p, n)
+                let wr = self.light_node_importance(ri, p, n)
+                let sum = wl + wr
+                var pl = 0.5
+                if sum > 0.0 { pl = clamp(wl / sum, 0.02, 0.98) }
+                if u < pl {
+                    u = clamp(u / pl, 0.0, 0.99999994)
+                    pdf = pdf * pl
+                    idx = li
+                } else {
+                    let pr = 1.0 - pl
+                    u = clamp((u - pl) / pr, 0.0, 0.99999994)
+                    pdf = pdf * pr
+                    idx = ri
+                }
+            }
+            return vec2(0.0, pdf)
+        }
+        pdf_light_tree: fn(p: vec3, n: vec3, li: u32) -> f32 {
+            let r5 = self.fetch_area_light(li, 5u)
+            let trail = u32(r5.y + 0.5)
+            let depth = min(u32(r5.z + 0.5), 24u)
+            var idx = 0u
+            var pdf = 1.0
+            for bit in 0..depth {
+                let n2 = self.fetch_light_tree(idx, 2u)
+                if n2.w < 0.0 { break }
+                let n3 = self.fetch_light_tree(idx, 3u)
+                let l_idx = u32(n2.w + 0.5)
+                let r_idx = u32(n3.x + 0.5)
+                let wl = self.light_node_importance(l_idx, p, n)
+                let wr = self.light_node_importance(r_idx, p, n)
+                let sum = wl + wr
+                var pl = 0.5
+                if sum > 0.0 { pl = clamp(wl / sum, 0.02, 0.98) }
+                if ((trail >> bit) & 1u) != 0u {
+                    pdf = pdf * (1.0 - pl)
+                    idx = r_idx
+                } else {
+                    pdf = pdf * pl
+                    idx = l_idx
+                }
+            }
+            return pdf
+        }
+        spread_atten: fn(cos_l: f32, cos_spread: f32, inv_spread: f32) -> f32 {
+            if inv_spread <= 0.0 { return 1.0 }
+            let t = clamp((cos_l - cos_spread) * inv_spread, 0.0, 1.0)
+            return t * t * (3.0 - 2.0 * t)
+        }
+        spherical_rect_sa: fn(p: vec3, pos: vec3, u_ax: vec3, v_ax: vec3) -> f32 {
+            let exl = length(u_ax)
+            let eyl = length(v_ax)
+            if exl <= 0.0000001 || eyl <= 0.0000001 { return 0.0 }
+            let x = u_ax / exl
+            let y = v_ax / eyl
+            let z = self.cross3(x, y)
+            let s0 = pos - u_ax * 0.5 - v_ax * 0.5
+            let d = s0 - p
+            var z0 = dot(d, z)
+            if z0 > 0.0 { z0 = 0.0 - z0 }
+            if abs(z0) <= 0.000001 { return 0.0 }
+            let x0 = dot(d, x)
+            let y0 = dot(d, y)
+            let x1 = x0 + exl
+            let y1 = y0 + eyl
+            let v00 = vec3(x0, y0, z0)
+            let v01 = vec3(x0, y1, z0)
+            let v10 = vec3(x1, y0, z0)
+            let v11 = vec3(x1, y1, z0)
+            let n0 = normalize(self.cross3(v00, v10))
+            let n1 = normalize(self.cross3(v10, v11))
+            let n2 = normalize(self.cross3(v11, v01))
+            let n3 = normalize(self.cross3(v01, v00))
+            let g0 = acos(clamp(0.0 - dot(n0, n1), 0.0 - 1.0, 1.0))
+            let g1 = acos(clamp(0.0 - dot(n1, n2), 0.0 - 1.0, 1.0))
+            let g2 = acos(clamp(0.0 - dot(n2, n3), 0.0 - 1.0, 1.0))
+            let g3 = acos(clamp(0.0 - dot(n3, n0), 0.0 - 1.0, 1.0))
+            return max(g0 + g1 + g2 + g3 - 6.28318530718, 0.0)
+        }
+        sample_spherical_rect: fn(p: vec3, pos: vec3, u_ax: vec3, v_ax: vec3, r: vec2) -> vec4 {
+            let exl = length(u_ax)
+            let eyl = length(v_ax)
+            if exl <= 0.0000001 || eyl <= 0.0000001 { return vec4(0.0, 0.0, 0.0, 0.0 - 1.0) }
+            let x = u_ax / exl
+            let y = v_ax / eyl
+            var z = self.cross3(x, y)
+            let s0 = pos - u_ax * 0.5 - v_ax * 0.5
+            let d = s0 - p
+            var z0 = dot(d, z)
+            if z0 > 0.0 {
+                z = vec3(0.0, 0.0, 0.0) - z
+                z0 = 0.0 - z0
+            }
+            if abs(z0) <= 0.000001 { return vec4(0.0, 0.0, 0.0, 0.0 - 1.0) }
+            let x0 = dot(d, x)
+            let y0 = dot(d, y)
+            let x1 = x0 + exl
+            let y1 = y0 + eyl
+            let z0_sq = z0 * z0
+            let v00 = vec3(x0, y0, z0)
+            let v01 = vec3(x0, y1, z0)
+            let v10 = vec3(x1, y0, z0)
+            let v11 = vec3(x1, y1, z0)
+            let n0 = normalize(self.cross3(v00, v10))
+            let n1 = normalize(self.cross3(v10, v11))
+            let n2 = normalize(self.cross3(v11, v01))
+            let n3 = normalize(self.cross3(v01, v00))
+            let g0 = acos(clamp(0.0 - dot(n0, n1), 0.0 - 1.0, 1.0))
+            let g1 = acos(clamp(0.0 - dot(n1, n2), 0.0 - 1.0, 1.0))
+            let g2 = acos(clamp(0.0 - dot(n2, n3), 0.0 - 1.0, 1.0))
+            let g3 = acos(clamp(0.0 - dot(n3, n0), 0.0 - 1.0, 1.0))
+            let sa = g0 + g1 + g2 + g3 - 6.28318530718
+            if sa <= 0.000001 || sa != sa { return vec4(0.0, 0.0, 0.0, 0.0 - 1.0) }
+            let b0 = n0.z
+            let b1 = n2.z
+            let b0_sq = b0 * b0
+            let k = 6.28318530718 - g2 - g3
+            let au = r.x * sa + k
+            let sin_au = sin(au)
+            let denom = if sin_au >= 0.0 { max(sin_au, 0.0000001) } else { min(sin_au, 0.0 - 0.0000001) }
+            let fu = (cos(au) * b0 - b1) / denom
+            var cu = 1.0 / sqrt(fu * fu + b0_sq)
+            if fu < 0.0 { cu = 0.0 - cu }
+            cu = clamp(cu, 0.0 - 1.0, 1.0)
+            let xu = clamp((0.0 - cu * z0) / sqrt(max(1.0 - cu * cu, 0.0000001)), x0, x1)
+            let d_sub = sqrt(xu * xu + z0_sq)
+            let h0 = y0 / sqrt(d_sub * d_sub + y0 * y0)
+            let h1 = y1 / sqrt(d_sub * d_sub + y1 * y1)
+            let hv = h0 + r.y * (h1 - h0)
+            let hv2 = hv * hv
+            var yv = y1
+            if hv2 < 0.999999 { yv = clamp((hv * d_sub) / sqrt(1.0 - hv2), y0, y1) }
+            let pt = p + x * xu + y * yv + z * z0
+            return vec4(pt, sa)
+        }
+        sample_area_light: fn(li: u32, p: vec3, r: vec2) -> PtAreaSample {
+            let r0 = self.fetch_area_light(li, 0u)
+            let r1 = self.fetch_area_light(li, 1u)
+            let r2 = self.fetch_area_light(li, 2u)
+            let r3 = self.fetch_area_light(li, 3u)
+            let r4 = self.fetch_area_light(li, 4u)
+            let r5 = self.fetch_area_light(li, 5u)
+            let kind = u32(r0.w + 0.5)
+            let flags = u32(r5.x + 0.5)
+            let two_sided = (flags & 1u) != 0u
+            let tmax = self.scene_scale.x * 5000000.0
+            let zero = vec3(0.0, 0.0, 0.0)
+            if kind == 0u {
+                let sr = self.sample_spherical_rect(p, r0.xyz, r1.xyz, r2.xyz, r)
+                var lp = r0.xyz + r1.xyz * (r.x - 0.5) + r2.xyz * (r.y - 0.5)
+                if sr.w > 0.0 { lp = sr.xyz }
+                let to_l = lp - p
+                let dist = length(to_l)
+                if dist <= 0.00001 { return PtAreaSample(dir: zero dist: 0.0 radiance: zero pdf: 0.0 is_delta: 0.0 valid: 0.0) }
+                let dir = to_l / dist
+                let raw_cos = dot(r3.xyz, zero - dir)
+                let cos_l = if two_sided { abs(raw_cos) } else { raw_cos }
+                if cos_l <= 0.00001 { return PtAreaSample(dir: zero dist: 0.0 radiance: zero pdf: 0.0 is_delta: 0.0 valid: 0.0) }
+                let atten = self.spread_atten(cos_l, r3.w, r4.w)
+                if atten <= 0.0 { return PtAreaSample(dir: zero dist: 0.0 radiance: zero pdf: 0.0 is_delta: 0.0 valid: 0.0) }
+                let pdf = if sr.w > 0.0 { 1.0 / sr.w } else { (dist * dist) / max(cos_l * r1.w, 0.000000000001) }
+                return PtAreaSample(dir: dir dist: dist radiance: r4.xyz * atten pdf: pdf is_delta: 0.0 valid: 1.0)
+            }
+            if kind == 1u {
+                let rr = sqrt(r.x) * r2.w
+                let phi = 6.28318530718 * r.y
+                let lp = r0.xyz + self.to_world(r3.xyz, vec3(rr * cos(phi), rr * sin(phi), 0.0))
+                let to_l = lp - p
+                let dist = length(to_l)
+                if dist <= 0.00001 { return PtAreaSample(dir: zero dist: 0.0 radiance: zero pdf: 0.0 is_delta: 0.0 valid: 0.0) }
+                let dir = to_l / dist
+                let raw_cos = dot(r3.xyz, zero - dir)
+                let cos_l = if two_sided { abs(raw_cos) } else { raw_cos }
+                if cos_l <= 0.00001 { return PtAreaSample(dir: zero dist: 0.0 radiance: zero pdf: 0.0 is_delta: 0.0 valid: 0.0) }
+                let atten = self.spread_atten(cos_l, r3.w, r4.w)
+                if atten <= 0.0 { return PtAreaSample(dir: zero dist: 0.0 radiance: zero pdf: 0.0 is_delta: 0.0 valid: 0.0) }
+                let pdf = (dist * dist) / max(cos_l * r1.w, 0.000000000001)
+                return PtAreaSample(dir: dir dist: dist radiance: r4.xyz * atten pdf: pdf is_delta: 0.0 valid: 1.0)
+            }
+            if kind == 2u {
+                let to_c = r0.xyz - p
+                let d2 = dot(to_c, to_c)
+                let d = sqrt(d2)
+                if d <= 0.00001 { return PtAreaSample(dir: zero dist: 0.0 radiance: zero pdf: 0.0 is_delta: 0.0 valid: 0.0) }
+                if r2.w <= 0.00001 || d <= r2.w * 1.001 {
+                    return PtAreaSample(dir: to_c / d dist: d radiance: r4.xyz / max(d2, 0.000001) pdf: 1.0 is_delta: 1.0 valid: 1.0)
+                }
+                let sin_max2 = min(r2.w * r2.w / d2, 0.999999)
+                let cos_max = sqrt(max(1.0 - sin_max2, 0.0))
+                let cos_t = 1.0 - r.x * (1.0 - cos_max)
+                let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0))
+                let phi = 6.28318530718 * r.y
+                let dir = normalize(self.to_world(to_c / d, vec3(sin_t * cos(phi), sin_t * sin(phi), cos_t)))
+                let b_term = d * cos_t
+                let disc = max(r2.w * r2.w - d2 * (1.0 - cos_t * cos_t), 0.0)
+                let dist = max(b_term - sqrt(disc), 0.00001)
+                let pdf = 1.0 / max(6.28318530718 * (1.0 - cos_max), 0.000000001)
+                return PtAreaSample(dir: dir dist: dist radiance: r4.xyz pdf: pdf is_delta: 0.0 valid: 1.0)
+            }
+            if kind == 3u {
+                var lp = r0.xyz
+                if r2.w > 0.00001 {
+                    let rr = sqrt(r.x) * r2.w
+                    let phi = 6.28318530718 * r.y
+                    lp = r0.xyz + self.to_world(r3.xyz, vec3(rr * cos(phi), rr * sin(phi), 0.0))
+                }
+                let to_l = lp - p
+                let d2 = dot(to_l, to_l)
+                let dist = sqrt(d2)
+                if dist <= 0.00001 { return PtAreaSample(dir: zero dist: 0.0 radiance: zero pdf: 0.0 is_delta: 0.0 valid: 0.0) }
+                let dir = to_l / dist
+                let cos_spot = dot(r3.xyz, zero - dir)
+                if cos_spot <= r3.w { return PtAreaSample(dir: zero dist: 0.0 radiance: zero pdf: 0.0 is_delta: 0.0 valid: 0.0) }
+                let f0 = clamp((cos_spot - r3.w) / max(r4.w - r3.w, 0.0001), 0.0, 1.0)
+                let falloff = f0 * f0 * (3.0 - 2.0 * f0)
+                return PtAreaSample(dir: dir dist: dist radiance: r4.xyz * (falloff / max(d2, 0.000001)) pdf: 1.0 is_delta: 1.0 valid: 1.0)
+            }
+            let cos_max = r3.w
+            let cos_t = 1.0 - r.x * (1.0 - cos_max)
+            let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0))
+            let phi = 6.28318530718 * r.y
+            let dir = normalize(self.to_world(r3.xyz, vec3(sin_t * cos(phi), sin_t * sin(phi), cos_t)))
+            return PtAreaSample(dir: dir dist: tmax radiance: r4.xyz pdf: r4.w is_delta: 0.0 valid: 1.0)
+        }
+        intersect_area_lights: fn(ro: vec3, rd: vec3, tmax: f32, is_cam: f32, pdf_orig: vec3) -> PtAreaHit {
+            var best = PtAreaHit(index: 0.0 t: tmax radiance: vec3(0.0, 0.0, 0.0) pdf: 0.0 hit: 0.0)
+            let n_al = min(u32(self.n_area_lights), 128u)
+            for idx in 0..n_al {
+                let r5 = self.fetch_area_light(idx, 5u)
+                let flags = u32(r5.x + 0.5)
+                if is_cam > 0.5 && (flags & 2u) == 0u { continue }
+                if is_cam < 0.5 && (flags & 4u) == 0u { continue }
+                let r0 = self.fetch_area_light(idx, 0u)
+                let kind = u32(r0.w + 0.5)
+                let two_sided = (flags & 1u) != 0u
+                if kind == 0u {
+                    let r3 = self.fetch_area_light(idx, 3u)
+                    let denom = dot(r3.xyz, rd)
+                    if abs(denom) <= 0.000001 { continue }
+                    if !two_sided && denom >= 0.0 { continue }
+                    let t = dot(r0.xyz - ro, r3.xyz) / denom
+                    if t <= 0.00001 || t >= best.t { continue }
+                    let r1 = self.fetch_area_light(idx, 1u)
+                    let r2 = self.fetch_area_light(idx, 2u)
+                    let hit_p = ro + rd * t
+                    let rel = hit_p - r0.xyz
+                    let cu = dot(rel, r1.xyz) / dot(r1.xyz, r1.xyz)
+                    let cv = dot(rel, r2.xyz) / dot(r2.xyz, r2.xyz)
+                    if abs(cu) <= 0.5 && abs(cv) <= 0.5 {
+                        let r4 = self.fetch_area_light(idx, 4u)
+                        let cos_l = if two_sided { abs(0.0 - denom) } else { 0.0 - denom }
+                        let atten = self.spread_atten(cos_l, r3.w, r4.w)
+                        if atten > 0.0 {
+                            let sa = self.spherical_rect_sa(pdf_orig, r0.xyz, r1.xyz, r2.xyz)
+                            let dp = length(hit_p - pdf_orig)
+                            let pdf = if sa > 0.000001 { 1.0 / sa } else { (dp * dp) / max(cos_l * r1.w, 0.000000000001) }
+                            best = PtAreaHit(index: f32(idx) t: t radiance: r4.xyz * atten pdf: pdf hit: 1.0)
+                        }
+                    }
+                } else if kind == 1u {
+                    let r3 = self.fetch_area_light(idx, 3u)
+                    let denom = dot(r3.xyz, rd)
+                    if abs(denom) <= 0.000001 { continue }
+                    if !two_sided && denom >= 0.0 { continue }
+                    let t = dot(r0.xyz - ro, r3.xyz) / denom
+                    if t <= 0.00001 || t >= best.t { continue }
+                    let r2 = self.fetch_area_light(idx, 2u)
+                    let hit_p = ro + rd * t
+                    let rel = hit_p - r0.xyz
+                    if dot(rel, rel) <= r2.w * r2.w {
+                        let r1 = self.fetch_area_light(idx, 1u)
+                        let r4 = self.fetch_area_light(idx, 4u)
+                        let cos_l = if two_sided { abs(0.0 - denom) } else { 0.0 - denom }
+                        let atten = self.spread_atten(cos_l, r3.w, r4.w)
+                        if atten > 0.0 {
+                            let dp = length(hit_p - pdf_orig)
+                            let pdf = (dp * dp) / max(cos_l * r1.w, 0.000000000001)
+                            best = PtAreaHit(index: f32(idx) t: t radiance: r4.xyz * atten pdf: pdf hit: 1.0)
+                        }
+                    }
+                } else if kind == 2u {
+                    let r2 = self.fetch_area_light(idx, 2u)
+                    if r2.w <= 0.00001 { continue }
+                    let oc = ro - r0.xyz
+                    let b_val = dot(oc, rd)
+                    let c_val = dot(oc, oc) - r2.w * r2.w
+                    let disc = b_val * b_val - c_val
+                    if disc <= 0.0 { continue }
+                    let t = (0.0 - b_val) - sqrt(disc)
+                    if t <= 0.00001 || t >= best.t { continue }
+                    let r4 = self.fetch_area_light(idx, 4u)
+                    let dv = pdf_orig - r0.xyz
+                    let d2 = dot(dv, dv)
+                    let sin_max2 = min(r2.w * r2.w / max(d2, 0.000001), 0.999999)
+                    let cos_max = sqrt(max(1.0 - sin_max2, 0.0))
+                    let pdf = 1.0 / max(6.28318530718 * (1.0 - cos_max), 0.000000001)
+                    best = PtAreaHit(index: f32(idx) t: t radiance: r4.xyz pdf: pdf hit: 1.0)
+                }
+            }
+            return best
+        }
+        area_light_prob: fn() -> f32 {
+            if self.n_area_lights < 0.5 { return 0.0 }
+            let env_active = self.env_on > 0.5 || self.uniform_sky > 0.0 || self.sky_strength > 0.0
+            if !env_active { return 1.0 }
+            return 0.8
+        }
+        eval_distant_lights: fn(rd: vec3, is_cam: f32, no_mis: f32, prev_pt: vec3, prev_ng: vec3, prev_pdf: f32) -> vec3 {
+            var sum = vec3(0.0, 0.0, 0.0)
+            let n_al = min(u32(self.n_area_lights), 128u)
+            let p_al = self.area_light_prob()
+            for idx in 0..n_al {
+                let r0 = self.fetch_area_light(idx, 0u)
+                if u32(r0.w + 0.5) != 4u { continue }
+                let r5 = self.fetch_area_light(idx, 5u)
+                let flags = u32(r5.x + 0.5)
+                if is_cam > 0.5 && (flags & 2u) == 0u { continue }
+                if is_cam < 0.5 && (flags & 4u) == 0u { continue }
+                let r3 = self.fetch_area_light(idx, 3u)
+                if dot(rd, r3.xyz) >= r3.w {
+                    let r4 = self.fetch_area_light(idx, 4u)
+                    var w = 1.0
+                    if no_mis < 0.5 {
+                        let pl = p_al * self.pdf_light_tree(prev_pt, prev_ng, idx) * r4.w
+                        w = prev_pdf * prev_pdf / (prev_pdf * prev_pdf + pl * pl)
+                    }
+                    sum = sum + r4.xyz * w
+                }
+            }
+            return sum
         }
         sun_sample: fn(r: vec2) -> vec3 {
             let ct = 1.0 - r.x * (1.0 - self.sun_dir.w)
@@ -726,9 +1362,31 @@ script_mod! {
             return clamp(floor(vec2(u, v) * self.env_size), vec2(0.0, 0.0), self.env_size - vec2(1.0, 1.0))
         }
         env_radiance: fn(d_world: vec3) -> vec3 {
-            let ij = self.env_texel(self.env_to_map(d_world))
-            let index = u32(ij.y) * u32(self.env_size.x) + u32(ij.x)
-            return self.fetch_env(index).xyz * self.env_strength
+            let d = self.env_to_map(d_world)
+            let u = 0.5 + atan2(d.x, 0.0 - d.z) / 6.28318530718
+            let v = acos(clamp(d.y, 0.0 - 1.0, 1.0)) / 3.14159265359
+            let wf = self.env_size.x
+            let hf = self.env_size.y
+            let w = u32(wf)
+            let fx = u * wf - 0.5
+            let fy = v * hf - 0.5
+            let i0f = floor(fx)
+            let j0f = floor(fy)
+            let tx = clamp(fx - i0f, 0.0, 1.0)
+            let ty = clamp(fy - j0f, 0.0, 1.0)
+            let ix0f = i0f - floor(i0f / wf) * wf
+            let ix0 = u32(clamp(ix0f, 0.0, wf - 1.0))
+            var ix1 = ix0 + 1u
+            if ix1 >= w { ix1 = 0u }
+            let iy0 = u32(clamp(j0f, 0.0, hf - 1.0))
+            let iy1 = u32(clamp(j0f + 1.0, 0.0, hf - 1.0))
+            let c00 = self.fetch_env(iy0 * w + ix0).xyz
+            let c10 = self.fetch_env(iy0 * w + ix1).xyz
+            let c01 = self.fetch_env(iy1 * w + ix0).xyz
+            let c11 = self.fetch_env(iy1 * w + ix1).xyz
+            let top = mix(c00, c10, tx)
+            let bot = mix(c01, c11, tx)
+            return mix(top, bot, ty) * self.env_strength
         }
         env_solid_angle_pdf: fn(probability: f32, sin_theta: f32) -> f32 {
             if sin_theta <= 0.0 { return 0.0 }
@@ -863,7 +1521,9 @@ script_mod! {
                 if dot(rd, self.world_up.xyz) < 0.0 { return l }
                 return vec3(0.0, 0.0, 0.0)
             }
-            let pe = self.sky_pdf(rd)
+            let p_env = 1.0 - self.area_light_prob()
+            if p_env <= 0.0 { return l }
+            let pe = self.sky_pdf(rd) * p_env
             return l * (prev_pdf * prev_pdf / (prev_pdf * prev_pdf + pe * pe))
         }
         // Straight NEE ignores bending, counts every solid interface, and
@@ -886,7 +1546,8 @@ script_mod! {
                 previous_glass_normal = normalize(self.cross3(t1.xyz - t0.xyz, t2.xyz - t0.xyz))
             }
             // One final fixed iteration verifies escape after eight glass hits.
-            for layer in 0..9 {
+            let max_layers = 9u
+            for layer in 0..max_layers {
                 // A front-facing certain blocker ends the ray at once. Exact: the walk below ends
                 // dark at it in every order. The margins keep the skin, the near band and the
                 // light's own end (tmax shrinks by a ray error a hop) as the walk has them.
@@ -905,8 +1566,9 @@ script_mod! {
                 let t0 = self.fetch_tri(ti * 3u)
                 let t1 = self.fetch_tri(ti * 3u + 1u)
                 let t2 = self.fetch_tri(ti * 3u + 2u)
-                let m2 = self.fetch_mat(u32(t0.w) * 5u + 2u)
-                let m4 = self.fetch_mat(u32(t0.w) * 5u + 4u)
+                let m2 = self.fetch_mat_row(u32(t0.w), 2u)
+                let m4 = self.fetch_mat_row(u32(t0.w), 4u)
+                let m6 = self.fetch_mat_row(u32(t0.w), 6u)
                 let solid = m4.w > 0.5 && m2.y > 0.0
                 // Self-occlusion skin: a blocker within `shadow_skin` of the
                 // ORIGINAL surface is a stacked construction layer of the same
@@ -925,9 +1587,23 @@ script_mod! {
                     }
                     continue
                 }
-                let m0 = self.fetch_mat(u32(t0.w) * 5u)
+                let m0 = self.fetch_mat_row(u32(t0.w), 0u)
                 let material_class = self.material_class(m2)
-                if material_class < 0.5 { return vec4(0.0, 0.0, 0.0, 0.0) }
+                if material_class < 0.5 && m6.z >= 1.0 { return vec4(0.0, 0.0, 0.0, 0.0) }
+                if material_class < 0.5 {
+                    ng = normalize(self.cross3(t1.xyz - t0.xyz, t2.xyz - t0.xyz))
+                    let w0a = 1.0 - h.z - h.w
+                    p = t0.xyz * w0a + t1.xyz * h.z + t2.xyz * h.w
+                    skip = h.y
+                    travelled = travelled + h.x
+                    tr = tr * (1.0 - clamp(m6.z, 0.0, 1.0))
+                    if tr.x + tr.y + tr.z <= 0.0 { return vec4(0.0, 0.0, 0.0, 0.0) }
+                    if tmax < self.scene_scale.x * 2500000.0 {
+                        tmax = tmax - h.x - self.ray_error(p)
+                        if tmax <= 0.0 { return vec4(tr, 0.0) }
+                    }
+                    continue
+                }
                 ng = normalize(self.cross3(t1.xyz - t0.xyz, t2.xyz - t0.xyz))
                 let paired_back_face = previous_glass_material == t0.w && h.x < self.scene_scale.x * 0.0001 && dot(previous_glass_normal, ng) < -0.9
                 let w0 = 1.0 - h.z - h.w
@@ -949,7 +1625,13 @@ script_mod! {
                     if !front {
                         tr = tr * self.medium_transmittance(m4.xyz, length(p - segment_start))
                     }
-                    tr = tr * (m2.y * (1.0 - self.solid_fresnel(abs(dot(ng, -rd)), eta)))
+                    let m13_s = self.fetch_mat_row(u32(t0.w), 13u)
+                    var rough_atten = 1.0
+                    if m13_s.z > 0.005 {
+                        let rs = clamp((m13_s.z - 0.005) / 0.5, 0.0, 1.0)
+                        rough_atten = 1.0 - 0.5 * rs * rs * (3.0 - 2.0 * rs)
+                    }
+                    tr = tr * (m2.y * rough_atten * (1.0 - self.solid_fresnel(abs(dot(ng, -rd)), eta)))
                     previous_glass_material = -1.0
                 } else {
                     var tint = m0.xyz
@@ -959,7 +1641,7 @@ script_mod! {
                         let a2 = self.fetch_attr(ti * 4u + 2u)
                         let a3 = self.fetch_attr(ti * 4u + 3u)
                         let uv = vec2(a0.w, a1.w) * w0 + vec2(a2.w, a3.x) * h.z + vec2(a3.y, a3.z) * h.w
-                        let m3 = self.fetch_mat(u32(t0.w) * 5u + 3u)
+                        let m3 = self.fetch_mat_row(u32(t0.w), 3u)
                         let tc = self.atlas_tex.sample_nearest(m3.xy + fract(uv) * m3.zw).xyz
                         tint = tint * pow(tc, vec3(2.2, 2.2, 2.2))
                     }
@@ -1045,7 +1727,7 @@ script_mod! {
                     return PtLightSample.new(nn * 0.5 + vec3(0.5, 0.5, 0.5))
                 }
                 let mid = u32(self.fetch_tri(u32(hit.y) * 3u).w)
-                return PtLightSample.new(self.fetch_mat(mid * 5u).xyz)
+                return PtLightSample.new(self.fetch_mat_row(mid, 0u).xyz)
             }
             // Primary parity with the raster pane (CPU twin agrees): the
             // camera ray passes through one-sided backfaces exactly as
@@ -1063,8 +1745,8 @@ script_mod! {
                 let sk2 = self.fetch_tri(skt * 3u + 2u)
                 let skn = self.cross3(sk1.xyz - sk0.xyz, sk2.xyz - sk0.xyz)
                 if dot(skn, rd) < 0.0 { break }
-                let skm = self.fetch_mat(u32(sk0.w) * 5u + 2u)
-                let skm4 = self.fetch_mat(u32(sk0.w) * 5u + 4u)
+                let skm = self.fetch_mat_row(u32(sk0.w), 2u)
+                let skm4 = self.fetch_mat_row(u32(sk0.w), 4u)
                 if skm.w > 0.5 || (skm4.w > 0.5 && skm.y > 0.0) { break }
                 let skw = 1.0 - hit.z - hit.w
                 let skp = sk0.xyz * skw + sk1.xyz * hit.z + sk2.xyz * hit.w
@@ -1075,21 +1757,47 @@ script_mod! {
             var lsum = vec3(0.0, 0.0, 0.0)
             var far = vec4(0.0, 0.0, 0.0, 0.0)
             var prev_pdf = 0.0
+            var prev_pt = ro
+            var prev_ng = vec3(0.0, 0.0, 0.0)
             var delta = 1.0
             // Distance from the last scattering vertex to the ray origin through windows,
             // so an emitter hit weighs its MIS from that vertex, as its NEE did.
             var carry = 0.0
             var ndiff = 0.0
-            var nb = u32(self.max_bounces)
+            var nglossy = 0.0
+            var ntrans = 0.0
+            var nb = min(u32(self.max_bounces), 32u)
             if self.debug_mode > 7.5 && self.debug_mode < 8.5 { nb = 1u }
-            for b in 0..16 {
-                if b >= nb { break }
+            for b in 0..nb {
                 if hit.y < -1.5 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
                 if self.debug_mode > 5.5 && f32(b) == self.dbg_b {
                     return PtLightSample.new(vec3(hit.y + 1000.0, hit.x, tp.x))
                 }
+                let lim_hit = if b <= 1u { self.clamp_direct } else { self.clamp_indirect }
+                let lim_nee = if b == 0u { self.clamp_direct } else { self.clamp_indirect }
+                if self.n_area_lights > 0.5 {
+                    let t_geo = if hit.y >= 0.0 { hit.x } else { self.scene_scale.x * 5000000.0 }
+                    let is_cam = if b == 0u { 1.0 } else { 0.0 }
+                    let pdf_orig = if carry > 0.0 { prev_pt } else { ro }
+                    let lhit = self.intersect_area_lights(ro, rd, t_geo, is_cam, pdf_orig)
+                    if lhit.hit > 0.5 {
+                        var w_al = 1.0
+                        if delta < 0.5 && self.brute < 0.5 && b > 0u {
+                            let pl = self.area_light_prob() * self.pdf_light_tree(prev_pt, prev_ng, u32(lhit.index + 0.5)) * lhit.pdf
+                            w_al = prev_pdf * prev_pdf / (prev_pdf * prev_pdf + pl * pl)
+                        }
+                        lsum = lsum + self.clamp_contrib(tp * lhit.radiance * w_al, lim_hit)
+                        break
+                    }
+                }
                 if hit.y < 0.0 {
-                    lsum = lsum + tp * self.escape(rd, prev_pdf, delta)
+                    var esc = self.escape(rd, prev_pdf, delta)
+                    if self.has_distant_lights > 0.5 {
+                        let is_cam = if b == 0u { 1.0 } else { 0.0 }
+                        let no_mis = if delta > 0.5 || self.brute > 0.5 || b == 0u { 1.0 } else { 0.0 }
+                        esc = esc + self.eval_distant_lights(rd, is_cam, no_mis, prev_pt, prev_ng, prev_pdf)
+                    }
+                    lsum = lsum + self.clamp_contrib(tp * esc, lim_hit)
                     break
                 }
                 let ti = u32(hit.y)
@@ -1109,10 +1817,17 @@ script_mod! {
                 var ns = normalize(a0.xyz * w0 + a1.xyz * hit.z + a2.xyz * hit.w)
                 let uv = vec2(a0.w, a1.w) * w0 + vec2(a2.w, a3.x) * hit.z + vec2(a3.y, a3.z) * hit.w
                 let mi = u32(t0.w)
-                let m0 = self.fetch_mat(mi * 5u)
-                let m1 = self.fetch_mat(mi * 5u + 1u)
-                let m2 = self.fetch_mat(mi * 5u + 2u)
-                let m4 = self.fetch_mat(mi * 5u + 4u)
+                let m0 = self.fetch_mat_row(mi, 0u)
+                let m1 = self.fetch_mat_row(mi, 1u)
+                let m2 = self.fetch_mat_row(mi, 2u)
+                let m4 = self.fetch_mat_row(mi, 4u)
+                let m5 = self.fetch_mat_row(mi, 5u)
+                let m6 = self.fetch_mat_row(mi, 6u)
+                let m7 = self.fetch_mat_row(mi, 7u)
+                let m8 = self.fetch_mat_row(mi, 8u)
+                let m9 = self.fetch_mat_row(mi, 9u)
+                let m10 = self.fetch_mat_row(mi, 10u)
+                let m13 = self.fetch_mat_row(mi, 13u)
                 var front = 1.0
                 if dot(ng, rd) >= 0.0 { front = 0.0 }
                 if m4.w > 0.5 && m2.y > 0.0 && front < 0.5 {
@@ -1126,9 +1841,44 @@ script_mod! {
                 }
                 if dot(ns, ng) < 0.0 { ns = -ns }
                 if dot(ns, ng) < 0.05 { ns = ng }
+                if m6.z < 1.0 {
+                    let u_alpha = self.rand(pseed, sidx, 170u + b)
+                    if u_alpha >= m6.z {
+                        ro = p
+                        carry = carry + hit.x
+                        hit = self.spawn_trace(p, ng, rd, self.scene_scale.x * 5000000.0, f32(ti), vec2(1.0, -1.0))
+                        continue
+                    }
+                }
+                // Optional tangent-space normal map (row 11).
+                if m13.y > 0.5 && m6.w > 0.0 {
+                    let m11 = self.fetch_mat_row(mi, 11u)
+                    if m11.z > 0.0 || m11.w > 0.0 {
+                        let ntex = self.atlas_tex.sample_nearest(m11.xy + fract(uv) * m11.zw).xyz
+                        let nm = normalize(vec3((ntex.x * 2.0 - 1.0) * m6.w, (ntex.y * 2.0 - 1.0) * m6.w, max(ntex.z * 2.0 - 1.0, 0.001)))
+                        let duv1 = vec2(a2.w, a3.x) - vec2(a0.w, a1.w)
+                        let duv2 = vec2(a3.y, a3.z) - vec2(a0.w, a1.w)
+                        let det = duv1.x * duv2.y - duv1.y * duv2.x
+                        var nt = self.frame_tangent(ns, 0.0)
+                        var nb_vec = self.cross3(ns, nt)
+                        if abs(det) > 0.00000001 {
+                            let inv_det = 1.0 / det
+                            let t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det
+                            let t_orth = t_raw - ns * dot(ns, t_raw)
+                            if length(t_orth) > 0.000001 {
+                                nt = normalize(t_orth)
+                                let b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det
+                                let hsgn = if dot(self.cross3(ns, nt), b_raw) < 0.0 { -1.0 } else { 1.0 }
+                                nb_vec = self.cross3(ns, nt) * hsgn
+                            }
+                        }
+                        let mapped = normalize(nt * nm.x + nb_vec * nm.y + ns * nm.z)
+                        if dot(mapped, ng) > 0.05 { ns = mapped }
+                    }
+                }
                 var albedo = m0.xyz
                 if m2.z > 0.0 {
-                    let m3 = self.fetch_mat(mi * 5u + 3u)
+                    let m3 = self.fetch_mat_row(mi, 3u)
                     var tc = self.atlas_tex.sample_nearest(m3.xy + fract(uv) * m3.zw).xyz
                     // Minification: a nearest fetch on a texture tiled tens
                     // to hundreds of times under one pixel is a per-sample
@@ -1164,7 +1914,15 @@ script_mod! {
                     }
                     albedo = albedo * pow(tc, vec3(2.2, 2.2, 2.2))
                 }
-                let rough = max(m0.w, 0.03)
+                var rough_raw = m0.w
+                if m13.y > 0.5 {
+                    let m12 = self.fetch_mat_row(mi, 12u)
+                    if m12.z > 0.0 || m12.w > 0.0 {
+                        let rtex = self.atlas_tex.sample_nearest(m12.xy + fract(uv) * m12.zw).y
+                        rough_raw = clamp(rough_raw * rtex, 0.0, 1.0)
+                    }
+                }
+                let rough = max(rough_raw, 0.03)
                 let emission = m1.xyz
                 var metal = m1.w
                 let ior = m2.x
@@ -1182,7 +1940,7 @@ script_mod! {
                         let pl = d * d * select_pdf / max(cosl * area, self.scene_scale.y * 0.000000000025)
                         w = prev_pdf * prev_pdf / (prev_pdf * prev_pdf + pl * pl)
                     }
-                    let term = tp * emission * w
+                    let term = self.clamp_contrib(tp * emission * w, lim_hit)
                     if self.route_groups() > 0.5 && t2.w > 0.0 {
                         far = self.merge_group(far, self.group_term(term, t2.w), self.rand(pseed, sidx, 128u + b * 2u))
                         if self.finite3(far.xyz) < 0.5 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
@@ -1197,72 +1955,277 @@ script_mod! {
                 let r_light = self.sobol2(sidx, pseed, dim + 3u)
                 let r_misc = self.sobol2(sidx, pseed, dim + 4u)
                 var v = -rd
-                if m4.w > 0.5 && trans > 0.0 {
-                    let event = self.solid_interface(rd, normalize(gn), ior, r_lobe.x)
-                    rd = event.xyz
-                    if event.w > 0.5 {
-                        delta = 1.0
-                    } else {
-                        tp = tp * trans
-                        // Retain diffuse NEE ownership, as for thin sheets.
+                // Shadow catcher on primary hit: modulate backdrop by real direct shadow ratio.
+                if b == 0u && m13.x > 0.5 {
+                    var lit = vec3(0.0, 0.0, 0.0)
+                    var unocc = vec3(0.0, 0.0, 0.0)
+                    if self.sun_on > 0.5 {
+                        let ld_s = self.sun_sample(r_light)
+                        let nl_s = dot(ng, ld_s)
+                        if nl_s > 0.0 {
+                            let omega = 6.28318530718 * (1.0 - self.sun_dir.w)
+                            let e = self.sun_radiance.xyz * (omega * nl_s * 0.31830988618)
+                            unocc = unocc + e
+                            let sh = self.shadow(p, ng, ld_s, self.scene_scale.x * 5000000.0, f32(ti), false, -1.0)
+                            if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
+                            lit = lit + e * sh.xyz
+                        }
                     }
+                    let env_sc = self.environment_sample(p, ng, r_env)
+                    let nl_e = dot(ng, env_sc.xyz)
+                    if env_sc.w > 0.0 && nl_e > 0.0 {
+                        let e = self.environment(env_sc.xyz) * (nl_e * 0.31830988618 / env_sc.w)
+                        unocc = unocc + e
+                        let sh = self.shadow(p, ng, env_sc.xyz, self.scene_scale.x * 5000000.0, f32(ti), false, -1.0)
+                        if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
+                        lit = lit + e * sh.xyz
+                    }
+                    if self.n_area_lights > 0.5 {
+                        let r_al = self.sobol2(sidx, pseed, 200u + b * 2u)
+                        let u_tree = self.sobol2(sidx, pseed, 201u + b * 2u).x
+                        let tr_pick = self.sample_light_tree(p, ng, u_tree)
+                        let als = self.sample_area_light(u32(tr_pick.x + 0.5), p, r_al)
+                        if als.valid > 0.5 {
+                            let nl_a = dot(ng, als.dir)
+                            let tot_pdf = tr_pick.y * als.pdf
+                            if nl_a > 0.0 && tot_pdf > 0.0 {
+                                let e = als.radiance * (nl_a * 0.31830988618 / tot_pdf)
+                                unocc = unocc + e
+                                var tmax_a = self.scene_scale.x * 5000000.0
+                                if als.dist < self.scene_scale.x * 2500000.0 {
+                                    tmax_a = max(als.dist - self.ray_error(p + als.dir * als.dist), 0.00001)
+                                }
+                                let sh = self.shadow(p, ng, als.dir, tmax_a, f32(ti), false, -1.0)
+                                if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
+                                lit = lit + e * sh.xyz
+                            }
+                        }
+                    }
+                    let lum_lit = 0.2126 * lit.x + 0.7152 * lit.y + 0.0722 * lit.z
+                    let lum_un = 0.2126 * unocc.x + 0.7152 * unocc.y + 0.0722 * unocc.z
+                    let ratio = if lum_un > 0.00001 { clamp(lum_lit / lum_un, 0.0, 1.0) } else { 1.0 }
+                    lsum = lsum + tp * self.environment(rd) * ratio
+                    break
+                }
+                if m4.w > 0.5 && trans > 0.0 {
+                    let tr_rough = m13.z
+                    if tr_rough <= 0.005 {
+                        let event = self.solid_interface(rd, normalize(gn), ior, r_lobe.x)
+                        if event.w > 0.5 {
+                            nglossy = nglossy + 1.0
+                            if nglossy > self.max_glossy { break }
+                            delta = 1.0
+                        } else {
+                            ntrans = ntrans + 1.0
+                            if ntrans > self.max_transmission { break }
+                            tp = tp * trans
+                        }
+                        rd = event.xyz
+                        ro = p
+                        prev_pt = p
+                        prev_ng = ng
+                        carry = 0.0
+                        hit = self.spawn_trace(p, ng, rd, self.scene_scale.x * 5000000.0, f32(ti), vec2(1.0, -1.0))
+                        continue
+                    }
+                    // Rough solid dielectric microfacet BSDF/BTDF (Walter 2007 + VNDF).
+                    let eta = if front > 0.5 { 1.0 / ior } else { ior }
+                    let g_al = self.aniso_alphas(tr_rough, m6.x, 0.005)
+                    let gt = self.frame_tangent(ns, m6.y)
+                    let v_loc = self.to_local_rot(ns, gt, v)
+                    if self.brute < 0.5 && v_loc.z > 0.00001 {
+                        if self.sun_on > 0.5 {
+                            let ld_g = self.sun_sample(r_light)
+                            let l_loc = self.to_local_rot(ns, gt, ld_g)
+                            if dot(ng, ld_g) > 0.0 && l_loc.z > 0.00001 {
+                                let fg = self.eval_rough_dielectric(v_loc, l_loc, eta, g_al.x, g_al.y, trans) * l_loc.z
+                                if fg > 0.0 {
+                                    let sh = self.shadow(p, ng, ld_g, self.scene_scale.x * 5000000.0, f32(ti), false, -1.0)
+                                    if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
+                                    if sh.x + sh.y + sh.z > 0.0 {
+                                        let omega = 6.28318530718 * (1.0 - self.sun_dir.w)
+                                        lsum = lsum + self.clamp_contrib(tp * self.sun_radiance.xyz * sh.xyz * (omega * fg), lim_nee)
+                                    }
+                                }
+                            }
+                        }
+                        let p_al_g = self.area_light_prob()
+                        let u_nee_g = self.rand(pseed, sidx, 190u + b)
+                        if p_al_g > 0.0 && u_nee_g < p_al_g {
+                            let r_al = self.sobol2(sidx, pseed, 200u + b * 2u)
+                            let u_tree = self.sobol2(sidx, pseed, 201u + b * 2u).x
+                            let tr_pick = self.sample_light_tree(p, ng, u_tree)
+                            let li_a = u32(tr_pick.x + 0.5)
+                            let als = self.sample_area_light(li_a, p, r_al)
+                            if als.valid > 0.5 {
+                                let l_loc = self.to_local_rot(ns, gt, als.dir)
+                                let tot_pdf = p_al_g * tr_pick.y * als.pdf
+                                if dot(ng, als.dir) > 0.0 && l_loc.z > 0.00001 && tot_pdf > 0.0 {
+                                    let fg = self.eval_rough_dielectric(v_loc, l_loc, eta, g_al.x, g_al.y, trans) * l_loc.z
+                                    if fg > 0.0 {
+                                        var tmax_a = self.scene_scale.x * 5000000.0
+                                        if als.dist < self.scene_scale.x * 2500000.0 {
+                                            tmax_a = max(als.dist - self.ray_error(p + als.dir * als.dist), 0.00001)
+                                        }
+                                        let sh = self.shadow(p, ng, als.dir, tmax_a, f32(ti), false, -1.0)
+                                        if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
+                                        if sh.x + sh.y + sh.z > 0.0 {
+                                            let r5_a = self.fetch_area_light(li_a, 5u)
+                                            let vis_glossy = (u32(r5_a.x + 0.5) & 4u) != 0u
+                                            var wg = 1.0
+                                            if als.is_delta < 0.5 && vis_glossy {
+                                                let pb_g = self.pdf_rough_dielectric(v_loc, l_loc, eta, g_al.x, g_al.y)
+                                                wg = tot_pdf * tot_pdf / (tot_pdf * tot_pdf + pb_g * pb_g)
+                                            }
+                                            lsum = lsum + self.clamp_contrib(tp * als.radiance * sh.xyz * (fg / tot_pdf * wg), lim_nee)
+                                        }
+                                    }
+                                }
+                            }
+                        } else if p_al_g < 0.9999 {
+                            let p_env_g = 1.0 - p_al_g
+                            let env_g = self.environment_sample(p, ng, r_env)
+                            let ld_g = env_g.xyz
+                            let pe_g = env_g.w * p_env_g
+                            let l_loc = self.to_local_rot(ns, gt, ld_g)
+                            if dot(ng, ld_g) > 0.0 && l_loc.z > 0.00001 && pe_g > 0.0 {
+                                let fg = self.eval_rough_dielectric(v_loc, l_loc, eta, g_al.x, g_al.y, trans) * l_loc.z
+                                if fg > 0.0 {
+                                    let sh = self.shadow(p, ng, ld_g, self.scene_scale.x * 5000000.0, f32(ti), false, -1.0)
+                                    if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
+                                    if sh.x + sh.y + sh.z > 0.0 {
+                                        let pb_g = self.pdf_rough_dielectric(v_loc, l_loc, eta, g_al.x, g_al.y)
+                                        var wg = 1.0
+                                        if self.env_on > 0.5 || self.env_grid_dim < 0.5 { wg = pe_g * pe_g / (pe_g * pe_g + pb_g * pb_g) }
+                                        lsum = lsum + self.clamp_contrib(tp * self.environment(ld_g) * sh.xyz * (fg / pe_g * wg), lim_nee)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if v_loc.z <= 0.00001 { break }
+                    let hg = self.sample_ggx_vndf(v_loc, g_al.x, g_al.y, r_bsdf)
+                    let vh = dot(v_loc, hg)
+                    if vh <= 0.000001 { break }
+                    let fr_g = self.solid_fresnel(vh, eta)
+                    let sint2 = eta * eta * (1.0 - vh * vh)
+                    let g1_v = max(self.ggx_g1(v_loc, g_al.x, g_al.y), 0.000001)
+                    var l_loc_g = vec3(0.0, 0.0, 0.0)
+                    var g_wt = 0.0
+                    var g_pdf = 0.0
+                    var g_refl = 0.0
+                    if fr_g >= 1.0 || sint2 >= 1.0 || r_lobe.x < fr_g {
+                        l_loc_g = hg * (2.0 * vh) - v_loc
+                        if l_loc_g.z <= 0.00001 { break }
+                        let g2 = self.ggx_g2(v_loc, l_loc_g, g_al.x, g_al.y)
+                        g_wt = clamp(g2 / g1_v, 0.0, 1.0)
+                        g_pdf = max(fr_g, 0.00001) * self.pdf_ggx_vndf_reflect(v_loc, hg, g_al.x, g_al.y)
+                        g_refl = 1.0
+                    } else {
+                        let cos_t = sqrt(max(1.0 - sint2, 0.0))
+                        let l_raw = (vec3(0.0, 0.0, 0.0) - v_loc) * eta + hg * (eta * vh - cos_t)
+                        if length(l_raw) <= 0.000001 { break }
+                        l_loc_g = normalize(l_raw)
+                        if l_loc_g.z >= (0.0 - 0.00001) { break }
+                        let lh = dot(l_loc_g, hg)
+                        if lh >= (0.0 - 0.000001) { break }
+                        let g2 = self.ggx_g2(v_loc, vec3(l_loc_g.x, l_loc_g.y, 0.0 - l_loc_g.z), g_al.x, g_al.y)
+                        let d_v = g1_v * vh * self.ggx_d_aniso(hg, g_al.x, g_al.y) / v_loc.z
+                        let denom = eta * vh + lh
+                        g_wt = trans * clamp(g2 / g1_v, 0.0, 1.0)
+                        g_pdf = max(1.0 - fr_g, 0.00001) * d_v * (0.0 - lh) / max(denom * denom, 0.00000001)
+                    }
+                    if g_pdf <= 0.0 || g_wt <= 0.0 { break }
+                    if g_refl > 0.5 {
+                        nglossy = nglossy + 1.0
+                        if nglossy > self.max_glossy { break }
+                    } else {
+                        ntrans = ntrans + 1.0
+                        if ntrans > self.max_transmission { break }
+                    }
+                    tp = tp * g_wt
+                    prev_pdf = g_pdf
+                    prev_pt = p
+                    prev_ng = ng
+                    delta = if g_refl > 0.5 { 0.0 } else { 1.0 }
+                    if b >= 2u {
+                        let q = min(max(max(tp.x, tp.y), tp.z), 0.95)
+                        if r_misc.y >= q { break }
+                        tp = tp / q
+                    }
+                    rd = normalize(self.to_world_rot(ns, gt, l_loc_g))
                     ro = p
                     carry = 0.0
                     hit = self.spawn_trace(p, ng, rd, self.scene_scale.x * 5000000.0, f32(ti), vec2(1.0, -1.0))
                     continue
                 }
                 var rx = r_lobe.x
-                var f0 = vec3(0.0, 0.0, 0.0)
-                var kd = albedo
                 var far_sheet = false
-                // A rough sheet's reflection is chosen by its Fresnel and drawn at F0 = 1: the light
-                // a dielectric's microfacets scatter more than once also goes through, so that
-                // lobe stays single-scattering (taking it all back would make light).
                 var ms_on = 1.0
+                var eff_albedo = albedo
+                var eff_spec_level = m5.w
+                var eff_spec_tint = m5.xyz
+                var eff_coat_w = m7.w
+                var eff_sheen_w = m8.z
+                var eff_sss_w = 0.0
+                if m9.w > 0.0 && (m10.x > 0.0 || m10.y > 0.0 || m10.z > 0.0) {
+                    eff_sss_w = m9.w
+                }
                 if material_class > 0.5 {
-                    let haze = if self.frost_lobe() > 0.5 { self.thin_glass_haze(m0.w) } else { 0.0 }
+                    let haze = if self.frost_lobe() > 0.5 { self.thin_glass_haze(rough_raw) } else { 0.0 }
                     let fr = self.fresnel_dielectric(abs(dot(ng, v)), ior)
                     if self.frost_lobe() < 0.5 || r_lobe.y >= haze {
                         ro = p
                         if r_lobe.x < fr {
+                            nglossy = nglossy + 1.0
+                            if nglossy > self.max_glossy { break }
                             rd = rd - ng * (2.0 * dot(rd, ng))
                             delta = 1.0
+                            prev_pt = p
+                            prev_ng = ng
                             carry = 0.0
                             hit = self.spawn_trace(p, ng, rd, self.scene_scale.x * 5000000.0, f32(ti), vec2(1.0, -1.0))
                         } else {
+                            ntrans = ntrans + 1.0
+                            if ntrans > self.max_transmission { break }
                             tp = tp * albedo * trans
                             carry = carry + hit.x
-                            // Preserve a preceding diffuse event so its direct
-                            // environment contribution remains owned by NEE.
                             hit = self.thin_transmission_trace(p, ng, rd, ti)
                         }
                         continue
                     }
                     if self.frost_lobe() > 0.5 {
-                        // Select a rough-sheet part, then reuse the opaque estimator.
-                        metal = 0.0
+                        eff_coat_w = 0.0
+                        eff_sheen_w = 0.0
+                        eff_sss_w = 0.0
                         if r_lobe.x < fr {
-                            kd = vec3(0.0, 0.0, 0.0)
-                            f0 = vec3(1.0, 1.0, 1.0)
+                            metal = 1.0
+                            eff_albedo = vec3(1.0, 1.0, 1.0)
+                            eff_spec_tint = vec3(1.0, 1.0, 1.0)
                             ms_on = 0.0
-                        } else if (r_lobe.x - fr) / (1.0 - fr) < trans {
-                            v = v - ng * (2.0 * dot(v, ng))
-                            ng = -ng
-                            ns = -ns
-                            if dot(ns, v) <= 0.0 { ns = ng }
-                            far_sheet = true
+                        } else {
+                            metal = 0.0
+                            eff_spec_level = 0.0
+                            if (r_lobe.x - fr) / (1.0 - fr) < trans {
+                                v = v - ng * (2.0 * dot(v, ng))
+                                ng = -ng
+                                ns = -ns
+                                if dot(ns, v) <= 0.0 { ns = ng }
+                                far_sheet = true
+                            }
                         }
                         rx = r_lobe.y / haze
                     }
-                } else {
-                    // An opaque dielectric reflects by its index (1.5: 0.04); a metal by its colour.
-                    let fd = (ior - 1.0) / (ior + 1.0)
-                    f0 = mix(vec3(fd * fd, fd * fd, fd * fd), albedo, metal)
                 }
-                kd = kd * (1.0 - metal)
-                let alpha = rough * rough
-                let nv = max(dot(ns, v), 0.0001)
-                var ps = self.spec_prob(f0, kd, nv)
+                let alphas = self.aniso_alphas(rough, m6.x, 0.03)
+                let coat_r = clamp(m8.x, 0.03, 1.0)
+                let p_base = vec4(eff_albedo, metal)
+                let p_spec = vec4(eff_spec_tint, eff_spec_level)
+                let p_rough = vec4(alphas.x, alphas.y, ior, ms_on)
+                let p_coat = vec4(m7.xyz, eff_coat_w)
+                let p_cs = vec4(coat_r * coat_r, m8.y, eff_sheen_w, clamp(m8.w, 0.07, 1.0))
+                let p_ss = vec4(m9.xyz, eff_sss_w)
+                let aniso_rot = m6.y
                 // Next events: uniform solar disc plus the smooth sky.
                 if self.brute < 0.5 {
                     if self.sun_on > 0.5 {
@@ -1276,29 +2239,75 @@ script_mod! {
                             if sh.x + sh.y + sh.z > 0.0 {
                                 let omega = 6.28318530718 * (1.0 - self.sun_dir.w)
                                 let e = self.sun_radiance.xyz * omega
-                                let f = self.bsdf_eval(n_nee, v, ld, kd, f0, alpha, ms_on)
+                                let tn = self.frame_tangent(n_nee, aniso_rot)
+                                let vl = self.to_local_rot(n_nee, tn, v)
+                                let ll = self.to_local_rot(n_nee, tn, ld)
+                                let f = self.principled_eval(vl, ll, p_base, p_spec, p_rough, p_coat, p_cs, p_ss)
                                 let corr = self.shading_correction(ng, n_nee, v, ld)
-                                lsum = lsum + tp * f * e * sh.xyz * (nl * corr)
+                                lsum = lsum + self.clamp_contrib(tp * f * e * sh.xyz * (nl * corr), lim_nee)
                             }
                         }
                     }
-                    let env = self.environment_sample(p, ng, r_env)
-                    let ld = env.xyz
-                    let pe = env.w
-                    var n_nee = ns
-                    if dot(ng, ld) > 0.0 && dot(ns, ld) <= 0.0 { n_nee = ng }
-                    let nl = dot(n_nee, ld)
-                    if nl > 0.0 && dot(ng, ld) > 0.0 {
-                        let sh = self.shadow(p, ng, ld, self.scene_scale.x * 5000000.0, f32(ti), far_sheet, -1.0)
-                        if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
-                        if pe > 0.0 && sh.x + sh.y + sh.z > 0.0 {
-                            let ps_nee = self.spec_prob(f0, kd, max(dot(n_nee, v), 0.0001))
-                            let f = self.bsdf_eval(n_nee, v, ld, kd, f0, alpha, ms_on)
-                            let pb = self.bsdf_pdf(n_nee, v, ld, alpha, ps_nee)
-                            var w = 1.0
-                            if self.env_on > 0.5 || self.env_grid_dim < 0.5 { w = pe * pe / (pe * pe + pb * pb) }
-                            let corr = self.shading_correction(ng, n_nee, v, ld)
-                            lsum = lsum + tp * f * self.environment(ld) * sh.xyz * (nl * corr / pe * w)
+                    let p_al_p = self.area_light_prob()
+                    let u_nee_p = self.rand(pseed, sidx, 190u + b)
+                    if p_al_p > 0.0 && u_nee_p < p_al_p {
+                        let r_al = self.sobol2(sidx, pseed, 200u + b * 2u)
+                        let u_tree = self.sobol2(sidx, pseed, 201u + b * 2u).x
+                        let tr_pick = self.sample_light_tree(p, ng, u_tree)
+                        let li_a = u32(tr_pick.x + 0.5)
+                        let als = self.sample_area_light(li_a, p, r_al)
+                        if als.valid > 0.5 {
+                            let ld_a = als.dir
+                            var n_nee_a = ns
+                            if dot(ng, ld_a) > 0.0 && dot(ns, ld_a) <= 0.0 { n_nee_a = ng }
+                            let nl_a = dot(n_nee_a, ld_a)
+                            let tot_pdf = p_al_p * tr_pick.y * als.pdf
+                            if nl_a > 0.0 && dot(ng, ld_a) > 0.0 && tot_pdf > 0.0 {
+                                var tmax_a = self.scene_scale.x * 5000000.0
+                                if als.dist < self.scene_scale.x * 2500000.0 {
+                                    tmax_a = max(als.dist - self.ray_error(p + ld_a * als.dist), 0.00001)
+                                }
+                                let sh = self.shadow(p, ng, ld_a, tmax_a, f32(ti), far_sheet, -1.0)
+                                if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
+                                if sh.x + sh.y + sh.z > 0.0 {
+                                    let tn = self.frame_tangent(n_nee_a, aniso_rot)
+                                    let vl = self.to_local_rot(n_nee_a, tn, v)
+                                    let ll = self.to_local_rot(n_nee_a, tn, ld_a)
+                                    let f = self.principled_eval(vl, ll, p_base, p_spec, p_rough, p_coat, p_cs, p_ss)
+                                    let r5_a = self.fetch_area_light(li_a, 5u)
+                                    let vis_glossy = (u32(r5_a.x + 0.5) & 4u) != 0u
+                                    var w_a = 1.0
+                                    if als.is_delta < 0.5 && vis_glossy {
+                                        let pb = self.principled_pdf(vl, ll, p_base, p_spec, p_rough, p_coat, p_cs, p_ss)
+                                        w_a = tot_pdf * tot_pdf / (tot_pdf * tot_pdf + pb * pb)
+                                    }
+                                    let corr = self.shading_correction(ng, n_nee_a, v, ld_a)
+                                    lsum = lsum + self.clamp_contrib(tp * f * als.radiance * sh.xyz * (nl_a * corr / tot_pdf * w_a), lim_nee)
+                                }
+                            }
+                        }
+                    } else if p_al_p < 0.9999 {
+                        let p_env_p = 1.0 - p_al_p
+                        let env = self.environment_sample(p, ng, r_env)
+                        let ld = env.xyz
+                        let pe = env.w * p_env_p
+                        var n_nee = ns
+                        if dot(ng, ld) > 0.0 && dot(ns, ld) <= 0.0 { n_nee = ng }
+                        let nl = dot(n_nee, ld)
+                        if nl > 0.0 && dot(ng, ld) > 0.0 {
+                            let sh = self.shadow(p, ng, ld, self.scene_scale.x * 5000000.0, f32(ti), far_sheet, -1.0)
+                            if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
+                            if pe > 0.0 && sh.x + sh.y + sh.z > 0.0 {
+                                let tn = self.frame_tangent(n_nee, aniso_rot)
+                                let vl = self.to_local_rot(n_nee, tn, v)
+                                let ll = self.to_local_rot(n_nee, tn, ld)
+                                let f = self.principled_eval(vl, ll, p_base, p_spec, p_rough, p_coat, p_cs, p_ss)
+                                let pb = self.principled_pdf(vl, ll, p_base, p_spec, p_rough, p_coat, p_cs, p_ss)
+                                var w = 1.0
+                                if self.env_on > 0.5 || self.env_grid_dim < 0.5 { w = pe * pe / (pe * pe + pb * pb) }
+                                let corr = self.shading_correction(ng, n_nee, v, ld)
+                                lsum = lsum + self.clamp_contrib(tp * f * self.environment(ld) * sh.xyz * (nl * corr / pe * w), lim_nee)
+                            }
                         }
                     }
                 }
@@ -1330,20 +2339,22 @@ script_mod! {
                     var n_nee = ns
                     if dot(ng, ld) > 0.0 && dot(ns, ld) <= 0.0 { n_nee = ng }
                     let nl = dot(n_nee, ld)
-                    let lm2 = self.fetch_mat(u32(l0.w) * 5u + 2u)
+                    let lm2 = self.fetch_mat_row(u32(l0.w), 2u)
                     let cosl = if lm2.w > 0.5 { abs(dot(lnrm, -ld)) } else { max(dot(lnrm, -ld), 0.0) }
                     if lrec.z > 0.0 && nl > 0.0 && dot(ng, ld) > 0.0 && cosl > 0.0001 && dist > self.ray_error(p) + self.ray_error(lp) {
                         let sh = self.shadow(p, ng, ld, dist - self.ray_error(lp), f32(ti), far_sheet, f32(lt))
                         if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
                         if sh.x + sh.y + sh.z > 0.0 {
-                            let lm = self.fetch_mat(u32(l0.w) * 5u + 1u).xyz
+                            let lm = self.fetch_mat_row(u32(l0.w), 1u).xyz
                             let pl = dist * dist * lrec.z / max(cosl * lrec.y, self.scene_scale.y * 0.00000000000025)
-                            let ps_nee = self.spec_prob(f0, kd, max(dot(n_nee, v), 0.0001))
-                            let f = self.bsdf_eval(n_nee, v, ld, kd, f0, alpha, ms_on)
-                            let pb = self.bsdf_pdf(n_nee, v, ld, alpha, ps_nee)
+                            let tn = self.frame_tangent(n_nee, aniso_rot)
+                            let vl = self.to_local_rot(n_nee, tn, v)
+                            let ll = self.to_local_rot(n_nee, tn, ld)
+                            let f = self.principled_eval(vl, ll, p_base, p_spec, p_rough, p_coat, p_cs, p_ss)
+                            let pb = self.principled_pdf(vl, ll, p_base, p_spec, p_rough, p_coat, p_cs, p_ss)
                             let w = pl * pl / (pl * pl + pb * pb)
                             let corr = self.shading_correction(ng, n_nee, v, ld)
-                            let term = tp * f * lm * sh.xyz * (nl * corr / pl * w)
+                            let term = self.clamp_contrib(tp * f * lm * sh.xyz * (nl * corr / pl * w), lim_nee)
                             if self.route_groups() > 0.5 && l2.w > 0.0 {
                                 far = self.merge_group(far, self.group_term(term, l2.w), self.rand(pseed, sidx, 129u + b * 2u))
                                 if self.finite3(far.xyz) < 0.5 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
@@ -1355,39 +2366,223 @@ script_mod! {
                 }
                 // continue the path
                 var sample_n = ns
-                var ld = vec3(0.0, 0.0, 1.0)
+                var st = self.frame_tangent(sample_n, aniso_rot)
+                var v_loc = self.to_local_rot(sample_n, st, v)
+                var pr = self.principled_probs(v_loc.z, p_base, p_spec, p_rough, p_coat, p_cs, p_ss)
+                // Random-walk volumetric subsurface scattering branch.
+                if rx < pr.w {
+                    let nv_c = clamp(v_loc.z, 0.0, 1.0)
+                    let one = vec3(1.0, 1.0, 1.0)
+                    let fd = (ior - 1.0) / (ior + 1.0)
+                    let f0d = clamp(p_spec.xyz * clamp(fd * fd * 2.0 * p_spec.w, 0.0, 1.0), vec3(0.0, 0.0, 0.0), one)
+                    var entry_w = (one - self.fresnel_schlick(f0d, nv_c)) * ((1.0 - metal) * eff_sss_w)
+                    if eff_coat_w > 0.0 {
+                        let fc = (p_cs.y - 1.0) / (p_cs.y + 1.0)
+                        let f0c = clamp(fc * fc, 0.0, 1.0)
+                        let fc_v = f0c + (1.0 - f0c) * pow(1.0 - nv_c, 5.0)
+                        entry_w = entry_w * mix(one, p_coat.xyz, eff_coat_w) * (1.0 - eff_coat_w * fc_v)
+                    }
+                    if eff_sheen_w > 0.0 {
+                        let e_v = self.sheen_albedo(nv_c, p_cs.w)
+                        let tp_sh = max(max(p_ss.x, p_ss.y), p_ss.z)
+                        entry_w = entry_w * clamp(1.0 - eff_sheen_w * tp_sh * e_v, 0.0, 1.0)
+                    }
+                    entry_w = entry_w / max(pr.w, 0.00001)
+                    let sigma_t = vec3(1.0 / max(m10.x, 0.00001), 1.0 / max(m10.y, 0.00001), 1.0 / max(m10.z, 0.00001))
+                    let alpha_s = self.sss_alpha(eff_albedo)
+                    let in_n = -ng
+                    var cur_p = self.offset_ray(p, in_n, in_n)
+                    let u_in = vec2(self.rand(pseed, sidx, 200u + b * 64u), self.rand(pseed, sidx, 201u + b * 64u))
+                    var cur_d = self.sample_cos(in_n, u_in)
+                    var skip_in = f32(ti)
+                    var tp_sss = one
+                    var has_exit = 0.0
+                    var ep = p
+                    var en = ng
+                    var eti = f32(ti)
+                    let sss_steps = 32u
+                    for step in 0..sss_steps {
+                        let hbase = 202u + b * 64u + step * 4u
+                        let u_ch = self.rand(pseed, sidx, hbase)
+                        let u_dist = self.rand(pseed, sidx, hbase + 1u)
+                        let u_ph = vec2(self.rand(pseed, sidx, hbase + 2u), self.rand(pseed, sidx, hbase + 3u))
+                        let sum_c = tp_sss.x + tp_sss.y + tp_sss.z
+                        if sum_c <= 0.000001 { break }
+                        let p0 = tp_sss.x / sum_c
+                        let p1 = tp_sss.y / sum_c
+                        let p2 = tp_sss.z / sum_c
+                        var sig = sigma_t.z
+                        if u_ch < p0 { sig = sigma_t.x } else if u_ch < p0 + p1 { sig = sigma_t.y }
+                        let dist = (0.0 - log(max(1.0 - u_dist, 0.000001))) / sig
+                        let h_in = self.trace(cur_p, cur_d, dist, 0.0, 0.0, skip_in, vec2(1.0, -1.0))
+                        if h_in.y < -1.5 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
+                        if h_in.y >= 0.0 {
+                            let tr_s = exp((vec3(0.0, 0.0, 0.0) - sigma_t) * h_in.x)
+                            let pdf_s = max(p0 * tr_s.x + p1 * tr_s.y + p2 * tr_s.z, 0.000001)
+                            tp_sss = tp_sss * tr_s / pdf_s
+                            let hit_ti = u32(h_in.y)
+                            let et0 = self.fetch_tri(hit_ti * 3u)
+                            let et1 = self.fetch_tri(hit_ti * 3u + 1u)
+                            let et2 = self.fetch_tri(hit_ti * 3u + 2u)
+                            let ew0 = 1.0 - h_in.z - h_in.w
+                            ep = et0.xyz * ew0 + et1.xyz * h_in.z + et2.xyz * h_in.w
+                            en = normalize(self.cross3(et1.xyz - et0.xyz, et2.xyz - et0.xyz))
+                            if dot(en, cur_d) < 0.0 { en = -en }
+                            eti = h_in.y
+                            has_exit = 1.0
+                            break
+                        }
+                        let tr_v = exp((vec3(0.0, 0.0, 0.0) - sigma_t) * dist)
+                        let pdf_v = max(p0 * sigma_t.x * tr_v.x + p1 * sigma_t.y * tr_v.y + p2 * sigma_t.z * tr_v.z, 0.000001)
+                        tp_sss = tp_sss * (alpha_s * sigma_t * tr_v) / pdf_v
+                        cur_p = cur_p + cur_d * dist
+                        cur_d = normalize(self.sample_hg(cur_d, m10.w, u_ph))
+                        skip_in = -1.0
+                        if step >= 4u {
+                            let q = min(max(max(tp_sss.x, tp_sss.y), tp_sss.z), 0.95)
+                            if self.rand(pseed, sidx, hbase + 999u) >= q { break }
+                            tp_sss = tp_sss / q
+                        }
+                    }
+                    if has_exit < 0.5 { break }
+                    tp = tp * entry_w * tp_sss
+                    if self.brute < 0.5 {
+                        if self.sun_on > 0.5 {
+                            let ld_e = self.sun_sample(r_light)
+                            let nl_e = dot(en, ld_e)
+                            if nl_e > 0.0 {
+                                let sh = self.shadow(ep, en, ld_e, self.scene_scale.x * 5000000.0, eti, false, -1.0)
+                                if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
+                                if sh.x + sh.y + sh.z > 0.0 {
+                                    let omega = 6.28318530718 * (1.0 - self.sun_dir.w)
+                                    lsum = lsum + self.clamp_contrib(tp * self.sun_radiance.xyz * sh.xyz * (omega * nl_e * 0.31830988618), lim_nee)
+                                }
+                            }
+                        }
+                        let p_al_s = self.area_light_prob()
+                        let u_nee_s = self.rand(pseed, sidx, 190u + b)
+                        if p_al_s > 0.0 && u_nee_s < p_al_s {
+                            let r_al = self.sobol2(sidx, pseed, 200u + b * 2u)
+                            let u_tree = self.sobol2(sidx, pseed, 201u + b * 2u).x
+                            let tr_pick = self.sample_light_tree(ep, en, u_tree)
+                            let li_a = u32(tr_pick.x + 0.5)
+                            let als = self.sample_area_light(li_a, ep, r_al)
+                            if als.valid > 0.5 {
+                                let nl_e = dot(en, als.dir)
+                                let tot_pdf = p_al_s * tr_pick.y * als.pdf
+                                if nl_e > 0.0 && tot_pdf > 0.0 {
+                                    var tmax_a = self.scene_scale.x * 5000000.0
+                                    if als.dist < self.scene_scale.x * 2500000.0 {
+                                        tmax_a = max(als.dist - self.ray_error(ep + als.dir * als.dist), 0.00001)
+                                    }
+                                    let sh = self.shadow(ep, en, als.dir, tmax_a, eti, false, -1.0)
+                                    if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
+                                    if sh.x + sh.y + sh.z > 0.0 {
+                                        let pb_e = nl_e * 0.31830988618
+                                        let r5_a = self.fetch_area_light(li_a, 5u)
+                                        let vis_glossy = (u32(r5_a.x + 0.5) & 4u) != 0u
+                                        var wg = 1.0
+                                        if als.is_delta < 0.5 && vis_glossy {
+                                            wg = tot_pdf * tot_pdf / (tot_pdf * tot_pdf + pb_e * pb_e)
+                                        }
+                                        lsum = lsum + self.clamp_contrib(tp * als.radiance * sh.xyz * (pb_e / tot_pdf * wg), lim_nee)
+                                    }
+                                }
+                            }
+                        } else if p_al_s < 0.9999 {
+                            let p_env_s = 1.0 - p_al_s
+                            let env_e = self.environment_sample(ep, en, r_env)
+                            let nl_e = dot(en, env_e.xyz)
+                            let pe_e = env_e.w * p_env_s
+                            if pe_e > 0.0 && nl_e > 0.0 {
+                                let sh = self.shadow(ep, en, env_e.xyz, self.scene_scale.x * 5000000.0, eti, false, -1.0)
+                                if sh.w < 0.0 { return PtLightSample.new(vec3(1000000000000000000000000000000.0, 0.0, 0.0)) }
+                                if sh.x + sh.y + sh.z > 0.0 {
+                                    let pb_e = nl_e * 0.31830988618
+                                    var wg = 1.0
+                                    if self.env_on > 0.5 || self.env_grid_dim < 0.5 { wg = pe_e * pe_e / (pe_e * pe_e + pb_e * pb_e) }
+                                    lsum = lsum + self.clamp_contrib(tp * self.environment(env_e.xyz) * sh.xyz * (pb_e / pe_e * wg), lim_nee)
+                                }
+                            }
+                        }
+                    }
+                    let ld_out = self.sample_cos(en, r_bsdf)
+                    let nl_out = dot(en, ld_out)
+                    if nl_out <= 0.0 { break }
+                    prev_pdf = nl_out * 0.31830988618
+                    prev_pt = ep
+                    prev_ng = en
+                    delta = 0.0
+                    ndiff = ndiff + 1.0
+                    if ndiff > self.max_diffuse { break }
+                    if b >= 2u {
+                        let q = min(max(max(tp.x, tp.y), tp.z), 0.95)
+                        if r_misc.y >= q { break }
+                        tp = tp / q
+                    }
+                    rd = ld_out
+                    ro = ep
+                    carry = 0.0
+                    hit = self.spawn_trace(ep, en, rd, self.scene_scale.x * 5000000.0, eti, vec2(1.0, -1.0))
+                    continue
+                }
+                var l_loc = vec3(0.0, 0.0, 1.0)
                 var sampled_diffuse = 0.0
-                if rx < ps {
-                    ld = self.sample_ggx(sample_n, v, alpha, r_bsdf)
+                if rx < pr.w + pr.x {
+                    let hc = self.sample_ggx_vndf(v_loc, p_cs.x, p_cs.x, r_bsdf)
+                    l_loc = hc * (2.0 * dot(v_loc, hc)) - v_loc
+                } else if rx < pr.w + pr.x + pr.y {
+                    let hs = self.sample_ggx_vndf(v_loc, p_rough.x, p_rough.y, r_bsdf)
+                    l_loc = hs * (2.0 * dot(v_loc, hs)) - v_loc
                 } else {
-                    ld = self.sample_cos(sample_n, r_bsdf)
+                    let rr = sqrt(r_bsdf.x)
+                    let phi = 6.28318530718 * r_bsdf.y
+                    l_loc = vec3(rr * cos(phi), rr * sin(phi), sqrt(max(1.0 - r_bsdf.x, 0.0)))
                     sampled_diffuse = 1.0
                 }
+                var ld = normalize(self.to_world_rot(sample_n, st, l_loc))
                 if dot(ng, ld) <= 0.0 {
                     sample_n = ng
-                    ps = self.spec_prob(f0, kd, max(dot(sample_n, v), 0.0001))
-                    if rx < ps {
-                        ld = self.sample_ggx(sample_n, v, alpha, r_bsdf)
+                    st = self.frame_tangent(sample_n, aniso_rot)
+                    v_loc = self.to_local_rot(sample_n, st, v)
+                    pr = self.principled_probs(v_loc.z, p_base, p_spec, p_rough, p_coat, p_cs, p_ss)
+                    if rx < pr.w { break }
+                    if rx < pr.w + pr.x {
+                        let hc = self.sample_ggx_vndf(v_loc, p_cs.x, p_cs.x, r_bsdf)
+                        l_loc = hc * (2.0 * dot(v_loc, hc)) - v_loc
+                        sampled_diffuse = 0.0
+                    } else if rx < pr.w + pr.x + pr.y {
+                        let hs = self.sample_ggx_vndf(v_loc, p_rough.x, p_rough.y, r_bsdf)
+                        l_loc = hs * (2.0 * dot(v_loc, hs)) - v_loc
                         sampled_diffuse = 0.0
                     } else {
-                        ld = self.sample_cos(sample_n, r_bsdf)
+                        let rr = sqrt(r_bsdf.x)
+                        let phi = 6.28318530718 * r_bsdf.y
+                        l_loc = vec3(rr * cos(phi), rr * sin(phi), sqrt(max(1.0 - r_bsdf.x, 0.0)))
                         sampled_diffuse = 1.0
                     }
+                    ld = normalize(self.to_world_rot(sample_n, st, l_loc))
                 }
                 // Every rough-sheet event consumes one diffuse depth.
                 if self.frost_lobe() > 0.5 && material_class > 0.5 {
                     ndiff = ndiff + 1.0
                 } else {
                     ndiff = ndiff + sampled_diffuse
+                    if sampled_diffuse < 0.5 {
+                        nglossy = nglossy + 1.0
+                        if nglossy > self.max_glossy { break }
+                    }
                 }
                 let nl = dot(sample_n, ld)
                 if nl <= 0.0 || dot(ng, ld) <= 0.0 { break }
-                let f = self.bsdf_eval(sample_n, v, ld, kd, f0, alpha, ms_on)
-                let pb = self.bsdf_pdf(sample_n, v, ld, alpha, ps)
+                let f = self.principled_eval(v_loc, l_loc, p_base, p_spec, p_rough, p_coat, p_cs, p_ss)
+                let pb = self.principled_pdf(v_loc, l_loc, p_base, p_spec, p_rough, p_coat, p_cs, p_ss)
                 if pb <= 0.0 { break }
                 let corr = self.shading_correction(ng, sample_n, v, ld)
                 tp = tp * f * (nl * corr / pb)
                 prev_pdf = pb
+                prev_pt = p
+                prev_ng = ng
                 delta = 0.0
                 if ndiff > self.max_diffuse { break }
                 if b >= 2u {
@@ -1437,9 +2632,8 @@ script_mod! {
             var rejected = 0.0
             var attempt = n
             if self.reset < 0.5 { attempt = attempt + self.rejected_tex.sample_nearest(auv).x }
-            let ns = u32(self.spp)
-            for s in 0..8 {
-                if s >= ns { break }
+            let ns = min(u32(self.spp), 8u)
+            for s in 0..ns {
                 let sample_index = u32(attempt)
                 let split = self.radiance(px, py, pseed, sample_index)
                 var l = split.base
@@ -1804,29 +2998,85 @@ script_mod! {
     mod.draw.PtGuide = mod.std.set_type_default() do #(DrawGuide::script_shader(vm)){
         // Inherit the exact traversal/offset/material helpers used by transport.
         ..mod.draw.PtTrace
-        pixel: fn() {
+        fb1: fragment_output(1, vec4f)
+        fragment: fn() {
+            var out0 = vec4(0.0, 0.0, 0.0, -1.0)
+            var out1 = vec4(1.0, 1.0, 1.0, 0.0)
             let g = self.gbuf_tex.sample_nearest(self.pos)
-            if g.x < 0.0 { return vec4(0.0, 0.0, 0.0, -1.0) }
-            let ndc = vec2((self.world.x + self.jitter.x) * self.inv_res.x * 2.0 - 1.0, 1.0 - (self.world.y + self.jitter.y) * self.inv_res.y * 2.0)
-            var rd = normalize(self.cam_fwd + self.cam_right * (ndc.x * self.cam_tan.x) + self.cam_up * (ndc.y * self.cam_tan.y))
-            if self.ortho.x > 0.0 { rd = self.cam_fwd }
-            let hit = self.guide_hit(vec4(g.w, g.x, g.y, g.z), rd)
-            if hit.y < 0.0 { return vec4(0.0, 0.0, 0.0, -1.0) }
-            let ti = u32(hit.y)
-            let a0 = self.fetch_attr(ti * 4u)
-            let a1 = self.fetch_attr(ti * 4u + 1u)
-            let a2 = self.fetch_attr(ti * 4u + 2u)
-            let w0 = 1.0 - hit.z - hit.w
-            let n = normalize(a0.xyz * w0 + a1.xyz * hit.z + a2.xyz * hit.w)
-            var depth = g.w
-            if hit.y != g.x {
-                let t0 = self.fetch_tri(ti * 3u)
-                let t1 = self.fetch_tri(ti * 3u + 1u)
-                let t2 = self.fetch_tri(ti * 3u + 2u)
-                let p = t0.xyz * w0 + t1.xyz * hit.z + t2.xyz * hit.w
-                depth = dot(p - self.cam_pos, self.cam_fwd)
+            if g.x >= 0.0 {
+                let ndc = vec2((self.world.x + self.jitter.x) * self.inv_res.x * 2.0 - 1.0, 1.0 - (self.world.y + self.jitter.y) * self.inv_res.y * 2.0)
+                var rd = normalize(self.cam_fwd + self.cam_right * (ndc.x * self.cam_tan.x) + self.cam_up * (ndc.y * self.cam_tan.y))
+                if self.ortho.x > 0.0 { rd = self.cam_fwd }
+                let hit = self.guide_hit(vec4(g.w, g.x, g.y, g.z), rd)
+                if hit.y >= 0.0 {
+                    let ti = u32(hit.y)
+                    let t0 = self.fetch_tri(ti * 3u)
+                    let t1 = self.fetch_tri(ti * 3u + 1u)
+                    let t2 = self.fetch_tri(ti * 3u + 2u)
+                    let a0 = self.fetch_attr(ti * 4u)
+                    let a1 = self.fetch_attr(ti * 4u + 1u)
+                    let a2 = self.fetch_attr(ti * 4u + 2u)
+                    let a3 = self.fetch_attr(ti * 4u + 3u)
+                    let w0 = 1.0 - hit.z - hit.w
+                    let e1 = t1.xyz - t0.xyz
+                    let e2 = t2.xyz - t0.xyz
+                    let gn = self.cross3(e1, e2)
+                    var ng = normalize(gn)
+                    if dot(ng, rd) >= 0.0 { ng = vec3(0.0, 0.0, 0.0) - ng }
+                    var ns = normalize(a0.xyz * w0 + a1.xyz * hit.z + a2.xyz * hit.w)
+                    if dot(ns, ng) < 0.0 { ns = vec3(0.0, 0.0, 0.0) - ns }
+                    if dot(ns, ng) < 0.05 { ns = ng }
+                    let uv = vec2(a0.w, a1.w) * w0 + vec2(a2.w, a3.x) * hit.z + vec2(a3.y, a3.z) * hit.w
+                    let mi = u32(t0.w)
+                    let m0 = self.fetch_mat_row(mi, 0u)
+                    let m1 = self.fetch_mat_row(mi, 1u)
+                    let m2 = self.fetch_mat_row(mi, 2u)
+                    let m6 = self.fetch_mat_row(mi, 6u)
+                    let m13 = self.fetch_mat_row(mi, 13u)
+                    if m13.y > 0.5 && m6.w > 0.0 {
+                        let m11 = self.fetch_mat_row(mi, 11u)
+                        if m11.z > 0.0 || m11.w > 0.0 {
+                            let ntex = self.atlas_tex.sample_nearest(m11.xy + fract(uv) * m11.zw).xyz
+                            let nm = normalize(vec3((ntex.x * 2.0 - 1.0) * m6.w, (ntex.y * 2.0 - 1.0) * m6.w, max(ntex.z * 2.0 - 1.0, 0.001)))
+                            let duv1 = vec2(a2.w, a3.x) - vec2(a0.w, a1.w)
+                            let duv2 = vec2(a3.y, a3.z) - vec2(a0.w, a1.w)
+                            let det = duv1.x * duv2.y - duv1.y * duv2.x
+                            var nt = self.frame_tangent(ns, 0.0)
+                            var nb_vec = self.cross3(ns, nt)
+                            if abs(det) > 0.00000001 {
+                                let inv_det = 1.0 / det
+                                let t_raw = (e1 * duv2.y - e2 * duv1.y) * inv_det
+                                let t_orth = t_raw - ns * dot(ns, t_raw)
+                                if length(t_orth) > 0.000001 {
+                                    nt = normalize(t_orth)
+                                    let b_raw = (e2 * duv1.x - e1 * duv2.x) * inv_det
+                                    let hsgn = if dot(self.cross3(ns, nt), b_raw) < 0.0 { 0.0 - 1.0 } else { 1.0 }
+                                    nb_vec = self.cross3(ns, nt) * hsgn
+                                }
+                            }
+                            let mapped = normalize(nt * nm.x + nb_vec * nm.y + ns * nm.z)
+                            if dot(mapped, ng) > 0.05 { ns = mapped }
+                        }
+                    }
+                    var albedo = m0.xyz
+                    if m2.z > 0.0 {
+                        let m3 = self.fetch_mat_row(mi, 3u)
+                        let tc = self.atlas_tex.sample_nearest(m3.xy + fract(uv) * m3.zw).xyz
+                        albedo = albedo * pow(tc, vec3(2.2, 2.2, 2.2))
+                    }
+                    var depth = g.w
+                    if hit.y != g.x {
+                        let p = t0.xyz * w0 + t1.xyz * hit.z + t2.xyz * hit.w
+                        depth = dot(p - self.cam_pos, self.cam_fwd)
+                    }
+                    out0 = vec4(ns, depth)
+                    if (m1.x + m1.y + m1.z) <= 0.0 && m13.x < 0.5 {
+                        out1 = vec4(clamp(albedo, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), 1.0)
+                    }
+                }
             }
-            return vec4(n, depth)
+            self.fb0 = out0
+            self.fb1 = out1
         }
     }
 
@@ -1837,11 +3087,15 @@ script_mod! {
         src_tex: texture_2d(float)
         guide_tex: texture_2d(float)
         mom_tex: texture_2d(float)
+        albedo_tex: texture_2d(float)
         inv_res: uniform(vec2f)
         step: uniform(1.0)
         sigma_l: uniform(4.0)
         geom_weight: uniform(1.0)
         scene_scale: uniform(0.0)
+        // x = 1 on pass 0 (normalize by sample count + demodulate by albedo AOV),
+        // y = 1 on final pass (remodulate filtered irradiance by albedo AOV).
+        pass_flags: uniform(vec2f)
         // Absolute luminance sigma (radiance units), fading as 1/sqrt(N):
         // at one sample per pixel the moment variance is identically zero
         // and the edge-stopping weight otherwise refuses to smooth at all —
@@ -1859,16 +3113,44 @@ script_mod! {
             if i == 1u || i == 3u { return 0.25 }
             return 0.0625
         }
+        demod_floor: fn(a: vec3) -> vec3 {
+            return max(a, vec3(0.04, 0.04, 0.04))
+        }
         pixel: fn() {
             // Pass-space pixel coordinates, so the quad can cover only the
             // coarse rung's sub-rect and still address the right texels.
             let uv = self.world.xy * self.inv_res
             let c = self.src_tex.sample_nearest(uv)
             let g = self.guide_tex.sample_nearest(uv)
-            let m = self.mom_tex.sample_nearest(uv)
+            let alb = self.albedo_tex.sample_nearest(uv)
             let n = max(c.w, 1.0)
-            let cc = if self.step < 1.5 { c.xyz / n } else { c.xyz }
-            let sd = sqrt(max(m.y - m.x * m.x, 0.0) / n)
+            let demod_c = self.geom_weight > 0.5 && alb.w > 0.5
+            let alb_c = self.demod_floor(alb.xyz)
+            var cc = c.xyz
+            if self.pass_flags.x > 0.5 {
+                cc = c.xyz / n
+                if demod_c { cc = cc / alb_c }
+            }
+            // 3x3 Gaussian variance pre-filter prevents noisy single-pixel
+            // variance estimates from freezing speckled pixels.
+            var var_sum = 0.0
+            var var_w = 0.0
+            for vy in 0..3 {
+                for vx in 0..3 {
+                    let voff = vec2(f32(vx) - 1.0, f32(vy) - 1.0) * self.inv_res
+                    let mq = self.mom_tex.sample_nearest(uv + voff)
+                    let wx = if vx == 1u { 0.5 } else { 0.25 }
+                    let wy = if vy == 1u { 0.5 } else { 0.25 }
+                    let wv = wx * wy
+                    var_sum = var_sum + max(mq.y - mq.x * mq.x, 0.0) * wv
+                    var_w = var_w + wv
+                }
+            }
+            var sd = sqrt((var_sum / max(var_w, 0.0001)) / n)
+            if demod_c {
+                let la = max(dot(alb_c, vec3(0.2126, 0.7152, 0.0722)), 0.04)
+                sd = sd / la
+            }
             let lc = dot(cc, vec3(0.2126, 0.7152, 0.0722))
             let inv_l = 1.0 / (self.sigma_l * sd + self.sigma_floor / sqrt(n) + 0.0005)
             var sum = cc
@@ -1882,11 +3164,20 @@ script_mod! {
                     let q = self.src_tex.sample_nearest(uv + off)
                     let gq = self.guide_tex.sample_nearest(uv + off)
                     if q.w < 0.5 { continue }
-                    let qc = if self.step < 1.5 { q.xyz / max(q.w, 1.0) } else { q.xyz }
+                    let aq = self.albedo_tex.sample_nearest(uv + off)
+                    var qc = q.xyz
+                    if self.pass_flags.x > 0.5 {
+                        qc = q.xyz / max(q.w, 1.0)
+                        if self.geom_weight > 0.5 && aq.w > 0.5 {
+                            qc = qc / self.demod_floor(aq.xyz)
+                        }
+                    }
                     let lq = dot(qc, vec3(0.2126, 0.7152, 0.0722))
                     var w = self.bspline(i) * self.bspline(j)
                     if self.geom_weight > 0.5 {
-                        if g.w < 0.0 {
+                        if (alb.w > 0.5) != (aq.w > 0.5) {
+                            w = 0.0
+                        } else if g.w < 0.0 {
                             if gq.w >= 0.0 { w = 0.0 }
                         } else {
                             if gq.w < 0.0 { w = 0.0 }
@@ -1905,22 +3196,18 @@ script_mod! {
                     wsum = wsum + w
                 }
             }
-            // Fireflies survive an edge-aware filter by definition — every
-            // neighbour weight collapses against a 10x-brighter centre, and
-            // the spike passes through as an "edge". On the first pass,
-            // a centre far above its neighbourhood mean IS the spike (one
-            // clamped high-energy path, not detail): show the neighbourhood
-            // instead. Display-side only — the accumulation keeps every
-            // sample, and once samples pile up the centre stops tripping
-            // the test and the estimator's own mean shows unfiltered.
-            if self.step < 1.5 && nbw > 0.5 {
+            var res = sum / wsum
+            if self.pass_flags.x > 0.5 && nbw > 0.5 {
                 let nbm = nb / nbw
                 let nbl = dot(nbm, vec3(0.2126, 0.7152, 0.0722))
                 if lc > 4.0 * nbl + 0.02 {
-                    return vec4(nbm, c.w)
+                    res = nbm
                 }
             }
-            return vec4(sum / wsum, c.w)
+            if self.pass_flags.y > 0.5 && demod_c {
+                res = res * alb_c
+            }
+            return vec4(res, c.w)
         }
     }
 
@@ -1936,6 +3223,7 @@ script_mod! {
         hold_tex: texture_2d(float)
         far_tex: texture_2d(float)
         guide_tex: texture_2d(float)
+        albedo_tex: texture_2d(float)
         far_size: uniform(vec2f)
         far_scale: uniform(0.0)
         guide_on: uniform(0.0)
@@ -2106,17 +3394,30 @@ script_mod! {
             return vec4(sum / wsum, 1.0)
         }
         pixel: fn() {
-            if self.view_mode > 0.5 {
+            if self.view_mode > 0.5 && self.view_mode < 4.5 {
                 let duv = self.pos * (self.src_res * self.inv_res)
-                let c = self.src_tex.sample_nearest(duv)
                 if self.view_mode < 1.5 {
+                    let c = self.src_tex.sample_nearest(duv)
                     let s = clamp(c.w / 256.0, 0.0, 1.0)
                     return vec4(s, 1.0 - abs(s - 0.5) * 2.0, 1.0 - s, 1.0)
                 }
-                let m = self.mom_tex.sample_nearest(duv)
-                let vr = sqrt(max(m.y - m.x * m.x, 0.0) / max(c.w, 1.0)) / (abs(m.x) + 0.05)
-                let s = clamp(vr * 4.0, 0.0, 1.0)
-                return vec4(s, s, s, 1.0)
+                if self.view_mode < 2.5 {
+                    let c = self.src_tex.sample_nearest(duv)
+                    let m = self.mom_tex.sample_nearest(duv)
+                    let vr = sqrt(max(m.y - m.x * m.x, 0.0) / max(c.w, 1.0)) / (abs(m.x) + 0.05)
+                    let s = clamp(vr * 4.0, 0.0, 1.0)
+                    return vec4(s, s, s, 1.0)
+                }
+                if self.view_mode < 3.5 {
+                    let g = self.guide_tex.sample_nearest(self.pos)
+                    if g.w < 0.0 { return vec4(0.08, 0.09, 0.11, 1.0) }
+                    let a = self.albedo_tex.sample_nearest(self.pos)
+                    let srgb = pow(clamp(a.xyz, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), vec3(0.4545454, 0.4545454, 0.4545454))
+                    return vec4(srgb, 1.0)
+                }
+                let g = self.guide_tex.sample_nearest(self.pos)
+                if g.w < 0.0 { return vec4(0.08, 0.09, 0.11, 1.0) }
+                return vec4(g.xyz * 0.5 + vec3(0.5, 0.5, 0.5), 1.0)
             }
             // The carried LINEAR display (PtCarry): the current rung where
             // it has data, last frame's carried value elsewhere. One metered
@@ -2277,6 +3578,12 @@ pub struct RenderSettings {
     pub target_spp: u32,
     pub max_bounces: u32,
     pub max_diffuse: u32,
+    pub max_glossy: u32,
+    pub max_transmission: u32,
+    /// Hue-preserving peak radiance clamp on direct lighting (`0` = disabled).
+    pub clamp_direct: f32,
+    /// Hue-preserving peak radiance clamp on indirect lighting (`0` = disabled).
+    pub clamp_indirect: f32,
     /// Explicit biased firefly suppression for interactive previews. `None`
     /// is the unbiased reference/final estimator.
     pub preview_clamp: Option<f32>,
@@ -2300,7 +3607,8 @@ pub struct RenderSettings {
     /// trace step stays within the frame's slack (the display interval less the window frame's
     /// GPU time and `SLICE_MARGIN_MS`), so the frames they watch come on time.
     pub interactive: bool,
-    /// 0 image, 1 spp heatmap, 2 relative noise.
+    /// 0 beauty (denoised when denoise is on), 1 spp heatmap, 2 relative noise,
+    /// 3 albedo AOV, 4 normal AOV, 5 raw undenoised beauty.
     pub view_mode: u32,
     /// 0 normal, 1 shading normals, 2 albedo (primary hit only).
     pub debug_mode: u32,
@@ -2343,6 +3651,10 @@ impl Default for RenderSettings {
             target_spp: 1024,
             max_bounces: 8,
             max_diffuse: 4,
+            max_glossy: 16,
+            max_transmission: 16,
+            clamp_direct: 0.0,
+            clamp_indirect: 0.0,
             preview_clamp: None,
             exposure: 1.0,
             white_balance: [1.0; 3],
@@ -2724,6 +4036,8 @@ pub struct RayTracer {
     presented_gains: u64,
     sky: SkyUniforms,
     environment: Option<(Arc<EnvironmentLight>, EnvironmentFrame)>,
+    lights_source: Option<Vec<crate::lights::Light>>,
+    lights_override: Option<crate::lights::PackedLights>,
     camera: crate::scene::Camera,
     tex_tri: Texture,
     tex_attr: Texture,
@@ -2732,6 +4046,8 @@ pub struct RayTracer {
     tex_light: Texture,
     tex_atlas: Texture,
     tex_env: Texture,
+    tex_area_lights: Texture,
+    tex_light_tree: Texture,
     raster_geom: Option<Geometry>,
     size: (usize, usize),
     target_size: (usize, usize),
@@ -2751,6 +4067,7 @@ pub struct RayTracer {
     gbuf: Option<Texture>,
     gbuf_depth: Option<Texture>,
     guide: Option<Texture>,
+    albedo_guide: Option<Texture>,
     /// Tonemapped BGRA8 display targets, ping-ponged: last frame's finished
     /// image is the tonemap's per-pixel hold while the next rung sweeps.
     view: Vec<Texture>,
@@ -2868,6 +4185,10 @@ pub enum CaptureKind {
     /// Gain-weighted linear group light at tile resolution (RGBA16F). Alpha is
     /// one for a footprint with samples, including when all gains are zero.
     LightGroups,
+    /// Auxiliary surface albedo AOV (RGBA32F: linear RGB + demodulation mask).
+    AlbedoAov,
+    /// Auxiliary world-space shading normal + camera-forward depth AOV (RGBA32F).
+    NormalDepthAov,
 }
 
 #[derive(Clone, Debug)]
@@ -3034,6 +4355,8 @@ impl RayTracer {
             presented_gains: 0,
             sky: SkyUniforms::uniform_white(1.0),
             environment: None,
+            lights_source: None,
+            lights_override: None,
             camera: Default::default(),
             tex_tri: empty(cx),
             tex_attr: empty(cx),
@@ -3042,6 +4365,8 @@ impl RayTracer {
             tex_light: empty(cx),
             tex_atlas: atlas,
             tex_env: empty(cx),
+            tex_area_lights: empty(cx),
+            tex_light_tree: empty(cx),
             raster_geom: None,
             size: (0, 0),
             target_size: (0, 0),
@@ -3056,6 +4381,7 @@ impl RayTracer {
             gbuf: None,
             gbuf_depth: None,
             guide: None,
+            albedo_guide: None,
             view: Vec::new(),
             view_ping: 0,
             presentation: PresentationHold::default(),
@@ -3158,6 +4484,16 @@ impl RayTracer {
         upload(cx, &self.tex_bvh, &packed.bvh);
         upload(cx, &self.tex_mat, &packed.mat);
         upload(cx, &self.tex_light, &packed.light);
+        if let Some(source) = &self.lights_source {
+            let rebased = crate::lights::PackedLights::build(source, packed.origin, packed.scene_scale);
+            upload(cx, &self.tex_area_lights, &rebased.light_tex);
+            upload(cx, &self.tex_light_tree, &rebased.tree_tex);
+            self.lights_override = Some(rebased);
+        } else {
+            upload(cx, &self.tex_area_lights, &packed.area_lights.light_tex);
+            upload(cx, &self.tex_light_tree, &packed.area_lights.tree_tex);
+            self.lights_override = None;
+        }
         if let Some(atlas) = &packed.atlas {
             *self.tex_atlas.get_format(cx) = TextureFormat::VecBGRAu8_32 {
                 width: atlas.width,
@@ -3294,6 +4630,30 @@ impl RayTracer {
         self.restart = true;
     }
 
+    /// Replace the scene's analytical studio lights without repacking geometry or BVH.
+    /// Restarts accumulation only when the light list actually changes.
+    pub fn set_lights(&mut self, cx: &mut Cx, lights: &[crate::lights::Light]) {
+        if self.lights_source.as_deref() == Some(lights) {
+            return;
+        }
+        self.lights_source = Some(lights.to_vec());
+        if let Some(packed) = &self.packed {
+            let built = crate::lights::PackedLights::build(lights, packed.origin, packed.scene_scale);
+            let upload = |cx: &mut Cx, tex: &Texture, dt: &crate::pack::DataTex| {
+                *tex.get_format(cx) = TextureFormat::VecRGBAf32 {
+                    width: dt.width,
+                    height: dt.height,
+                    data: Some(dt.data.clone()),
+                    updated: TextureUpdated::Full,
+                };
+            };
+            upload(cx, &self.tex_area_lights, &built.light_tex);
+            upload(cx, &self.tex_light_tree, &built.tree_tex);
+            self.lights_override = Some(built);
+        }
+        self.restart = true;
+    }
+
     pub fn set_camera(&mut self, camera: crate::scene::Camera) {
         if self.camera != camera {
             self.camera = camera;
@@ -3320,6 +4680,10 @@ impl RayTracer {
             || s.brute != self.settings.brute
             || s.dbg_b != self.settings.dbg_b
             || s.max_diffuse != self.settings.max_diffuse
+            || s.max_glossy != self.settings.max_glossy
+            || s.max_transmission != self.settings.max_transmission
+            || s.clamp_direct != self.settings.clamp_direct
+            || s.clamp_indirect != self.settings.clamp_indirect
             || s.preview_clamp != self.settings.preview_clamp
             || s.debug_mode != self.settings.debug_mode
             || s.hybrid_primary != self.settings.hybrid_primary
@@ -3471,6 +4835,7 @@ impl RayTracer {
         self.atrous = vec![f32_tex(cx), f32_tex(cx), f32_tex(cx), f32_tex(cx)];
         self.gbuf = Some(f32_tex(cx));
         self.guide = Some(f32_tex(cx));
+        self.albedo_guide = Some(f32_tex(cx));
         self.gbuf_depth = Some(Texture::new_with_format(
             cx,
             TextureFormat::DepthD32 { size: TextureSize::Fixed { width: w, height: h }, initial: true },
@@ -3826,13 +5191,16 @@ impl RayTracer {
         // mean plus the first-pass firefly rule. F12/track keep the
         // explicit switch and the unbiased estimator.
         let denoise = (s.denoise || s.progressive) && s.debug_mode == 0;
+        let aov_capture = self.capture_pending.contains(&CaptureKind::AlbedoAov)
+            || self.capture_pending.contains(&CaptureKind::NormalDepthAov);
+        let need_guide = denoise || s.view_mode == 3 || s.view_mode == 4 || aov_capture;
         let gains_only = !first_frame && self.gains_dirty && !scheduled_sample;
         let dispatching = should_dispatch_trace(done, self.paused, self.skip_trace || gains_only, true);
         // A gain update on an idle pane reuses the last filtered base and guide.
         let present_only = groups && !first_frame && !dispatching && self.gains_dirty
             && !self.capture_pending.iter().any(|k| !matches!(k, CaptureKind::View | CaptureKind::LightGroups));
         // A settled view records its guide without advancing the trace sweep.
-        let guide_frame = denoise && !self.guide_valid && !first_frame && !present_only;
+        let guide_frame = need_guide && (!self.guide_valid || aov_capture) && !first_frame && !present_only;
         let dispatching = dispatching && !guide_frame;
         // ---- the resolution ladder ---------------------------------------
         // The first pass after a restart covers the WHOLE frame at
@@ -3947,7 +5315,7 @@ impl RayTracer {
 
         // The raster runs while the frame still has untraced pixels (the
         // fallback), for hybrid primaries, and for the denoiser's guides.
-        let gbuf_drawn = use_gbuffer || denoise || (self.stats.spp < 1.0 && s.debug_mode == 0);
+        let gbuf_drawn = use_gbuffer || need_guide || (self.stats.spp < 1.0 && s.debug_mode == 0);
         if !denoise {
             self.capture_pending.retain(|k| *k != CaptureKind::Denoised);
         }
@@ -4012,7 +5380,7 @@ impl RayTracer {
             }};
         }
 
-        let mut tonemap_src = if denoise && present_only {
+        let mut tonemap_src = if denoise && present_only && s.view_mode != 5 {
             self.atrous[3].clone()
         } else { self.accum[cur].clone() };
         // 1. G-buffer raster.
@@ -4069,7 +5437,18 @@ impl RayTracer {
             dv.set_texture(8, &mom);
             dv.set_texture(9, &rejected);
             dv.set_texture(10, &self.tex_env);
+            dv.set_texture(11, &self.tex_area_lights);
+            dv.set_texture(12, &self.tex_light_tree);
             let c = &*cx.cx;
+            let area_lights_packed = self.lights_override.as_ref()
+                .unwrap_or(&self.packed.as_ref().unwrap().area_lights);
+            let al_inv = area_lights_packed.light_tex.inv();
+            let lt_inv = area_lights_packed.tree_tex.inv();
+            let has_distant = area_lights_packed.lights.iter().any(|l| l.kind == crate::lights::LIGHT_KIND_DISTANT);
+            dv.set_uniform(c, id!(area_light_inv), &[al_inv.x, al_inv.y]);
+            dv.set_uniform(c, id!(light_tree_inv), &[lt_inv.x, lt_inv.y]);
+            dv.set_uniform(c, id!(n_area_lights), &[area_lights_packed.lights.len() as f32]);
+            dv.set_uniform(c, id!(has_distant_lights), &[if has_distant { 1.0 } else { 0.0 }]);
             dv.set_uniform(c, id!(env_on), &[if env_on { 1.0 } else { 0.0 }]);
             dv.set_uniform(c, id!(env_inv), &[env_inv.x, env_inv.y]);
             dv.set_uniform(c, id!(env_size), &[env_size.x, env_size.y]);
@@ -4098,8 +5477,12 @@ impl RayTracer {
             dv.set_uniform(c, id!(env_min), &[packed_inv.8.x, packed_inv.8.y, packed_inv.8.z]);
             dv.set_uniform(c, id!(env_inv_extent), &[packed_inv.9.x, packed_inv.9.y, packed_inv.9.z]);
             dv.set_uniform(c, id!(n_nodes), &[n_nodes]);
-            dv.set_uniform(c, id!(max_bounces), &[s.max_bounces.min(16) as f32]);
+            dv.set_uniform(c, id!(max_bounces), &[s.max_bounces.min(32) as f32]);
             dv.set_uniform(c, id!(max_diffuse), &[s.max_diffuse as f32]);
+            dv.set_uniform(c, id!(max_glossy), &[s.max_glossy as f32]);
+            dv.set_uniform(c, id!(max_transmission), &[s.max_transmission as f32]);
+            dv.set_uniform(c, id!(clamp_direct), &[s.clamp_direct.max(0.0)]);
+            dv.set_uniform(c, id!(clamp_indirect), &[s.clamp_indirect.max(0.0)]);
             // Coarse rungs are 1-sample transient pictures: one NEE spike is
             // a full-white block for a whole rung, so they get a tighter
             // clamp. Native keeps the caller's estimator choice.
@@ -4291,52 +5674,67 @@ impl RayTracer {
             run_stage!(&target, None::<&Texture>, zero_clear(), |cx: &mut Cx2d, r| draw_moments.draw_abs(cx, r));
         }
 
-        // 4. Denoise: guide + 4 à-trous iterations.
-        if denoise && !present_only {
-            let guide = self.guide.clone().unwrap();
-            if guide_frame {
-                let dv = &mut self.draw_guide.draw_super.draw_vars;
-                // PtGuide inherits PtTrace's texture slots and transport helpers.
-                dv.set_texture(0, &self.tex_tri);
-                dv.set_texture(1, &self.tex_attr);
-                dv.set_texture(2, &self.tex_bvh);
-                dv.set_texture(3, &self.tex_mat);
-                dv.set_texture(4, &self.tex_light);
-                dv.set_texture(5, &self.tex_atlas);
-                dv.set_texture(6, &self.accum[cur]);
-                dv.set_texture(7, self.gbuf.as_ref().unwrap());
-                dv.set_texture(8, &self.moments[cur]);
-                dv.set_texture(9, &self.rejected[cur]);
-                dv.set_texture(10, &self.tex_env);
-                dv.set_uniform(cx.cx, id!(env_on), &[if env_on { 1.0 } else { 0.0 }]);
-                dv.set_uniform(cx.cx, id!(env_inv), &[env_inv.x, env_inv.y]);
-                dv.set_uniform(cx.cx, id!(env_size), &[env_size.x, env_size.y]);
-                dv.set_uniform(cx.cx, id!(env_row0), &[env_rows[0].x, env_rows[0].y, env_rows[0].z, 0.0]);
-                dv.set_uniform(cx.cx, id!(env_row1), &[env_rows[1].x, env_rows[1].y, env_rows[1].z, 0.0]);
-                dv.set_uniform(cx.cx, id!(env_row2), &[env_rows[2].x, env_rows[2].y, env_rows[2].z, 0.0]);
-                dv.set_uniform(cx.cx, id!(env_strength), &[env_frame.strength]);
-                dv.set_uniform(cx.cx, id!(sun_on), &[0.0]);
-                dv.set_uniform(cx.cx, id!(env_grid_dim), &[0.0]);
-                dv.set_uniform(cx.cx, id!(tri_inv), &[packed_inv.0.x, packed_inv.0.y]);
-                dv.set_uniform(cx.cx, id!(attr_inv), &[packed_inv.1.x, packed_inv.1.y]);
-                dv.set_uniform(cx.cx, id!(bvh_inv), &[packed_inv.2.x, packed_inv.2.y]);
-                dv.set_uniform(cx.cx, id!(mat_inv), &[packed_inv.3.x, packed_inv.3.y]);
-                dv.set_uniform(cx.cx, id!(n_nodes), &[n_nodes]);
-                dv.set_uniform(cx.cx, id!(max_steps), &[s.max_steps.clamp(64, crate::bvh::MAX_STEPS) as f32]);
-                dv.set_uniform(cx.cx, id!(scene_scale), &[scene_scale.x, scene_scale.y]);
-                dv.set_uniform(cx.cx, id!(inv_res), &[inv_res.x, inv_res.y]);
-                dv.set_uniform(cx.cx, id!(jitter), &[jitter.x, jitter.y]);
-                dv.set_uniform(cx.cx, id!(ortho), &[ortho.x, ortho.y]);
-                let local_cam = self.camera.pos - packed_inv.6;
-                dv.set_uniform(cx.cx, id!(cam_pos), &[local_cam.x, local_cam.y, local_cam.z]);
-                dv.set_uniform(cx.cx, id!(cam_right), &[right.x, right.y, right.z]);
-                dv.set_uniform(cx.cx, id!(cam_up), &[up.x, up.y, up.z]);
-                dv.set_uniform(cx.cx, id!(cam_fwd), &[fwd.x, fwd.y, fwd.z]);
-                dv.set_uniform(cx.cx, id!(cam_tan), &[tan_y * aspect, tan_y]);
-                let draw_guide = &mut self.draw_guide;
-                run_stage!(&guide, None::<&Texture>, zero_clear(), |cx: &mut Cx2d, r| draw_guide.draw_abs(cx, r));
-                self.guide_valid = true;
+        // 4a. Auxiliary AOV Guide (normal/depth + albedo MRT).
+        let guide = self.guide.clone().unwrap();
+        let albedo_guide = self.albedo_guide.clone().unwrap();
+        if guide_frame {
+            let dv = &mut self.draw_guide.draw_super.draw_vars;
+            // PtGuide inherits PtTrace's texture slots and transport helpers.
+            dv.set_texture(0, &self.tex_tri);
+            dv.set_texture(1, &self.tex_attr);
+            dv.set_texture(2, &self.tex_bvh);
+            dv.set_texture(3, &self.tex_mat);
+            dv.set_texture(4, &self.tex_light);
+            dv.set_texture(5, &self.tex_atlas);
+            dv.set_texture(6, &self.accum[cur]);
+            dv.set_texture(7, self.gbuf.as_ref().unwrap());
+            dv.set_texture(8, &self.moments[cur]);
+            dv.set_texture(9, &self.rejected[cur]);
+            dv.set_texture(10, &self.tex_env);
+            dv.set_texture(11, &self.tex_area_lights);
+            dv.set_texture(12, &self.tex_light_tree);
+            dv.set_uniform(cx.cx, id!(env_on), &[if env_on { 1.0 } else { 0.0 }]);
+            dv.set_uniform(cx.cx, id!(env_inv), &[env_inv.x, env_inv.y]);
+            dv.set_uniform(cx.cx, id!(env_size), &[env_size.x, env_size.y]);
+            dv.set_uniform(cx.cx, id!(env_row0), &[env_rows[0].x, env_rows[0].y, env_rows[0].z, 0.0]);
+            dv.set_uniform(cx.cx, id!(env_row1), &[env_rows[1].x, env_rows[1].y, env_rows[1].z, 0.0]);
+            dv.set_uniform(cx.cx, id!(env_row2), &[env_rows[2].x, env_rows[2].y, env_rows[2].z, 0.0]);
+            dv.set_uniform(cx.cx, id!(env_strength), &[env_frame.strength]);
+            dv.set_uniform(cx.cx, id!(sun_on), &[0.0]);
+            dv.set_uniform(cx.cx, id!(env_grid_dim), &[0.0]);
+            dv.set_uniform(cx.cx, id!(tri_inv), &[packed_inv.0.x, packed_inv.0.y]);
+            dv.set_uniform(cx.cx, id!(attr_inv), &[packed_inv.1.x, packed_inv.1.y]);
+            dv.set_uniform(cx.cx, id!(bvh_inv), &[packed_inv.2.x, packed_inv.2.y]);
+            dv.set_uniform(cx.cx, id!(mat_inv), &[packed_inv.3.x, packed_inv.3.y]);
+            dv.set_uniform(cx.cx, id!(n_nodes), &[n_nodes]);
+            dv.set_uniform(cx.cx, id!(max_steps), &[s.max_steps.clamp(64, crate::bvh::MAX_STEPS) as f32]);
+            dv.set_uniform(cx.cx, id!(scene_scale), &[scene_scale.x, scene_scale.y]);
+            dv.set_uniform(cx.cx, id!(inv_res), &[inv_res.x, inv_res.y]);
+            dv.set_uniform(cx.cx, id!(jitter), &[jitter.x, jitter.y]);
+            dv.set_uniform(cx.cx, id!(ortho), &[ortho.x, ortho.y]);
+            let local_cam = self.camera.pos - packed_inv.6;
+            dv.set_uniform(cx.cx, id!(cam_pos), &[local_cam.x, local_cam.y, local_cam.z]);
+            dv.set_uniform(cx.cx, id!(cam_right), &[right.x, right.y, right.z]);
+            dv.set_uniform(cx.cx, id!(cam_up), &[up.x, up.y, up.z]);
+            dv.set_uniform(cx.cx, id!(cam_fwd), &[fwd.x, fwd.y, fwd.z]);
+            dv.set_uniform(cx.cx, id!(cam_tan), &[tan_y * aspect, tan_y]);
+            let draw_guide = &mut self.draw_guide;
+            run_stage!(&guide, None::<&Texture>, zero_clear(), Some(&albedo_guide), |cx: &mut Cx2d, r| draw_guide.draw_abs(cx, r));
+            self.guide_valid = true;
+            if self.capture_pending.contains(&CaptureKind::NormalDepthAov) {
+                self.capture_pending.retain(|k| *k != CaptureKind::NormalDepthAov);
+                cx.cx.request_render_texture_capture(&guide);
+                self.tag_capture(&guide, CaptureKind::NormalDepthAov, now);
             }
+            if self.capture_pending.contains(&CaptureKind::AlbedoAov) {
+                self.capture_pending.retain(|k| *k != CaptureKind::AlbedoAov);
+                cx.cx.request_render_texture_capture(&albedo_guide);
+                self.tag_capture(&albedo_guide, CaptureKind::AlbedoAov, now);
+            }
+        }
+
+        // 4b. Denoise: 4 albedo-demodulated à-trous wavelet iterations.
+        if denoise && !present_only {
             let mut src = self.accum[cur].clone();
             // At a coarse rung the image lives in the top-left sub-rect;
             // the wavelet quads cover only that (world-space addressing in
@@ -4353,19 +5751,26 @@ impl RayTracer {
                 dv.set_texture(0, &src);
                 dv.set_texture(1, &guide);
                 dv.set_texture(2, &self.moments[cur]);
+                dv.set_texture(3, &albedo_guide);
                 dv.set_uniform(cx.cx, id!(inv_res), &[inv_res.x, inv_res.y]);
                 dv.set_uniform(cx.cx, id!(step), &[(1u32 << it) as f32]);
                 dv.set_uniform(cx.cx, id!(sigma_l), &[s.denoise_sigma]);
                 dv.set_uniform(cx.cx, id!(scene_scale), &[scene_scale.x]);
+                dv.set_uniform(cx.cx, id!(pass_flags), &[if it == 0 { 1.0 } else { 0.0 }, if it == 3 { 1.0 } else { 0.0 }]);
                 dv.set_uniform(
                     cx.cx,
                     id!(geom_weight),
                     &[if lens_radius > 0.0 || shift > 0 || !self.guide_valid { 0.0 } else { 1.0 }],
                 );
+                let sigma_floor = if s.progressive {
+                    0.35 / s.exposure.clamp(0.05, 4.0)
+                } else {
+                    0.0
+                };
                 dv.set_uniform(
                     cx.cx,
                     id!(sigma_floor),
-                    &[if s.progressive { 0.35 } else { 0.0 }],
+                    &[sigma_floor],
                 );
                 let draw_atrous = &mut self.draw_atrous;
                 run_stage!(&dst, None::<&Texture>, zero_clear(), |cx: &mut Cx2d, _r| {
@@ -4378,7 +5783,9 @@ impl RayTracer {
                 cx.cx.request_render_texture_capture(&src);
                 self.tag_capture(&src, CaptureKind::Denoised, now);
             }
-            tonemap_src = src;
+            if s.view_mode != 5 {
+                tonemap_src = src;
+            }
         }
 
         if sum_far {
@@ -4423,7 +5830,8 @@ impl RayTracer {
                 id!(hold_on),
                 &[if s.progressive && !first_frame { 1.0 } else { 0.0 }],
             );
-            dv.set_uniform(cx.cx, id!(src_is_mean), &[if denoise { 1.0 } else { 0.0 }]);
+            let show_denoised = denoise && s.view_mode != 5;
+            dv.set_uniform(cx.cx, id!(src_is_mean), &[if show_denoised { 1.0 } else { 0.0 }]);
             let draw_carry = &mut self.draw_carry;
             run_stage!(&target, None::<&Texture>, zero_clear(), |cx: &mut Cx2d, r| draw_carry.draw_abs(cx, r));
             self.display_ping = display_cur;
@@ -4446,7 +5854,8 @@ impl RayTracer {
             dv.set_texture(6, &carried);
             let (far, tile_size) = self.group_targets.as_ref().map_or((&self.gains_tex, (1, 1)), |t| (&t.far, t.tile));
             dv.set_texture(7, far);
-            dv.set_texture(8, if denoise && groups { self.guide.as_ref().unwrap() } else { &self.gains_tex });
+            dv.set_texture(8, &guide);
+            dv.set_texture(9, &albedo_guide);
             dv.set_uniform(cx.cx, id!(far_size), &[tile_size.0 as f32, tile_size.1 as f32]);
             dv.set_uniform(cx.cx, id!(far_scale), &[self.stats.tile_scale as f32]);
             dv.set_uniform(cx.cx, id!(guide_on), &[if denoise && self.guide_valid { 1.0 } else { 0.0 }]);
@@ -4468,7 +5877,8 @@ impl RayTracer {
             let ld = if sky.up.w > 0.5 { vec3f(sky.sun_dir.x, sky.sun_dir.y, sky.sun_dir.z) } else { vec3f(sky.up.x, sky.up.y, sky.up.z) };
             dv.set_uniform(cx.cx, id!(light_dir), &[ld.x, ld.y, ld.z]);
             dv.set_uniform(cx.cx, id!(gbuf_on), &[if gbuf_drawn { 1.0 } else { 0.0 }]);
-            dv.set_uniform(cx.cx, id!(src_is_mean), &[if denoise { 1.0 } else { 0.0 }]);
+            let show_denoised = denoise && s.view_mode != 5;
+            dv.set_uniform(cx.cx, id!(src_is_mean), &[if show_denoised { 1.0 } else { 0.0 }]);
             dv.set_uniform(cx.cx, id!(untraced_transparent), &[if s.untraced_transparent { 1.0 } else { 0.0 }]);
             let draw_tonemap = &mut self.draw_tonemap;
             run_stage!(&view, None::<&Texture>, zero_clear(), |cx: &mut Cx2d, r| draw_tonemap.draw_abs(cx, r));
@@ -4911,6 +6321,90 @@ mod sweep_tests {
             }
         }
         assert!(counts.iter().all(|&c| c == 1), "after one sweep some pixels have {:?}", counts.iter().copied().filter(|c| *c != 1).take(8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn albedo_demodulated_atrous_preserves_checkerboard_while_smoothing_noise() {
+        // CPU mirror of PtAtrous's 4-pass albedo-demodulated edge-avoiding wavelet filter.
+        let (w, h) = (32usize, 32usize);
+        let n_px = w * h;
+        let bspline = |i: usize| -> f32 {
+            match i { 2 => 0.375, 1 | 3 => 0.25, _ => 0.0625 }
+        };
+        let demod_floor = |a: [f32; 3]| -> [f32; 3] {
+            [a[0].max(0.04), a[1].max(0.04), a[2].max(0.04)]
+        };
+        // Smooth illumination = 1.0 + noisy per-pixel perturbation, modulated by sharp 2px checkerboard albedo (0.1 vs 0.9).
+        let mut albedo = vec![[0.0f32; 4]; n_px];
+        let mut guide = vec![[0.0f32, 1.0, 0.0, 5.0]; n_px];
+        let mut noisy = vec![[0.0f32; 3]; n_px];
+        let mut truth = vec![[0.0f32; 3]; n_px];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                let a = if ((x / 2) + (y / 2)) % 2 == 0 { 0.9 } else { 0.1 };
+                albedo[idx] = [a, a, a, 1.0];
+                let hval = crate::rng::u32_to_unit(crate::rng::hash2(x as u32, y as u32 * 997 + 13)) * 2.0 - 1.0;
+                let illum = (1.0 + 0.35 * hval).max(0.1);
+                noisy[idx] = [a * illum; 3];
+                truth[idx] = [a; 3];
+                guide[idx] = [0.0, 1.0, 0.0, 5.0];
+            }
+        }
+        let mut cur: Vec<[f32; 3]> = noisy.iter().enumerate().map(|(i, c)| {
+            let af = demod_floor([albedo[i][0], albedo[i][1], albedo[i][2]]);
+            [c[0] / af[0], c[1] / af[1], c[2] / af[2]]
+        }).collect();
+        for pass in 0..4usize {
+            let step = (1usize << pass) as isize;
+            let mut next = cur.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = y * w + x;
+                    let cc = cur[idx];
+                    let lc = 0.2126 * cc[0] + 0.7152 * cc[1] + 0.0722 * cc[2];
+                    let mut sum = cc;
+                    let mut wsum = 1.0f32;
+                    let inv_l = 1.0 / (4.0 * 0.25 + 0.0005);
+                    for j in 0..5usize {
+                        for i in 0..5usize {
+                            if i == 2 && j == 2 { continue; }
+                            let nx = (x as isize + (i as isize - 2) * step).clamp(0, w as isize - 1) as usize;
+                            let ny = (y as isize + (j as isize - 2) * step).clamp(0, h as isize - 1) as usize;
+                            let q = cur[ny * w + nx];
+                            let lq = 0.2126 * q[0] + 0.7152 * q[1] + 0.0722 * q[2];
+                            let wgt = bspline(i) * bspline(j) * (-(lq - lc).abs() * inv_l).exp();
+                            for k in 0..3 { sum[k] += q[k] * wgt; }
+                            wsum += wgt;
+                        }
+                    }
+                    next[idx] = [sum[0] / wsum, sum[1] / wsum, sum[2] / wsum];
+                }
+            }
+            cur = next;
+        }
+        let denoised: Vec<[f32; 3]> = cur.iter().enumerate().map(|(i, c)| {
+            let af = demod_floor([albedo[i][0], albedo[i][1], albedo[i][2]]);
+            [c[0] * af[0], c[1] * af[1], c[2] * af[2]]
+        }).collect();
+        let rmse = |img: &[[f32; 3]]| -> f32 {
+            let mse: f32 = img.iter().zip(&truth).map(|(a, b)| (a[0] - b[0]).powi(2)).sum::<f32>() / n_px as f32;
+            mse.sqrt()
+        };
+        let rmse_noisy = rmse(&noisy);
+        let rmse_denoised = rmse(&denoised);
+        assert!(
+            rmse_denoised < rmse_noisy * 0.35,
+            "albedo-demodulated denoiser must slash noise while preserving checkerboard edges: noisy={rmse_noisy}, denoised={rmse_denoised}"
+        );
+        // Check bright vs dark checkerboard contrast stays crisp (> 0.75 of ideal 0.80 difference).
+        let mut bright_sum = 0.0f32;
+        let mut dark_sum = 0.0f32;
+        for i in 0..n_px {
+            if albedo[i][0] > 0.5 { bright_sum += denoised[i][0]; } else { dark_sum += denoised[i][0]; }
+        }
+        let contrast = (bright_sum - dark_sum) / (n_px as f32 * 0.5);
+        assert!(contrast > 0.75, "checkerboard contrast must survive denoising cleanly: {contrast}");
     }
 }
 

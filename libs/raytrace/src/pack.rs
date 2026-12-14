@@ -29,7 +29,8 @@ use makepad_draw::*;
 
 pub const DATA_W: usize = 2048;
 pub const DATA_SHIFT: u32 = 11;
-pub(crate) const MATERIAL_ROWS: usize = 5;
+pub(crate) const MATERIAL_ROWS: usize = 14;
+pub(crate) const MATERIAL_FLOATS: usize = MATERIAL_ROWS * 4;
 pub const ATLAS_MAX: usize = 4096;
 const ATLAS_GUTTER: usize = 1;
 pub const ENV_THETA_BINS: usize = 8;
@@ -65,6 +66,8 @@ pub struct PackedScene {
     pub bvh: DataTex,
     pub mat: DataTex,
     pub light: DataTex,
+    /// Analytical studio & physical lights plus their spatial Light Tree.
+    pub area_lights: crate::lights::PackedLights,
     /// Emissive and reserved grouped triangles, including dark ones.
     pub n_lights: usize,
     /// Scene ids in material-table order. Triangle group k names entry k - 1.
@@ -191,7 +194,11 @@ impl PackedScene {
             .collect();
         // Certain blockers: opaque in every member of their coplanar group, whether the group is
         // keyed as the CPU walk keys it or clamped as the ray shader's code holds it.
-        let opaque = |m: u32| scene.materials.get(m as usize).is_some_and(|mm| !(mm.transmission.clamp(0.0, 1.0) > 0.0));
+        let opaque = |m: u32| {
+            scene.materials.get(m as usize).is_some_and(|mm| {
+                !(mm.transmission.clamp(0.0, 1.0) > 0.0) && mm.alpha.clamp(0.0, 1.0) >= 1.0
+            })
+        };
         let mut mixed_groups = std::collections::HashSet::new();
         for (old_i, &group) in scene.tri_coplanar_group.iter().enumerate() {
             if group != 0 && !opaque(scene.tri_material.get(old_i).copied().unwrap_or(0)) {
@@ -402,7 +409,7 @@ impl PackedScene {
 
         // Atlas + materials.
         let (atlas, rects) = build_atlas(&scene.images);
-        let mut mat = Vec::with_capacity(scene.materials.len() * MATERIAL_ROWS * 4);
+        let mut mat = Vec::with_capacity(scene.materials.len() * MATERIAL_FLOATS);
         let mut rough_thin_glass = false;
         for m in &scene.materials {
             rough_thin_glass |= m.transmission > 0.0 && !m.solid && thin_glass_haze(m.roughness) > 0.0;
@@ -410,6 +417,9 @@ impl PackedScene {
                 Some(r) => (1.0, r),
                 None => (-1.0, [0.0; 4]),
             };
+            let normal_rect = m.normal_texture.and_then(|t| rects.get(t).copied().flatten()).unwrap_or([0.0; 4]);
+            let rough_rect = m.roughness_texture.and_then(|t| rects.get(t).copied().flatten()).unwrap_or([0.0; 4]);
+            let sss_scale = m.subsurface_scale.max(0.0);
             let rows: [[f32; 4]; MATERIAL_ROWS] = [
                 [m.albedo[0], m.albedo[1], m.albedo[2], m.roughness.clamp(0.0, 1.0)],
                 [m.emission[0], m.emission[1], m.emission[2], m.metal.clamp(0.0, 1.0)],
@@ -421,6 +431,50 @@ impl PackedScene {
                     m.absorption[2].clamp(0.0, 1.0),
                     if m.solid { 1.0 } else { 0.0 },
                 ],
+                [
+                    m.specular_tint[0].clamp(0.0, 1.0),
+                    m.specular_tint[1].clamp(0.0, 1.0),
+                    m.specular_tint[2].clamp(0.0, 1.0),
+                    m.specular_ior_level.clamp(0.0, 2.0),
+                ],
+                [
+                    m.anisotropy.clamp(0.0, 0.99),
+                    m.anisotropy_rotation,
+                    m.alpha.clamp(0.0, 1.0),
+                    m.normal_strength.clamp(0.0, 4.0),
+                ],
+                [
+                    m.coat_tint[0].clamp(0.0, 1.0),
+                    m.coat_tint[1].clamp(0.0, 1.0),
+                    m.coat_tint[2].clamp(0.0, 1.0),
+                    m.coat_weight.clamp(0.0, 1.0),
+                ],
+                [
+                    m.coat_roughness.clamp(0.0, 1.0),
+                    m.coat_ior.clamp(1.0, 3.0),
+                    m.sheen_weight.clamp(0.0, 1.0),
+                    m.sheen_roughness.clamp(0.0, 1.0),
+                ],
+                [
+                    m.sheen_tint[0].clamp(0.0, 1.0),
+                    m.sheen_tint[1].clamp(0.0, 1.0),
+                    m.sheen_tint[2].clamp(0.0, 1.0),
+                    m.subsurface_weight.clamp(0.0, 1.0),
+                ],
+                [
+                    (m.subsurface_radius[0].max(0.0) * sss_scale),
+                    (m.subsurface_radius[1].max(0.0) * sss_scale),
+                    (m.subsurface_radius[2].max(0.0) * sss_scale),
+                    m.subsurface_anisotropy.clamp(-0.9, 0.9),
+                ],
+                normal_rect,
+                rough_rect,
+                [
+                    if m.shadow_catcher { 1.0 } else { 0.0 },
+                    if m.uses_extended_bsdf() { 1.0 } else { 0.0 },
+                    m.transmission_roughness.clamp(0.0, 1.0),
+                    0.0,
+                ],
             ];
             mat.extend(rows.into_iter().flatten());
         }
@@ -431,9 +485,20 @@ impl PackedScene {
                 [1.5, 0.0, -1.0, 0.0],
                 [0.0; 4],
                 [1.0, 1.0, 1.0, 0.0],
+                [1.0, 1.0, 1.0, 0.5],
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0, 0.0],
+                [0.03, 1.5, 0.0, 0.5],
+                [1.0, 1.0, 1.0, 0.0],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
             ];
             mat.extend(rows.into_iter().flatten());
         }
+
+        let area_lights = crate::lights::PackedLights::build(&scene.lights, origin, scene_scale);
 
         PackedScene {
             tri: DataTex::from_texels(tri),
@@ -441,6 +506,7 @@ impl PackedScene {
             bvh: DataTex::from_texels(accel.texels()),
             mat: DataTex::from_texels(mat),
             light: DataTex::from_texels(if light.is_empty() { vec![0.0; 4] } else { light }),
+            area_lights,
             n_lights,
             light_groups,
             rough_thin_glass,

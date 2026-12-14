@@ -53,6 +53,15 @@ pub struct EnvironmentLight {
     conditional_cdf: Vec<f32>,
 }
 
+impl std::fmt::Debug for EnvironmentLight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvironmentLight")
+            .field("width", &self.map.width)
+            .field("height", &self.map.height)
+            .finish()
+    }
+}
+
 impl EnvironmentLight {
     /// None for an empty map or a texel count that is not width * height.
     pub fn new(map: EnvironmentMap) -> Option<Self> {
@@ -60,13 +69,34 @@ impl EnvironmentLight {
         if count == 0 || map.texels.len() != count {
             return None;
         }
+        // Compute per-texel luminance and smooth with a 3x3 tent filter
+        // ([0.25, 0.5, 0.25] separable) so bilinear radiance interpolation
+        // across sharp bright texels never outpaces the sampling PDF.
+        let w = map.width;
+        let h = map.height;
+        let mut lum = Vec::with_capacity(count);
+        for &[r, g, b] in &map.texels {
+            lum.push((0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.0));
+        }
+        let mut hblur = vec![0.0f32; count];
+        for j in 0..h {
+            let row = j * w;
+            for i in 0..w {
+                let im = (i + w - 1) % w;
+                let ip = (i + 1) % w;
+                hblur[row + i] = 0.25 * lum[row + im] + 0.5 * lum[row + i] + 0.25 * lum[row + ip];
+            }
+        }
         let mut conditional_cdf = Vec::with_capacity(count);
-        let mut row_sums = Vec::with_capacity(map.height);
-        for (j, row) in map.texels.chunks_exact(map.width).enumerate() {
-            let sin_theta = (PI * (j as f32 + 0.5) / map.height as f32).sin();
+        let mut row_sums = Vec::with_capacity(h);
+        for j in 0..h {
+            let jm = j.saturating_sub(1);
+            let jp = (j + 1).min(h - 1);
+            let sin_theta = (PI * (j as f32 + 0.5) / h as f32).sin();
             let mut sum = 0.0f64;
-            for &[r, g, b] in row {
-                let weight = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.0) * sin_theta;
+            for i in 0..w {
+                let blurred = 0.25 * hblur[jm * w + i] + 0.5 * hblur[j * w + i] + 0.25 * hblur[jp * w + i];
+                let weight = blurred * sin_theta;
                 conditional_cdf.push(weight);
                 sum += weight as f64;
             }
@@ -113,11 +143,34 @@ impl EnvironmentLight {
         (i, j)
     }
 
-    /// Nearest texel at a map-frame direction.
+    /// Seamless bilinear radiance lookup at a map-frame direction (wraps in
+    /// azimuth `u`, clamps at poles `v`).
     pub fn radiance(&self, d: Vec3f) -> Vec3f {
-        let (i, j) = self.texel(d);
-        let [r, g, b] = self.map.texels[j * self.map.width + i];
-        vec3f(r, g, b)
+        let u = 0.5 + d.x.atan2(-d.z) / TAU;
+        let v = d.y.clamp(-1.0, 1.0).acos() / PI;
+        let w = self.map.width;
+        let h = self.map.height;
+        let fx = u * w as f32 - 0.5;
+        let fy = v * h as f32 - 0.5;
+        let i0 = fx.floor() as isize;
+        let j0 = fy.floor() as isize;
+        let tx = (fx - i0 as f32).clamp(0.0, 1.0);
+        let ty = (fy - j0 as f32).clamp(0.0, 1.0);
+        let ix0 = i0.rem_euclid(w as isize) as usize;
+        let ix1 = (ix0 + 1) % w;
+        let iy0 = j0.clamp(0, h as isize - 1) as usize;
+        let iy1 = (j0 + 1).clamp(0, h as isize - 1) as usize;
+        let fetch = |x: usize, y: usize| {
+            let [r, g, b] = self.map.texels[y * w + x];
+            vec3f(r, g, b)
+        };
+        let c00 = fetch(ix0, iy0);
+        let c10 = fetch(ix1, iy0);
+        let c01 = fetch(ix0, iy1);
+        let c11 = fetch(ix1, iy1);
+        let top = c00 * (1.0 - tx) + c10 * tx;
+        let bot = c01 * (1.0 - tx) + c11 * tx;
+        top * (1.0 - ty) + bot * ty
     }
 
     /// A map-frame direction and its solid-angle pdf, from two uniform numbers.

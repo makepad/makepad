@@ -20,17 +20,19 @@ pub fn thin_glass_haze(roughness: f32) -> f32 {
     s * s * (3.0 - 2.0 * s)
 }
 
-/// One physically based material. Roughness/metal follow glTF. With
-/// `transmission > 0`, the default is thin glass: roughness mixes a Fresnel
-/// window with a rough sheet; `albedo` tints transmission and diffuse scattering.
-/// `solid` describes a closed, outward-wound dielectric boundary, with air
-/// outside and this material inside. Solids must not overlap. Solid interfaces are smooth: roughness,
-/// metal and the albedo/texture tint are ignored for their transport.
+/// One physically based multi-layer material.
+///
+/// Supports anisotropic GGX microfacet specular (with F82 conductor edge-tint and
+/// multi-scattering energy compensation), dielectric clearcoat, grazing microfiber
+/// sheen, thin-walled or solid transmitting dielectrics (both smooth Snell/Fresnel
+/// and rough microfacet BTDF with Beer-Lambert volume absorption), volumetric
+/// random-walk subsurface scattering, stochastic alpha transparency, tangent-space
+/// normal/roughness maps, and shadow-catcher compositing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
-    /// Linear-space base colour (the tint for thin glass).
+    /// Linear-space base colour (the tint for thin glass; metal F0 reflectance when `metal = 1`).
     pub albedo: [f32; 3],
-    /// Perceptual roughness 0..1 (GGX alpha = r*r); also drives thin-sheet haze.
+    /// Perceptual roughness 0..1 (GGX alpha = r*r); also drives thin-sheet haze and rough solid glass.
     pub roughness: f32,
     /// 0 dielectric, 1 metal.
     pub metal: f32,
@@ -48,6 +50,9 @@ pub struct Material {
     pub transmission: f32,
     /// Closed solid dielectric when transmitting; false preserves thin sheets.
     pub solid: bool,
+    /// Perceptual microfacet roughness for solid dielectric transmission (`0` = smooth Snell glass,
+    /// `> 0` = rough microfacet GGX BSDF/BTDF).
+    pub transmission_roughness: f32,
     /// Linear RGB fraction retained after ONE scene unit inside a solid.
     /// Clamped to 0..1; Beer-Lambert transmittance is `absorption^distance`.
     /// `[1.0; 3]` is clear. Thin sheets ignore this field.
@@ -57,6 +62,46 @@ pub struct Material {
     /// Explicit sidedness. Opaque architectural faces are front-facing;
     /// glazing and deliberately thin sheets are two-sided.
     pub two_sided: bool,
+    /// Dielectric specular reflectance multiplier (`0.5` = exact physical F0 from `ior`).
+    pub specular_ior_level: f32,
+    /// Specular tint (tints dielectric specular and sets conductor F82 grazing edge-tint).
+    pub specular_tint: [f32; 3],
+    /// Surface microfacet anisotropy in `0..1` (`0` = isotropic, brushed/machined grain as -> 1).
+    pub anisotropy: f32,
+    /// Tangent-frame rotation for anisotropic grain in turns (`0..1` = `0..2π`).
+    pub anisotropy_rotation: f32,
+    /// Dielectric clearcoat layer weight in `0..1` (0 = off).
+    pub coat_weight: f32,
+    /// Clearcoat perceptual roughness in `0..1`.
+    pub coat_roughness: f32,
+    /// Clearcoat index of refraction (default `1.5`).
+    pub coat_ior: f32,
+    /// Linear tint applied to light passing through the clearcoat into the base.
+    pub coat_tint: [f32; 3],
+    /// Grazing microfiber / velvet sheen weight in `0..1` (0 = off).
+    pub sheen_weight: f32,
+    /// Sheen roughness in `0..1`.
+    pub sheen_roughness: f32,
+    /// Linear sheen tint.
+    pub sheen_tint: [f32; 3],
+    /// Volumetric random-walk subsurface scattering mix on diffuse dielectrics (`0..1`).
+    pub subsurface_weight: f32,
+    /// Relative RGB scattering mean free path ratios.
+    pub subsurface_radius: [f32; 3],
+    /// Mean free path scale in scene units (metres); `mfp = subsurface_radius * subsurface_scale`.
+    pub subsurface_scale: f32,
+    /// Henyey-Greenstein phase asymmetry `g` in `-0.9..0.9` for subsurface scattering.
+    pub subsurface_anisotropy: f32,
+    /// Stochastic opacity in `0..1` (`1.0` = fully opaque).
+    pub alpha: f32,
+    /// Shadow-catcher surface (captures direct/indirect shadow ratio onto the backdrop).
+    pub shadow_catcher: bool,
+    /// Optional tangent-space normal map (index into `SceneInput::images`).
+    pub normal_texture: Option<usize>,
+    /// Normal map strength multiplier (`1.0` = nominal).
+    pub normal_strength: f32,
+    /// Optional roughness map (green channel multiplied with `roughness`; index into `SceneInput::images`).
+    pub roughness_texture: Option<usize>,
 }
 
 impl Default for Material {
@@ -70,9 +115,30 @@ impl Default for Material {
             ior: 1.5,
             transmission: 0.0,
             solid: false,
+            transmission_roughness: 0.0,
             absorption: [1.0; 3],
             texture: None,
             two_sided: false,
+            specular_ior_level: 0.5,
+            specular_tint: [1.0; 3],
+            anisotropy: 0.0,
+            anisotropy_rotation: 0.0,
+            coat_weight: 0.0,
+            coat_roughness: 0.03,
+            coat_ior: 1.5,
+            coat_tint: [1.0; 3],
+            sheen_weight: 0.0,
+            sheen_roughness: 0.5,
+            sheen_tint: [1.0; 3],
+            subsurface_weight: 0.0,
+            subsurface_radius: [1.0, 0.5, 0.25],
+            subsurface_scale: 0.0,
+            subsurface_anisotropy: 0.0,
+            alpha: 1.0,
+            shadow_catcher: false,
+            normal_texture: None,
+            normal_strength: 1.0,
+            roughness_texture: None,
         }
     }
 }
@@ -91,8 +157,69 @@ impl Material {
     pub fn glass(tint: [f32; 3]) -> Self {
         Self { albedo: tint, roughness: 0.0, transmission: 1.0, ior: 1.5, two_sided: true, ..Default::default() }
     }
+    pub fn solid_glass(absorption: [f32; 3], ior: f32, roughness: f32) -> Self {
+        Self {
+            albedo: [1.0; 3],
+            roughness,
+            ior,
+            transmission: 1.0,
+            solid: true,
+            transmission_roughness: roughness,
+            absorption,
+            two_sided: true,
+            ..Default::default()
+        }
+    }
+    pub fn brushed_metal(f0: [f32; 3], roughness: f32, anisotropy: f32) -> Self {
+        Self {
+            albedo: f0,
+            roughness,
+            metal: 1.0,
+            anisotropy,
+            ..Default::default()
+        }
+    }
+    pub fn clearcoat_plastic(albedo: [f32; 3], roughness: f32, coat_weight: f32, coat_roughness: f32) -> Self {
+        Self {
+            albedo,
+            roughness,
+            coat_weight,
+            coat_roughness,
+            ..Default::default()
+        }
+    }
+    pub fn subsurface(albedo: [f32; 3], roughness: f32, weight: f32, scale: f32) -> Self {
+        Self {
+            albedo,
+            roughness,
+            subsurface_weight: weight,
+            subsurface_scale: scale,
+            ..Default::default()
+        }
+    }
+    pub fn shadow_catcher(albedo: [f32; 3], roughness: f32) -> Self {
+        Self {
+            albedo,
+            roughness,
+            shadow_catcher: true,
+            ..Default::default()
+        }
+    }
     pub fn is_emissive(&self) -> bool {
         self.emission.iter().any(|&e| e > 0.0)
+    }
+    /// Whether this material uses any extended principled parameters beyond classic Lambert/GGX.
+    pub fn uses_extended_bsdf(&self) -> bool {
+        self.anisotropy > 0.0
+            || self.coat_weight > 0.0
+            || self.sheen_weight > 0.0
+            || (self.subsurface_weight > 0.0 && self.subsurface_scale > 0.0)
+            || (self.specular_ior_level - 0.5).abs() > 1.0e-5
+            || self.specular_tint != [1.0, 1.0, 1.0]
+            || self.alpha < 1.0
+            || self.shadow_catcher
+            || self.normal_texture.is_some()
+            || self.roughness_texture.is_some()
     }
 }
 
@@ -235,6 +362,9 @@ pub struct SceneInput {
     pub images: Vec<Image>,
     pub camera: Camera,
     pub sun: Sun,
+    /// Analytical studio & physical light sources (rect softboxes, discs, spheres,
+    /// spotlights, distant lights), importance-sampled via a spatial Light Tree.
+    pub lights: Vec<crate::lights::Light>,
     /// World up (unit) — sky dome and sun elevation reference.
     pub up: Vec3f,
 }
@@ -317,6 +447,29 @@ impl SceneInput {
         self.camera.target = fv(self.camera.target);
         self.camera.up = fv(self.camera.up);
         self.sun.dir = fv(self.sun.dir);
+        for l in &mut self.lights {
+            match &mut l.kind {
+                crate::lights::LightKind::Rect { position, u_axis, v_axis } => {
+                    *position = fv(*position);
+                    *u_axis = fv(*u_axis);
+                    *v_axis = fv(*v_axis);
+                }
+                crate::lights::LightKind::Disc { position, normal, .. } => {
+                    *position = fv(*position);
+                    *normal = fv(*normal);
+                }
+                crate::lights::LightKind::Sphere { position, .. } => {
+                    *position = fv(*position);
+                }
+                crate::lights::LightKind::Spot { position, direction, .. } => {
+                    *position = fv(*position);
+                    *direction = fv(*direction);
+                }
+                crate::lights::LightKind::Distant { direction, .. } => {
+                    *direction = fv(*direction);
+                }
+            }
+        }
         self.up = vec3f(0.0, 0.0, 1.0);
     }
 

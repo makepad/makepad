@@ -161,14 +161,15 @@ impl Adapter {
             "initialize" => {
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
                 let version = PROTOCOL_VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(PROTOCOL_VERSIONS[0]);
-                rpc_result(
-                    &id,
-                    json::obj(vec![
-                        ("protocolVersion", json::s(version)),
-                        ("capabilities", json::obj(vec![("tools", json::obj(vec![]))])),
-                        ("serverInfo", json::obj(vec![("name", json::s(format!("makepad-remote {}", self.opts.target))), ("version", json::s(env!("CARGO_PKG_VERSION")))])),
-                    ]),
-                )
+                let mut fields = vec![
+                    ("protocolVersion", json::s(version)),
+                    ("capabilities", json::obj(vec![("tools", json::obj(vec![]))])),
+                    ("serverInfo", json::obj(vec![("name", json::s(format!("makepad-remote {}", self.opts.target))), ("version", json::s(env!("CARGO_PKG_VERSION")))])),
+                ];
+                if let Some(instructions) = self.instructions() {
+                    fields.push(("instructions", json::s(instructions)));
+                }
+                rpc_result(&id, json::obj(fields))
             }
             "ping" => rpc_result(&id, json::obj(vec![])),
             "tools/list" => match self.tools() {
@@ -222,6 +223,36 @@ impl Adapter {
         };
         self.client = Some(c.clone());
         Ok(c)
+    }
+
+    /// Collect non-empty service briefs for the MCP `initialize` `instructions` field when the
+    /// target app is already connected or reachable without launching a new process.
+    fn instructions(&mut self) -> Option<String> {
+        if self.client.is_none() {
+            if self.opts.target.is_empty() {
+                return None;
+            }
+            if let Ok(c) = connect(&self.opts.target) {
+                self.client = Some(c);
+            } else {
+                return None;
+            }
+        }
+        let lines = self.app("list").ok()?;
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for l in lines {
+            let Some(manifest) = l.get("Instance").and_then(|i| i.get("manifest")) else { continue };
+            let service = manifest.get("id").and_then(Value::as_str).unwrap_or("");
+            if service.is_empty() || (!self.opts.builtins && BUILT_IN.contains(&service)) || seen.iter().any(|s| s == service) {
+                continue;
+            }
+            seen.push(service.to_string());
+            if let Some(brief) = manifest.get("brief").and_then(Value::as_str).filter(|b| !b.trim().is_empty()) {
+                out.push(format!("[{service}] {}", brief.trim()));
+            }
+        }
+        (!out.is_empty()).then(|| out.join("\n\n"))
     }
 
     fn tools(&mut self) -> Result<Vec<Tool>, String> {
