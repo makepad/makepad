@@ -366,6 +366,10 @@ pub struct ScrollBar {
     /// How long the bar stays shown after the last scroll, in seconds.
     #[live(1.5)]
     hide_delay: f64,
+    /// Whether a touch on the strip of a faded-out bar goes through to the content beneath,
+    /// since a touch can't show the bar first the way a hovering mouse does.
+    #[live(false)]
+    pass_touches_when_faded: bool,
     /// Content that gets shorter (a fold) does not pull the offset back: the
     /// view keeps its place over empty space at the end, and what the reader
     /// was looking at stays where it was. That empty space goes as the reader
@@ -1434,6 +1438,13 @@ impl ScrollBar {
             // strip to their bar (ItemGrid's scroll_bar_band, View's
             // pointer capture), so a bar that let the press through here
             // would leave a strip along the edge that answers nothing.
+            if self.pass_touches_when_faded
+                && self.auto_hide
+                && matches!(event, Event::TouchUpdate(_))
+                && !self.animator_in_state(cx, ids!(show.on))
+            {
+                return;
+            }
 
             match event.hits(cx, self.draw_bg.area()) {
                 Hit::FingerDown(fe) if fe.is_primary_hit() => {
