@@ -994,7 +994,7 @@ impl DropDown2 {
         self.scroll = Some(geom.scroll);
         self.geom = Some(geom);
 
-        self.draw_list.begin_overlay_reuse(cx);
+        self.draw_list.begin_popup_overlay(cx);
         cx.begin_root_turtle(pass, Layout::flow_overlay());
 
         let popup_walk = Walk::fixed(geom.width, geom.height).with_abs_pos(dvec2(geom.x, geom.y));
