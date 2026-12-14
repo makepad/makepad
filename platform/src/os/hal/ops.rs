@@ -229,16 +229,21 @@ impl Cx {
         let title = window.create_title.clone();
         let visuals = window.window_visuals();
         let kind = kind | exact | macos_window_style(&window.macos);
-        let state = if window.is_fullscreen {
+        // Keep the host's window (the load screen) for the app's first regular window.
+        let adopt = !matches!(kind & 0xff, window_kind::DROPDOWN | window_kind::NOTICE)
+            && !std::mem::replace(&mut self.hal.window_created, true);
+        // A phone's host window already fills the screen, so a saved desktop geometry's
+        // fullscreen or maximized state must not hide its system bars.
+        let is_mobile_host = adopt && cfg!(any(target_os = "android", target_os = "ios", target_os = "tvos"));
+        let state = if is_mobile_host {
+            None
+        } else if window.is_fullscreen {
             Some(window_state::FULLSCREEN)
         } else if window.create_maximized {
             Some(window_state::MAXIMIZE)
         } else {
             None
         };
-        // Keep the host's window (the load screen) for the app's first regular window.
-        let adopt = !matches!(kind & 0xff, window_kind::DROPDOWN | window_kind::NOTICE)
-            && !std::mem::replace(&mut self.hal.window_created, true);
         let fb = &mut self.hal.frames;
         fb.w.window_create(id, kind, parent, [position.x as f32, position.y as f32, size.x as f32, size.y as f32], adopt);
         if !title.is_empty() {

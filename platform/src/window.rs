@@ -680,7 +680,8 @@ impl WindowHandle {
     /// Startup-only: seeds what `CxOsOp::CreateWindow` builds the native window from.
     ///
     /// `is_fullscreen` creates the window fullscreen on every desktop backend (the same window
-    /// state as `fullscreen()`). See `WindowRef::configure_window` for the full contract.
+    /// state as `fullscreen()`), and is ignored for a phone's window, which `fullscreen()` still
+    /// makes immersive. See `WindowRef::configure_window` for the full contract.
     pub fn configure_window(
         &mut self,
         cx: &mut Cx,
