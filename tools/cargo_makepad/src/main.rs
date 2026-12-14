@@ -179,6 +179,12 @@ fn show_help() {
     println!("       Its top-level keys replace generated defaults before icons and signing.");
     println!("       CFBundleIdentifier and CFBundleExecutable must match the generated values.");
     println!();
+    println!("    [package.metadata.ios-info-plist] in the Cargo.toml of any crate the app links (iOS only):");
+    println!("       background-modes = [\"processing\"]               Added to UIBackgroundModes");
+    println!("       background-task-ids = [\"{{bundle_id}}.refresh\"]   Added to BGTaskSchedulerPermittedIdentifiers");
+    println!("       {{bundle_id}} stands for the app's bundle id. These are added after the info_plist");
+    println!("       above is merged, skipping entries the arrays already have.");
+    println!();
     println!("Android commands:");
     println!();
     println!(

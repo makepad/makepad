@@ -1,4 +1,5 @@
 mod compile;
+mod manifest_merge;
 mod sdk;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -358,6 +359,16 @@ Custom AndroidManifest:\n\
   Play Store). Tokens replaced: {package_id}, {label}, {class_name},\n\
   {min_sdk_version}, {target_sdk_version}, {version_code}, {version_name},\n\
   {debuggable}.\n\
+\n\
+Manifest entries from dependencies:\n\
+  Any crate the app links can declare what it needs in its own Cargo.toml, and\n\
+  cargo-makepad adds it to the manifest (built-in or custom template):\n\
+    [package.metadata.android-manifest]\n\
+    uses-permissions = [\"android.permission.POST_NOTIFICATIONS\"]\n\
+    toolkit-components = [\"intent-receiver\", \"job-service\"]\n\
+  The toolkit-components roles are intent-receiver, intent-activity,\n\
+  keep-alive-service and job-service, each one of makepad's unexported\n\
+  components. Entries the manifest already declares are kept as they are.\n\
 \n\
 build-aab signing options (defaults: bundled debug.keystore — Play Store will reject):\n\
   --keystore=<path>                       JKS/PKCS12 keystore file (alias auto-discovered\n\

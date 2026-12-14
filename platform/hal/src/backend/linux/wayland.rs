@@ -765,7 +765,7 @@ impl State {
                             // hiding mechanism; destroying the live WSI surface would be unsafe.
                             window_state::HIDE => t.set_minimized(),
                             window_state::SHOW => {
-                                self.activate(k);
+                                self.activate(k, None);
                             }
                             _ => {}
                         }
@@ -858,7 +858,12 @@ impl State {
                     .find(|w| !w.closed && w.recipient.0 == sid)
                     .map(|w| w.owner)
                 {
-                    self.activate(k);
+                    self.activate(k, None);
+                }
+            }
+            OsCmd::ActivateWindow { id, token } => {
+                if let Some(k) = self.resolve((sid, id)) {
+                    self.activate(k, token);
                 }
             }
             OsCmd::WindowVisuals { id, visuals, .. } => {
@@ -960,19 +965,25 @@ impl State {
             }
         }
     }
-    fn activate(&mut self, key: Key) {
+    /// Activates the window with the xdg-activation token the user's request came with, or else
+    /// with one we ask for from our own last input.
+    fn activate(&mut self, key: Key, token: Option<String>) {
         if self.shared.flags() & open_flags::NO_FOCUS != 0 {
             return;
         }
-        if let (Some(manager), Some(seat), Some(w)) = (
-            self.activation.as_ref(),
-            self.seat.as_ref(),
-            self.windows.get(&key),
-        ) {
-            let token = manager.get_activation_token(&self.qh, key);
-            token.set_serial(self.input.serial, seat);
-            token.set_surface(&w.surface);
-            token.commit();
+        let (Some(manager), Some(w)) = (self.activation.as_ref(), self.windows.get(&key)) else {
+            return;
+        };
+        match token {
+            Some(token) => manager.activate(token, &w.surface),
+            None => {
+                if let Some(seat) = self.seat.as_ref() {
+                    let token = manager.get_activation_token(&self.qh, key);
+                    token.set_serial(self.input.serial, seat);
+                    token.set_surface(&w.surface);
+                    token.commit();
+                }
+            }
         }
     }
 }

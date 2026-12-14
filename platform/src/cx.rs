@@ -1,7 +1,8 @@
 use {
     crate::{
         action::ActionsBuf,
-        action::{ActionSend, ACTION_SENDER_GLOBAL},
+        action::{ActionSend, ACTION_SENDER_GLOBAL, IS_STARTED},
+        app_activity::AppActivity,
         area::Area,
         component::ComponentRegistries,
         cx_api::CxOsOp,
@@ -310,6 +311,7 @@ pub struct Cx {
     /// typing), dispatched after the event that queued them.
     pub(crate) pending_synthetic_events: VecDeque<Event>,
     pub(crate) clear_hover_queued: bool,
+    pub(crate) app_activity: AppActivity,
 
     pub debug: Debug,
 
@@ -1038,6 +1040,7 @@ impl Cx {
         if let Ok(mut sender) = ACTION_SENDER_GLOBAL.lock() {
             *sender = Some(action_sender);
         }
+        IS_STARTED.store(false, std::sync::atomic::Ordering::Release);
         // On platforms that use a shim backend (wasm, android), install it
         // before creating the NetworkRuntime so it picks up the real backend.
         #[cfg(target_arch = "wasm32")]
@@ -1224,6 +1227,7 @@ impl Cx {
             pending_window_geom_changes: Default::default(),
             pending_synthetic_events: Default::default(),
             clear_hover_queued: false,
+            app_activity: Default::default(),
 
             widget_query_invalidation_event: None,
             app_clock: Default::default(),

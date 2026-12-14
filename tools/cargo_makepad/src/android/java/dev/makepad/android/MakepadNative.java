@@ -1,9 +1,26 @@
 package dev.makepad.android;
 
+import android.content.Context;
+import android.content.Intent;
 import android.view.Surface;
 import android.view.MotionEvent;
 
 public class MakepadNative {
+    // Every makepad component calls in here first, so the library loads whatever starts the process.
+    static {
+        System.loadLibrary("makepad");
+    }
+
+    // process start, for every component, intents for MakepadBackground and MakepadIntentActivity,
+    // then works and jobs for MakepadBackground
+    public static native void onProcessStart(Context appContext);
+    public static native long onIntent(Intent intent, int source, long workId);
+    public static native void onWorkExpiring(long rustWork);
+    public static native void dropWork(long rustWork);
+    public static native long onJobStart(int jobId, long javaJobId);
+    public static native boolean onJobStopping(long rustJob);
+    public static native void dropJob(long rustJob);
+
     // ABI checked against the Android adapter's single Rust native table at registration.
     public static native Object[] a11yNode(int virtualId);
     public static native long a11yAction(int virtualId, int action, String text, int start, int end, float value, boolean wait);

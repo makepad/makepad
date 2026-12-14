@@ -14,7 +14,7 @@ use makepad_apple_sys::*;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
@@ -99,6 +99,14 @@ static EXIT_REQUESTED: std::sync::Mutex<Option<std::time::Instant>> = std::sync:
 /// ([`ask_if_quit_held`]).
 static TERMINATE_PENDING: AtomicBool = AtomicBool::new(false);
 
+/// How AppKit launched the process (`launch::*`), which it says once it finished launching it.
+static LAUNCH: AtomicU32 = AtomicU32::new(launch::PENDING);
+
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    static NSApplicationLaunchUserNotificationKey: ObjcId;
+}
+
 /// What only the main thread touches.
 pub struct App {
     classes: OnceCell<Classes>,
@@ -135,6 +143,8 @@ pub struct App {
     pin_restore: Cell<Option<[f64; 2]>>,
     start: Cell<f64>,
     focus_hack_ran: Cell<bool>,
+    /// A background launch took the Dock icon away, and the UI's first window brings it back.
+    restore_dock: Cell<bool>,
 }
 
 /// SAFETY: the app is only ever touched on the main thread.
@@ -170,6 +180,7 @@ pub fn app() -> &'static App {
             pin_restore: Cell::new(None),
             start: Cell::new(0.0),
             focus_hack_ran: Cell::new(false),
+            restore_dock: Cell::new(false),
         })
     })
     .0
@@ -395,6 +406,78 @@ fn stopping() -> bool {
     run.stop && run.keep_alive == 0
 }
 
+/// `hal_launch`; a run without AppKit's app (offscreen) has no launch to wait for.
+pub fn launch() -> u32 {
+    match LAUNCH.load(Ordering::Acquire) {
+        launch::PENDING if !lock(&Shared::global().run).wanted => launch::NORMAL,
+        launch => launch,
+    }
+}
+
+/// `applicationDidFinishLaunching:`.
+pub(super) fn launch_finished(notification: ObjcId) {
+    // A launch for a notification's button, reply or dismissal is a background one. A tap on its
+    // body, or anything we can't read that way, is a normal launch, so in doubt we show the UI.
+    let is_background = Class::get("UNNotificationResponse").is_some_and(|response_class| unsafe {
+        let user_info: ObjcId = msg_send![notification, userInfo];
+        if user_info == nil {
+            return false;
+        }
+        let response: ObjcId = msg_send![user_info, objectForKey: NSApplicationLaunchUserNotificationKey];
+        if response == nil {
+            return false;
+        }
+        // A reply's UNTextInputNotificationResponse is a kind of UNNotificationResponse too.
+        let is_response: BOOL = msg_send![response, isKindOfClass: response_class];
+        if is_response == NO {
+            return false;
+        }
+        let action_id: ObjcId = msg_send![response, actionIdentifier];
+        action_id != nil && nsstring_to_string(action_id) != "com.apple.UNNotificationDefaultActionIdentifier"
+    });
+    decide_launch(is_background);
+}
+
+fn decide_launch(is_background: bool) {
+    let launch = if is_background { launch::BACKGROUND } else { launch::NORMAL };
+    if LAUNCH.compare_exchange(launch::PENDING, launch, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    if is_background {
+        // No Dock icon, menu bar or app switcher entry until the UI starts.
+        unsafe {
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let policy: i64 = msg_send![ns_app, activationPolicy];
+            if policy == NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular as i64 {
+                let () = msg_send![ns_app, setActivationPolicy: NSApplicationActivationPolicy::NSApplicationActivationPolicyAccessory as i64];
+                app().restore_dock.set(true);
+            }
+        }
+    }
+    crate::Hal::global().wake();
+}
+
+/// `applicationShouldHandleReopen:`: a Dock, Finder or Spotlight launch while we wait in the
+/// background means the user wants the UI. False when there's no such wait.
+pub(super) fn reopen_background_launch() -> bool {
+    if LAUNCH.compare_exchange(launch::BACKGROUND, launch::NORMAL, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    crate::Hal::global().wake();
+    true
+}
+
+/// A background launch's UI starts with its first window, which brings the Dock icon back.
+fn launch_ui_started() {
+    let _ = LAUNCH.compare_exchange(launch::BACKGROUND, launch::NORMAL, Ordering::AcqRel, Ordering::Acquire);
+    if app().restore_dock.take() {
+        unsafe {
+            let ns_app: ObjcId = msg_send![class!(NSApplication), sharedApplication];
+            let () = msg_send![ns_app, setActivationPolicy: NSApplicationActivationPolicy::NSApplicationActivationPolicyRegular as i64];
+        }
+    }
+}
+
 /// Posts an application-defined event, which ends the wait for the next event.
 pub(super) fn wake_event_loop() {
     unsafe {
@@ -476,6 +559,13 @@ unsafe fn init() {
     a.pasteboard.set(msg_send![class!(NSPasteboard), generalPasteboard]);
     let _ = a.classes.set(classes);
     let () = msg_send![ns_app, finishLaunching];
+    // AppKit tells our delegate once it handles the launch, unless launching already finished
+    // before we set the delegate. Then that call never comes, so we take it as a normal launch.
+    let current_app: ObjcId = msg_send![class!(NSRunningApplication), currentApplication];
+    let is_finished_launching: BOOL = msg_send![current_app, isFinishedLaunching];
+    if is_finished_launching != NO {
+        decide_launch(false);
+    }
     // a minimal app menu (About, Quit with Cmd+Q) named after the bundle; an app's own menu
     // (`MenuSet`) replaces it
     install_app_menu();
@@ -1223,6 +1313,7 @@ fn command(sid: u32, cmd: OsCmd) {
     let window_of = |id: Id| a.find(sid, id);
     match cmd {
         OsCmd::WindowCreate { id, kind, parent, geom } => {
+            launch_ui_started();
             let parent = if parent.is_none() { None } else { window_of(parent) };
             let win = Win::create(sid, id, kind, parent, geom);
             // the window exists: the app hears of its geometry, and may ask for frames
@@ -1351,6 +1442,12 @@ fn command(sid: u32, cmd: OsCmd) {
                 }
             }
         },
+        OsCmd::ActivateWindow { id, .. } => {
+            if let Some(win) = window_of(id) {
+                a.focus_hack_done();
+                win.activate();
+            }
+        }
         OsCmd::ImeShow { id, area, .. } => {
             if let Some(win) = window_of(id) {
                 win.set_ime(true, area.map(|v| v as f64));

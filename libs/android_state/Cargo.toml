@@ -1,6 +1,6 @@
 [package]
 name = "makepad-android-state"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Makepad <info@makepad.nl>", "Kevin Boos <kevinaboos@gmail.com>"]
 edition = "2021"
 keywords = ["makepad", "android", "context", "activity", "state"]
