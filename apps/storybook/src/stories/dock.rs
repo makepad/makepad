@@ -162,7 +162,7 @@ A drop is read in five passes, and the order between them is the behaviour.
 
 **A tab.** Dropping on one puts the newcomer beside it, wherever that tab happens to be.
 
-**The outside of the dock**, within 24 points of it. This splits the *root*, so the panel arriving lies across whatever is already in there rather than beside one member of it. Two panels sharing a square top and bottom, and a drop down the far left: the newcomer takes the whole left half and the pair stay stacked in the right one. The preview says which it will be — half the whole dock, not half a panel.
+**The outside of the dock**, within 24 points of it. This splits the *root*, so the panel arriving lies across whatever is already in there rather than beside one member of it. Two panels sharing a square top and bottom, and a drop down the far left: the newcomer takes the whole left half and the pair stay stacked in the right one. The preview says which it will be — half the whole dock, not half a panel. Set `drop_on_outer_edges: false` to skip this pass, so those drops land on the tab bar or panel under the pointer instead.
 
 **The bar between two panels**, within a few points of it — the same slop the bar's own drag uses. This puts the newcomer BETWEEN them rather than inside either, and moves both bars so everything sharing that direction ends up the same size: two panels and a newcomer become three thirds. A bar somebody pinned a fixed distance from one side is left where it was pinned and the newcomer goes on the other side of the seam, because a pinned pane is one whose size was decided on purpose.
 
