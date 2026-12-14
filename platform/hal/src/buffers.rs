@@ -1505,8 +1505,13 @@ impl EventQueue {
 
     /// A quit request is queued here, not yet delivered.
     pub fn quit_queued(&self) -> bool {
+        self.lifecycle_queued(lifecycle::QUIT_REQUESTED)
+    }
+
+    /// A lifecycle event of `kind` is queued here, not yet delivered.
+    pub fn lifecycle_queued(&self, kind: u32) -> bool {
         self.events.iter().any(|e| e.tag == crate::events::event_tag::Lifecycle
-            && matches!(e.decode(&[]), Some(HalEvent::Lifecycle { kind: lifecycle::QUIT_REQUESTED })))
+            && matches!(e.decode(&[]), Some(HalEvent::Lifecycle { kind: k }) if k == kind))
     }
 
     /// Moves queued events into the caller's buffer while they fit (events and arena); returns

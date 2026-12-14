@@ -219,6 +219,12 @@ pub struct Shared {
     /// per session: the number of the newest event its pump has taken, under the inbox lock
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub(super) taken: Mutex<HashMap<u32, u64>>,
+    /// the lifecycle events UIKit is held for (session, event number, kind), each until its
+    /// session handled it ([`Self::push_held`])
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    held: Mutex<Vec<(u32, u64, u32)>>,
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    held_cv: Condvar,
     pub(super) ops: Mutex<Vec<Op>>,
     /// a main-queue drain is pending
     pub(super) scheduled: AtomicBool,
@@ -251,6 +257,10 @@ impl Shared {
             pushed: AtomicU64::new(0),
             #[cfg(any(target_os = "ios", target_os = "tvos"))]
             taken: Mutex::new(HashMap::new()),
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
+            held: Mutex::new(Vec::new()),
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
+            held_cv: Condvar::new(),
             ops: Mutex::new(Vec::new()),
             scheduled: AtomicBool::new(false),
             layers: Mutex::new(HashMap::new()),
@@ -330,7 +340,10 @@ impl Shared {
     pub fn session_closed(&self, sid: u32) {
         lock(&self.inbox).remove(&sid);
         #[cfg(any(target_os = "ios", target_os = "tvos"))]
-        lock(&self.taken).remove(&sid);
+        {
+            lock(&self.taken).remove(&sid);
+            self.release(|&(s, ..)| s == sid);
+        }
         lock(&self.layers).retain(|k, _| k.0 != sid);
         self.post(Op::CloseSession(sid));
     }
@@ -384,6 +397,8 @@ impl Shared {
 
     /// Moves what the main thread queued for the session into its event queue.
     pub fn drain_events(&self, sid: u32, world: &mut crate::session::World) {
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        self.release_handled(sid, world);
         let mut inbox = lock(&self.inbox);
         #[cfg(any(target_os = "ios", target_os = "tvos"))]
         let pushed = self.pushed.load(Ordering::Acquire);
@@ -401,6 +416,33 @@ impl Shared {
             q.drain_with(|event, payload| world.window_event(sid, event, payload));
             #[cfg(any(target_os = "ios", target_os = "tvos"))]
             taken.insert(sid, pushed);
+        }
+    }
+
+    /// The session's pump is back, so its app handled what the earlier pumps delivered: its held
+    /// lifecycle events that left both the shell's queue and the world's are let go.
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    fn release_handled(&self, sid: u32, world: &crate::session::World) {
+        if !lock(&self.held).iter().any(|&(s, ..)| s == sid) {
+            return;
+        }
+        let taken = lock(&self.taken).get(&sid).copied().unwrap_or(0);
+        let events = world.session(sid).map(|s| &s.events);
+        self.release(|&(s, number, kind)| s == sid && number <= taken && !events.is_some_and(|q| q.lifecycle_queued(kind)));
+    }
+
+    /// Lets go of the held lifecycle events `handled` says were handled; once none is left, the
+    /// main thread hears of it.
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    fn release(&self, handled: impl Fn(&(u32, u64, u32)) -> bool) {
+        let mut held = lock(&self.held);
+        let before = held.len();
+        held.retain(|h| !handled(h));
+        let done = before != 0 && held.is_empty();
+        drop(held);
+        if done {
+            self.held_cv.notify_all();
+            native::lifecycle_handled();
         }
     }
 
@@ -436,6 +478,30 @@ impl Shared {
             wake();
         }
         number
+    }
+
+    /// Lifecycle event `kind` for the session, which UIKit is then held for until the session
+    /// handled it: its pump came back after the one that delivered it, or the session ended.
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    pub(super) fn push_held(&self, sid: u32, kind: u32) {
+        // held under the inbox lock, so no pump takes it first, with the number `push` gives it
+        self.push(sid, |q| {
+            q.lifecycle(kind);
+            lock(&self.held).push((sid, self.pushed.load(Ordering::Acquire) + 1, kind));
+        });
+    }
+
+    /// Whether a session still has a held lifecycle event to handle.
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    pub(super) fn holding(&self) -> bool {
+        !lock(&self.held).is_empty()
+    }
+
+    /// Waits up to `timeout` for the sessions to handle their held lifecycle events.
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    pub(super) fn wait_handled(&self, timeout: Duration) {
+        let held = lock(&self.held);
+        drop(self.held_cv.wait_timeout_while(held, timeout, |held| !held.is_empty()));
     }
 
     pub(super) fn register_layer(&self, sid: u32, id: Id, layer: RcObjcId) {
