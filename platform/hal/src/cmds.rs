@@ -155,6 +155,9 @@ hal_commands! {
     /// Asks the OS for the user's attention once.
     RequestAttention = 177, request_attention {};
     ActivateApp = 22, activate_app {};
+    /// Brings the window to the front with focus, un-minimizing it only if it's minimized.
+    /// `token`: the xdg-activation token or X11 startup id the user's request came with (empty: none).
+    ActivateWindow = 182, activate_window { id: obj, token: rng };
     /// Geometry supplied by the compositor of a HOSTED window. The client consumes the
     /// host's geometry event itself; this updates HAL state without an OS request or echo.
     WindowHostedGeom = 23, window_hosted_geom { id: obj, geom: rect, dpi: f32 };

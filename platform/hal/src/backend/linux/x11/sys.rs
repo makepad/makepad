@@ -68,6 +68,8 @@ pub const MotionNotify: u32 = 6;
 
 pub const InputOutput: u32 = 1;
 
+pub const CopyFromParent: u32 = 0;
+
 pub const ClientMessage: u32 = 33;
 
 pub const KeyPress: u32 = 2;

@@ -687,6 +687,20 @@ fn command(s: &'static Shared, sid: u32, cmd: OsCmd) {
                 }
             }
         }
+        OsCmd::ActivateWindow { id, .. } => {
+            // A hidden or no-focus run never takes focus, and a window hidden until its first
+            // frame gets it then.
+            if let Some(w) = target(id).filter(|w| !w.hidden && !w.no_focus && !w.hidden_until_present.get()) {
+                unsafe {
+                    // SW_RESTORE would also un-maximize a window that isn't minimized.
+                    if IsIconic(w.hwnd.get()).as_bool() {
+                        let _ = ShowWindow(w.hwnd.get(), SW_RESTORE);
+                    }
+                    // If Windows refuses us the foreground, it flashes our taskbar button instead.
+                    let _ = SetForegroundWindow(w.hwnd.get());
+                }
+            }
+        }
         OsCmd::DragReply { id, to, answer, fullscreen } => {
             if let Some(w) = target(id) {
                 match to {
@@ -800,6 +814,7 @@ pub(super) fn handles(cmd: &OsCmd) -> bool {
             | OsCmd::Cursor { .. }
             | OsCmd::PointerLock { .. }
             | OsCmd::ActivateApp
+            | OsCmd::ActivateWindow { .. }
             | OsCmd::ShowInDock { .. }
             | OsCmd::NativeAppearance { .. }
             | OsCmd::DragReply { .. }

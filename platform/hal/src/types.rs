@@ -1168,6 +1168,16 @@ pub mod lifecycle {
     pub const SURFACE_AVAILABLE: u32 = 9;
 }
 
+/// How the OS launched the process ([`crate::hal_launch`]).
+pub mod launch {
+    /// The window system hasn't said yet (macOS, until AppKit finishes launching the app).
+    pub const PENDING: u32 = 0;
+    pub const NORMAL: u32 = 1;
+    /// To deliver something in the background, like a notification action: the app shows no UI
+    /// until it asks for one. A launch can turn `NORMAL` later, when the user opens the app again.
+    pub const BACKGROUND: u32 = 2;
+}
+
 /// One range of a grouped buffer read, in request order.
 #[relax_api(plain)]
 #[repr(C)]

@@ -3272,6 +3272,13 @@ impl WindowRef {
         }
     }
 
+    /// See `WindowHandle::activate`.
+    pub fn activate(&self, cx: &mut Cx, activation_token: Option<String>) {
+        if let Some(inner) = self.borrow() {
+            inner.window.handle.activate(cx, activation_token);
+        }
+    }
+
     /// Hide the window, or show it again in front with the app activated (a tray app's panel:
     /// hide it on `WindowCloseRequested` with `accept_close.set(false)`, show it from the tray).
     pub fn set_visible(&self, cx: &mut Cx, visible: bool) {

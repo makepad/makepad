@@ -3,11 +3,10 @@
 //! JNI_OnLoad and calls [`on_load`], which does what the makepad run host does for a packed app:
 //! registers the shell's natives, sends stdout/stderr to logcat, and runs the app on its own
 //! thread once the Activity exists (the APK's assets come from it).
-use super::jni::{end_process, with_activity, ACTIVITIES_DESTROYED, ACTIVITY_READY};
+use super::jni::{end_process, wait_for_activity, with_activity, ACTIVITIES_DESTROYED, ACTIVITY_READY, PROCESS_START};
 use makepad_jni_sys::*;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 #[link(name = "log")]
 extern "C" {
@@ -84,10 +83,11 @@ unsafe fn set_assets(env: *mut JNIEnv, activity: jobject) -> Result<(), String> 
 }
 
 /// JNI_OnLoad of a standalone app: registers the natives and starts `app` once the Activity
-/// is created; `activity_ready` gets a global reference to each Activity (the app-side Android state).
+/// is created; `activity_ready` gets a global reference to each Activity (the app-side Android state),
+/// and `process_start` runs where each of the app's components starts, on the main thread.
 /// # Safety
 /// Called by ART with its JavaVM, once per process.
-pub unsafe fn on_load(vm: *mut c_void, app: fn(), activity_ready: unsafe fn(jobject)) -> jint {
+pub unsafe fn on_load(vm: *mut c_void, app: fn(), activity_ready: unsafe fn(jobject), process_start: unsafe fn(*mut JNIEnv, jobject)) -> jint {
     let vm = vm as *mut JavaVM;
     let mut env: *mut JNIEnv = std::ptr::null_mut();
     if ((**vm).GetEnv.unwrap())(vm, &mut env as *mut _ as _, JNI_VERSION_1_6) != 0 {
@@ -114,12 +114,13 @@ pub unsafe fn on_load(vm: *mut c_void, app: fn(), activity_ready: unsafe fn(jobj
         }
     }
     let _ = ACTIVITY_READY.set(activity_ready);
+    let _ = PROCESS_START.set(process_start);
     // The app runs on a thread of its own, so its thread-locals are dropped before this thread
     // ends the process.
     let spawned = std::thread::Builder::new().name("makepad-host".into()).spawn(move || {
         let destroyed = ACTIVITIES_DESTROYED.load(Ordering::Acquire);
         let run = std::thread::Builder::new().name("makepad-app".into()).stack_size(16 << 20).spawn(move || {
-            // The Activity's onCreate registers it right after loading this library.
+            // We wait for the Activity, which a process started for a broadcast or a job may never get.
             loop {
                 match with_activity(|env, activity| unsafe { set_assets(env, activity) }) {
                     Some(Ok(())) => break,
@@ -127,7 +128,7 @@ pub unsafe fn on_load(vm: *mut c_void, app: fn(), activity_ready: unsafe fn(jobj
                         log(&format!("APK assets: {error}"));
                         break;
                     }
-                    None => std::thread::sleep(Duration::from_millis(2)),
+                    None => wait_for_activity(),
                 }
             }
             app();
