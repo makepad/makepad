@@ -1127,7 +1127,7 @@ impl Boot {
                     alive = false
                 }
                 HalEvent::Lifecycle {
-                    kind: lifecycle::QUIT_REQUESTED,
+                    kind: lifecycle::QUIT_REQUESTED | lifecycle::SHUTDOWN,
                 } => {
                     eprintln!("relax: the boot window ends: the system asked the app to quit");
                     alive = false

@@ -13,6 +13,7 @@
 //! it and clicks it itself (posts `NIN_SELECT` to the icon's callback), so a test sees the path to
 //! the `TrayClick` event without a user.
 
+use super::window::{end_session, WM_ENDSESSION};
 use super::{log_enabled, Shared};
 use crate::types::*;
 use crate::Id;
@@ -251,6 +252,12 @@ pub(super) fn session_closed(sid: u32) {
     remove_where(|t| t.sid == sid);
 }
 
+/// The sessions with a tray icon. This is empty while a change holds the list, since its
+/// Shell_NotifyIconW call can dispatch a WM_ENDSESSION to us meanwhile.
+pub(super) fn sessions() -> Vec<u32> {
+    TRAYS.with(|t| t.try_borrow().map(|t| t.iter().map(|t| t.sid).collect()).unwrap_or_default())
+}
+
 /// The tray's menu at `at` (screen pixels); the chosen item answers as `TrayMenu`.
 fn show_menu(hwnd: HWND, uid: u32, at: POINT) {
     let Some((sid, tray, items)) = TRAYS.with_borrow(|t| t.iter().find(|t| t.uid == uid).map(|t| (t.sid, t.id, t.items.clone()))) else { return };
@@ -425,6 +432,11 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     }
     if msg == WM_SETTINGCHANGE {
         theme_changed(hwnd);
+    }
+    // a tray app may have no other window to hear it
+    if msg == WM_ENDSESSION && wparam.0 != 0 {
+        end_session();
+        return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }

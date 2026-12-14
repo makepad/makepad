@@ -902,6 +902,12 @@ impl Cx {
                     self.hal.surface_lost = false;
                     self.hal_repaint_all(RepaintAll::SurfaceBack);
                 }
+                // the OS forces this quit, so the app goes straight to `Shutdown`
+                makepad_hal::lifecycle::SHUTDOWN => {
+                    crate::log!("hal: the app quit: the OS is ending it");
+                    self.call_event_handler(&Event::Shutdown);
+                    return false;
+                }
                 _ => {
                     self.request_quit(QuitReason::App);
                     if !self.hal_handle_platform_ops() {

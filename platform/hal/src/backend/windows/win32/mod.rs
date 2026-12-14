@@ -885,3 +885,23 @@ pub fn run_main_loop() {
     window::message_loop(s);
     s.dispatch.store(0, Ordering::Release);
 }
+
+/// Waits up to `ms` for one of `handles` or a message, then dispatches this thread's messages.
+/// A WM_QUIT goes in `quit` instead, for the waiter to post again once it's done. False if the wait failed.
+fn wait_and_dispatch(handles: Option<&[HANDLE]>, ms: u32, quit: &mut Option<i32>) -> bool {
+    if unsafe { MsgWaitForMultipleObjectsEx(handles, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) } == WAIT_FAILED {
+        return false;
+    }
+    let mut msg = MSG::default();
+    while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+        if msg.message == WM_QUIT {
+            *quit = Some(msg.wParam.0 as i32);
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    true
+}
