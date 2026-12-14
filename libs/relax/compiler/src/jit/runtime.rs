@@ -307,6 +307,18 @@ pub(crate) fn cur_unit() -> *mut Unit {
     if t.is_null() { unsafe { UNIT } } else { t }
 }
 
+/// `up` is a unit the calling thread can name as alive: the one whose code it runs, the runtime's,
+/// the booted program's (before its first call the runtime's is still the macro world's), or a
+/// live auxiliary one. What the owner holds by address only (const_drain's items) is checked here
+/// before it is used.
+pub(super) fn unit_live(up: *mut Unit) -> bool {
+    !up.is_null()
+        && (up == cur_unit()
+            || up == unsafe { UNIT }
+            || up == crate::run::running_unit()
+            || (AUX_UNITS_ANY.load(Ordering::Acquire) && AUX_UNITS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(up as usize))))
+}
+
 /// Makes `u` the runtime's unit unless that would put an auxiliary unit (the macro world) in
 /// place of a program's.
 pub(super) unsafe fn adopt_runtime_unit(u: *mut Unit) {
