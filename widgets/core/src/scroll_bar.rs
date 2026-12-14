@@ -9,7 +9,7 @@ use crate::scroll_motion::{
     soften_bounce_velocity, stretch_displayed, stretch_raw, Fling, FrameClock, ScrollSample,
     CATCH_PRESS_WINDOW, COAST_STREAM_TIMEOUT, FLING_BOOST_MAX_DWELL, FLING_DECEL_RATE_PER_MS,
     FLING_MIN_TOTAL_DELTA, MOMENTUM_CUT_TOUCH_WINDOW, PER_FRAME_TO_PER_SECOND,
-    RUBBER_BAND_STRETCH_STIFFNESS, RUBBER_BAND_TOUCH_RANGE,
+    RUBBER_BAND_STRETCH_STIFFNESS, rubber_band_touch_range,
 };
 
 /// How long a [`ScrollBar::smooth_scroll_to`] takes, however far it goes.
@@ -1532,7 +1532,7 @@ impl ScrollBar {
                 // reach, however fast the fling that hit the edge was: the seed
                 // velocity is softened against the headroom (huge flicks compress,
                 // gentle ones keep their feel), and the clamp below is a backstop.
-                let max_overscroll = self.view_visible * RUBBER_BAND_TOUCH_RANGE;
+                let max_overscroll = self.view_visible * rubber_band_touch_range();
                 if clock.not_started() {
                     *v0 = soften_bounce_velocity(*v0, *x0, max_overscroll, *touch);
                 }

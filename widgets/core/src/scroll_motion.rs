@@ -7,23 +7,30 @@
 //! more slowly and open with a glide, approximating how far native scrollers carry
 //! them (see `FLING_FAST_DECEL_*` / `FLING_GLIDE_*`). An exact port of Android's
 //! `OverScroller` fling spline — the same curve Chrome uses on Android — is also
-//! here behind [`USE_ANDROID_FLING_SPLINE`] for A/B testing.
+//! here, used instead under [`native_android_touch`].
 //!
 //! Trackpad scrolling follows the OS momentum stream exactly instead: each delta is
 //! applied as it arrives, and the OS owns the deceleration and stops the stream when
 //! the pad is touched.
 
-use std::sync::OnceLock;
+use std::sync::{atomic::{AtomicBool, Ordering}, OnceLock};
+
+static NATIVE_ANDROID_TOUCH: AtomicBool = AtomicBool::new(cfg!(target_os = "android"));
 
 /// Whether scrolling follows Android's native touch feel: the `OverScroller` fling
 /// spline, a `VelocityTracker` least-squares release velocity, the platform's touch
 /// slop and fling limits, and a short, firm edge stretch. On Android a Makepad list
 /// must feel like a `RecyclerView` next to it; elsewhere the iOS-style model stays.
-pub const NATIVE_ANDROID_TOUCH: bool = cfg!(target_os = "android");
+/// It's on by default on Android only, and [`set_native_android_touch`] changes that.
+pub fn native_android_touch() -> bool {
+    NATIVE_ANDROID_TOUCH.load(Ordering::Relaxed)
+}
 
-/// Whether touch flicks animate along Android's native fling spline instead of the
-/// exponential decay (see [`NATIVE_ANDROID_TOUCH`]).
-const USE_ANDROID_FLING_SPLINE: bool = NATIVE_ANDROID_TOUCH;
+/// Turns [`native_android_touch`] on or off for the whole app, say off to keep the
+/// iOS-style feel on Android too. Best set at startup, before anything scrolls.
+pub fn set_native_android_touch(on: bool) {
+    NATIVE_ANDROID_TOUCH.store(on, Ordering::Relaxed);
+}
 
 /// Android's `ViewConfiguration` touch slop, min and max fling velocity, in dp and
 /// dp/s. Makepad's logical pixels are dp on Android, so these apply as they are.
@@ -34,7 +41,7 @@ pub const ANDROID_MAX_FLING_VELOCITY: f64 = 8_000.0;
 /// The travel a touch drag needs before a scroller takes it: Android's touch slop
 /// there, the widget's own threshold elsewhere (and always for a mouse).
 pub fn touch_drag_slop(widget_threshold: f64, touch: bool) -> f64 {
-    if touch && NATIVE_ANDROID_TOUCH {
+    if touch && native_android_touch() {
         widget_threshold.max(ANDROID_TOUCH_SLOP)
     } else {
         widget_threshold
@@ -46,7 +53,7 @@ pub fn touch_drag_slop(widget_threshold: f64, touch: bool) -> f64 {
 /// jump by the slop on the taking move and stays exactly under the finger from
 /// there on; elsewhere every pixel of travel since the press is applied.
 pub fn drag_origin(press_abs: f64, now_abs: f64, slop: f64, touch: bool) -> f64 {
-    if touch && NATIVE_ANDROID_TOUCH {
+    if touch && native_android_touch() {
         let travel = now_abs - press_abs;
         press_abs + travel.signum() * slop.min(travel.abs())
     } else {
@@ -63,7 +70,7 @@ pub fn can_scroll_toward(pos: f64, max: f64, delta: f64) -> bool {
 /// The `(min, max)` fling speed (px/s) of a touch release: Android's
 /// `ViewConfiguration` values there, the widget's own `flick_scroll_*` elsewhere.
 pub fn touch_fling_limits(widget_min: f64, widget_max: f64, touch: bool) -> (f64, f64) {
-    if touch && NATIVE_ANDROID_TOUCH {
+    if touch && native_android_touch() {
         (ANDROID_MIN_FLING_VELOCITY, ANDROID_MAX_FLING_VELOCITY)
     } else {
         (widget_min, widget_max)
@@ -270,37 +277,42 @@ pub const RUBBER_BAND_STRETCH_STIFFNESS: f64 = 12.0;
 /// release) follows the iOS `UIScrollView` rubber band instead, which is much looser
 /// than the trackpad one:
 /// * a drag of `raw` px past the edge shows `raw·c·d / (raw·c + d)` of it, where `d`
-///   is the viewport extent times [`RUBBER_BAND_TOUCH_RANGE`] — just over half the
+///   is the viewport extent times [`rubber_band_touch_range`] — just over half the
 ///   finger travel at first, flattening so the stretch never exceeds that range
-///   ([`RUBBER_BAND_TOUCH_COEFF`] is `c`; iOS uses the full viewport as the range,
+///   ([`rubber_band_touch_coeff`] is `c`; iOS uses the full viewport as the range,
 ///   which lets the content be pulled farther than feels right here);
 /// * released (or reached by a flick), it springs back along a critically damped
 ///   spring `x(t) = (x0 + (v0 + λ·x0)·t)·e^(−λ·t)`, whose overshoot carries the
-///   full remaining velocity ([`RUBBER_BAND_TOUCH_DECAY`] is `λ`, per second).
+///   full remaining velocity ([`rubber_band_touch_decay`] is `λ`, per second).
 ///
 /// A flick into an edge overshoots by `v/(λ·e)` px and the spring settles in
 /// `~7.5/λ` seconds, so raising `λ` makes the bounce both shorter and snappier
 /// (iOS is closest to λ≈14; we run firmer so the overshoot stays modest).
 ///
-/// [`RUBBER_BAND_TOUCH_RANGE`] × the viewport extent is the hard limit on all
+/// [`rubber_band_touch_range`] × the viewport extent is the hard limit on all
 /// displayed overscroll: the drag stretch flattens toward it, and the widgets
 /// clamp the spring-back overshoot to it, so no bounce ever travels farther.
 ///
 /// On Android the edge gives the short, firm stretch of the platform's `EdgeEffect`
 /// instead of the loose iOS band: less of the finger's travel shows, it saturates at
 /// a small fraction of the viewport, and it recedes faster with no visible overshoot.
-pub const RUBBER_BAND_TOUCH_COEFF: f64 = if NATIVE_ANDROID_TOUCH { 0.4 } else { 0.55 };
-pub const RUBBER_BAND_TOUCH_DECAY: f64 = if NATIVE_ANDROID_TOUCH { 28.0 } else { 20.0 };
-pub const RUBBER_BAND_TOUCH_RANGE: f64 = if NATIVE_ANDROID_TOUCH { 0.15 } else { 0.35 };
+pub fn rubber_band_touch_coeff() -> f64 {
+    if native_android_touch() { 0.4 } else { 0.55 }
+}
+pub fn rubber_band_touch_decay() -> f64 {
+    if native_android_touch() { 28.0 } else { 20.0 }
+}
+pub fn rubber_band_touch_range() -> f64 {
+    if native_android_touch() { 0.15 } else { 0.35 }
+}
 
 /// The displayed overscroll for `raw` px of finger travel past the edge (signed), in
 /// a viewport `extent` px long. `touch` picks the iOS curve; trackpad input keeps the
 /// stiffer linear stretch.
 pub fn stretch_displayed(raw: f64, extent: f64, touch: bool) -> f64 {
     if touch {
-        let range = (extent * RUBBER_BAND_TOUCH_RANGE).max(1.0);
-        let c = RUBBER_BAND_TOUCH_COEFF;
-        (raw.abs() * c * range / (raw.abs() * c + range)).copysign(raw)
+        let range = (extent * rubber_band_touch_range()).max(1.0);
+        touch_stretch_displayed(raw, range, rubber_band_touch_coeff())
     } else {
         raw / RUBBER_BAND_STRETCH_STIFFNESS
     }
@@ -311,13 +323,23 @@ pub fn stretch_displayed(raw: f64, extent: f64, touch: bool) -> f64 {
 /// state while the finger stretches and unwinds along the same curve.
 pub fn stretch_raw(displayed: f64, extent: f64, touch: bool) -> f64 {
     if touch {
-        let range = (extent * RUBBER_BAND_TOUCH_RANGE).max(1.0);
-        let c = RUBBER_BAND_TOUCH_COEFF;
-        let d = displayed.abs().min(range * 0.999);
-        (d * range / (c * (range - d))).copysign(displayed)
+        let range = (extent * rubber_band_touch_range()).max(1.0);
+        touch_stretch_raw(displayed, range, rubber_band_touch_coeff())
     } else {
         displayed * RUBBER_BAND_STRETCH_STIFFNESS
     }
+}
+
+/// The touch curve of [`stretch_displayed`] with its own `range` (the limit it flattens
+/// toward) and `coeff`, for a rubber band whose feel shouldn't follow [`native_android_touch`].
+pub fn touch_stretch_displayed(raw: f64, range: f64, coeff: f64) -> f64 {
+    (raw.abs() * coeff * range / (raw.abs() * coeff + range)).copysign(raw)
+}
+
+/// Inverse of [`touch_stretch_displayed`].
+pub fn touch_stretch_raw(displayed: f64, range: f64, coeff: f64) -> f64 {
+    let d = displayed.abs().min(range * 0.999);
+    (d * range / (coeff * (range - d))).copysign(displayed)
 }
 
 /// Soften a touch bounce's seed velocity so its overshoot approaches the headroom
@@ -333,7 +355,7 @@ pub fn soften_bounce_velocity(v0: f64, x0: f64, max_overscroll: f64, touch: bool
         return 0.0;
     }
     // A spring entering the edge at v peaks at v/(λ·e).
-    let peak = v0.abs() / (RUBBER_BAND_TOUCH_DECAY * std::f64::consts::E);
+    let peak = v0.abs() / (rubber_band_touch_decay() * std::f64::consts::E);
     v0 * headroom / (peak + headroom)
 }
 
@@ -392,7 +414,7 @@ impl FrameClock {
 /// overscroll, both signed the same way.
 pub fn rubber_band_bounce(x0: f64, v0: f64, t: f64, touch: bool) -> (f64, bool) {
     let (x, lambda) = if touch {
-        let lambda = RUBBER_BAND_TOUCH_DECAY;
+        let lambda = rubber_band_touch_decay();
         (critically_damped_spring(x0, v0, lambda, t), lambda)
     } else {
         let lambda = RUBBER_BAND_STIFFNESS / RUBBER_BAND_PERIOD;
@@ -523,7 +545,7 @@ pub fn estimate_release_velocity(samples: &[ScrollSample]) -> (f64, f64) {
     for w in samples.windows(2) {
         total_delta += w[1].abs - w[0].abs;
     }
-    if NATIVE_ANDROID_TOUCH {
+    if native_android_touch() {
         if let Some(velocity) = lsq2_release_velocity(samples) {
             return (velocity, total_delta);
         }
@@ -616,7 +638,7 @@ pub fn lsq2_release_velocity(samples: &[ScrollSample]) -> Option<f64> {
 
 /// One kinetic-scroll animation along a single scroll axis, stepped per frame so the
 /// motion is smooth and frame-rate-independent. The curve is the platform's native one:
-/// Android's fling spline, or exponentially decaying velocity everywhere else.
+/// Android's fling spline under [`native_android_touch`], or exponentially decaying velocity.
 ///
 /// The `decay_rate_per_ms` is supplied by the caller (a widget `#[live]` field), so the
 /// exponential feel is configurable per widget; the Android spline ignores it, since the
@@ -642,7 +664,7 @@ pub struct Fling {
     dt_ema: f64,
     /// Total signed travel of an Android-model fling (see [`android_fling_target`]).
     spline_distance: f64,
-    /// Total duration (seconds) of an Android-model fling.
+    /// Total duration (seconds) of an Android-model fling, zero for an exponential one.
     spline_duration: f64,
     /// Travel already handed out by previous steps of an Android-model fling.
     spline_emitted: f64,
@@ -657,7 +679,7 @@ impl Default for Fling {
 impl Fling {
     /// A touch-drag flick released at `velocity` px/s; may overscroll.
     pub fn new(velocity: f64, decay_rate_per_ms: f64) -> Self {
-        let (spline_distance, spline_duration) = if USE_ANDROID_FLING_SPLINE {
+        let (spline_distance, spline_duration) = if native_android_touch() {
             android_fling_target(velocity)
         } else {
             (0.0, 0.0)
@@ -684,7 +706,7 @@ impl Fling {
     pub fn is_active(&self, min_velocity: f64) -> bool {
         // The spline runs its fixed duration to the end, as `OverScroller` does:
         // cutting it at a speed floor would leave its last pixels unscrolled.
-        if USE_ANDROID_FLING_SPLINE && self.spline_duration > 0.0 {
+        if self.spline_duration > 0.0 {
             return self.age < self.spline_duration;
         }
         self.velocity.abs() > min_velocity
@@ -714,7 +736,7 @@ impl Fling {
                 self.dt_ema * (1.0 - FLING_DT_EMA_ALPHA) + raw_dt * FLING_DT_EMA_ALPHA;
         }
         let dt = raw_dt.clamp(self.dt_ema * FLING_DT_BAND.0, self.dt_ema * FLING_DT_BAND.1);
-        if USE_ANDROID_FLING_SPLINE {
+        if self.spline_duration > 0.0 {
             self.age += dt;
             return Some(self.step_android_spline());
         }
