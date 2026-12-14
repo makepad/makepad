@@ -1,7 +1,8 @@
 //! ScreenCap — CTRL+F10 records the window to an mp4, picture and sound.
 //!
 //! The hotkey works in every app, shipped or not; an app that wants its own
-//! recording key as well calls [`ScreenCap::toggle`].
+//! recording key as well calls [`ScreenCap::toggle`], and one that wants none
+//! sets `screen_cap.hotkey_enabled: false` on its `Window`.
 //!
 //! One widget, hardcoded into [`crate::window::Window`] the way the tweaker
 //! and the nav control are, so every Makepad app can record itself without
@@ -29,7 +30,8 @@
 //! so. There is never a Ctrl+Alt combination: Ctrl+Alt+F1..F12 switches
 //! virtual terminals on the Linux direct backend. One outside clash: GNOME
 //! maximizes a window on Alt+F10, which matters only on a GNOME desktop, not
-//! under the Makepad WM or on the Mac.
+//! under the Makepad WM or on the Mac. Shift+F10 and Alt+F10 only work while
+//! the app is being developed (`makepad_platform::devtools::developing`).
 //!
 //! Both halves come off platform seams added for this:
 //!
@@ -70,6 +72,7 @@ use crate::makepad_draw::audio::AudioBuffer;
 use crate::{makepad_derive_widget::*, makepad_draw::*, widget::*};
 
 use makepad_platform::audio_output_tap::{add_audio_output_tap, remove_audio_output_tap};
+use makepad_platform::devtools;
 use makepad_platform::screen_capture::{
     add_screen_capture, remove_screen_capture, FrameCapture, ScreenCaptureOptions,
 };
@@ -124,6 +127,7 @@ script_mod! {
         hotkey: KeyCode.F10
         hotkey_shift: false
         hotkey_ctrl: true
+        hotkey_enabled: true
         dot_size: 24.0
         dot_margin: 7.0
         max_fps: 60.0
@@ -227,6 +231,10 @@ pub struct ScreenCap {
     /// recorder sits beside the AI's bare F10 without stealing it.
     #[live(true)]
     hotkey_ctrl: bool,
+    /// Whether the hotkey records at all. An app that turns it off can still
+    /// record on its own terms with `toggle`.
+    #[live(true)]
+    hotkey_enabled: bool,
     #[live(24.0)]
     dot_size: f64,
     #[live(7.0)]
@@ -717,14 +725,19 @@ impl Widget for ScreenCap {
             // Shift+F10 toggles the in-window live annotation overlay (draw on
             // the UI and iterate live with AI or file an annotated issue). Seen
             // first so a hotkey set up without Ctrl never takes it for recording.
+            // Both keys are the app's unless it's being developed: Shift+F10 opens
+            // the context menu on Windows and Linux.
             if is_annotate_key(ke.key_code, &ke.modifiers, ke.is_repeat) {
-                self.annotate_requested = true;
+                self.annotate_requested = devtools::developing();
             // Alt+F10 starts/stops an instant issue video report directly.
             } else if is_report_key(ke.key_code, &ke.modifiers, ke.is_repeat) {
-                self.toggle_report(cx);
+                if devtools::developing() {
+                    self.toggle_report(cx);
+                }
             // Every Makepad app can record itself: the hotkey needs no dev
             // overlays.
-            } else if ke.key_code == self.hotkey
+            } else if self.hotkey_enabled
+                && ke.key_code == self.hotkey
                 && ke.modifiers.control == self.hotkey_ctrl
                 && !ke.is_repeat
             {
