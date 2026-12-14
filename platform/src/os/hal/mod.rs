@@ -616,6 +616,8 @@ impl crate::cx_api::CxOsApi for Cx {
         #[cfg(not(any(target_os = "android", all(any(target_os = "ios", target_os = "tvos"), not(apple_sim)))))]
         {
             if let Some(item) = crate::app_meta::package_dir() {
+                #[cfg(not(any(target_os = "ios", target_os = "tvos", all(target_os = "macos", apple_bundle))))]
+                let item = &crate::os::cx_native::resolve_package_root(item, crate::os::cx_native::exe_dir(), std::env::current_dir().ok().as_deref());
                 self.package_root = Some(item.to_string());
             }
             self.native_load_dependencies();
