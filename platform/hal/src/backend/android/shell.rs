@@ -30,6 +30,8 @@ impl Default for AndroidParams {
 pub(super) struct State {
     pub recipient: Option<(u32, Id)>,
     pub events: Vec<(Option<u32>, EventQueue)>,
+    /// Opens the Activity was asked for before an app's window showed in it (`Shared::app_open`).
+    pub app_opens: Vec<(u32, String)>,
     pub ime_session: Option<u32>,
     pub params: AndroidParams,
     /// the display's frame rate for this app, which each `FrameReady` predicts the next vsync from
@@ -59,7 +61,7 @@ impl Shared {
     pub fn global() -> &'static Self {
         static VALUE: OnceLock<Shared> = OnceLock::new();
         VALUE.get_or_init(|| Self { registry: Mutex::new(Registry::default()), state: Mutex::new(State {
-            recipient: None, ime_session: None, events: Vec::new(), params: AndroidParams::default(), refresh: 60., insets: [0.; 4], pending: HashSet::new(), active: false, focused: false, physical_keyboard: None, ime: None, fullscreen: None, wake: None, xr: None,
+            recipient: None, ime_session: None, events: Vec::new(), app_opens: Vec::new(), params: AndroidParams::default(), refresh: 60., insets: [0.; 4], pending: HashSet::new(), active: false, focused: false, physical_keyboard: None, ime: None, fullscreen: None, wake: None, xr: None,
         }), release_window: Mutex::new(None) })
     }
     pub fn dpi(&self) -> f32 { let s = lock(&self.state); s.xr.map_or(s.params.density, |(_, dpi)| dpi) }
@@ -97,6 +99,15 @@ impl Shared {
         f(&mut q, id);
         let wake = { let mut s = lock(&self.state); s.events.push((Some(sid), q)); s.wake.clone() };
         if let Some(wake) = wake { wake(); }
+    }
+    /// Hands `item` (a `drag_item` kind and its string) to the app whose window the Activity shows.
+    /// A launch's intent comes before that window does, so it waits for `lent`.
+    pub fn app_open(&self, item: (u32, String)) {
+        let mut s = lock(&self.state);
+        let Some((sid, id)) = s.recipient.filter(|(sid, _)| *sid != HOST) else { return s.app_opens.push(item) };
+        drop(s);
+        let payload = crate::buffers::pack_drag_items(&[(item.0, item.1.as_str())]);
+        self.emit_to(sid, id, clock_ns(), |q, _| q.app_open(1, &payload));
     }
     /// FrameReady for the windows that asked; an XR window stays pending for the XR thread.
     pub fn frame(&self, time: u64) {
@@ -143,6 +154,8 @@ impl Shell for AndroidShell {
             if let Some((height, open)) = ime { q.ime_resize(id, height as f64 / dpi as f64, open); }
             q.lifecycle(if active { lifecycle::RESUME } else { lifecycle::PAUSE });
         });
+        let opens = if attach { std::mem::take(&mut lock(&shared.state).app_opens) } else { Vec::new() };
+        for item in opens { shared.app_open(item); }
     }
     fn command(&mut self, sid: u32, cmd: OsCmd) -> bool {
         match cmd {
