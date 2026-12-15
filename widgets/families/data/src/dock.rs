@@ -4,7 +4,7 @@ use crate::{
     makepad_draw::*,
     makepad_micro_serde::*,
     next_frame_gate::NextFrameGates,
-    scan::ScanSpawned,
+    scan::{scan_spawn, ScanSpawned},
     splitter::{Splitter, SplitterAction, SplitterAlign, SplitterAxis},
     tab::Tab,
     tab_bar::{TabBar, TabBarAction},
@@ -2621,9 +2621,16 @@ impl Widget for Dock {
         makepad_platform::a11y::set_string(&mut node.name, &self.text());
     }
 
-    /// Spawns the tab bodies it can show: its `scan:` list, else every template.
+    /// Spawns the tab bodies it can show (its `scan:` list, else every template), plus a tab bar
+    /// and a splitter, since it only makes those while it draws its tabs.
     fn scan(&mut self, cx: &mut Cx, scan: &ScanEvent, scope: &mut Scope) {
         self.scan_spawned.spawn_templates(cx, scan, scope, self.source.as_object(), &self.templates);
+        for (name, template) in [(id!(tab_bar), &self.tab_bar), (id!(splitter), &self.splitter)] {
+            if !template.is_zero() {
+                let widget = scan_spawn(cx, scan, scope, name, template.as_object());
+                self.scan_spawned.widgets.push((name, widget));
+            }
+        }
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
