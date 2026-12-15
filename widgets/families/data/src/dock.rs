@@ -4,6 +4,7 @@ use crate::{
     makepad_draw::*,
     makepad_micro_serde::*,
     next_frame_gate::NextFrameGates,
+    scan::ScanSpawned,
     splitter::{Splitter, SplitterAction, SplitterAlign, SplitterAxis},
     tab::Tab,
     tab_bar::{TabBar, TabBarAction},
@@ -204,6 +205,10 @@ pub struct Dock {
     current_tab: Option<LiveId>,
     #[rust]
     templates: HashMap<LiveId, ScriptObjectRef>,
+    /// A collect run's tab bodies, one per template, drawn with the dock until the run ends (see
+    /// `crate::scan`): a body only exists once a tab of its kind opens.
+    #[rust]
+    scan_spawned: ScanSpawned,
     #[rust]
     items: ComponentMap<LiveId, (LiveId, WidgetRef)>,
     #[rust]
@@ -2616,6 +2621,11 @@ impl Widget for Dock {
         makepad_platform::a11y::set_string(&mut node.name, &self.text());
     }
 
+    /// Spawns the tab bodies it can show: its `scan:` list, else every template.
+    fn scan(&mut self, cx: &mut Cx, scan: &ScanEvent, scope: &mut Scope) {
+        self.scan_spawned.spawn_templates(cx, scan, scope, self.source.as_object(), &self.templates);
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.handle_event_with_bodies(cx, event, scope, BodyDispatch::Existing)
     }
@@ -2779,6 +2789,7 @@ impl Widget for Dock {
             }
         }
 
+        self.scan_spawned.draw(cx, scope);
         self.end(cx);
         self.draw_state.end();
 

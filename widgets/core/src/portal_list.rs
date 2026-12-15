@@ -3914,10 +3914,7 @@ impl Widget for PortalList {
 
     /// Spawns the rows it can show: its `scan:` list, else every template.
     fn scan(&mut self, cx: &mut Cx, scan: &ScanEvent, scope: &mut Scope) {
-        let mut templates: Vec<(LiveId, ScriptObject)> = self.templates.iter().map(|(id, t)| (*id, t.as_object())).collect();
-        templates.sort_by_key(|(id, _)| id.0);
-        let source = self.source.as_object();
-        self.scan_spawned.spawn(cx, scan, scope, source, &templates);
+        self.scan_spawned.spawn_templates(cx, scan, scope, self.source.as_object(), &self.templates);
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {

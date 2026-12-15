@@ -124,6 +124,20 @@ impl ScanSpawned {
         }
     }
 
+    /// [`Self::spawn`] for a widget that holds its templates by name, in name order.
+    pub fn spawn_templates<'a>(
+        &mut self,
+        cx: &mut Cx,
+        scan: &ScanEvent,
+        scope: &mut Scope,
+        source: ScriptObject,
+        templates: impl IntoIterator<Item = (&'a LiveId, &'a ScriptObjectRef)>,
+    ) {
+        let mut templates: Vec<(LiveId, ScriptObject)> = templates.into_iter().map(|(id, t)| (*id, t.as_object())).collect();
+        templates.sort_by_key(|(id, _)| id.0);
+        self.spawn(cx, scan, scope, source, &templates);
+    }
+
     /// Draws the spawned variants (collect runs only: the window is hidden).
     pub fn draw(&mut self, cx: &mut Cx2d, scope: &mut Scope) {
         for (_, widget) in &self.widgets {
