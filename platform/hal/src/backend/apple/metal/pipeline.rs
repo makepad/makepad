@@ -7,6 +7,7 @@ use super::device::{CompileSlot, Device, Done, Mailbox};
 use super::resources::{mtl_format, MtlFmt};
 use crate::types::*;
 use makepad_apple_sys::*;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -627,8 +628,68 @@ pub(super) fn create(
     let device = RcObjcId::from_unowned(NonNull::new(dev.device).expect("device"));
     let job = state.clone();
     let precise = desc.flags & pipeline_flags::PRECISE != 0;
+    note_for_pack(&state.source, precise);
     dev.compiles.push(Arc::as_ptr(&state) as usize, Box::new(move |slot| compile(device, job, precise, slot)));
     state
+}
+
+/// A library's file name in a shader pack (`<key>.metallib`): the hash of the MSL it's compiled from.
+fn pack_key(source: &str) -> u64 {
+    crate::fnv::fnv1a(crate::fnv::OFFSET, source.as_bytes())
+}
+
+/// The shader pack of a packaged app (`Resources/makepad_metal_shaders` in its bundle, or
+/// `MAKEPAD_METAL_SHADER_PACK`): libraries compiled ahead of time, loaded instead of compiling MSL.
+fn shader_pack() -> Option<&'static Path> {
+    static PACK: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PACK.get_or_init(|| {
+        let dir = match std::env::var_os("MAKEPAD_METAL_SHADER_PACK") {
+            Some(dir) => PathBuf::from(dir),
+            None => {
+                let bundle: ObjcId = unsafe { msg_send![class!(NSBundle), mainBundle] };
+                let resources: ObjcId = if bundle == nil { nil } else { unsafe { msg_send![bundle, resourcePath] } };
+                if resources == nil {
+                    return None;
+                }
+                PathBuf::from(nsstring_to_string(resources)).join("makepad_metal_shaders")
+            }
+        };
+        let found = dir.is_dir();
+        if found && crate::backend::apple::shell::log_enabled() {
+            eprintln!("[hal-metal] shader pack: {}", dir.display());
+        }
+        found.then_some(dir)
+    }).as_deref()
+}
+
+/// `MAKEPAD_METAL_SHADERS_OUT=<dir>`: each pipeline's MSL written there as `<key>.metal`, for
+/// packaging to compile into a shader pack. A precise one is left out: its math has no offline match.
+fn note_for_pack(source: &str, precise: bool) {
+    static OUT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    if precise {
+        return;
+    }
+    if let Some(dir) = OUT.get_or_init(|| std::env::var_os("MAKEPAD_METAL_SHADERS_OUT").map(PathBuf::from)) {
+        let _ = std::fs::write(dir.join(format!("{:016x}.metal", pack_key(source))), source);
+    }
+}
+
+/// A library from the shader pack, or none when the pack lacks it or Metal can't load it (one built
+/// for a newer OS, say), and the MSL compiles instead.
+fn load_from_pack(device: ObjcId, source: &str) -> Option<RcObjcId> {
+    let path = shader_pack()?.join(format!("{:016x}.metallib", pack_key(source)));
+    if !path.is_file() {
+        if crate::backend::apple::shell::log_enabled() {
+            eprintln!("[hal-metal] the shader pack has no {}", path.display());
+        }
+        return None;
+    }
+    let url: ObjcId = unsafe { msg_send![class!(NSURL), fileURLWithPath: str_to_nsstring(path.to_str()?)] };
+    let mut error: ObjcId = nil;
+    let library = NonNull::new(unsafe { msg_send![device, newLibraryWithURL: url error: &mut error] }).map(RcObjcId::from_owned)?;
+    // a library without both entry points would fail the pipeline, where its MSL would compile
+    let has = |name: &str| NonNull::new(unsafe { msg_send![library.as_id(), newFunctionWithName: str_to_nsstring(name)] }).map(RcObjcId::from_owned).is_some();
+    (has("vertex_main") && has("fragment_main")).then_some(library)
 }
 
 /// The options a pipeline's MSL is compiled with: fast math, or for a precise-math pipeline
@@ -687,8 +748,8 @@ pub fn compile_msl(source: &str) -> Result<(), String> {
 /// The line a precise-math MSL source starts with (`shader_ir_metal`).
 const PRECISE_PRAGMA: &str = "#pragma clang fp contract(off)";
 
-/// Compiles the library and the base state; `slot` goes back to the device's queue once both
-/// are done, or the compile failed.
+/// Compiles the library (or loads it from the shader pack) and the base state; `slot` goes back
+/// to the device's queue once both are done, or the compile failed.
 fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool, slot: Arc<CompileSlot>) {
     if ready.blend_add && ready.can_blend {
         if let Some(error) = add_blend_error(&ready.declared, ready.written) {
@@ -696,11 +757,10 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool, slot: Arc<Com
             return;
         }
     }
-    let options = compile_options(precise);
     let callback_device = device.clone();
     let source = ready.source.clone();
     let callback_source = source.clone();
-    let completion = objc_block!(move |library: ObjcId, error: ObjcId| {
+    let on_library = Arc::new(move |library: ObjcId, error: ObjcId| {
         if library == nil {
             let description = describe_error(error, "Metal returned no library");
             ready.failure(format!("{description}\n{callback_source}"));
@@ -744,6 +804,15 @@ fn compile(device: RcObjcId, ready: Arc<PipeState>, precise: bool, slot: Arc<Com
             let _: () = msg_send![pool, release];
         }
     });
+    if !precise {
+        if let Some(library) = load_from_pack(device.as_id(), &source) {
+            on_library(library.as_id(), nil);
+            return;
+        }
+    }
+    let options = compile_options(precise);
+    let compiled = on_library.clone();
+    let completion = objc_block!(move |library: ObjcId, error: ObjcId| { compiled(library, error) });
     unsafe {
         let _: () = msg_send![device.as_id(), newLibraryWithSource: str_to_nsstring(&source) options: options.as_id() completionHandler: &completion];
     }
