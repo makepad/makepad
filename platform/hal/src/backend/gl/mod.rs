@@ -241,6 +241,10 @@ impl GlBackend {
             max_texture: caps.max_texture, max_window: [caps.max_texture; 2],
             device_kind: if caps.software { device_kind::SOFTWARE } else { device_kind::UNKNOWN }, ..Default::default() };
         info.set_device_name(&caps.renderer);
+        // GL doesn't say how much memory the GPU has, so we count half of the device's, as if they share it.
+        let ram_kib = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text|
+            text.lines().find_map(|line| line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok()));
+        crate::gpu_limits::set_gpu_working_set_bytes(ram_kib.unwrap_or(0) * 1024 / 2);
         if super::log_enabled() { eprintln!("[hal-gl] {} offscreen={} software={}", caps.renderer, shell.is_none(), caps.software); }
         Ok(Self { shell, info, caps, queue, thread: Some(thread), tex_keys, buf_keys, prog_keys, pools,
             tex: SessionTable::default(), buf: SessionTable::default(), pipe: SessionTable::default(), programs: HashMap::new(), win: SessionTable::default(), damage_base: HashMap::new(),
