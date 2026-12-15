@@ -448,7 +448,7 @@ fn a_full_atlas_grows_and_keeps_every_glyph_where_it_was() {
     assert_eq!((stats.evictions, a.seen.evicted.len(), stats.no_room), (0, 0, 0), "no slot was taken back");
     assert_eq!(stats.raster_bytes, 2048 * 8192 * 4);
     let heights: Vec<u32> = a.seen.atlases.iter().map(|x| x.3).collect();
-    assert_eq!(heights, vec![2048, 4096, 8192], "64 MiB on a GPU of unknown size");
+    assert_eq!(heights, vec![2048, 4096, 8192], "only as tall as the 700 emoji need");
     let (first, last) = (a.seen.atlases[0], *a.seen.atlases.last().unwrap());
     assert_eq!((last.1, last.4), (first.1, first.4), "the same id and generation: every entry stays valid");
     let (_, w, h, uploaded) = atlas_texture(&hal, &a);
