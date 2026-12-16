@@ -209,7 +209,7 @@ fn check_root(prog: &Program, tcx: &Tcx, owner: CheckedBody, tb: &crate::typeck:
                         }
                     }
                 };
-                let plan = crate::borrowck::universal_regions::coroutine_closure_upvars(tb, e.0);
+                let plan = crate::borrowck::universal_regions::coroutine_closure_upvars(prog, tb, e.0);
                 let Some(sig) = SignatureRegions::closure_in(tcx, prog, tb.def, e.0, sigs, plan.as_ref().map(|p| (p, mir.local_decls.ty_at(1))), parent_sig) else {
                     out.unchecked.push(("closure has no signature regions".into(), at));
                     return out;
