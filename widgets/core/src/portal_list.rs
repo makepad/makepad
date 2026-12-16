@@ -960,6 +960,10 @@ pub struct PortalList {
     reached_end_margin: Option<u32>,
     #[live(true)]
     align_top_when_empty: bool,
+    /// Whether each item is clipped to its own rect. Off, items can draw past their edges (a
+    /// shadow or a glow over their neighbours' room); the list itself still clips.
+    #[live(true)]
+    clip_items: bool,
     #[live(false)]
     grab_key_focus: bool,
     #[live(true)]
@@ -1888,7 +1892,8 @@ impl PortalList {
             Layout::flow_down().with_align_x(self.layout.align.x)
         } else {
             Layout::flow_right().with_align_y(self.layout.align.y)
-        };
+        }
+        .with_clip(self.clip_items, self.clip_items);
 
         if let Some(draw_state) = self.draw_state.get() {
             match draw_state {
