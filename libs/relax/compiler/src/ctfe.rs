@@ -1398,7 +1398,9 @@ impl<'a> Ctx<'a> {
             }
             Pat::Ident { by_ref, sub, .. } => {
                 if let Some(&li) = b.pat_local.get(&pat.0) {
-                    if by_ref { return None; }
+                    // Explicit `ref` and match-ergonomics implicit by-ref bindings store a
+                    // reference to the scrutinee place rather than copying its value bytes.
+                    if by_ref || b.pat_bind_ref.contains_key(&pat.0) { return None; }
                     if let Some(sp) = sub.get() {
                         if !self.match_pat_inner(b, env, sp, val, ty, binds)? {
                             return Some(false);
@@ -1693,7 +1695,7 @@ impl<'a> Ctx<'a> {
              crate::ast::LetStmt { pat: fp, init: fi, else_: fe, .. }) = (ast.row(*r1), ast.row(*r2), ast.row(*r3));
         let (Some(ui), Some(bi), Some(fi), None, None, None) = (&ui.get(), &bi.get(), &fi.get(), ue.get(), be.get(), fe.get()) else { return None };
         for pat in [up, bp, fp] {
-            if !matches!(ast.pat(*pat), crate::ast::Pat::Ident { by_ref: false, mutbl: false, sub, .. } if sub.is_none()) { return None; }
+            if !matches!(ast.pat(*pat), crate::ast::Pat::Ident { by_ref: false, mutbl: false, sub, .. } if sub.is_none()) || b.pat_bind_ref.contains_key(&pat.0) { return None; }
         }
         let (ul, base, field) = (*b.pat_local.get(&up.0)?, *b.pat_local.get(&bp.0)?, *b.pat_local.get(&fp.0)?);
         let TyKind::Adt(mu, _, _) = self.kind(b.ty(*ui)) else { return None };
