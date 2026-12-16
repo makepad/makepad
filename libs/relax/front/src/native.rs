@@ -1767,6 +1767,21 @@ pub fn is_target_rustc_probe(args: &[String]) -> bool {
     is_target_out_dir(&out, std::path::Path::new(&target), &triple)
 }
 
+/// Cargo moves long rustc commands to an @file on Windows. Inspect its UTF-8 lines as
+/// arguments, without splitting paths on spaces or expanding @ arguments nested in the file.
+fn cargo_rustc_args(args: &[std::ffi::OsString]) -> Result<Vec<std::ffi::OsString>, String> {
+    let mut expanded = Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some(path) = arg.to_str().and_then(|s| s.strip_prefix('@')) {
+            let file = std::fs::read_to_string(path).map_err(|e| format!("cannot read cargo rustc argument file {path}: {e}"))?;
+            expanded.extend(file.lines().map(std::ffi::OsString::from));
+        } else {
+            expanded.push(arg.clone());
+        }
+    }
+    Ok(expanded)
+}
+
 /// This executable as cargo's `RUSTC_WRAPPER` (`RELAX_NATIVE_SCRIPTS` set) or as a stubbed
 /// build script. Returns the exit code when it acted, None when this is an ordinary start.
 pub fn wrapper() -> Option<i32> {
@@ -1774,14 +1789,13 @@ pub fn wrapper() -> Option<i32> {
     // cargo's arguments carry paths, which need not be Unicode: rustc gets them as they are, and
     // a stub reads its flags from a lossy copy (its files go where the paths say, as given)
     let os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let args: Vec<String> = os_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     // a build script stub (cargo runs what the wrapper left as the script): nothing to do
     let stem = std::path::Path::new(&os_args[0]).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     if std::env::var_os("OUT_DIR").is_some() && (stem.starts_with("build_script_") || stem.starts_with("build-script-")) {
         return Some(0);
     }
     // cargo runs `<wrapper> <rustc> <args>`
-    if args.len() < 2 || std::env::var_os("RUSTC_WRAPPER").is_none() && std::env::var_os("CARGO_PKG_NAME").is_none() {
+    if os_args.len() < 2 || std::env::var_os("RUSTC_WRAPPER").is_none() && std::env::var_os("CARGO_PKG_NAME").is_none() {
         return None;
     }
     let native_rustc = std::env::var_os("RELAX_NATIVE_RUSTC");
@@ -1789,13 +1803,19 @@ pub fn wrapper() -> Option<i32> {
     let rustc = native_rustc.unwrap_or_else(|| os_args[1].clone());
     let rustc_name = rustc.to_string_lossy().into_owned();
     let from = if direct { 1 } else { 2 };
-    let (rest, os_rest) = (&args[from..], &os_args[from..]);
+    let original = &os_args[from..];
     if direct {
-        return Some(match Command::new(&rustc).args(os_rest).status() {
+        return Some(match Command::new(&rustc).args(original).status() {
             Ok(s) => s.code().unwrap_or(1),
             Err(e) => { eprintln!("relax run: native compiler probe: {}: {}", rustc_name, e); 1 }
         });
     }
+    let os_rest = match cargo_rustc_args(original) {
+        Ok(args) => args,
+        Err(e) => { eprintln!("relax run: native wrapper: {e}"); return Some(1); }
+    };
+    let args: Vec<String> = os_rest.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let rest = args.as_slice();
     let value = |flag: &str| -> Option<String> {
         let mut i = 0;
         while i < rest.len() {
@@ -1827,7 +1847,7 @@ pub fn wrapper() -> Option<i32> {
         }
     };
     if real {
-        return Some(match Command::new(&rustc).args(os_rest).status() {
+        return Some(match Command::new(&rustc).args(original).status() {
             Ok(s) => s.code().unwrap_or(1),
             Err(e) => {
                 eprintln!("relax run: native wrapper: cannot run {}: {}", rustc_name, e);
@@ -2260,6 +2280,18 @@ fn a_shared_path_packages_files_are_hashed_in_its_checkout() {
     std::fs::write(pkg.join("src/lib.rs"), "pub const LEVEL: u8 = 2;\n").unwrap();
     assert_ne!(one, hash(&virtual_dir), "an edit in the shared package changes its hash");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn cargo_argfile_preserves_stub_selection_and_output_arguments() {
+    use std::ffi::OsString;
+    let file = std::env::temp_dir().join(format!("relax-native-args-{}.txt", std::process::id()));
+    std::fs::write(&file, "--crate-name\r\napplication\r\n--out-dir\r\na path with spaces\r\n@inside\r\n").unwrap();
+    let args = [OsString::from("--test"), format!("@{}", file.display()).into()];
+    let parsed = cargo_rustc_args(&args).unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(parsed, ["--test", "--crate-name", "application", "--out-dir", "a path with spaces", "@inside"]);
 }
 
 #[cfg(test)]
