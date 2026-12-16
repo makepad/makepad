@@ -1858,16 +1858,17 @@ impl TextInput {
         // bleed into the padding); single-line clips vertically to the whole
         // padded box, because the centred line box may legitimately overhang the
         // padding (descenders) and should only be cut by the background box.
+        // Horizontally both reach half a caret into the padding (staying inside the
+        // box): the caret straddles its position (see `draw_cursor`), so one at the
+        // start or end of a line would otherwise lose half its width.
+        let outer_rect = cx.turtle().rect();
+        let caret_half = self.draw_text.font_scale as f64;
+        let left = (inner_rect.pos.x - caret_half).max(outer_rect.pos.x);
+        let right = (inner_rect.pos.x + inner_rect.size.x + caret_half).min(outer_rect.pos.x + outer_rect.size.x);
         let content_clip = if self.is_multiline {
-            inner_rect
+            rect(left, inner_rect.pos.y, right - left, inner_rect.size.y)
         } else {
-            let outer_rect = cx.turtle().rect();
-            rect(
-                inner_rect.pos.x,
-                outer_rect.pos.y,
-                inner_rect.size.x,
-                outer_rect.size.y,
-            )
+            rect(left, outer_rect.pos.y, right - left, outer_rect.size.y)
         };
         cx.update_clip_rect_at(content_clip_index, content_clip);
     }
