@@ -353,31 +353,41 @@ pub struct DrawnSlot {
 }
 
 /// Cache for computing average item height
+///
+/// It keeps the latest height measured at each item index, so an item counts once however often
+/// it's drawn, and an item whose height changes (like one that animates in or out) counts at its
+/// latest height rather than once for every step along the way.
 #[derive(Default)]
 struct HeightCache {
-    /// Running sum of measured heights
+    /// Latest height measured at each item index
+    heights: FastHashMap<usize, f64>,
+    /// Sum of `heights`
     measured_sum: f64,
-    /// Count of measured items
-    measured_count: usize,
 }
 
 impl HeightCache {
-    fn record_height(&mut self, height: f64) {
-        self.measured_sum += height;
-        self.measured_count += 1;
+    fn record_height(&mut self, index: usize, height: f64) {
+        let old = self.heights.insert(index, height).unwrap_or(0.0);
+        self.measured_sum += height - old;
+    }
+
+    fn forget(&mut self, index: usize) {
+        if let Some(old) = self.heights.remove(&index) {
+            self.measured_sum -= old;
+        }
     }
 
     fn average(&self) -> f64 {
-        if self.measured_count > 0 {
-            self.measured_sum / self.measured_count as f64
+        if !self.heights.is_empty() {
+            self.measured_sum / self.heights.len() as f64
         } else {
             30.0 // reasonable default
         }
     }
 
     fn _reset(&mut self) {
+        self.heights.clear();
         self.measured_sum = 0.0;
-        self.measured_count = 0;
     }
 }
 
@@ -1520,14 +1530,14 @@ impl PortalList {
                         let idx = item.index - self.range_start;
 
                         if let Some(ref mut tree) = self.height_tree {
-                            // Add the height to the running average only on first
-                            // measurement or a real change; re-recording every visible
-                            // item per frame would weight the average by on-screen time.
-                            if tree.update(idx, height) {
-                                self.height_cache.record_height(height);
-                            }
-                        } else {
-                            self.height_cache.record_height(height);
+                            tree.update(idx, height);
+                        }
+                        // The cache keeps one height per index, so recording every visible item
+                        // each frame doesn't weight the average by on-screen time, and an item
+                        // animating its height counts once, at the height it ends up with.
+                        // A skipped item drawn at zero size isn't a real height.
+                        if self.skipped.range_containing(item.index).is_none() {
+                            self.height_cache.record_height(item.index, height);
                         }
                     }
                 }
@@ -2399,6 +2409,30 @@ impl PortalList {
                 self.last_viewport_size = 0.0;
             }
             self.update_scroll_bar(cx);
+        }
+    }
+
+    /// Forgets the measured heights of the items in `ids`, so until they're drawn again they're
+    /// estimated with the average height, like items that were never drawn. Skipped items keep
+    /// taking up no space.
+    ///
+    /// The list measures an item only when it draws it, so an item whose height changes while it's
+    /// out of sight keeps the height it was last drawn with: say, rows that grow in as they arrive,
+    /// pushed out of the viewport by the rows above them growing too before they got to their full
+    /// height. Forget those once they're done, or the scroll bar is off until they're drawn again.
+    /// Nothing is drawn; the next draw shows the new estimates.
+    pub fn forget_item_heights(&mut self, ids: Range<usize>) {
+        let ids = ids.start.max(self.range_start)..ids.end.min(self.range_end);
+        for id in ids.clone() {
+            self.height_cache.forget(id);
+        }
+        if let Some(tree) = &mut self.height_tree {
+            for id in ids {
+                if self.skipped.range_containing(id).is_none() {
+                    tree.forget(id - self.range_start);
+                }
+            }
+            tree.update_default_height(self.height_cache.average());
         }
     }
 
@@ -5275,6 +5309,13 @@ impl PortalListRef {
         }
     }
 
+    /// See [`PortalList::forget_item_heights()`].
+    pub fn forget_item_heights(&self, ids: Range<usize>) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.forget_item_heights(ids);
+        }
+    }
+
     /// Stops any fling or smooth scroll, e.g., before jumping somewhere with `set_first_id_and_scroll()`.
     pub fn stop_scrolling(&self) {
         if let Some(mut inner) = self.borrow_mut() {
@@ -7112,7 +7153,7 @@ mod tests {
 
 #[cfg(test)]
 mod height_tree_tests {
-    use super::{ranges_minus, SkippedRanges, HeightTree};
+    use super::{ranges_minus, SkippedRanges, HeightCache, HeightTree};
 
     /// Checks every prefix sum against a plain vector of the same heights.
     fn assert_matches(tree: &HeightTree, heights: &[f64]) {
@@ -7123,6 +7164,25 @@ mod height_tree_tests {
             assert!((tree.point_query(i) - h).abs() < 1e-6, "point_query({i})");
         }
         assert!((tree.total() - sum).abs() < 1e-6, "total {} != {sum}", tree.total());
+    }
+
+    #[test]
+    fn an_item_counts_once_in_the_average_height_at_its_latest_height() {
+        let mut cache = HeightCache::default();
+        assert_eq!(cache.average(), 30.0);
+        // Drawing the same items again and again doesn't weight the average.
+        for _ in 0..3 {
+            cache.record_height(0, 50.0);
+            cache.record_height(1, 50.0);
+        }
+        // An item growing in (or shrinking away) counts at the height it ends up with.
+        for height in [0.0, 5.0, 20.0, 40.0, 20.0] {
+            cache.record_height(7, height);
+        }
+        assert!((cache.average() - 40.0).abs() < 1e-9, "average {}", cache.average());
+        // A forgotten item doesn't count until it's measured again.
+        cache.forget(7);
+        assert!((cache.average() - 50.0).abs() < 1e-9, "average {}", cache.average());
     }
 
     #[test]
