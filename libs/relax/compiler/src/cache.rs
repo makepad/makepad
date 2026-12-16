@@ -17831,7 +17831,12 @@ impl Cache {
             items.push((b.to_vec(), want));
         }
         let data = u128::from_le_bytes(d.b.get(d.p..d.p + 16)?.try_into().ok()?);
-        (d.p + 16 == payload.len()).then(|| (data, crate::jit::ConstCert { keys: Vec::new(), items, idents, complete }))
+        (d.p + 16 == payload.len()).then(|| (data, crate::jit::ConstCert {
+            keys: Default::default(),
+            items: if complete { items.into_iter().collect() } else { Default::default() },
+            idents: if complete { idents.into_iter().collect() } else { Default::default() },
+            complete,
+        }))
     }
 }
 
@@ -18882,7 +18887,7 @@ pub(crate) mod tests {
         let mut c = open_test_cache(&u, &dir.join("cache"));
         let (key, _, _) = c.const_key(&u, def, &[]).unwrap();
         let data = u.data(bytes, 8, DataKind::Bytes);
-        let cert = crate::jit::ConstCert { keys: vec![], items: vec![], idents: vec![], complete: false };
+        let cert = crate::jit::ConstCert::default();
         c.record_const(&u, def, &[], data, &cert).unwrap();
         (u, c, def, key)
     }

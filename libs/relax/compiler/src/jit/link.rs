@@ -1073,21 +1073,36 @@ pub(crate) fn loader_symbol(name: &[u8]) -> Option<usize> {
 /// of it ran as code (run_init_code) or read a value with no certificate: the bodies it ran are
 /// not known, and only the coarse check (the fingerprints of the crates the value is named by)
 /// holds for it, as before certificates.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ConstCert {
-    pub keys: Vec<FnKey>,
-    pub items: Vec<(Vec<u8>, u128)>,
-    pub idents: Vec<u128>,
+    pub keys: crate::fxhash::HashSet<FnKey>,
+    pub items: crate::fxhash::HashSet<(Vec<u8>, u128)>,
+    pub idents: crate::fxhash::HashSet<u128>,
     pub complete: bool,
 }
 
 impl ConstCert {
-    /// `other` read by the evaluation this certificate is for
+    /// `other` read by the evaluation this certificate is for.
+    /// Certificates are merged as sets so shared constant/static DAGs stay linear in unique
+    /// dependencies instead of multiplying duplicate entries across diamond paths.
     pub(crate) fn take_in(&mut self, other: &ConstCert) {
-        self.keys.extend(other.keys.iter().cloned());
-        self.items.extend(other.items.iter().cloned());
-        self.idents.extend(other.idents.iter().copied());
+        for k in &other.keys {
+            if !self.keys.contains(k) {
+                self.keys.insert(k.clone());
+            }
+        }
         self.complete &= other.complete;
+        if self.complete {
+            for item in &other.items {
+                if !self.items.contains(item) {
+                    self.items.insert(item.clone());
+                }
+            }
+            self.idents.extend(other.idents.iter().copied());
+        } else {
+            self.items = Default::default();
+            self.idents = Default::default();
+        }
     }
 }
 
@@ -1097,7 +1112,11 @@ pub(crate) struct CertGuard(pub(super) bool);
 
 impl CertGuard {
     pub(crate) fn begin(key: FnKey) -> CertGuard {
-        crate::zone_alloc::kept_with(|| CONST_CERTS.with(|c| c.borrow_mut().push(ConstCert { keys: vec![key], items: Vec::new(), idents: Vec::new(), complete: true })));
+        crate::zone_alloc::kept_with(|| CONST_CERTS.with(|c| {
+            let mut keys = crate::fxhash::HashSet::default();
+            keys.insert(key);
+            c.borrow_mut().push(ConstCert { keys, items: Default::default(), idents: Default::default(), complete: true });
+        }));
         CertGuard(true)
     }
     /// this evaluation's certificate; the evaluation around it (if any) read the value: it takes it in
@@ -1118,7 +1137,11 @@ impl Drop for CertGuard {
             let _ = CONST_CERTS.try_with(|c| {
                 let mut c = c.borrow_mut();
                 c.pop();
-                if let Some(outer) = c.last_mut() { outer.complete = false; }
+                if let Some(outer) = c.last_mut() {
+                    outer.complete = false;
+                    outer.items = Default::default();
+                    outer.idents = Default::default();
+                }
             });
         }
     }
@@ -1128,7 +1151,12 @@ impl Drop for CertGuard {
 pub(crate) fn cert_note_body(key: impl FnOnce() -> FnKey) {
     let _ = CONST_CERTS.try_with(|c| {
         let mut c = c.borrow_mut();
-        if let Some(top) = c.last_mut() { crate::zone_alloc::kept_with(|| top.keys.push(key())); }
+        if let Some(top) = c.last_mut() {
+            let k = key();
+            if !top.keys.contains(&k) {
+                crate::zone_alloc::kept_with(|| { top.keys.insert(k); });
+            }
+        }
     });
 }
 
@@ -1140,14 +1168,22 @@ pub(crate) fn cert_note_value(u: &Unit, d: DefId, args: &[TyId]) {
         let Some(top) = c.last_mut() else { return };
         match u.const_certs.get(&(d, args.to_vec())) {
             Some(cert) => crate::zone_alloc::kept_with(|| top.take_in(cert)),
-            None => top.complete = false,
+            None => {
+                top.complete = false;
+                top.items = Default::default();
+                top.idents = Default::default();
+            }
         }
     });
 }
 
 /// The evaluations recording ran code: incomplete
 pub(crate) fn cert_note_code() {
-    let _ = CONST_CERTS.try_with(|c| if let Some(top) = c.borrow_mut().last_mut() { top.complete = false });
+    let _ = CONST_CERTS.try_with(|c| if let Some(top) = c.borrow_mut().last_mut() {
+        top.complete = false;
+        top.items = Default::default();
+        top.idents = Default::default();
+    });
 }
 
 /// The evaluations recording read a value whose certificate is `cert` (a cache hit)
@@ -1705,5 +1741,45 @@ mod preplaced_tests {
         assert_eq!(unsafe { *(a as *const u64) }, b);
         assert_eq!(unsafe { *(b as *const u64) }, a);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn const_cert_deduplicates_diamond_dag_and_drops_items_when_incomplete() {
+        use super::{cert_note_body, cert_note_code, CertGuard, ConstCert, DefId, FnKey};
+
+        let mut prev = {
+            let guard = CertGuard::begin(FnKey::Inst(DefId(1), Vec::new()));
+            for _ in 0..100 {
+                cert_note_body(|| FnKey::Inst(DefId(2), Vec::new()));
+            }
+            guard.finish()
+        };
+        assert_eq!(prev.keys.len(), 2, "repeated const fn calls stay deduplicated");
+        prev.items.insert((b"entry".to_vec(), 42));
+        prev.idents.insert(7);
+
+        // 30-level diamond DAG: without set deduplication this would hold 2^30 entries and OOM.
+        for level in 0..30u32 {
+            let mut next = ConstCert { complete: true, ..Default::default() };
+            next.keys.insert(FnKey::Inst(DefId(10 + level), Vec::new()));
+            next.take_in(&prev);
+            next.take_in(&prev);
+            prev = next;
+        }
+        assert_eq!(prev.keys.len(), 32);
+        assert_eq!(prev.items.len(), 1);
+        assert_eq!(prev.idents.len(), 1);
+        assert!(prev.complete);
+
+        let incomplete = {
+            let guard = CertGuard::begin(FnKey::Inst(DefId(99), Vec::new()));
+            super::cert_take_in(&prev);
+            cert_note_code();
+            guard.finish()
+        };
+        assert!(!incomplete.complete);
+        assert_eq!(incomplete.keys.len(), 33, "unique body keys remain for layout checks");
+        assert!(incomplete.items.is_empty(), "incomplete certs drop unused cache items");
+        assert!(incomplete.idents.is_empty(), "incomplete certs drop unused crate idents");
     }
 }
