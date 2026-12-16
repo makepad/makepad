@@ -43,8 +43,10 @@ pub struct EdgeFilter {
     /// Intersection seam edges between distinct merged operands of a boolean operation.
     pub seam: bool,
     pub min_length: Option<f64>,
-    /// The one chain nearest this point (after the other conditions).
+    /// The one edge nearest this point (after the other conditions).
     pub near: Option<P3>,
+    /// Expand matched edge(s) along smooth/tangent continuation chains (`bevel_chain`).
+    pub chain: bool,
 }
 
 /// A face of an exact body by name: the step that made it (its key) and its role there. Names
@@ -439,6 +441,9 @@ impl EdgeSel {
                     h.p3(p);
                 }
                 None => h.u(0),
+            }
+            if f.chain {
+                h.u(2);
             }
         }
     }

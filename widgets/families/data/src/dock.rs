@@ -428,7 +428,8 @@ impl WidgetNode for Dock {
         // pixels. Mark the retained lists and recurse into the items so the
         // redraw contract (a widget redraws its whole subtree) holds.
         for (_, tab_bar) in self.tab_bars.iter_mut() {
-            tab_bar.contents_draw_list.redraw(cx);
+            tab_bar.tab_bar.redraw(cx);
+            tab_bar.redraw_contents(cx);
         }
         for (_, (_, item)) in self.items.iter_mut() {
             item.redraw(cx);
@@ -1577,8 +1578,26 @@ impl Dock {
     }
 
     fn redraw_item(&mut self, cx: &mut Cx, what_item_id: LiveId) {
+        let children = match self.dock_items.get(&what_item_id) {
+            Some(DockItem::Splitter { a, b, .. }) => Some((*a, *b)),
+            _ => None,
+        };
+        if let Some((a, b)) = children {
+            self.redraw_item(cx, a);
+            self.redraw_item(cx, b);
+        }
+        let selected_tab = match self.dock_items.get(&what_item_id) {
+            Some(DockItem::Tabs { tabs, selected, .. }) => tabs.get(*selected).copied(),
+            _ => None,
+        };
         if let Some(tab_bar) = self.tab_bars.get_mut(&what_item_id) {
-            tab_bar.contents_draw_list.redraw(cx);
+            tab_bar.tab_bar.redraw(cx);
+            tab_bar.redraw_contents(cx);
+        }
+        if let Some(tab_id) = selected_tab {
+            if let Some((_kind, item)) = self.items.get_mut(&tab_id) {
+                item.redraw(cx);
+            }
         }
         if let Some((_kind, item)) = self.items.get_mut(&what_item_id) {
             item.redraw(cx);
@@ -1589,6 +1608,21 @@ impl Dock {
         self.splitters
             .get(&splitter_id)
             .map(|splitter| splitter.position())
+    }
+
+    fn splitter_info(&self, splitter_id: LiveId) -> Option<(SplitterAxis, f64, f64)> {
+        self.splitters
+            .get(&splitter_id)
+            .map(|splitter| (splitter.axis(), splitter.position(), splitter.axis_span()))
+    }
+
+    fn set_splitter_unclamp(&mut self, cx: &mut Cx, splitter_id: LiveId, unclamp: bool) -> bool {
+        let Some(splitter) = self.splitters.get_mut(&splitter_id) else {
+            return false;
+        };
+        splitter.set_unclamp(cx, unclamp);
+        self.area.redraw(cx);
+        true
     }
 
     fn set_splitter_align(
@@ -1611,8 +1645,15 @@ impl Dock {
         let a = *a;
         let b = *b;
         *current_align = align;
-        if let Some(splitter) = self.splitters.get_mut(&splitter_id) {
+        let pane_areas = if let Some(splitter) = self.splitters.get_mut(&splitter_id) {
             splitter.set_align(align);
+            Some((splitter.area_a(), splitter.area_b()))
+        } else {
+            None
+        };
+        if let Some((area_a, area_b)) = pane_areas {
+            cx.redraw_area_and_children(area_a);
+            cx.redraw_area_and_children(area_b);
         }
         self.redraw_item(cx, a);
         self.redraw_item(cx, b);
@@ -3015,6 +3056,16 @@ impl DockRef {
     pub fn splitter_position(&self, splitter_id: LiveId) -> Option<f64> {
         self.borrow()
             .and_then(|dock| dock.splitter_position(splitter_id))
+    }
+
+    pub fn splitter_info(&self, splitter_id: LiveId) -> Option<(SplitterAxis, f64, f64)> {
+        self.borrow()
+            .and_then(|dock| dock.splitter_info(splitter_id))
+    }
+
+    pub fn set_splitter_unclamp(&self, cx: &mut Cx, splitter_id: LiveId, unclamp: bool) -> bool {
+        self.borrow_mut()
+            .is_some_and(|mut dock| dock.set_splitter_unclamp(cx, splitter_id, unclamp))
     }
 
     pub fn set_splitter_align(

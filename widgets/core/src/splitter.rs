@@ -627,6 +627,10 @@ pub struct Splitter {
     area_a: Area,
     #[rust]
     area_b: Area,
+    /// Temporarily bypasses pane floor clamps and dissolves the bar over the final pixels
+    /// during an animated pane collapse.
+    #[rust]
+    unclamp: bool,
 
     #[live]
     min_vertical: f64,
@@ -728,6 +732,11 @@ impl Widget for Splitter {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         if let Some(side) = self.solo {
             self.pane(side).handle_event(cx, event, scope);
+            return;
+        }
+        if self.unclamp {
+            self.a.handle_event(cx, event, scope);
+            self.b.handle_event(cx, event, scope);
             return;
         }
         let uid = self.widget_uid();
@@ -1024,28 +1033,49 @@ impl Splitter {
             SplitterAxis::Horizontal => Walk::new(Size::Fixed(self.position), Size::fill()),
             SplitterAxis::Vertical => Walk::new(Size::fill(), Size::Fixed(self.position)),
         };
-        cx.begin_turtle(walk, Layout::flow_down());
+        let pane_layout = if self.unclamp {
+            Layout {
+                clip_x: true,
+                clip_y: true,
+                ..Layout::flow_down()
+            }
+        } else {
+            Layout::flow_down()
+        };
+        cx.begin_turtle(walk, pane_layout);
     }
 
     pub fn middle(&mut self, cx: &mut Cx2d) {
         cx.end_turtle_with_area(&mut self.area_a);
-        match self.axis {
-            SplitterAxis::Horizontal => {
-                self.draw_bg.is_vertical = 1.0;
-                self.draw_bg
-                    .draw_walk(cx, Walk::new(Size::Fixed(self.size), Size::fill()));
+        let bar = self.active_bar_size();
+        if bar > 0.01 {
+            match self.axis {
+                SplitterAxis::Horizontal => {
+                    self.draw_bg.is_vertical = 1.0;
+                    self.draw_bg
+                        .draw_walk(cx, Walk::new(Size::Fixed(bar), Size::fill()));
+                }
+                SplitterAxis::Vertical => {
+                    self.draw_bg.is_vertical = 0.0;
+                    self.draw_bg
+                        .draw_walk(cx, Walk::new(Size::fill(), Size::Fixed(bar)));
+                }
             }
-            SplitterAxis::Vertical => {
-                self.draw_bg.is_vertical = 0.0;
-                self.draw_bg
-                    .draw_walk(cx, Walk::new(Size::fill(), Size::Fixed(self.size)));
+            // The bar is the control, so the bar is what the keyboard reaches.
+            if self.key_step > 0.0 && !self.unclamp {
+                cx.add_nav_stop(self.draw_bg.area(), NavRole::Slider, Inset::default());
             }
         }
-        // The bar is the control, so the bar is what the keyboard reaches.
-        if self.key_step > 0.0 {
-            cx.add_nav_stop(self.draw_bg.area(), NavRole::Slider, Inset::default());
-        }
-        cx.begin_turtle(Walk::default(), Layout::flow_down());
+        let pane_layout = if self.unclamp {
+            Layout {
+                clip_x: true,
+                clip_y: true,
+                ..Layout::flow_down()
+            }
+        } else {
+            Layout::flow_down()
+        };
+        cx.begin_turtle(Walk::default(), pane_layout);
     }
 
     pub fn end(&mut self, cx: &mut Cx2d) {
@@ -1104,10 +1134,25 @@ impl Splitter {
         }
     }
 
+    /// Thickness of the bar this pass. When unclamped during an animated collapse,
+    /// dissolves the bar smoothly to zero over the closing pane's final pixels so
+    /// there is no final snap when the split is removed.
+    fn active_bar_size(&self) -> f64 {
+        if !self.unclamp {
+            return self.size;
+        }
+        let rem = self.position.min((self.room() - self.position).max(0.0));
+        let fade = (rem / 16.0).clamp(0.0, 1.0);
+        (self.size * fade).min(rem)
+    }
+
     /// Where the bar stands for the align, the fold and the room as they
     /// are now.
     fn resolve(&self) -> f64 {
         let asked = self.align.to_position(self.axis, self.rect);
+        if self.unclamp {
+            return asked.clamp(0.0, self.room().max(0.0));
+        }
         if self.exact_floors {
             self.law().resolve(asked, self.collapse)
         } else {
@@ -1169,6 +1214,29 @@ impl Splitter {
 
     pub fn axis(&self) -> SplitterAxis {
         self.axis
+    }
+
+    /// The full span along this splitter's axis as last laid out.
+    pub fn axis_span(&self) -> f64 {
+        self.room()
+    }
+
+    /// Temporarily lift floor clamping and pointer handling on the bar while
+    /// animating a pane smoothly to zero before removing it from the layout.
+    pub fn set_unclamp(&mut self, cx: &mut Cx, unclamp: bool) {
+        if self.unclamp == unclamp {
+            return;
+        }
+        self.unclamp = unclamp;
+        if unclamp {
+            cx.stop_timer(std::mem::replace(&mut self.dwell, Timer::empty()));
+            self.drag_start_align = None;
+            self.drag_moved = false;
+            self.folded_by_drag = false;
+            self.animator_cut(cx, ids!(hover.off));
+            self.animator_cut(cx, ids!(focus.off));
+        }
+        self.redraw(cx);
     }
 
     pub fn area_a(&self) -> Area {
@@ -1251,7 +1319,7 @@ impl Splitter {
     /// waiting for a draw. Otherwise the position is the layout pass's to
     /// set and nobody else's, as it always was.
     fn answer_at_once(&mut self) {
-        if self.exact_floors && self.laid_out() {
+        if (self.exact_floors || self.unclamp) && self.laid_out() {
             self.position = self.resolve();
         }
     }
