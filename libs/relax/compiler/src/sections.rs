@@ -45,8 +45,9 @@ pub(crate) struct Section {
 /// The `#[link_section]` item `item` names (its `cfg_attr`s applied), if any.
 fn item_section(f: &ParsedFile, item: ItemId) -> Option<String> {
     for a in f.ast.list(f.ast.item(item).attrs) {
-        if a.toks.hi >= a.toks.lo + 3 && f.tok_text(a.toks.lo) == "link_section" && f.tok_text(a.toks.lo + 1) == "=" {
-            return Some(crate::lit::unescape_str(f.tok_text(a.toks.lo + 2)));
+        let meta = a.meta_tokens(|i| f.tok(i).kind);
+        if meta.hi == meta.lo + 3 && f.tok_text(meta.lo) == "link_section" && f.tok_text(meta.lo + 1) == "=" {
+            return Some(crate::lit::unescape_str(f.tok_text(meta.lo + 2)));
         }
     }
     None
@@ -97,8 +98,9 @@ fn written_link_name(u: &Unit, d: DefId) -> String {
     let def = u.prog.def(d);
     let f = &u.prog.files[def.file as usize];
     for a in f.ast.list(f.ast.item(def.item).attrs) {
-        if a.toks.hi >= a.toks.lo + 3 && f.tok_text(a.toks.lo) == "link_name" && f.tok_text(a.toks.lo + 1) == "=" {
-            return crate::lit::unescape_str(f.tok_text(a.toks.lo + 2));
+        let meta = a.meta_tokens(|i| f.tok(i).kind);
+        if meta.hi == meta.lo + 3 && f.tok_text(meta.lo) == "link_name" && f.tok_text(meta.lo + 1) == "=" {
+            return crate::lit::unescape_str(f.tok_text(meta.lo + 2));
         }
     }
     u.prog.name(d).to_string()

@@ -253,8 +253,9 @@ fn sandbox_syntax(prog: &crate::program::Program, krate: u32) -> Vec<String> {
         let tok = |i: u32| -> &[u8] { let t = pf.tok(i); pf.bytes(t.lo, t.hi) };
         for it in trees.iter().flat_map(|t| &t.items) {
             for a in ast.list(it.attrs) {
-                if a.toks.hi > a.toks.lo {
-                    let n = tok(a.toks.lo);
+                let meta = a.meta_tokens(|i| pf.tok(i).kind);
+                if meta.hi > meta.lo {
+                    let n = tok(meta.lo);
                     if matches!(n, b"no_mangle" | b"export_name" | b"link" | b"link_section" | b"used" | b"naked" | b"link_name") {
                         out.push(format!("{}: `#[{}]` is not allowed in a sandboxed module -- remove it", at(f, it.lo), String::from_utf8_lossy(n)));
                     }
