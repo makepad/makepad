@@ -3833,52 +3833,11 @@ pub(super) unsafe fn build_rir_lowered_as_body(up: *mut Unit, id: u32, slow_type
     }
     // This is a codegen-owned body, after type checking. Borrowck/typeck results
     // retain their regions; lowering, constants and the closure codegen cache do not.
-    // evaluate constants used by the body before lowering (may run JIT code)
-    let mut const_uses = Vec::new();
-    for (k, r) in &body.res {
-        if let Res::Def(d) = r {
-            let kind = (&*up).prog.def(*d).kind;
-            if matches!(kind, DefKind::Const | DefKind::AssocConst | DefKind::Static) {
-                let args = body.res_args.get(k).map_or_else(Vec::new, |&l| (&*up).tcx.tys.list(l).to_vec());
-                const_uses.push((*d, args, kind));
-            }
-        }
-    }
-    for (k, r) in &body.pat_res {
-        if let Res::Def(d) = r {
-            let kind = (&*up).prog.def(*d).kind;
-            if matches!(kind, DefKind::Const | DefKind::AssocConst) {
-                let args = body.res_args.get(&(k | crate::typeck::PAT_KEY)).map_or_else(Vec::new, |&l| (&*up).tcx.tys.list(l).to_vec());
-                const_uses.push((*d, args, kind));
-            }
-        }
-    }
-    for r in body.fmt_named.values() {
-        if let Res::Def(d) = r {
-            let kind = (&*up).prog.def(*d).kind;
-            if matches!(kind, DefKind::Const | DefKind::AssocConst) {
-                const_uses.push((*d, Vec::new(), kind));
-            }
-        }
-    }
-    // (a check evaluates a constant where the lowering reaches its use: one named only in a branch
-    // that is never taken is not collected, as in rustc's monomorphization)
-    if (&*up).prog.session.options.const_fuel { const_uses.clear(); }
-    for (d, args, kind) in const_uses {
-        // a const used inside its own initializer is an error rustc already reports
-        if let FnKey::Inst(me, _) = &key {
-            if *me == d {
-                continue;
-            }
-        }
-        if kind == DefKind::Static {
-            if !(&mut *up).static_is_shared(d) {
-                (&mut *up).static_addr(d);
-            }
-        } else {
-            (&mut *up).const_addr(d, args);
-        }
-    }
+    // Constants and statics are evaluated on demand where lowering actually reaches
+    // them (matching rustc monomorphization): pre-evaluating every entry in `body.res`
+    // would force constants mentioned only inside nested closures (such as `|| <Weak<T>
+    // as Trait>::CONST` in `Strong<T>::CONST`, causing false E0391 cycles) or dead
+    // branches.
     let u = &mut *up;
     let goals0 = crate::solver_work::get(crate::solver_work::SEARCH_GOALS);
     let (func, closures) = lower_checked_body(u, id, &key, &body)?;
