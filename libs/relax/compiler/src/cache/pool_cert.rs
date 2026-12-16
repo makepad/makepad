@@ -2369,7 +2369,12 @@ pub(crate) mod tests {
         use crate::jit::{ConstCert, FnKey};
         let key = FnKey::Inst(crate::program::DefId(1), vec![]);
         let mut body_of = |k: &FnKey| match k { FnKey::Inst(def_id, _) if def_id.0 == 1 => Some((d(1), Fact::legacy(77))), _ => None };
-        let cert = ConstCert { keys: vec![key.clone()], items: vec![(b"STATIC".to_vec(), 5)], idents: vec![], complete: true };
+        let cert = ConstCert {
+            keys: [key.clone()].into_iter().collect(),
+            items: [(b"STATIC".to_vec(), 5)].into_iter().collect(),
+            idents: Default::default(),
+            complete: true,
+        };
         let mut b = CertBuilder::new();
         capture_const_cert(&cert, d(9), &mut body_of, &mut b);
         let sealed = b.seal(None).unwrap();
@@ -2382,7 +2387,7 @@ pub(crate) mod tests {
         capture_const_cert(&ConstCert { complete: false, ..cert.clone() }, d(9), &mut body_of, &mut b);
         assert!(b.is_blind());
         let mut b = CertBuilder::new();
-        capture_const_cert(&ConstCert { keys: vec![FnKey::Inst(crate::program::DefId(2), vec![])], ..cert }, d(9), &mut body_of, &mut b);
+        capture_const_cert(&ConstCert { keys: [FnKey::Inst(crate::program::DefId(2), vec![])].into_iter().collect(), ..cert }, d(9), &mut body_of, &mut b);
         assert_eq!(b.unknown_kinds(), &[ReadKind::ConstReader]);
     }
 }
