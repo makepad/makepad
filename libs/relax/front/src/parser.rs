@@ -3348,7 +3348,8 @@ impl<'a> Parser<'a> {
     fn expand_linkage_attrs(&mut self, attrs: &mut [Attr]) -> PResult<()> {
         if self.cfg_out != 0 || self.macros.is_none() || !self.cfg_active(attrs) { return Ok(()); }
         for attr in attrs {
-            let (lo, hi) = (attr.toks.lo as usize, attr.toks.hi as usize);
+            let meta = attr.meta_tokens(|i| self.toks.kind_at(i as usize));
+            let (lo, hi) = (meta.lo as usize, meta.hi as usize);
             if hi <= lo + 3 || self.toks.kind_at(lo + 1) != T::Eq { continue; }
             let name = String::from_utf8_lossy(self.tok_text(self.toks.at(lo))).into_owned();
             if !matches!(name.as_str(), "link_name" | "export_name" | "link_section") { continue; }
@@ -3359,10 +3360,17 @@ impl<'a> Parser<'a> {
                 .map_err(|msg| PErr { pos: self.toks.lo_at(lo), msg })?;
             if !string { return Err(PErr { pos: self.toks.lo_at(lo), msg: format!("`{name}` requires a string literal") }); }
             let mut w = TokText::default();
+            if meta != attr.toks {
+                w.word(T::KwUnsafe, "unsafe");
+                w.word(T::OpenParen, "(");
+            }
             w.word(T::Ident, &name);
             w.word(T::Eq, "=");
             w.word(T::Str, &format!("{text:?}"));
-            let start = self.expand_toks(&w.s, &w.toks, self.toks.lo_at(lo));
+            if meta != attr.toks {
+                w.word(T::CloseParen, ")");
+            }
+            let start = self.expand_toks(&w.s, &w.toks, self.toks.lo_at(attr.toks.lo as usize));
             attr.toks = TokRange { lo: start as u32, hi: (self.toks.len() - 1) as u32 };
         }
         Ok(())
@@ -9056,6 +9064,37 @@ mod diagnostic_tests {
         let src = "macro_rules! name { () => { \".data.relax\" } }\n#[cfg(any())]\nmod gone {\n    #[link_section = concat!(name!())]\n    static S: u32 = 0;\n}\n#[link_section = concat!(name!())]\nstatic LIVE: u32 = 0;\n";
         let r = parse_owned_ctx(sess, src.as_bytes().to_vec(), None, 2021, Some(scope), "test", Some(ctx), false).map(|_| ()).map_err(|(_, msg)| msg);
         assert_eq!(r, Ok(()), "a value macro in a configured-out module");
+    }
+
+    #[test]
+    fn unsafe_linkage_attr_macros_expand_and_preserve_unsafe_wrapper() {
+        let sess = &std::sync::Arc::new(crate::Session::default());
+        let ctx = std::rc::Rc::new(crate::builtins::FileCtx::new("test", "/fake/unsafe_linkage.rs", "test", &crate::cfg::CfgSet::host(sess, &[])));
+        let scope = crate::macros::MacroScope::new(std::sync::Arc::new(crate::macros::MacroTable::default()));
+        let src = concat!(
+            "#[unsafe(link_section = concat!(\".zz\", \"$m\"))]\n",
+            "static S: u32 = 1;\n",
+            "#[unsafe(export_name = concat!(\"exp_\", \"fn\"))]\n",
+            "pub extern \"C\" fn f() {}\n",
+            "extern \"C\" {\n",
+            "    #[unsafe(link_name = concat!(\"__start_\", \"zz\"))]\n",
+            "    static START: u32;\n",
+            "}\n",
+        );
+        let (file, _) = parse_owned_ctx(sess, src.as_bytes().to_vec(), None, 2021, Some(scope), "test", Some(ctx), false)
+            .map_err(|(_, msg)| msg)
+            .expect("unsafe linkage attributes with concat! parse cleanly");
+        let collect = |item: &crate::ast::Item| -> Vec<String> {
+            file.ast.list(item.attrs).iter().map(|a| {
+                let meta = a.meta_tokens(|i| file.tok(i).kind);
+                assert_ne!(meta, a.toks, "unsafe(...) wrapper should be preserved");
+                (meta.lo..meta.hi).map(|i| file.tok_text(i)).collect::<Vec<_>>().join(" ")
+            }).collect()
+        };
+        let rendered: Vec<String> = file.ast.items.iter().flat_map(collect).collect();
+        assert!(rendered.iter().any(|s| s == "link_section = \".zz$m\""), "{rendered:?}");
+        assert!(rendered.iter().any(|s| s == "export_name = \"exp_fn\""), "{rendered:?}");
+        assert!(rendered.iter().any(|s| s == "link_name = \"__start_zz\""), "{rendered:?}");
     }
 
     /// `diagnostic_positions` answers as `diagnostic_pos` for every token of a file with nested
