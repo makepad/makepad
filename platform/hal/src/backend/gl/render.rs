@@ -37,7 +37,7 @@ impl Queue {
     }
 
     /// For a job that can't wait behind queued work (Android's surfaceDestroyed, the compile
-    /// worker's answers): it must not depend on anything queued before it.
+    /// worker's answers, a program a frame wants): it must not depend on anything queued before it.
     #[cfg(target_os = "android")]
     pub fn push_urgent(&self, job: impl FnOnce(&mut Renderer) + Send + 'static) {
         self.urgent.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(job));
@@ -267,11 +267,15 @@ pub(super) struct Renderer {
     /// its own queue's urgent lane, which the compile worker answers through
     #[cfg(target_os = "android")]
     pub queue: Queue,
-    /// a window frame has been shown: from then on the compile worker can take compiles
+    /// a window frame is up (shown, or rendered when it has no surface): from then on the compile
+    /// worker can take compiles
     #[cfg(target_os = "android")]
     pub presented: bool,
     #[cfg(target_os = "android")]
     pub worker: super::worker::WorkerState,
+    /// programs no frame wants yet, on a driver that links one at a time (`Renderer::compile_later`)
+    #[cfg(target_os = "android")]
+    pub held: VecDeque<(Weak<PipeState>, super::cache::Key)>,
     /// made with the context, since the Activity's params (the app's cache dir) come before the app starts
     pub cache: super::cache::ProgramCache,
     pub timer: Option<super::timer::GpuTimer>,
@@ -424,7 +428,8 @@ impl Renderer {
             uniform_arena: names[2], zero_uniform: (0, 0), zero_uniform_charge: None, pools, arena_charge: None,
             _fallback_charges: fallback_charges, pending: VecDeque::new(), mailbox,
             #[cfg(target_os = "android")] queue, #[cfg(target_os = "android")] presented: false,
-            #[cfg(target_os = "android")] worker: super::worker::WorkerState::Unstarted, cache, timer, exit: false })
+            #[cfg(target_os = "android")] worker: super::worker::WorkerState::Unstarted, #[cfg(target_os = "android")] held: VecDeque::new(),
+            cache, timer, exit: false })
     }
 
     pub fn exit(&mut self) {
@@ -469,10 +474,15 @@ impl Renderer {
             let next = match next {
                 Ok(job) => Some(job),
                 Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) if self.pending.is_empty() && self.linking.is_empty() => match rx.recv() {
-                    Ok(job) => Some(job),
-                    Err(_) => break,
-                },
+                Err(TryRecvError::Empty) if self.pending.is_empty() && self.linking.is_empty() => {
+                    // with nothing else to do, a held program compiles
+                    #[cfg(target_os = "android")]
+                    if self.compile_held() { continue; }
+                    match rx.recv() {
+                        Ok(job) => Some(job),
+                        Err(_) => break,
+                    }
+                }
                 Err(TryRecvError::Empty) => match self.pending.front() {
                     Some((fence, _)) => {
                         unsafe { (self.ctx.gl.glClientWaitSync)(*fence, sys::SYNC_FLUSH_COMMANDS_BIT, 1_000_000) };

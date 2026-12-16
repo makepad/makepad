@@ -9,11 +9,18 @@ use super::sys::GLenum;
 use super::PipeState;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 pub(super) struct Job {
     pub state: Weak<PipeState>,
     pub key: Key,
+}
+
+impl Job {
+    fn wanted(&self) -> bool {
+        self.state.upgrade().is_some_and(|state| state.wanted.load(Ordering::Relaxed))
+    }
 }
 
 pub(super) enum Reply {
@@ -46,6 +53,8 @@ struct Queue {
 struct Shared {
     queue: Mutex<Queue>,
     changed: Condvar,
+    /// the worker's thread id, so a frame waiting on a compile can raise its priority
+    tid: AtomicU32,
 }
 
 fn lock(shared: &Shared) -> MutexGuard<'_, Queue> {
@@ -92,6 +101,13 @@ impl Worker {
         self.0.changed.notify_all();
     }
 
+    /// A frame waits for a program we haven't compiled yet, so whatever we're compiling now holds
+    /// it up: that runs at normal priority, and `run` takes the wanted program next.
+    fn hurry(&self) {
+        let queue = lock(&self.0);
+        if queue.compiling { set_priority(self.0.tid.load(Ordering::Relaxed), true) }
+    }
+
     /// Stops the worker after the job it's on, and hands back the ones it hasn't started.
     fn stop(&self) -> Vec<Job> {
         let jobs = {
@@ -111,14 +127,16 @@ impl Drop for Worker {
 }
 
 fn run(shared: &Shared, share: &Arc<Share>, driver: &str, dir: Option<&Path>, jobs: &Jobs) {
+    shared.tid.store(crate::clock::thread_id() as u32, Ordering::Relaxed);
     let mut gl: Option<Private> = None;
-    loop {
+    'jobs: loop {
         let next = {
             let mut queue = lock(shared);
             loop {
                 if queue.stop { return; }
                 if !queue.loading && !queue.handing_over {
-                    if let Some(job) = queue.jobs.pop_front() { break Some(job); }
+                    let at = queue.jobs.iter().position(Job::wanted).unwrap_or(0);
+                    if let Some(job) = queue.jobs.remove(at) { break Some(job); }
                 }
                 // we keep no context while there's nothing to compile
                 if queue.jobs.is_empty() && gl.is_some() { break None; }
@@ -127,6 +145,9 @@ fn run(shared: &Shared, share: &Arc<Share>, driver: &str, dir: Option<&Path>, jo
         };
         let Some(job) = next else { gl = None; continue };
         let Some(state) = job.state.upgrade() else { continue };
+        let wanted = state.wanted.load(Ordering::Relaxed);
+        // lowered outside the lock, so the render thread never waits on us at background priority
+        set_priority(0, wanted);
         let reply = 'reply: {
             // an earlier launch compiled it, so the render thread only has to load it
             if let Some((format, binary)) = dir.and_then(|dir| cache::read(dir, job.key)) {
@@ -144,7 +165,13 @@ fn run(shared: &Shared, share: &Arc<Share>, driver: &str, dir: Option<&Path>, jo
                 let mut queue = lock(shared);
                 while queue.loading && !queue.stop { queue = shared.changed.wait(queue).unwrap_or_else(|e| e.into_inner()); }
                 if queue.stop { break 'reply Reply::Declined(None); }
+                // a frame started waiting on another program meanwhile, so that one goes first
+                if !state.wanted.load(Ordering::Relaxed) && queue.jobs.iter().any(Job::wanted) {
+                    queue.jobs.push_front(job);
+                    continue 'jobs;
+                }
                 queue.compiling = true;
+                if !wanted && state.wanted.load(Ordering::Relaxed) { set_priority(0, true) }
             }
             let (program, shaders) = super::program::start_link(gl, &state.code.vertex, &state.code.fragment, true);
             let mut ok = 0;
@@ -176,15 +203,62 @@ fn run(shared: &Shared, share: &Arc<Share>, driver: &str, dir: Option<&Path>, jo
 }
 
 impl Renderer {
-    /// After the first frame, a driver that links one program at a time compiles on the worker.
-    /// True when `state` went there, or loaded from the cache here.
-    pub(super) fn compile_on_worker(&mut self, state: &Arc<PipeState>, key: Key) -> bool {
-        if !self.presented || self.caps.parallel_compile { return false; }
+    /// On a driver that links one program at a time, a program no frame wants is held until the first
+    /// frame is up, so that frame waits only for its own. False when it compiles here now.
+    pub(super) fn compile_later(&mut self, state: &Arc<PipeState>, key: Key) -> bool {
+        if self.caps.parallel_compile { return false; }
+        if self.compile_on_worker(state, key) { return true; }
+        if state.wanted.load(Ordering::Relaxed) { return false; }
+        self.held.push_back((Arc::downgrade(state), key));
+        true
+    }
+
+    /// A frame draws `state` while it compiles: a held program compiles now, a queued one goes next.
+    pub(super) fn want(&mut self, state: &Arc<PipeState>) {
+        let at = self.held.iter().position(|(held, _)| held.as_ptr() == Arc::as_ptr(state));
+        if let Some((_, key)) = at.and_then(|at| self.held.remove(at)) {
+            self.compile_here(state, key);
+        } else if let WorkerState::On(worker) = &self.worker {
+            worker.hurry();
+        }
+    }
+
+    /// The first frame is up, so the held programs go to the worker. Without one, they compile here
+    /// whenever there's nothing else to do (`compile_held`).
+    pub(super) fn release_held(&mut self) {
+        if self.held.is_empty() { return; }
+        self.start_worker();
+        if let WorkerState::On(worker) = &self.worker {
+            for (state, key) in self.held.drain(..) { worker.push(Job { state, key }); }
+        }
+    }
+
+    /// With the first frame up and no worker, a held program compiles when the render thread has
+    /// nothing else to do. Whether one did.
+    pub(super) fn compile_held(&mut self) -> bool {
+        if !self.presented { return false; }
+        while let Some((state, key)) = self.held.pop_front() {
+            if let Some(state) = state.upgrade() {
+                self.compile_here(&state, key);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn start_worker(&mut self) {
         if matches!(self.worker, WorkerState::Unstarted) {
             let cache = self.cache.binaries.then_some(&self.cache);
             self.worker = cache.and_then(|c| Worker::start(self.ctx.share.clone(), self.ctx.gl.driver(), c.dir(), self.queue.clone()))
                 .map_or(WorkerState::Off, WorkerState::On);
         }
+    }
+
+    /// After the first frame, a driver that links one program at a time compiles on the worker.
+    /// True when `state` went there, or loaded from the cache here.
+    fn compile_on_worker(&mut self, state: &Arc<PipeState>, key: Key) -> bool {
+        if !self.presented { return false; }
+        self.start_worker();
         let WorkerState::On(worker) = &self.worker else { return false };
         // a cached program loads here, unless the worker is compiling
         if let Some(hold) = worker.hold() {
@@ -194,7 +268,11 @@ impl Renderer {
             }
             drop(hold);
         }
-        if let WorkerState::On(worker) = &self.worker { worker.push(Job { state: Arc::downgrade(state), key }); }
+        if let WorkerState::On(worker) = &self.worker {
+            worker.push(Job { state: Arc::downgrade(state), key });
+            // its want may have come before it got here
+            if state.wanted.load(Ordering::Relaxed) { worker.hurry() }
+        }
         true
     }
 
@@ -236,12 +314,24 @@ impl Renderer {
         if let WorkerState::On(worker) = &self.worker { worker.end_handover(); }
     }
 
-    /// The render thread compiles from now on, starting with what the worker had queued.
+    /// The render thread compiles from now on: what the worker had queued compiles now if a frame
+    /// wants it, the rest whenever there's nothing else to do.
     fn stop_worker(&mut self) {
         if let WorkerState::On(worker) = std::mem::replace(&mut self.worker, WorkerState::Off) {
             for job in worker.stop() {
-                if let Some(state) = job.state.upgrade() { self.compile_here(&state, job.key); }
+                let Some(state) = job.state.upgrade() else { continue };
+                if state.wanted.load(Ordering::Relaxed) { self.compile_here(&state, job.key) } else { self.held.push_back((job.state, job.key)) }
             }
         }
     }
+}
+
+/// A compile nothing waits for runs at Android's background priority, below the app's threads.
+/// `tid` 0 is the calling thread.
+fn set_priority(tid: u32, wanted: bool) {
+    extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    // SAFETY: PRIO_PROCESS on a thread of this process
+    unsafe { setpriority(0, tid, if wanted { 0 } else { 10 }) };
 }

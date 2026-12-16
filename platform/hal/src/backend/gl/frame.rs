@@ -688,14 +688,12 @@ impl Renderer {
         let mut window = job.window;
         if let Some((key, image)) = &job.present {
             match self.present(*key, image.key, job.damage.as_deref()) {
-                Ok(shown) => {
-                    window = shown;
-                    #[cfg(target_os = "android")]
-                    { self.presented |= shown; }
-                }
+                Ok(shown) => window = shown,
                 Err(e) => { eprintln!("[hal-gl] present: {e}"); window = false; }
             }
         }
+        #[cfg(target_os = "android")]
+        if window && !std::mem::replace(&mut self.presented, true) { self.release_held(); }
         let upload_ns = self.take_upload_ns(job.token.sid);
         if job.answer {
             self.after_gpu(Then::Frame { token: job.token, target: job.target, kind: job.kind, frame: job.frame, window, timing, binds: self.binds, cpu_ns, upload_ns });
