@@ -3539,12 +3539,15 @@ impl<'a> Fcx<'a> {
                 if self.prog.def(alias).kind == DefKind::TypeAlias {
                     let at = self.tcx.alias_ty(&self.cx.with_infcx(&self.infcx), self.prog, alias);
                     let count = self.tcx.item_env(self.prog, alias).names.len();
-                    let mut args = self.seg_args(path, n - 2, alias, 0).unwrap_or_default();
-                    while args.len() < count { args.push(self.fresh_arg(alias, args.len())); }
-                    args.truncate(count);
                     let nregions = self.tcx.generic_indices_of(self.prog, alias).lifetimes.len();
                     let regions: Vec<_> = (0..nregions).map(|_| self.fresh_region()).collect();
                     let regions = self.tcx.tys.intern_region_args(&regions);
+                    let mut args = self.seg_args(path, n - 2, alias, 0).unwrap_or_default();
+                    if !args.is_empty() && args.len() < count {
+                        let _ = self.tcx.fill_type_defaults(&self.cx.with_infcx(&self.infcx), self.prog, alias, &mut args, Some(regions));
+                    }
+                    while args.len() < count { args.push(self.fresh_arg(alias, args.len())); }
+                    args.truncate(count);
                     let args = self.tcx.complete_args(self.prog, alias, &args, regions);
                     let t = self.tcx.instantiate_ty(self.prog, alias, &args, at);
                     if matches!(self.tcx.tys.kind(t), TyKind::Adt(a, _, _) if *a == d) {
@@ -3556,10 +3559,16 @@ impl<'a> Fcx<'a> {
             }
         }
         let written = if n >= 2 { self.seg_args(path, n - 2, d, 0) } else { None };
-        let Some(a) = written.or_else(|| self.explicit_args(path, variant, 0)) else { return fresh_adt };
-        if a.is_empty() || a.len() > self.tcx.tys.list(fa).len() { return fresh_adt; }
-        let mut args = a;
-        args.extend_from_slice(&self.tcx.tys.list(fa)[args.len()..]);
+        let Some(mut args) = written.or_else(|| self.explicit_args(path, variant, 0)) else { return fresh_adt };
+        let fa_list = self.tcx.tys.list(fa).to_vec();
+        if args.is_empty() || args.len() > fa_list.len() { return fresh_adt; }
+        if args.len() < fa_list.len() {
+            let _ = self.tcx.fill_type_defaults(&self.cx.with_infcx(&self.infcx), self.prog, d, &mut args, Some(regions));
+        }
+        args.truncate(fa_list.len());
+        if args.len() < fa_list.len() {
+            args.extend_from_slice(&fa_list[args.len()..]);
+        }
         self.tcx.tys.intern(TyKind::Adt(d, self.tcx.tys.mk_list(&args), regions))
     }
 
@@ -3582,6 +3591,9 @@ impl<'a> Fcx<'a> {
                     let at = self.tcx.alias_ty(&self.cx.with_infcx(&self.infcx), prog, d);
                     let n = self.tcx.item_env(prog, d).names.len();
                     let mut args = self.explicit_args(path, d, 0).unwrap_or_default();
+                    if !args.is_empty() && args.len() < n {
+                        let _ = self.tcx.fill_type_defaults(&self.cx.with_infcx(&self.infcx), prog, d, &mut args, None);
+                    }
                     while args.len() < n {
                         args.push(self.fresh_arg(d, args.len()));
                     }
@@ -3597,9 +3609,19 @@ impl<'a> Fcx<'a> {
         }
         if let TyKind::Adt(d, fa, regions) = self.tcx.tys.kind(fresh_adt).clone() {
             let regions = self.written_adt_regions(path, false, regions);
-            let written = self.explicit_args(path, d, 0).filter(|a| !a.is_empty() && a.len() <= self.tcx.tys.list(fa).len());
+            let fa_list = self.tcx.tys.list(fa).to_vec();
+            let written = self.explicit_args(path, d, 0).filter(|a| !a.is_empty() && a.len() <= fa_list.len());
             let args = match written {
-                Some(mut args) => { args.extend_from_slice(&self.tcx.tys.list(fa)[args.len()..]); self.tcx.tys.mk_list(&args) }
+                Some(mut args) => {
+                    if args.len() < fa_list.len() {
+                        let _ = self.tcx.fill_type_defaults(&self.cx.with_infcx(&self.infcx), self.prog, d, &mut args, Some(regions));
+                    }
+                    args.truncate(fa_list.len());
+                    if args.len() < fa_list.len() {
+                        args.extend_from_slice(&fa_list[args.len()..]);
+                    }
+                    self.tcx.tys.mk_list(&args)
+                }
                 None => fa,
             };
             return self.tcx.tys.intern(TyKind::Adt(d, args, regions));
