@@ -1182,6 +1182,9 @@ impl App {
                 return;
             }
             if !self.windows.get(&native).is_some_and(|w| !w.closed) {
+                // Xlib's XIM transport talks to the input method (e.g. ibus) through a hidden
+                // window of its own; without the filter its commits never become key events.
+                x::XFilterEvent(&mut ev, 0);
                 return;
             }
             if matches!(kind, x::ButtonPress | x::ButtonRelease | x::MotionNotify)
