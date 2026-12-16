@@ -143,7 +143,7 @@ pub struct Built {
     pub lib: Option<NativeLib>,
 }
 
-const BUILD_DEPS: [&str; 6] = ["cc", "cmake", "pkg_config", "bindgen", "vcpkg", "nasm_rs"];
+const BUILD_DEPS: [&str; 7] = ["cc", "cmake", "pkg_config", "bindgen", "vcpkg", "nasm_rs", "embed_resource"];
 
 /// An exported accessor for a native symbol whose own visibility may be hidden.
 /// Hex keeps arbitrary assembler names out of the generated C identifiers.
@@ -200,9 +200,29 @@ impl NativeReason {
 pub fn native_reason(g: &Graph, bs: &BuildScript) -> Option<NativeReason> {
     let (dir, name, _) = &g.pkg[bs.krate];
     let c_free = C_FREE_WITH_FEATURE.iter().any(|(p, f)| p == name && bs.features.iter().any(|x| x == f));
-    for (_, ext) in &bs.build_deps {
-        if BUILD_DEPS.contains(&ext.as_str()) && !c_free {
-            return Some(NativeReason::CompilesC(ext.clone()));
+    if !c_free {
+        for (_, ext) in &bs.build_deps {
+            if BUILD_DEPS.contains(&ext.as_str()) {
+                return Some(NativeReason::CompilesC(ext.clone()));
+            }
+        }
+        // Build-dependency wrappers (such as `embed-resource` or `winres`) pull in `cc` or
+        // similar native helpers as transitive library dependencies. Walk only non-script
+        // library edges so a C-free build-dependency like `blake3` with `pure` is not flagged
+        // through its own build script.
+        let mut seen = vec![false; g.raw.len()];
+        let mut stack: Vec<usize> = bs.build_deps.iter().map(|d| d.0).collect();
+        while let Some(u) = stack.pop() {
+            let Some(unit) = g.raw.get(u) else { continue; };
+            if unit.run_script || seen[u] { continue; }
+            seen[u] = true;
+            for &(dep, ref ext) in &unit.deps {
+                if g.raw.get(dep).is_some_and(|d| d.run_script) { continue; }
+                if BUILD_DEPS.contains(&ext.as_str()) {
+                    return Some(NativeReason::CompilesC(ext.clone()));
+                }
+                stack.push(dep);
+            }
         }
     }
     if links_static_archive(&crate::vfs::read_to_string(&bs.src_path).unwrap_or_default()) {
@@ -234,7 +254,8 @@ fn links_static_archive(src: &str) -> bool {
 
 #[cfg(test)]
 mod static_archive_tests {
-    use super::links_static_archive;
+    use super::{links_static_archive, native_reason, NativeReason};
+    use crate::unitgraph::{BuildScript, Graph, RawUnit};
 
     #[test]
     fn a_script_built_archive_is_native_and_a_toolchain_runtime_is_not() {
@@ -242,6 +263,84 @@ mod static_archive_tests {
         assert!(links_static_archive(r#"println!("cargo::rustc-link-lib=static:+whole-archive=foo");"#));
         assert!(!links_static_archive(r#"println!("cargo:rustc-link-lib=static:-bundle={rt}");"#));
         assert!(!links_static_archive(r#"println!("cargo:rustc-link-lib=framework=Speech");"#));
+    }
+
+    fn raw_unit(name: &str, run_script: bool, deps: Vec<(usize, &str)>) -> RawUnit {
+        RawUnit {
+            name: name.into(),
+            src_path: String::new(),
+            edition: 2021,
+            features: vec![],
+            proc_macro: false,
+            deps: deps.into_iter().map(|(i, e)| (i, e.into())).collect(),
+            run_script,
+            pkg: (String::new(), name.into(), "0.1.0".into()),
+            path_source: true,
+            registry: false,
+            git: false,
+            host_checks: None,
+        }
+    }
+
+    fn test_graph(pkg_name: &str, raw: Vec<RawUnit>) -> Graph {
+        Graph {
+            crates: vec![],
+            root: 0,
+            build_scripts: vec![],
+            build_units: None,
+            script_inputs: Default::default(),
+            pkg: vec![(String::new(), pkg_name.into(), "0.1.0".into())],
+            cfgs: vec![],
+            env: vec![],
+            link_libs: vec![],
+            link_search: vec![],
+            workspace_root: String::new(),
+            native: None,
+            raw,
+            bins: vec![],
+        }
+    }
+
+    fn test_script(features: Vec<&str>, build_deps: Vec<(usize, &str)>) -> BuildScript {
+        BuildScript {
+            krate: 0,
+            also: vec![],
+            src_path: String::new(),
+            edition: 2021,
+            features: features.into_iter().map(Into::into).collect(),
+            build_deps: build_deps.into_iter().map(|(i, e)| (i, e.into())).collect(),
+            links_deps: vec![],
+            kept: false,
+            wants_units: false,
+            profile: crate::resolve::ScriptProfile::RUN,
+            host: false,
+        }
+    }
+
+    #[test]
+    fn native_reason_detects_embed_resource_and_transitive_library_build_deps_only() {
+        // Direct `embed_resource` build-dependency is flagged as native.
+        let g = test_graph("app", vec![raw_unit("embed_resource", false, vec![])]);
+        let bs = test_script(vec![], vec![(0, "embed_resource")]);
+        assert_eq!(native_reason(&g, &bs), Some(NativeReason::CompilesC("embed_resource".into())));
+
+        // Transitive library dependency (`wrapper -> embed_resource` or `wrapper -> cc`) is flagged.
+        let g = test_graph("app", vec![
+            raw_unit("wrapper", false, vec![(1, "cc")]),
+            raw_unit("cc", false, vec![]),
+        ]);
+        let bs = test_script(vec![], vec![(0, "wrapper")]);
+        assert_eq!(native_reason(&g, &bs), Some(NativeReason::CompilesC("cc".into())));
+
+        // A C-free build-dependency whose own `run_script` edge uses `cc` (e.g. `blake3` with `pure`)
+        // must not flag its dependent via `run_script` edges.
+        let g = test_graph("app", vec![
+            raw_unit("blake3", false, vec![(1, "build_script_build")]),
+            raw_unit("blake3", true, vec![(2, "cc")]),
+            raw_unit("cc", false, vec![]),
+        ]);
+        let bs = test_script(vec![], vec![(0, "blake3")]);
+        assert_eq!(native_reason(&g, &bs), None);
     }
 }
 
