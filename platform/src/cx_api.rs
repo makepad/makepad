@@ -3322,8 +3322,8 @@ impl Cx {
     }
 
     /// Sets whether a frame repaints only the parts of the window that changed.
-    /// It is off by default, so a frame repaints in full until an app calls this with `true`.
-    /// Only the Vulkan and GLES backends do it, and the others ignore the setting.
+    /// It's on by default on Android, where a still window's full repaints cost low-end GPUs the most,
+    /// and off elsewhere. Only the Vulkan and GLES backends do it, and the others ignore the setting.
     pub fn set_partial_repainting(&mut self, is_enabled: bool) {
         #[cfg(not(target_arch = "wasm32"))]
         self.draw_damage.set_enabled(is_enabled);
