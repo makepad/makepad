@@ -1,6 +1,6 @@
 //! `FollowingText`, the text after a run in its line, so Html's runs break like one paragraph.
 
-use std::{cell::RefCell, ops::Deref, rc::Rc};
+use std::{cell::RefCell, ops::{Deref, Range}, rc::Rc};
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -158,6 +158,96 @@ impl PendingTextAfterRun {
         let label = element_text(&self.doc, open_index, close_index);
         find_line_break_after_run(cx, tf, &self.doc, node_index_after_widget, &label, inputs, &mut text_after_run_cache)
             .set_on(tf);
+    }
+}
+
+/// The runs that a custom element's widget draws its element's text in, when marks split that text.
+///
+/// Each part of the text that's marked or not is a run, which goes on like Html's own runs do.
+pub(crate) struct LabelRuns {
+    doc: Rc<HtmlDoc>,
+    text_after_run_cache: Rc<RefCell<TextAfterRunCache>>,
+    collapsed_details_end: Option<usize>,
+    /// The element's text, all of which the widget has to draw for its runs to be ours.
+    label: String,
+    runs: SmallVec<[LabelRun; 4]>,
+}
+
+/// A run of a custom element's text, which is all marked or not.
+pub(crate) struct LabelRun {
+    /// Where the run's text is in the element's text.
+    pub(crate) range: Range<usize>,
+    pub(crate) is_marked: bool,
+    /// The node after the run's last text node, where what follows the run starts.
+    node_index_after_run: usize,
+}
+
+impl LabelRuns {
+    /// Finds the runs of the element in `widget_runs`, whose text is `label`, or returns `None` when it has no marks.
+    pub(super) fn new(
+        doc: &Rc<HtmlDoc>,
+        widget_runs: WidgetRuns,
+        label: &str,
+        collapsed_details_end: Option<usize>,
+        text_after_run_cache: &Rc<RefCell<TextAfterRunCache>>,
+    ) -> Option<Self> {
+        let nodes = &doc.nodes[widget_runs.open_index + 1..widget_runs.close_index];
+        // Most elements have no marks in them.
+        if !nodes.iter().any(|node| matches!(node, HtmlNode::OpenTag { lc, .. } if *lc == live_id!(mark))) {
+            return None;
+        }
+        let mut runs = SmallVec::<[LabelRun; 4]>::new();
+        let mut mark_depth = 0usize;
+        let mut label_len = 0;
+        for (index, node) in nodes.iter().enumerate() {
+            match *node {
+                HtmlNode::OpenTag { lc, .. } if lc == live_id!(mark) => mark_depth += 1,
+                HtmlNode::CloseTag { lc, .. } if lc == live_id!(mark) => mark_depth = mark_depth.saturating_sub(1),
+                // These are the text nodes the label has, as `element_text` finds them.
+                HtmlNode::Text { start, end, .. } if start != end => {
+                    let is_marked = mark_depth > 0;
+                    let range = label_len..label_len + end - start;
+                    let node_index_after_run = widget_runs.open_index + 1 + index + 1;
+                    match runs.last_mut() {
+                        Some(run) if run.is_marked == is_marked => {
+                            run.range.end = range.end;
+                            run.node_index_after_run = node_index_after_run;
+                        }
+                        _ => runs.push(LabelRun { range: range.clone(), is_marked, node_index_after_run }),
+                    }
+                    label_len = range.end;
+                }
+                _ => {}
+            }
+        }
+        // A mark with no text in it doesn't split anything.
+        if label_len != label.len() || !runs.iter().any(|run| run.is_marked) {
+            return None;
+        }
+        Some(Self {
+            doc: doc.clone(),
+            text_after_run_cache: text_after_run_cache.clone(),
+            collapsed_details_end,
+            label: label.to_owned(),
+            runs,
+        })
+    }
+
+    /// Whether `text` is the element's text, which our runs split.
+    pub(crate) fn is_label(&self, text: &str) -> bool {
+        self.label == text
+    }
+
+    pub(crate) fn runs(&self) -> &[LabelRun] {
+        &self.runs
+    }
+
+    /// Tells `tf` what follows run `index`, which isn't the last one, in its line.
+    pub(crate) fn set_line_break_after_run(&self, cx: &mut Cx2d, tf: &mut TextFlow, index: usize) {
+        let run = &self.runs[index];
+        let text = &self.label[run.range.clone()];
+        let cache = &self.text_after_run_cache;
+        set_line_break_after_run(cx, tf, &self.doc, run.node_index_after_run, text, self.collapsed_details_end, cache);
     }
 }
 
@@ -319,15 +409,13 @@ fn find_line_break_after_run(
     }
     let styles = TextAfterRunStyles::new(tf);
     let glue_piece_widths = measure_glue_pieces(cx, tf, doc, glue);
-    let (glue_width_in_lpxs, glue_end_padding_in_lpxs) =
-        add_up_glue_unit(glue, &glue_piece_widths, &styles.code_box, 0);
+    let (glue_width_in_lpxs, glue_end_padding_in_lpxs) = add_up_glue_unit(glue, &glue_piece_widths, &styles.box_insets, 0);
     let row_end_width_in_lpxs = if let Some(style) = glue.soft_hyphen_style {
         // A row that ends at the soft hyphen gets a hyphen there, and otherwise the next unit
         // follows it, so the narrower of the two is what always has to fit.
         let unit = &text_after.unit_after_soft_hyphen;
         let unit_piece_widths = measure_glue_pieces(cx, tf, doc, unit);
-        let (unit_width_in_lpxs, unit_end_padding_in_lpxs) =
-            add_up_glue_unit(unit, &unit_piece_widths, &styles.code_box, 0);
+        let (unit_width_in_lpxs, unit_end_padding_in_lpxs) = add_up_glue_unit(unit, &unit_piece_widths, &styles.box_insets, 0);
         let unit_hyphen_width_in_lpxs =
             unit.soft_hyphen_style.map_or(0.0, |unit_style| tf.measure_hyphen_in_lpxs(cx, unit_style));
         // A unit that's only white space hangs, so the row's text still ends at the soft hyphen.
@@ -344,7 +432,7 @@ fn find_line_break_after_run(
     let line_break_after_run = LineBreakAfterRun {
         line_break_after: text_after.line_break_after,
         trailing_glue_width_in_lpxs: glue_width_in_lpxs + row_end_width_in_lpxs,
-        is_trailing_glue_in_inline_code: glue.pieces.first().is_some_and(|piece| piece.is_inline_code),
+        is_trailing_glue_in_inline_code: glue.pieces.first().is_some_and(|piece| piece.get_inline_box().is_some()),
     };
     // A font that's still on its way would change what we measured, so we measure again until it's here.
     if !styles.is_font_loading(cx) {
@@ -364,12 +452,12 @@ fn find_line_break_after_run(
                 following_text.get_piece(run.glue_start_index - 1);
                 // The rest of the glue can be only white space, which hangs.
                 let has_glue = run.glue_start_index < glue.pieces.len();
-                let (glue_width_in_lpxs, _) =
-                    add_up_glue_unit(glue, &glue_piece_widths, &styles.code_box, run.glue_start_index);
+                let (glue_width_in_lpxs, _) = add_up_glue_unit(glue, &glue_piece_widths, &styles.box_insets, run.glue_start_index);
                 let line_break_after_run = LineBreakAfterRun {
                     line_break_after: run.line_break_after,
                     trailing_glue_width_in_lpxs: if has_glue { glue_width_in_lpxs + row_end_width_in_lpxs } else { 0.0 },
-                    is_trailing_glue_in_inline_code: has_glue && glue.pieces[run.glue_start_index].is_inline_code,
+                    is_trailing_glue_in_inline_code: has_glue
+                        && glue.pieces[run.glue_start_index].get_inline_box().is_some(),
                 };
                 let inputs = TextAfterRunInputs { line_break_before_run: run.line_break_before_run, stacks, ..inputs };
                 let cached = CachedTextAfterRun::new(inputs, Some(line_break_after_run));
@@ -391,26 +479,41 @@ fn measure_glue_pieces(cx: &mut Cx2d, tf: &mut TextFlow, doc: &HtmlDoc, unit: &G
     widths
 }
 
-/// Adds up the room a unit of glue takes on its row from piece `start_index` on, inline code boxes included.
+/// Adds up the room a unit of glue takes on its row from piece `start_index` on, the boxes of code and marks included.
 ///
-/// Also returns the room a row that ends with the unit keeps free after it, for a code box's padding.
-fn add_up_glue_unit(unit: &GlueUnit, piece_widths: &[f32], code_box: &CodeBoxInsets, start_index: usize) -> (f32, f32) {
+/// Also returns the room a row that ends with the unit keeps free after it, for a box's padding.
+fn add_up_glue_unit(unit: &GlueUnit, piece_widths: &[f32], box_insets: &BoxInsets, start_index: usize) -> (f32, f32) {
     let mut width_in_lpxs = 0.0;
     for (index, piece) in unit.pieces.iter().enumerate().skip(start_index) {
-        // Every run of inline code gets a box of its own.
-        if piece.is_inline_code && piece.is_run_start {
-            width_in_lpxs += code_box.start_in_lpxs;
+        let Some(inline_box) = piece.get_inline_box() else {
+            width_in_lpxs += piece_widths[index];
+            continue;
+        };
+        // Every run of code or marked text gets a box of its own, and so does each part of a widget's text
+        // that marks split, unless it's in code: there, the parts make one box, with a mark's padding around
+        // the mark's part.
+        let insets = box_insets.get(inline_box);
+        let previous_piece = index.checked_sub(1).filter(|&index| index >= start_index).map(|index| &unit.pieces[index]);
+        match previous_piece {
+            Some(previous_piece) if !piece.is_in_other_box_than(previous_piece) => {
+                if piece.is_marked && !previous_piece.is_marked {
+                    width_in_lpxs += box_insets.mark.padding_start_in_lpxs;
+                } else if !piece.is_marked && previous_piece.is_marked {
+                    width_in_lpxs += box_insets.mark.padding_end_in_lpxs;
+                }
+            }
+            _ => width_in_lpxs += insets.start_in_lpxs,
         }
         width_in_lpxs += piece_widths[index];
-        if piece.is_inline_code && unit.pieces.get(index + 1).is_some_and(|next| next.is_run_start) {
-            width_in_lpxs += code_box.end_in_lpxs;
+        if unit.pieces.get(index + 1).is_some_and(|next| next.is_in_other_box_than(piece)) {
+            width_in_lpxs += insets.end_in_lpxs;
         }
     }
-    let end_padding_in_lpxs = if unit.pieces.last().is_some_and(|piece| piece.is_inline_code) {
-        code_box.padding_end_in_lpxs
-    } else {
-        0.0
-    };
+    let end_padding_in_lpxs = unit
+        .pieces
+        .last()
+        .and_then(TextPiece::get_inline_box)
+        .map_or(0.0, |inline_box| box_insets.get(inline_box).padding_end_in_lpxs);
     (width_in_lpxs, end_padding_in_lpxs)
 }
 
@@ -421,6 +524,7 @@ struct StyleStacks<'a> {
     italic: usize,
     fixed: usize,
     inline_code: usize,
+    mark: usize,
     is_in_code_block: bool,
     font_size: f32,
     font_sizes: FontSizes<'a>,
@@ -472,6 +576,10 @@ impl StyleStacks<'_> {
                     push_or_pop(&mut self.inline_code);
                 }
                 Some(self.fixed_font_size_scale)
+            }
+            InlineStyleTag::Mark => {
+                push_or_pop(&mut self.mark);
+                None
             }
             InlineStyleTag::Subscript | InlineStyleTag::Superscript => Some(SUB_SUP_FONT_SIZE_SCALE),
             InlineStyleTag::Underline | InlineStyleTag::Strikethrough => None,
@@ -534,6 +642,7 @@ struct TextPiece {
     end_byte: usize,
     style: RunStyle,
     is_inline_code: bool,
+    is_marked: bool,
     /// Whether the piece starts a run, rather than going on with the one before it.
     is_run_start: bool,
 }
@@ -542,6 +651,29 @@ impl TextPiece {
     fn get_text<'a>(&self, doc: &'a HtmlDoc) -> &'a str {
         &doc.decoded[self.start_byte..self.end_byte]
     }
+
+    /// Returns the kind of box the piece's text is in, if any. Like in TextFlow, marked code stays in its code box.
+    fn get_inline_box(&self) -> Option<InlineBox> {
+        if self.is_inline_code {
+            Some(InlineBox::Code)
+        } else if self.is_marked {
+            Some(InlineBox::Mark)
+        } else {
+            None
+        }
+    }
+
+    /// Whether we're in another box than `piece` right before us is, when either is in one.
+    fn is_in_other_box_than(&self, piece: &TextPiece) -> bool {
+        self.is_run_start || self.get_inline_box() != piece.get_inline_box()
+    }
+}
+
+/// The kinds of boxes that runs go in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum InlineBox {
+    Code,
+    Mark,
 }
 
 /// Where a unit starts among the pieces of the text after a run.
@@ -598,6 +730,7 @@ impl<'a> TextAfterRunInputs<'a> {
                 italic: tf.italic.value(),
                 fixed: tf.fixed.value(),
                 inline_code: tf.inline_code.value(),
+                mark: tf.mark.value(),
                 is_in_code_block: tf.code_block.value() > 0,
                 font_size: tf.font_size,
                 font_sizes: FontSizes::Borrowed(&tf.font_sizes),
@@ -618,7 +751,7 @@ impl<'a> TextAfterRunInputs<'a> {
 /// The styles that the text after every run depends on, which only change between Html's draws.
 #[derive(PartialEq)]
 pub(super) struct TextAfterRunStyles {
-    code_box: CodeBoxInsets,
+    box_insets: BoxInsets,
     /// The font families of TextFlow's five text styles.
     font_family_ids: [FontFamilyId; 5],
 }
@@ -626,12 +759,10 @@ pub(super) struct TextAfterRunStyles {
 impl TextAfterRunStyles {
     pub(super) fn new(tf: &TextFlow) -> Self {
         let font_scale = tf.draw_text.font_scale.max(0.0001) as f64;
-        let code_padding_end_in_lpxs = (tf.inline_code_padding.right / font_scale) as f32;
         Self {
-            code_box: CodeBoxInsets {
-                start_in_lpxs: ((tf.inline_code_margin.left + tf.inline_code_padding.left) / font_scale) as f32,
-                padding_end_in_lpxs: code_padding_end_in_lpxs,
-                end_in_lpxs: code_padding_end_in_lpxs + (tf.inline_code_margin.right / font_scale) as f32,
+            box_insets: BoxInsets {
+                code: CodeBoxInsets::new(tf.inline_code_padding, tf.inline_code_margin, font_scale),
+                mark: CodeBoxInsets::new(tf.mark_padding, tf.mark_margin, font_scale),
             },
             font_family_ids: [
                 tf.text_style_normal.font_family_id(),
@@ -650,12 +781,42 @@ impl TextAfterRunStyles {
     }
 }
 
-/// The room a code box takes around its text, in lpxs.
+/// The room that code boxes and marks take around their text.
+#[derive(Clone, Copy, PartialEq)]
+struct BoxInsets {
+    code: CodeBoxInsets,
+    mark: CodeBoxInsets,
+}
+
+impl BoxInsets {
+    /// Returns the room a box of `inline_box`'s kind takes.
+    fn get(&self, inline_box: InlineBox) -> &CodeBoxInsets {
+        match inline_box {
+            InlineBox::Code => &self.code,
+            InlineBox::Mark => &self.mark,
+        }
+    }
+}
+
+/// The room a code box or a mark takes around its text, in lpxs.
 #[derive(Clone, Copy, PartialEq)]
 struct CodeBoxInsets {
     start_in_lpxs: f32,
+    padding_start_in_lpxs: f32,
     padding_end_in_lpxs: f32,
     end_in_lpxs: f32,
+}
+
+impl CodeBoxInsets {
+    fn new(padding: Inset, margin: Inset, font_scale: f64) -> Self {
+        let padding_end_in_lpxs = (padding.right / font_scale) as f32;
+        Self {
+            start_in_lpxs: ((margin.left + padding.left) / font_scale) as f32,
+            padding_start_in_lpxs: (padding.left / font_scale) as f32,
+            padding_end_in_lpxs,
+            end_in_lpxs: padding_end_in_lpxs + (margin.right / font_scale) as f32,
+        }
+    }
 }
 
 /// What TextFlow needs to know about the text after a run.
@@ -688,14 +849,14 @@ fn find_following_room(
     let has_template = |template| tf.has_template(template);
     let mut following_text =
         FollowingText::new(doc, node_index, inputs.stacks.reborrow(), inputs.is_in_table, has_template);
-    let code_box = TextAfterRunStyles::new(tf).code_box;
+    let box_insets = TextAfterRunStyles::new(tf).box_insets;
     // The room the rest of the line takes so far, and up to the end of its last visible grapheme.
     let mut width_in_lpxs = 0.0;
     let mut visible_width_in_lpxs = 0.0;
     // The room the next thing needs for its first grapheme and the ellipsis, and for its first unit.
     let mut grapheme_room_in_lpxs = None;
     let mut unit_room_in_lpxs = None;
-    let mut is_after_inline_code = false;
+    let mut box_before: Option<InlineBox> = None;
     let mut piece_index = 0;
     loop {
         while let Some(piece) = following_text.get_piece(piece_index) {
@@ -708,17 +869,18 @@ fn find_following_room(
                 continue;
             }
             let line_break_after = following_text.get_line_break_after(piece_index);
-            if piece.is_run_start {
-                if is_after_inline_code {
-                    width_in_lpxs += code_box.end_in_lpxs;
+            let inline_box = piece.get_inline_box();
+            if piece.is_run_start || inline_box != box_before {
+                if let Some(box_before) = box_before {
+                    width_in_lpxs += box_insets.get(box_before).end_in_lpxs;
                 }
-                if piece.is_inline_code {
-                    width_in_lpxs += code_box.start_in_lpxs;
+                if let Some(inline_box) = inline_box {
+                    width_in_lpxs += box_insets.get(inline_box).start_in_lpxs;
                 }
             }
-            is_after_inline_code = piece.is_inline_code;
-            // An ellipsis in a code box has the box's padding after it.
-            let padding_end_in_lpxs = if piece.is_inline_code { code_box.padding_end_in_lpxs } else { 0.0 };
+            box_before = inline_box;
+            // An ellipsis in a box has the box's padding after it.
+            let padding_end_in_lpxs = inline_box.map_or(0.0, |inline_box| box_insets.get(inline_box).padding_end_in_lpxs);
             let mut unit_start = 0;
             let unit_ends = find_line_breaks(text, line_break_before, line_break_after)
                 .filter(|line_break| line_break.byte_index > 0)
@@ -985,12 +1147,16 @@ impl<T> NodeCache<T> {
     }
 }
 
-/// The text nodes left in a custom element, whose widget draws them as one run.
+/// The text nodes left in a custom element, whose widget draws them as one run, or one per part that marks split.
 struct CustomElementText {
     next_index: usize,
     end_index: usize,
     style: RunStyle,
     is_inline_code: bool,
+    /// Whether the element is in a mark.
+    is_marked: bool,
+    /// How many marks in the element we're in.
+    mark_depth: usize,
     is_at_run_start: bool,
 }
 
@@ -1183,17 +1349,24 @@ impl<'a, F: Fn(LiveId) -> bool> FollowingText<'a, F> {
                 while element_text.next_index < element_text.end_index {
                     let index = element_text.next_index;
                     element_text.next_index += 1;
-                    let &HtmlNode::Text { start, end, .. } = &nodes[index] else {
-                        continue;
+                    let (start, end) = match nodes[index] {
+                        HtmlNode::Text { start, end, .. } if start != end => (start, end),
+                        HtmlNode::OpenTag { lc, .. } if lc == live_id!(mark) => {
+                            element_text.mark_depth += 1;
+                            continue;
+                        }
+                        HtmlNode::CloseTag { lc, .. } if lc == live_id!(mark) => {
+                            element_text.mark_depth = element_text.mark_depth.saturating_sub(1);
+                            continue;
+                        }
+                        _ => continue,
                     };
-                    if start == end {
-                        continue;
-                    }
                     self.pieces.push(TextPiece {
                         start_byte: start,
                         end_byte: end,
                         style: element_text.style,
                         is_inline_code: element_text.is_inline_code,
+                        is_marked: element_text.is_marked || element_text.mark_depth > 0,
                         is_run_start: element_text.is_at_run_start,
                     });
                     element_text.is_at_run_start = false;
@@ -1222,6 +1395,7 @@ impl<'a, F: Fn(LiveId) -> bool> FollowingText<'a, F> {
                             end_byte: end,
                             style: self.stacks.get_run_style(),
                             is_inline_code: self.stacks.inline_code > 0,
+                            is_marked: self.stacks.mark > 0,
                             is_run_start: true,
                         });
                         return true;
@@ -1242,6 +1416,8 @@ impl<'a, F: Fn(LiveId) -> bool> FollowingText<'a, F> {
                                 end_index: element.close_index().unwrap_or(end_index),
                                 style: self.stacks.get_run_style(),
                                 is_inline_code: self.stacks.inline_code > 0,
+                                is_marked: self.stacks.mark > 0,
+                                mark_depth: 0,
                                 is_at_run_start: true,
                             });
                         }
@@ -1280,6 +1456,7 @@ mod tests {
             italic: 0,
             fixed: 0,
             inline_code: 0,
+            mark: 0,
             is_in_code_block: false,
             font_size: PLAIN.font_size,
             font_sizes: FontSizes::Borrowed(&[]),
