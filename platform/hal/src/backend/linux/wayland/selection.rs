@@ -7,7 +7,7 @@ use wl_data_device_manager::DndAction;
 
 pub(super) enum Purpose {
     Reply(u32, u64),
-    Paste(Key),
+    Paste(Key, u32),
     Drop(Key, wayland_client::backend::ObjectId),
 }
 struct Offer {
@@ -89,7 +89,7 @@ impl Selection {
     pub fn close_session(&mut self, sid: u32) {
         self.groups.retain(|_, g| match g.purpose {
             Purpose::Reply(s, _) => s != sid,
-            Purpose::Paste(k) | Purpose::Drop(k, _) => k.0 != sid,
+            Purpose::Paste(k, _) | Purpose::Drop(k, _) => k.0 != sid,
         });
         self.reads.retain(|r| self.groups.contains_key(&r.target.0));
         if self.incoming.as_ref().is_some_and(|i| i.key.0 == sid) {
@@ -270,14 +270,14 @@ impl State {
                     q.clipboard(req, true, &content);
                 });
             }
-            Purpose::Paste(key) => {
+            Purpose::Paste(key, text_kind) => {
                 for (_, text) in data
                     .items
                     .iter()
                     .filter(|(kind, _)| *kind == raw::drag_item::STRING)
                 {
                     self.shared
-                        .push(key, |q, id| q.text(id, raw::text::PASTE, text.as_bytes(), 0));
+                        .push(key, |q, id| q.text(id, text_kind, text.as_bytes(), 0));
                 }
             }
             Purpose::Drop(key, offer) => {

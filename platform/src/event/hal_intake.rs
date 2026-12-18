@@ -217,6 +217,7 @@ impl Cx {
             // ---- pointer
             HalEvent::MouseDown { window, x, y, button, mods } => {
                 let window_id = window_id(window);
+                self.hal.middle_press_on_key_focus = false;
                 if !self.window_accepts_input(window_id) {
                     return true;
                 }
@@ -234,6 +235,9 @@ impl Cx {
                     handled: Cell::new(Default::default()),
                     time,
                 }));
+                if button.is_middle() {
+                    self.hal.middle_press_on_key_focus = self.fingers.is_area_captured(self.keyboard.key_focus());
+                }
                 self.update_pointer_capture_pacing();
             }
             HalEvent::MouseMove { window, x, y, dx, dy, mods } => {
@@ -475,8 +479,11 @@ impl Cx {
                 self.call_event_handler(&Event::KeyUp(e));
             }
             HalEvent::Text { kind, text, .. } => {
+                if kind == input::text::PRIMARY_PASTE && !self.hal.middle_press_on_key_focus {
+                    return true;
+                }
                 let input = String::from_utf8_lossy(text).into_owned();
-                let was_paste = kind == input::text::PASTE;
+                let was_paste = matches!(kind, input::text::PASTE | input::text::PRIMARY_PASTE);
                 self.call_event_handler(&Event::TextInput(TextInputEvent { input, replace_last: false, was_paste, ..Default::default() }));
             }
             HalEvent::PayloadSize { bytes } => {

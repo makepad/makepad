@@ -921,8 +921,9 @@ impl App {
     }
     fn paste(&mut self, native: x::Window, primary: bool) {
         if let Some(w) = self.windows.get(&native) {
+            let kind = if primary { raw::text::PRIMARY_PASTE } else { raw::text::PASTE };
             self.selection
-                .read(selection::Purpose::Paste(w.recipient), primary);
+                .read(selection::Purpose::Paste(w.recipient, kind), primary);
         }
     }
     fn key(&mut self, mut ev: x::XKeyEvent, down: bool, repeat: bool) {
