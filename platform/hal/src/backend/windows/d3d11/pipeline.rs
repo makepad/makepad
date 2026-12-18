@@ -5,6 +5,7 @@
 //! or parsed here: the texture shapes and sampler states come with the payload.
 
 use super::device::{hr, Device};
+use crate::fnv::{fnv1a as fnv, OFFSET as FNV_OFFSET};
 use crate::hlsl::HlslPipeline;
 use crate::types::*;
 use makepad_windows_sys::core::{PCSTR, PCWSTR, PWSTR};
@@ -176,17 +177,6 @@ fn cache_dir() -> Option<&'static std::path::Path> {
         Some(dir)
     })
     .as_deref()
-}
-
-const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-
-/// FNV-1a over `bytes`, continuing from `hash`.
-fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
-    for byte in bytes {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
 }
 
 /// The compiler the process loaded: a hash of the D3DCOMPILER_47.dll file's bytes (a Windows

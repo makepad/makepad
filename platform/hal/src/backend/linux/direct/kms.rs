@@ -1,5 +1,6 @@
 //! VK_KHR_display connector/mode/plane policy from the native Vulkan direct backend.
 use super::{drm_sys, heads::{Head, KmsState}};
+use crate::fnv::fnv1a;
 use makepad_vulkan::vk;
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}};
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,14 +42,6 @@ pub(super) fn connector_rank(name: &str) -> (u8, String) {
         .iter()
         .any(|prefix| kind.starts_with(prefix));
     (if builtin { 0 } else { 1 }, name.to_owned())
-}
-
-pub(super) fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
-    for byte in bytes {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 /// EDID + mode list hash for one sysfs connector directory, and the monitor's EDID name. A

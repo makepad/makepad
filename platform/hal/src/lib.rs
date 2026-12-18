@@ -98,6 +98,7 @@ mod cmd_tests;
 pub mod compute;
 pub mod codec;
 pub mod events;
+pub(crate) mod fnv;
 pub mod font;
 pub mod ledger;
 pub mod lease;
