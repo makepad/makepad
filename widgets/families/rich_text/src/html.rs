@@ -3,7 +3,7 @@ use following_text::{
     set_following_room_after_widget, set_line_break_after_run, set_line_break_after_widget, FollowingRoomCache,
     TextAfterRunCache, TextAfterRunStyles, WidgetRuns,
 };
-pub(crate) use following_text::{FollowingRoomFinder, PendingFollowingRoom, PendingTextAfterRun};
+pub(crate) use following_text::{FollowingRoomFinder, LabelRuns, PendingFollowingRoom, PendingTextAfterRun};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -164,6 +164,8 @@ script_mod! {
 
         inline_code_padding: theme.mspace_1
         inline_code_margin: theme.mspace_1
+        mark_padding: Inset{left: 2. right: 2.}
+        mark_text_color: #x222
 
         sep_walk: Walk{
             width: Fill height: 4.
@@ -213,6 +215,7 @@ script_mod! {
             selection_color: theme.color_selection_focus
             table_header_bg_color: theme.color_bg_highlight
             table_border_color: theme.color_shadow
+            mark_color: #xFFD94D
             space_1: uniform(theme.space_1)
             space_2: uniform(theme.space_2)
         }
@@ -685,6 +688,7 @@ impl Html {
                 }
                 Some(InlineStyleTag::Underline) => tf.underline.push(),
                 Some(InlineStyleTag::Strikethrough) => tf.strikethrough.push(),
+                Some(InlineStyleTag::Mark) => tf.mark.push(),
                 None => return Some(x),
             },
             _ => (),
@@ -704,7 +708,7 @@ impl Html {
             live_id!(p), live_id!(blockquote), live_id!(code), live_id!(pre),
             live_id!(sub), live_id!(sup),
             live_id!(ul), live_id!(ol), live_id!(li),
-            live_id!(u), live_id!(del), live_id!(s), live_id!(strike),
+            live_id!(u), live_id!(del), live_id!(s), live_id!(strike), live_id!(mark),
             live_id!(table), live_id!(thead), live_id!(tbody),
             live_id!(tr), live_id!(th), live_id!(td),
         ];
@@ -800,6 +804,7 @@ impl Html {
                 }
                 Some(InlineStyleTag::Underline) => tf.underline.pop(),
                 Some(InlineStyleTag::Strikethrough) => tf.strikethrough.pop(),
+                Some(InlineStyleTag::Mark) => tf.mark.pop(),
                 None => (),
             },
         }
@@ -1288,9 +1293,11 @@ fn handle_custom_widget(
         if !label.is_empty() {
             let widget_runs = WidgetRuns { open_index, close_index: content_end, node_index_after_widget: resume };
             set_line_break_after_widget(cx, tf, doc, widget_runs, collapsed_details_end, text_after_run_cache);
+            tf.set_label_runs(LabelRuns::new(doc, widget_runs, &label, collapsed_details_end, text_after_run_cache));
         }
         let mut draw_scope = Scope::with_data(tf);
         item.draw_all(cx, &mut draw_scope);
+        tf.set_label_runs(None);
         tf.clear_line_break_after();
         // An element that draws nothing (e.g., an empty <span>) shouldn't use up its container's start.
         tf.end_inline_widget(cx, block_start_state);
@@ -1375,6 +1382,14 @@ pub struct HtmlLink {
     /// The font color used when the link is pressed.
     #[live]
     pressed_color: Option<Vec4f>,
+    /// The link's font colors on a mark, whose color can hide the ones above. Each falls back like its
+    /// counterpart above does, and then to the color the link has off a mark.
+    #[live]
+    color_in_mark: Option<Vec4f>,
+    #[live]
+    hover_color_in_mark: Option<Vec4f>,
+    #[live]
+    pressed_color_in_mark: Option<Vec4f>,
 
     #[live]
     pub text: ArcStringMut,
@@ -1506,13 +1521,26 @@ impl Widget for HtmlLink {
         } else {
             self.color
         };
+        let state_color_in_mark = if self.pressed > 0.0 {
+            self.pressed_color_in_mark.or(self.color_in_mark)
+        } else if self.hovered > 0.0 {
+            self.hover_color_in_mark.or(self.color_in_mark)
+        } else {
+            self.color_in_mark
+        };
         let mut pushed_color = false;
         if let Some(color) = state_color {
             tf.font_colors.push(color);
             pushed_color = true;
         }
-        tf.draw_text(cx, self.text.as_ref());
+        if let Some(color) = state_color_in_mark {
+            tf.mark_font_colors.push(color);
+        }
+        tf.draw_label(cx, self.text.as_ref());
 
+        if state_color_in_mark.is_some() {
+            tf.mark_font_colors.pop();
+        }
         if pushed_color {
             tf.font_colors.pop();
         }
@@ -1831,6 +1859,7 @@ enum InlineStyleTag {
     Superscript,
     Underline,
     Strikethrough,
+    Mark,
 }
 
 impl InlineStyleTag {
@@ -1843,6 +1872,7 @@ impl InlineStyleTag {
             live_id!(sup) => Some(Self::Superscript),
             live_id!(u) => Some(Self::Underline),
             live_id!(del) | live_id!(s) | live_id!(strike) => Some(Self::Strikethrough),
+            live_id!(mark) => Some(Self::Mark),
             _ => None,
         }
     }
