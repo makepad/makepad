@@ -1236,7 +1236,7 @@ impl XrLocalEvent {
         options: HitOptions,
         hit_test: &dyn Fn(Vec2d, &Rect, &Option<Inset>) -> bool,
     ) -> Hit {
-        if cx.fingers.test_sweep_lock(options.sweep_area) {
+        if cx.sweep_lock_turns_away(area, options.sweep_area) {
             return Hit::Nothing;
         }
 

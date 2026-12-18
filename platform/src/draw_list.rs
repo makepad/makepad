@@ -2749,6 +2749,11 @@ impl CxDrawList {
         }
     }
 
+    /// What the window overlay composites its sub-lists by: the tier, then the order they began in.
+    pub fn overlay_sort_key(&self) -> u64 {
+        (u64::from(self.overlay_tier) << 56) | self.overlay_order
+    }
+
     fn append_trace_enabled() -> bool {
         crate::makepad_error_log::trace_enabled("draw.append")
     }
