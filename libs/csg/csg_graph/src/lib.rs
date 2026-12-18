@@ -13,6 +13,7 @@
 
 pub mod edges;
 pub mod eval;
+pub mod font;
 mod hash;
 
 pub use eval::{text_width, Evaluator, Failure, PRINT_CHORD};
@@ -89,10 +90,28 @@ pub struct Ring {
     pub crease: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Font {
     Sans,
     Mono,
+    System {
+        family: String,
+        style: String,
+        weight: u16,
+        italic: bool,
+    },
+}
+
+impl Font {
+    pub fn display_family(&self) -> &str {
+        match self {
+            Font::Sans => font::BUILTIN_SANS,
+            Font::Mono => font::BUILTIN_MONO,
+            Font::System { family, .. } if family.eq_ignore_ascii_case("sans") || family.is_empty() => font::BUILTIN_SANS,
+            Font::System { family, .. } if family.eq_ignore_ascii_case("mono") => font::BUILTIN_MONO,
+            Font::System { family, .. } => family.as_str(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +217,20 @@ pub enum BrepOp {
     /// `path[i]` (empty: its own size all the way).
     Sweep { sketch: Sketch, path: Vec<P3>, scale: Vec<f64> },
     Loft { sections: Vec<LoftSection>, plane: Plane },
+    /// TrueType/OpenType glyph outlines extruded along `plane`'s normal into an exact solid.
+    Text {
+        text: String,
+        size: f64,
+        depth: f64,
+        spacing: f64,
+        line_height: f64,
+        align: Align,
+        valign: Option<f64>,
+        font: Font,
+        kerning: bool,
+        uppercase: bool,
+        plane: Plane,
+    },
     /// The first input combined with every other in order.
     Boolean { mode: BoolMode },
     Fillet { radius: f64, edges: edges::EdgeSel, mode: FilletMode, tension: Option<f64> },
@@ -374,6 +407,11 @@ pub trait BrepEngine: Send + Sync {
     fn centroid(&self, steps: Vec<BrepStep>) -> Result<P3, BrepFailure>;
     /// Its exact (edges, faces).
     fn entities(&self, steps: Vec<BrepStep>) -> Result<(Vec<BrepEntity>, Vec<BrepEntity>), BrepFailure>;
+    /// Cached tessellation of the last step's body paired with each triangle's face id
+    /// (matching [`BrepEntity::id`] from [`Self::entities`]). `None` when unsupported.
+    fn face_mesh(&self, _steps: Vec<BrepStep>) -> Option<Result<(Arc<TriMesh>, Arc<Vec<u32>>), BrepFailure>> {
+        None
+    }
     /// What of the last step's body is at point `p` (its frame, on or near its surface): the
     /// face nearest it, and the sharp edge within `reach` mm nearest it with its tangent chain.
     fn at(&self, steps: Vec<BrepStep>, p: P3, reach: f64) -> Result<BrepAt, BrepFailure>;
@@ -428,7 +466,19 @@ pub enum Op {
     Revolve { sketch: Sketch, angle: f64 },
     Sweep { sketch: Sketch, path: Path3, twist: f64, scale: f64 },
     Loft { sections: Vec<LoftSection>, plane: Plane },
-    Text { text: String, size: f64, depth: f64, spacing: f64, align: Align, font: Font, plane: Plane },
+    Text {
+        text: String,
+        size: f64,
+        depth: f64,
+        spacing: f64,
+        line_height: f64,
+        align: Align,
+        valign: Option<f64>,
+        font: Font,
+        kerning: bool,
+        uppercase: bool,
+        plane: Plane,
+    },
     /// `mesh_with`: beside another gear node (same module), `angle` degrees round it.
     Gear { gear: GearSpec, plane: Plane, mesh_with: Option<(NodeId, f64)> },
     /// An ISO metric threaded rod along +Y.
@@ -656,13 +706,30 @@ impl Graph {
                 }
                 h.u(*plane as u64);
             }
-            Op::Text { text, size, depth, spacing, align, font, plane } => {
+            Op::Text { text, size, depth, spacing, line_height, align, valign, font, kerning, uppercase, plane } => {
                 h.str(text);
                 h.f(*size);
                 h.f(*depth);
                 h.f(*spacing);
+                h.f(*line_height);
                 h.u(*align as u64);
-                h.u(*font as u64);
+                h.u(valign.is_some() as u64);
+                if let Some(v) = valign {
+                    h.f(*v);
+                }
+                match font {
+                    Font::Sans => h.u(0),
+                    Font::Mono => h.u(1),
+                    Font::System { family, style, weight, italic } => {
+                        h.u(2);
+                        h.str(family);
+                        h.str(style);
+                        h.u(*weight as u64);
+                        h.u(*italic as u64);
+                    }
+                }
+                h.u(*kerning as u64);
+                h.u(*uppercase as u64);
                 h.u(*plane as u64);
             }
             Op::Gear { gear, plane, mesh_with } => {

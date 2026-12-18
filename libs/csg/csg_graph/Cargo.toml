@@ -12,6 +12,7 @@ makepad-csg-mesh = { path = "../csg_mesh" }
 makepad-csg-primitives = { path = "../csg_primitives" }
 makepad-csg-cad = { path = "../csg_cad" }
 makepad-csg-sdf = { path = "../csg_sdf" }
+makepad-font-core = { path = "../../font_core" }
 
 [dev-dependencies]
 makepad-csg-boolean = { path = "../csg_boolean" }

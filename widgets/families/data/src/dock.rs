@@ -196,6 +196,8 @@ pub struct Dock {
     tab_bars: ComponentMap<LiveId, TabBarWrap>,
     #[rust]
     splitters: ComponentMap<LiveId, Splitter>,
+    #[rust]
+    unclamped_splitters: std::collections::HashSet<LiveId>,
 
     #[rust]
     dock_items: HashMap<LiveId, DockItem>,
@@ -1617,8 +1619,13 @@ impl Dock {
     }
 
     fn set_splitter_unclamp(&mut self, cx: &mut Cx, splitter_id: LiveId, unclamp: bool) -> bool {
+        if unclamp {
+            self.unclamped_splitters.insert(splitter_id);
+        } else {
+            self.unclamped_splitters.remove(&splitter_id);
+        }
         let Some(splitter) = self.splitters.get_mut(&splitter_id) else {
-            return false;
+            return self.dock_items.contains_key(&splitter_id);
         };
         splitter.set_unclamp(cx, unclamp);
         self.area.redraw(cx);
@@ -2688,6 +2695,7 @@ impl Widget for Dock {
                     if let Some(DockItem::Splitter { axis, align, a, .. }) =
                         self.dock_items.get(&id)
                     {
+                        splitter.set_unclamp(cx, self.unclamped_splitters.contains(&id));
                         splitter.set_axis(*axis);
                         splitter.set_align(*align);
                         splitter.begin(cx, Walk::fill());

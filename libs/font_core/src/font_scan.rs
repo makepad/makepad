@@ -117,6 +117,58 @@ pub(super) fn with_faces<R>(f: impl FnOnce(&[FaceInfo]) -> R) -> R {
     f(&index.snapshot.faces)
 }
 
+pub(super) fn list_families() -> Vec<String> {
+    with_faces(|faces| {
+        let mut out = Vec::new();
+        let mut seen = HashSet::<String>::new();
+        for face in faces {
+            if !face.drawable {
+                continue;
+            }
+            if let Some(name) = face.families.first() {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('.') && seen.insert(trimmed.to_ascii_lowercase()) {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+        out.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| a.cmp(b)));
+        out
+    })
+}
+
+pub(super) fn family_cuts(name: &str) -> Vec<super::SystemCut> {
+    with_faces(|faces| {
+        let mut cuts = Vec::new();
+        let mut seen = HashSet::<String>::new();
+        for face in faces {
+            if !face.drawable || !face.families.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            if face.has_wght_axis {
+                for w in [300u16, 400, 500, 600, 700, 800] {
+                    let style = super::standard_cut_label(w, face.italic);
+                    if seen.insert(style.to_ascii_lowercase()) {
+                        cuts.push(super::SystemCut { style, weight: w, italic: face.italic });
+                    }
+                }
+            } else {
+                let style = super::standard_cut_label(face.weight, face.italic);
+                if seen.insert(style.to_ascii_lowercase()) {
+                    cuts.push(super::SystemCut { style, weight: face.weight, italic: face.italic });
+                }
+            }
+        }
+        cuts.sort_by(|a, b| {
+            a.italic
+                .cmp(&b.italic)
+                .then_with(|| a.weight.cmp(&b.weight))
+                .then_with(|| a.style.to_ascii_lowercase().cmp(&b.style.to_ascii_lowercase()))
+        });
+        cuts
+    })
+}
+
 static PREWARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The index and every face's coverage, so a later fallback query on the UI

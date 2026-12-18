@@ -8,17 +8,16 @@ use makepad_csg_mesh::subdiv::{catmull_clark, Levels};
 use makepad_csg_mesh::transfer_tags;
 use std::collections::{HashMap, HashSet};
 
-const SANS: &[u8] = include_bytes!("../../../../widgets/resources/IBMPlexSans-SemiBold.ttf");
-const MONO: &[u8] = include_bytes!("../../../../widgets/resources/LiberationMono-Regular.ttf");
+/// Bundled TrueType font bytes for legacy callers (prefer `crate::font::resolve`).
+pub fn font_bytes(font: &Font) -> Arc<[u8]> {
+    crate::font::resolve(font).bytes
+}
 
 /// The width of a [`Op::Text`]'s widest line, `size` its capitals' height: a layout places text
 /// by it without building the text.
 pub fn text_width(text: &str, size: f64, spacing: f64, font: Font) -> Result<f64, String> {
-    let font = match font {
-        Font::Sans => SANS,
-        Font::Mono => MONO,
-    };
-    cad::text_width(font, text, &cad::TextStyle { cap_height: size, spacing, ..Default::default() })
+    let resolved = crate::font::resolve(&font);
+    cad::text_width_with(resolved.as_ref(), text, &cad::TextStyle { cap_height: size, spacing, ..Default::default() })
 }
 
 /// A node that could not be built.
@@ -275,6 +274,18 @@ impl Evaluator {
             Some(e) => e.entities(brep_steps(g, id)),
             None => Err(BrepFailure { step: None, lost: None, message: "this build has no B-rep engine".into() }),
         })
+    }
+
+    /// Cached tessellation of a body node paired with each triangle's face id
+    /// (matching [`Self::brep_entities`]).
+    pub fn brep_face_mesh(&self, g: &Graph, id: NodeId) -> Option<Result<(Arc<TriMesh>, Arc<Vec<u32>>), BrepFailure>> {
+        if !matches!(g.node(id).op, Op::Brep { .. }) {
+            return None;
+        }
+        match &self.brep {
+            Some(e) => e.face_mesh(brep_steps(g, id)),
+            None => Some(Err(BrepFailure { step: None, lost: None, message: "this build has no B-rep engine".into() })),
+        }
     }
 
     /// What of a body node is at point `p` (see [`BrepEngine::at`]).
@@ -627,18 +638,23 @@ impl Evaluator {
                 }
                 Ok(place(cad::loft(&out, &tol)?, plane_frame(*plane)))
             }
-            Op::Text { text, size, depth, spacing, align, font, plane } => {
-                let font = match font {
-                    Font::Sans => SANS,
-                    Font::Mono => MONO,
-                };
-                let align = match align {
+            Op::Text { text, size, depth, spacing, line_height, align, valign, font, kerning, uppercase, plane } => {
+                let resolved = crate::font::resolve(font);
+                let align_f = match align {
                     Align::Left => 0.0,
                     Align::Center => 0.5,
                     Align::Right => 1.0,
                 };
-                let style = cad::TextStyle { cap_height: *size, spacing: *spacing, line_height: 1.6, align, valign: if align == 0.5 { 0.5 } else { 0.0 } };
-                let regions = cad::text_regions(font, text, &style, &tol)?;
+                let style = cad::TextStyle {
+                    cap_height: *size,
+                    spacing: *spacing,
+                    line_height: *line_height,
+                    align: align_f,
+                    valign: valign.unwrap_or(if align_f == 0.5 { 0.5 } else { 0.0 }),
+                    kerning: *kerning,
+                    uppercase: *uppercase,
+                };
+                let regions = cad::text_regions_with(resolved.as_ref(), text, &style, &tol)?;
                 Ok(place(cad::extrude(&regions, *depth, 0.0, false)?, plane_frame(*plane)))
             }
             Op::Gear { gear, plane, mesh_with } => {

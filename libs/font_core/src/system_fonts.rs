@@ -37,6 +37,36 @@ pub struct SystemFont {
     pub index: u32,
 }
 
+/// One selectable cut (style/weight/italic) of an installed font family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemCut {
+    /// Human-readable style name (e.g. `"Regular"`, `"Bold"`, `"Condensed Bold"`, `"Italic"`).
+    pub style: String,
+    /// CSS weight (`100..=900`, 400 regular, 700 bold).
+    pub weight: u16,
+    pub italic: bool,
+}
+
+/// Standard label for a `(weight, italic)` pair when the font reports no style string.
+pub fn standard_cut_label(weight: u16, italic: bool) -> String {
+    let w = match weight {
+        0..=150 => "Thin",
+        151..=250 => "ExtraLight",
+        251..=350 => "Light",
+        351..=450 => if italic { "Italic" } else { "Regular" },
+        451..=550 => "Medium",
+        551..=650 => "SemiBold",
+        651..=750 => "Bold",
+        751..=850 => "ExtraBold",
+        _ => "Black",
+    };
+    if italic && !(351..=450).contains(&weight) {
+        format!("{w} Italic")
+    } else {
+        w.to_string()
+    }
+}
+
 /// The script a character is grouped under for fallback: one OS query per
 /// group. Characters of no script of their own (`Common`, `Inherited`) and
 /// the Japanese kana are folded so they travel with what they usually
@@ -72,6 +102,33 @@ pub fn find_family(name: &str, weight: u16, italic: bool) -> Option<SystemFont> 
         return None;
     }
     imp::find_family(name, weight.clamp(1, 1000), italic)
+}
+
+/// Like [`find_family`], preferring an exact case-insensitive match on cut `style` name
+/// (e.g. `"Condensed Bold"`, `"Medium Italic"`) when provided, falling back to `(weight, italic)`.
+pub fn find_family_style(name: &str, style: Option<&str>, weight: u16, italic: bool) -> Option<SystemFont> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let style = style.map(str::trim).filter(|s| !s.is_empty());
+    imp::find_family_style(name, style, weight.clamp(1, 1000), italic)
+}
+
+/// Sorted list of available installed font family names (excluding hidden internal system names
+/// and bitmap-only emoji/fallback fonts).
+pub fn list_families() -> Vec<String> {
+    imp::list_families()
+}
+
+/// Available cuts (styles/weights/italics) of installed family `name`, sorted upright-then-italic
+/// by weight.
+pub fn family_cuts(name: &str) -> Vec<SystemCut> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Vec::new();
+    }
+    imp::family_cuts(name)
 }
 
 /// Whether this platform discovers fonts through an index of its font
@@ -123,8 +180,9 @@ fn collection_index_of(data: &[u8], postscript_name: &str) -> Option<u32> {
 #[cfg(target_vendor = "apple")]
 mod imp {
     //! CoreText: installed families and the OS's own fallback fonts.
-    use super::{SystemFont, SYSTEM_UI_FAMILY};
+    use super::{standard_cut_label, SystemCut, SystemFont, SYSTEM_UI_FAMILY};
     use std::ffi::c_void;
+    use std::sync::OnceLock;
 
     type CFIndex = isize;
     type CFStringRef = *const c_void;
@@ -249,9 +307,11 @@ mod imp {
             descriptor: *const c_void,
             attribute: CFStringRef,
         ) -> *const c_void;
+        fn CTFontManagerCopyAvailableFontFamilyNames() -> *const c_void;
         static kCTFontURLAttribute: *const c_void;
         static kCTFontFamilyNameAttribute: CFStringRef;
         static kCTFontNameAttribute: CFStringRef;
+        static kCTFontStyleNameAttribute: CFStringRef;
         static kCTFontTraitsAttribute: CFStringRef;
         static kCTFontWeightTrait: CFStringRef;
         static kCTFontSymbolicTrait: CFStringRef;
@@ -403,7 +463,95 @@ mod imp {
         Some(SystemFont { path, index })
     }
 
+    pub(super) fn list_families() -> Vec<String> {
+        static FAMILIES: OnceLock<Vec<String>> = OnceLock::new();
+        FAMILIES
+            .get_or_init(|| unsafe {
+                let Some(array) = OwnedCf::new(CTFontManagerCopyAvailableFontFamilyNames()) else {
+                    return Vec::new();
+                };
+                let count = CFArrayGetCount(array.0);
+                let mut out = Vec::with_capacity(count.max(0) as usize);
+                for i in 0..count {
+                    let item = CFArrayGetValueAtIndex(array.0, i);
+                    let Some(name) = cf_to_string(item) else { continue };
+                    let trimmed = name.trim();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with('.')
+                        || trimmed.eq_ignore_ascii_case("Apple Color Emoji")
+                        || trimmed.eq_ignore_ascii_case("LastResort")
+                    {
+                        continue;
+                    }
+                    out.push(trimmed.to_string());
+                }
+                out.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| a.cmp(b)));
+                out.dedup();
+                out
+            })
+            .clone()
+    }
+
+    pub(super) fn family_cuts(name: &str) -> Vec<SystemCut> {
+        unsafe {
+            let Some(cf_name) = OwnedCf::new(cf_string(name)) else { return Vec::new() };
+            let Some(attributes) = OwnedCf::new(cf_dict([(kCTFontFamilyNameAttribute, cf_name.0)])) else {
+                return Vec::new();
+            };
+            let Some(descriptor) = OwnedCf::new(CTFontDescriptorCreateWithAttributes(attributes.0)) else {
+                return Vec::new();
+            };
+            let Some(mandatory) = OwnedCf::new(cf_set(&[kCTFontFamilyNameAttribute])) else {
+                return Vec::new();
+            };
+            let Some(matches) = OwnedCf::new(CTFontDescriptorCreateMatchingFontDescriptors(descriptor.0, mandatory.0)) else {
+                return Vec::new();
+            };
+            let count = CFArrayGetCount(matches.0);
+            let mut cuts = Vec::new();
+            let mut seen = std::collections::HashSet::<String>::new();
+            for i in 0..count {
+                let candidate = CFArrayGetValueAtIndex(matches.0, i);
+                let Some(url) = OwnedCf::new(CTFontDescriptorCopyAttribute(candidate, kCTFontURLAttribute)) else {
+                    continue;
+                };
+                let Some(path) = cf_url_to_path(url.0) else { continue };
+                let ext_ok = path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("ttf")
+                        || ext.eq_ignore_ascii_case("otf")
+                        || ext.eq_ignore_ascii_case("ttc")
+                        || ext.eq_ignore_ascii_case("otc")
+                });
+                if !ext_ok {
+                    continue;
+                }
+                let (w_f64, italic) = descriptor_traits(candidate).unwrap_or((400.0, false));
+                let weight = ((w_f64 / 50.0).round() as u16 * 50).clamp(100, 900);
+                let style = OwnedCf::new(CTFontDescriptorCopyAttribute(candidate, kCTFontStyleNameAttribute))
+                    .and_then(|s| cf_to_string(s.0))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| standard_cut_label(weight, italic));
+                let key = style.to_ascii_lowercase();
+                if seen.insert(key) {
+                    cuts.push(SystemCut { style, weight, italic });
+                }
+            }
+            cuts.sort_by(|a, b| {
+                a.italic
+                    .cmp(&b.italic)
+                    .then_with(|| a.weight.cmp(&b.weight))
+                    .then_with(|| a.style.to_ascii_lowercase().cmp(&b.style.to_ascii_lowercase()))
+            });
+            cuts
+        }
+    }
+
     pub(super) fn find_family(name: &str, weight: u16, italic: bool) -> Option<SystemFont> {
+        find_family_style(name, None, weight, italic)
+    }
+
+    pub(super) fn find_family_style(name: &str, want_style: Option<&str>, weight: u16, italic: bool) -> Option<SystemFont> {
         unsafe {
             if name.eq_ignore_ascii_case(SYSTEM_UI_FAMILY) {
                 let ui_type = if weight >= 600 { KCT_FONT_UI_FONT_EMPHASIZED_SYSTEM } else { KCT_FONT_UI_FONT_SYSTEM };
@@ -455,9 +603,18 @@ mod imp {
                     let Some((candidate_weight, candidate_italic)) = descriptor_traits(candidate) else {
                         continue;
                     };
-                    // An italic mismatch outweighs the entire CSS weight range.
-                    let score = (candidate_weight - f64::from(weight)).abs()
-                        + if candidate_italic == italic { 0.0 } else { 1000.0 };
+                    let style_match = want_style.is_some_and(|want| {
+                        OwnedCf::new(CTFontDescriptorCopyAttribute(candidate, kCTFontStyleNameAttribute))
+                            .and_then(|s| cf_to_string(s.0))
+                            .is_some_and(|s| s.trim().eq_ignore_ascii_case(want))
+                    });
+                    // An exact style cut match wins outright; else italic mismatch outweighs weight.
+                    let score = if style_match {
+                        -10_000.0
+                    } else {
+                        (candidate_weight - f64::from(weight)).abs()
+                            + if candidate_italic == italic { 0.0 } else { 1000.0 }
+                    };
                     if best.as_ref().is_some_and(|(best_score, _, _)| score >= *best_score) {
                         continue;
                     }
@@ -640,6 +797,18 @@ mod imp {
         })
     }
 
+    pub(super) fn list_families() -> Vec<String> {
+        super::font_scan::list_families()
+    }
+
+    pub(super) fn family_cuts(name: &str) -> Vec<super::SystemCut> {
+        super::font_scan::family_cuts(name)
+    }
+
+    pub(super) fn find_family_style(name: &str, _style: Option<&str>, weight: u16, italic: bool) -> Option<SystemFont> {
+        find_family(name, weight, italic)
+    }
+
     pub(super) fn find_family(name: &str, weight: u16, italic: bool) -> Option<SystemFont> {
         if name.eq_ignore_ascii_case(super::SYSTEM_UI_FAMILY) {
             let kde = std::env::var("XDG_CURRENT_DESKTOP")
@@ -781,6 +950,18 @@ mod imp {
         }
     }
 
+    pub(super) fn list_families() -> Vec<String> {
+        super::font_scan::list_families()
+    }
+
+    pub(super) fn family_cuts(name: &str) -> Vec<super::SystemCut> {
+        super::font_scan::family_cuts(name)
+    }
+
+    pub(super) fn find_family_style(name: &str, _style: Option<&str>, weight: u16, italic: bool) -> Option<SystemFont> {
+        find_family(name, weight, italic)
+    }
+
     pub(super) fn find_family(name: &str, weight: u16, italic: bool) -> Option<SystemFont> {
         let name = if name.eq_ignore_ascii_case(super::SYSTEM_UI_FAMILY) { "segoe ui" } else { name };
         super::font_scan::find(name, weight, italic)
@@ -815,6 +996,18 @@ mod imp {
 mod imp {
     //! The Noto faces in the system font folder named after the script.
     use super::{fallback_script, Script, SystemFont};
+
+    pub(super) fn list_families() -> Vec<String> {
+        super::font_scan::list_families()
+    }
+
+    pub(super) fn family_cuts(name: &str) -> Vec<super::SystemCut> {
+        super::font_scan::family_cuts(name)
+    }
+
+    pub(super) fn find_family_style(name: &str, _style: Option<&str>, weight: u16, italic: bool) -> Option<SystemFont> {
+        find_family(name, weight, italic)
+    }
 
     pub(super) fn find_family(name: &str, weight: u16, italic: bool) -> Option<SystemFont> {
         if name.eq_ignore_ascii_case(super::SYSTEM_UI_FAMILY) {
@@ -883,6 +1076,18 @@ mod imp {
 mod imp {
     use super::SystemFont;
 
+    pub(super) fn list_families() -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(super) fn family_cuts(_name: &str) -> Vec<super::SystemCut> {
+        Vec::new()
+    }
+
+    pub(super) fn find_family_style(_name: &str, _style: Option<&str>, _weight: u16, _italic: bool) -> Option<SystemFont> {
+        None
+    }
+
     pub(super) fn find_family(_name: &str, _weight: u16, _italic: bool) -> Option<SystemFont> {
         None
     }
@@ -909,5 +1114,18 @@ mod tests {
         let upright = find_family(SYSTEM_UI_FAMILY, 400, false).expect("system-ui upright");
         let italic = find_family(SYSTEM_UI_FAMILY, 400, true).expect("system-ui italic");
         assert_ne!((&upright.path, upright.index), (&italic.path, italic.index), "system-ui italic is the upright face");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_lists_system_families_and_cuts() {
+        let families = list_families();
+        assert!(families.len() > 20, "expected installed system font families, got {}", families.len());
+        assert!(!families.iter().any(|f| f.starts_with('.')), "internal '.' families must be filtered");
+        let cuts = family_cuts("Helvetica Neue");
+        assert!(cuts.len() >= 4, "expected multiple Helvetica Neue cuts, got {cuts:?}");
+        let reg = find_family_style("Helvetica Neue", Some("Regular"), 400, false).expect("Helvetica Neue Regular");
+        let bold = find_family_style("Helvetica Neue", Some("Bold"), 700, false).expect("Helvetica Neue Bold");
+        assert_ne!((&reg.path, reg.index), (&bold.path, bold.index), "Regular and Bold cuts resolve distinct faces");
     }
 }

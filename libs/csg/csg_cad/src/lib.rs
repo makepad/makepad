@@ -34,4 +34,7 @@ pub use mech::{hole_tool, iso_coarse_pitch, metric_names, metric_size, Gear, Hol
 pub use region::{regions_from_loops, Loop, Region, P2};
 pub use sketch::{Seg, Shape, Sketch, Tolerance};
 pub use solids::{extrude, helix, loft, revolve, signed_volume, sweep, Section};
-pub use text::{text_regions, text_width, TextStyle};
+pub use text::{
+    layout_text, text_regions, text_regions_with, text_sketch, text_sketch_with, text_width,
+    text_width_with, FontFaceRef, PlacedGlyph, TextLayout, TextLayoutLine, TextStyle,
+};
