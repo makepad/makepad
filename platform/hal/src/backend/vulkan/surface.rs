@@ -43,8 +43,12 @@ pub trait VkSurfaceSource: Send {
     /// A runtime that creates the process's Vulkan instance and device itself (an XR runtime
     /// adds the extensions it needs and names the GPU); `None`: the core creates them.
     fn creator(&self) -> Option<Arc<dyn VkCreator>> { None }
-    /// Called during device discovery, before any logical device is created.
-    fn order_devices(&mut self, _instance: &makepad_vulkan::Instance, _devices: &mut Vec<vk::PhysicalDevice>) -> Result<(), String> { Ok(()) }
+    /// Called during device discovery with the devices in the loader's order, before any logical
+    /// device is created. The default puts discrete GPUs first.
+    fn order_devices(&mut self, instance: &makepad_vulkan::Instance, devices: &mut Vec<vk::PhysicalDevice>) -> Result<(), String> {
+        discrete_first(instance, devices);
+        Ok(())
+    }
     fn device_ready(&mut self, _device: Arc<Device>) -> Result<(), String> { Ok(()) }
     fn presenter(&self, _session: u32, _window: Id) -> Option<Arc<dyn FramePresenter>> { None }
     fn state(&mut self, session: u32, window: Id, requested: [u32; 2]) -> SurfaceState;
@@ -111,12 +115,21 @@ pub struct NativeSurface {
     pub _keep: Arc<dyn std::any::Any + Send + Sync>,
 }
 
+pub fn discrete_first(instance: &makepad_vulkan::Instance, devices: &mut [vk::PhysicalDevice]) {
+    devices.sort_by_key(|p| match unsafe { instance.get_physical_device_properties(*p) }.device_type {
+        vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+        _ => 2,
+    });
+}
+
 /// GPU-real windows backed by render targets, with no display-server or Activity dependency.
 pub struct Offscreen;
 impl VkSurfaceSource for Offscreen {
     fn instance_extensions(&self) -> Vec<&'static CStr> { Vec::new() }
     #[cfg(target_os = "linux")]
     fn order_devices(&mut self, instance: &makepad_vulkan::Instance, devices: &mut Vec<vk::PhysicalDevice>) -> Result<(), String> {
+        discrete_first(instance, devices);
         // Hosted processes inherit the display owner's render GPU, including a GPU
         // with no connected outputs. An unavailable explicit pin must not silently move.
         if let Ok(pin) = std::env::var("MAKEPAD_VULKAN_DEVICE_UUID") {

@@ -416,6 +416,35 @@ impl VkSurfaceSource for SurfaceSource {
             None => Vec::new(),
         }
     }
+    /// Keeps the loader's order, where Mesa's device-select layer puts the display's GPU (or
+    /// DRI_PRIME's pick) first, but drops devices that can't present here and puts software ones last.
+    fn order_devices(&mut self, instance: &makepad_vulkan::Instance, devices: &mut Vec<vk::PhysicalDevice>) -> Result<(), String> {
+        let Some(protocol) = lock(&self.0.run).ready.as_ref().and_then(|r| r.as_ref().ok()).copied() else { return Ok(()) };
+        let Some(display) = *lock(&self.0.egl_display) else { return Ok(()) };
+        let listed = devices.len();
+        devices.retain(|&physical| {
+            let queues = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+            let presents = super::vulkan::Device::graphics_queue(&queues).is_some_and(|(family, _)| {
+                let family = family as u32;
+                let answer = unsafe { match protocol {
+                    Protocol::X11 => instance.get_physical_device_xlib_presentation_support(physical, family, display.native as _, display.visual.into()),
+                    Protocol::Wayland => instance.get_physical_device_wayland_presentation_support(physical, family, display.native as _),
+                    Protocol::Direct | Protocol::Wm => vk::TRUE,
+                } };
+                answer != vk::FALSE
+            });
+            if !presents && log_enabled() {
+                let properties = unsafe { instance.get_physical_device_properties(physical) };
+                eprintln!("[hal-linux] skipping Vulkan device {:?}: it can't present to this {protocol:?} display", properties.device_name_as_c_str().unwrap_or_default());
+            }
+            presents
+        });
+        if devices.is_empty() && listed > 0 {
+            return Err(format!("no Vulkan device can present to this {protocol:?} display"));
+        }
+        devices.sort_by_key(|&p| unsafe { instance.get_physical_device_properties(p) }.device_type == vk::PhysicalDeviceType::CPU);
+        Ok(())
+    }
     fn state(&mut self, sid: u32, id: Id, _: [u32; 2]) -> SurfaceState {
         let registry = lock(&self.0.surfaces);
         let Some(n) = registry
