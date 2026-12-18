@@ -488,6 +488,11 @@ impl Fonts {
         self.system_fallback.index_waited
     }
 
+    /// Whether a lookup asked for the installed-font index since the last call.
+    pub(crate) fn take_system_index_request(&mut self) -> bool {
+        std::mem::take(&mut self.system_fallback.index_wanted)
+    }
+
     pub fn is_font_family_complete(
         &self,
         id: FontFamilyId,

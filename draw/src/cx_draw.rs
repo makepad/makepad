@@ -59,8 +59,10 @@ impl<'a> Drop for CxDraw<'a> {
         if !self.fonts.borrow_mut().prepare_textures(self.cx) {
             self.cx.redraw_all();
         }
-        // After the first frame: index the installed fonts in the background.
-        crate::text::system_faces::start_prewarm(self.cx);
+        // A glyph miss may ask for the installed-font index, built in the background.
+        if self.fonts.borrow_mut().take_system_index_request() {
+            crate::text::system_faces::start_prewarm(self.cx);
+        }
         self.pass_stack.clear();
         self.draw_list_stack.clear();
         self.cx.global::<CxDrawScratchPool>().0.push(CxDrawScratch {
@@ -120,7 +122,7 @@ impl<'a> CxDraw<'a> {
         cx.set_global(Rc::new(RefCell::new(fonts)));
         // A `System` font set asks the OS before any bundled face: its font
         // index is built from now on, in the background, so the first miss
-        // finds it ready. (Other sets start it after the first frame.)
+        // finds it ready. (Other sets start it on a miss that wants it.)
         if cx.font_set().prefers_system_fonts() {
             crate::text::system_faces::start_prewarm(cx);
         }
