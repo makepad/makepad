@@ -2,8 +2,8 @@
 //! app.
 //!
 //! Opened from `app_main!` when the process is launched with `--remote` (no value) or
-//! `MAKEPAD_REMOTE=1` / `MAKEPAD_INSPECT=1`, or as an ordinary launch on a developer computer
-//! (`MAKEPAD_REMOTE=local` or the per-user setting, `makepad_remote::ask`). It listens on the process's Unix socket (`makepad_remote::carrier::unix`),
+//! `MAKEPAD_REMOTE=1` / `MAKEPAD_INSPECT=1`, or as an ordinary launch of a debug build on a developer
+//! computer (`MAKEPAD_REMOTE=local` or the per-user setting, `makepad_remote::ask`). It listens on the process's Unix socket (`makepad_remote::carrier::unix`),
 //! prints one grep-able line, and then lets an external agent drive the app: read window
 //! geometry, view windows as frames (the `frames` service), inject mouse / key / text events
 //! through the *real* event path, dump the widget tree, and tail the log. The commands are the
@@ -715,7 +715,8 @@ mod imp {
     /// network, when the one rule asks for it ([`request`]): off by default; on for an agent
     /// (`--remote`, `MAKEPAD_REMOTE=1`), and as an ordinary launch on a developer computer
     /// (`MAKEPAD_REMOTE=local` or the per-user setting), so a local agent reaches the apps the
-    /// person started there (a release Android or iOS app opens it only when asked). The
+    /// person started there (a release build opens it only when asked, and an app may narrow
+    /// this with `AppMain::remote_endpoint`). The
     /// `cmd` service answers the remote commands and the GPU ledger's, the `frames`
     /// service streams window images, and the `app` service lists the built-ins until an upper
     /// crate registers the process's AI tools with [`register_service`]. An instance launched for an agent (`--remote`,

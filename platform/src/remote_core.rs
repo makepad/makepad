@@ -839,6 +839,11 @@ pub enum Reply {
 pub use makepad_remote::ask::Request;
 
 pub fn request() -> Request {
+    use crate::app_main::{RemoteEndpoint, REMOTE_ENDPOINT};
+    let endpoint = REMOTE_ENDPOINT.get().copied().unwrap_or_default();
+    if endpoint == RemoteEndpoint::Never {
+        return Request::Off;
+    }
     let asked = std::env::var("MAKEPAD_REMOTE").ok();
     // an Android app gets no environment of its own, so `adb shell setprop debug.makepad.remote 1` asks too
     #[cfg(target_os = "android")]
@@ -852,9 +857,9 @@ pub fn request() -> Request {
         Some(value)
     });
     match makepad_remote::ask::request_with(asked.as_deref()) {
-        // nothing outside a release Android or iOS app can reach its socket, and the system kills such
-        // an app without running exit handlers, so its socket and discovery file would only pile up
-        Request::Local if cfg!(all(any(target_os = "android", target_os = "ios", target_os = "tvos"), not(debug_assertions), not(relax))) => Request::Off,
+        // `local` lets any of the user's processes read and drive the app, so it's only for apps
+        // being developed: a release build opens the endpoint just for an agent
+        Request::Local if endpoint == RemoteEndpoint::AgentOnly || cfg!(all(not(debug_assertions), not(relax))) => Request::Off,
         request => request,
     }
 }
@@ -862,7 +867,7 @@ pub fn request() -> Request {
 /// True when this process was launched for an agent or a test (`--remote`,
 /// `MAKEPAD_REMOTE=1` or `MAKEPAD_INSPECT=1`); the endpoint itself is open also as an ordinary
 /// launch on a developer computer ([`Request::Local`]: `MAKEPAD_REMOTE=local` or the per-user
-/// setting), and off otherwise (a release Android or iOS app opens it only when asked).
+/// setting, in a debug build), and off otherwise (a release build opens it only when asked).
 /// Argv, env and the per-user setting, usable before the endpoint itself is up: the platform's focus policy reads
 /// it while the first window is being created.
 pub fn requested() -> bool {
