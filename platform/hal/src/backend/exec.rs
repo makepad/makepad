@@ -57,6 +57,9 @@ pub enum OsCmd {
     WindowButtons { id: Id, show: bool },
     WindowButtonsCenter { id: Id, y_center: f32 },
     WindowDpiOverride { id: Id, dpi_override: Option<f64> },
+    /// `HalCmd::WindowCaption`'s height and window buttons: Win32 keeps its resize band off the buttons.
+    #[cfg(target_os = "windows")]
+    WindowCaption { id: Id, height: f32, buttons: [f32; 4] },
     ChromelessWhenMax { id: Id, on: bool },
     Cursor { id: Id, cursor: u32 },
     PointerLock { id: Id, mode: u32 },
@@ -1162,6 +1165,10 @@ fn exec(gpu: &mut dyn Gpu, world: &mut World, sid: u32, c: HalCmd, view: &CmdVie
                 return;
             }
             let value = Some(crate::AppCaption { top, height, buttons, dark });
+            #[cfg(target_os = "windows")]
+            if !w.val.is_hosted() {
+                os_cmd(gpu, sid, OsCmd::WindowCaption { id, height, buttons });
+            }
             // a lent window's caption is the host window's: session 0 draws by it
             match w.val.alias_of {
                 Some(host) => {
