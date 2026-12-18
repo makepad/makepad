@@ -268,43 +268,37 @@ pub(super) fn button(code: u32) -> u32 {
     }
 }
 
-fn cursor_name(cursor: u32) -> &'static CStr {
-    match cursor {
-        2 => c"crosshair",
-        3 => c"pointer",
-        5 => c"move",
-        6 => c"text",
-        7 => c"wait",
-        8 => c"help",
-        9 => c"not-allowed",
-        10 => c"grab",
-        11 => c"grabbing",
-        12 => c"n-resize",
-        13 => c"ne-resize",
-        14 => c"e-resize",
-        15 => c"se-resize",
-        16 => c"s-resize",
-        17 => c"sw-resize",
-        18 => c"w-resize",
-        19 => c"nw-resize",
-        20 => c"ns-resize",
-        21 => c"nesw-resize",
-        22 => c"ew-resize",
-        23 => c"nwse-resize",
-        24 => c"col-resize",
-        25 => c"row-resize",
-        _ => c"default",
-    }
-}
-
+/// Each cursor's CSS name, then the legacy names that older themes and X11's core cursor font
+/// know, then `left_ptr`, which always loads.
 pub(super) fn cursor_names(cursor: u32) -> impl Iterator<Item = &'static CStr> {
-    // `closedhand` is the Qt/KDE name; `fleur` is a core X cursor, so on X11 it always loads.
-    let fallbacks: &[&CStr] = if cursor == crate::types::cursor::GRABBING {
-        &[c"closedhand", c"fleur"]
-    } else {
-        &[]
+    let names: &[&CStr] = match cursor {
+        2 => &[c"crosshair"],
+        3 => &[c"pointer", c"hand2"],
+        5 => &[c"move"],
+        6 => &[c"text", c"xterm"],
+        7 => &[c"wait", c"watch"],
+        8 => &[c"help", c"question_arrow"],
+        9 => &[c"not-allowed", c"crossed_circle"],
+        10 => &[c"grab"],
+        // `closedhand` is the Qt/KDE name; `fleur` is a core X cursor, so on X11 it always loads.
+        11 => &[c"grabbing", c"closedhand", c"fleur"],
+        12 => &[c"n-resize", c"top_side"],
+        13 => &[c"ne-resize", c"top_right_corner"],
+        14 => &[c"e-resize", c"right_side"],
+        15 => &[c"se-resize", c"bottom_right_corner"],
+        16 => &[c"s-resize", c"bottom_side"],
+        17 => &[c"sw-resize", c"bottom_left_corner"],
+        18 => &[c"w-resize", c"left_side"],
+        19 => &[c"nw-resize", c"top_left_corner"],
+        20 => &[c"ns-resize", c"v_double_arrow"],
+        21 => &[c"nesw-resize", c"fd_double_arrow", c"size_fdiag"],
+        22 => &[c"ew-resize", c"h_double_arrow"],
+        23 => &[c"nwse-resize", c"bd_double_arrow", c"size_bdiag"],
+        24 => &[c"col-resize", c"split_h", c"h_double_arrow"],
+        25 => &[c"row-resize", c"split_v", c"v_double_arrow"],
+        _ => &[c"default"],
     };
-    std::iter::once(cursor_name(cursor)).chain(fallbacks.iter().copied())
+    names.iter().copied().chain([c"left_ptr"])
 }
 
 pub(super) const TEXT_MIMES: [&str; 4] = [
