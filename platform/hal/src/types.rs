@@ -312,7 +312,7 @@ pub mod info_flags {
     /// device stays lost for the rest of the session.
     pub const DEVICE_RESET: u32 = 16384;
     /// The backend keeps compiled pipelines across launches, and this one started with none it can
-    /// use (a fresh install, and on Vulkan an update too), so its first frame compiles them all.
+    /// use (a fresh install, and on Vulkan or Android an update too), so its first frame compiles them.
     pub const PIPELINE_CACHE_COLD: u32 = 32768;
     /// The backend can repaint just a window pass's `Pass::damage` rects, so it's worth working them out.
     pub const PARTIAL_REPAINT: u32 = 65536;
