@@ -109,6 +109,7 @@ pub struct NativeSurface {
     pub handle: vk::SurfaceKHR,
     /// Keeps the native window alive through Vulkan surface destruction.
     pub _keep: Arc<dyn std::any::Any + Send + Sync>,
+    pub present_hook: Option<Arc<dyn crate::backend::PresentHook>>,
 }
 
 /// GPU-real windows backed by render targets, with no display-server or Activity dependency.
@@ -317,11 +318,14 @@ impl Swapchain {
         let waits = [self.ready[index as usize].raw];
         let chains = [self.raw];
         let indices = [index];
+        let present_hook = self.surface.native.present_hook.as_deref();
+        if let Some(hook) = present_hook { hook.before(); }
         let result = {
             let _queue = lock(&self.dev.queue_lock);
             unsafe { self.dev.raw.queue_present(self.dev.queue, &vk::PresentInfoKHR::default()
                 .wait_semaphores(&waits).swapchains(&chains).image_indices(&indices)) }
         };
+        if let Some(hook) = present_hook { hook.after(result.is_ok()); }
         // A chain is retired on the queue worker, whose queue drain (`Windows::retire`) covers
         // the presents made before it. This present was made on the present worker and may come
         // after that drain, so it drains the queue itself before the chain can be destroyed.

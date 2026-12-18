@@ -324,7 +324,7 @@ impl App {
             let ic = xim::create_xim_input_context(self.font, self.xim, native);
             let token =
                 self.shared
-                    .register(key, Protocol::X11, self.display as usize, native as usize);
+                    .register(key, Protocol::X11, self.display as usize, native as usize, None);
             self.windows.insert(
                 native,
                 Window {

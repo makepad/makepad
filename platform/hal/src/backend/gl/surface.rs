@@ -30,6 +30,7 @@ pub struct NativeSurface {
     pub size: [u32; 2],
     /// Keeps the native window alive through EGL surface destruction.
     pub _keep: Arc<dyn std::any::Any + Send + Sync>,
+    pub present_hook: Option<Arc<dyn crate::backend::PresentHook>>,
 }
 
 pub enum SurfaceState {
