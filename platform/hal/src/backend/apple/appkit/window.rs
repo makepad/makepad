@@ -66,6 +66,8 @@ pub struct Win {
     effect_view: Cell<ObjcId>,
     /// the display link of the window and whether the app asked for a frame
     pub link: Cell<ObjcId>,
+    /// the CoreVideo display link standing in for `link` before macOS 14
+    pub cv_link: Cell<*mut c_void>,
     pub want_frame: Cell<bool>,
     /// Display link callbacks in a row that found no frame asked for (it pauses at `LINK_IDLE`).
     pub link_idle: Cell<u8>,
@@ -153,6 +155,7 @@ impl Win {
                 close_sent: Cell::new(false),
                 effect_view: Cell::new(nil),
                 link: Cell::new(nil),
+                cv_link: Cell::new(std::ptr::null_mut()),
                 want_frame: Cell::new(false),
                 link_idle: Cell::new(0),
                 fallback: Cell::new(nil),
