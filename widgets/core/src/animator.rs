@@ -416,6 +416,81 @@ mod reload_tests {
         assert!(!animator.is_animating());
         drop(stylesheet);
     }
+
+    fn frame_values(animator: &mut Animator, cx: &mut Cx, frame: u64, time: f64, keys: &[LiveId]) -> Vec<Option<f64>> {
+        let event = Event::NextFrame(NextFrameEvent { frame, time, set: [animator.next_frame].into_iter().collect() });
+        let result = animator.handle_event(cx, &event, &mut AnimatorAction::None).unwrap();
+        cx.with_vm(|vm| {
+            let draw_bg = vm.value(result.as_object().unwrap(), id!(draw_bg)).as_object().unwrap();
+            keys.iter().map(|&key| vm.value(draw_bg, key).as_f64()).collect()
+        })
+    }
+
+    /// A check played after a hover: both write into `draw_bg`, which then holds only `hover`.
+    /// The check must still start from its default, not jump to its end: from the value the
+    /// default resolves to (a derived default overrides its base) and from the value a `snap()`
+    /// in it applies.
+    #[test]
+    fn first_play_into_an_object_another_group_animated_starts_from_its_default() {
+        fn object(vm: &mut ScriptVm, proto: Option<ScriptObject>, values: &[(LiveId, ScriptValue)]) -> ScriptObject {
+            let object = match proto {
+                Some(proto) => vm.new_with_proto(proto),
+                None => vm.new_object(),
+            };
+            for &(key, value) in values {
+                vm.set_value_def(object, key, value);
+            }
+            object
+        }
+        fn group(vm: &mut ScriptVm, off: ScriptObject, on: ScriptObject) -> AnimatorGroup {
+            let mut group = AnimatorGroup { default: id!(off), ..Default::default() };
+            for (state, draw_bg) in [(id!(off), off), (id!(on), on)] {
+                let apply = vm.new_object();
+                vm.set_value_def(apply, id!(draw_bg), draw_bg);
+                let apply = Some(vm.new_object_ref(apply));
+                group.states.insert(state, AnimatorState { apply, ..Default::default() });
+            }
+            group
+        }
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        let (hover, check, check_alone) = cx.with_vm(|vm| {
+            script_mod(vm);
+            let animator = vm.module(id!(animator));
+            let snap = vm.value(animator, id!(snap));
+            let snapped = vm.call(snap, &[0.25.into()]);
+            let hover_off = object(vm, None, &[(id!(hover), 0.0.into())]);
+            let hover_on = object(vm, None, &[(id!(hover), 1.0.into())]);
+            let base = object(vm, None, &[(id!(check), 0.9.into()), (id!(down), snapped)]);
+            let check_off = object(vm, Some(base), &[(id!(check), 0.0.into())]);
+            let check_on = object(vm, None, &[(id!(check), 1.0.into()), (id!(down), 1.0.into())]);
+            (group(vm, hover_off, hover_on), group(vm, check_off, check_on), group(vm, check_off, check_on))
+        });
+        let mut animator = Animator { vm_id: MAIN_SPLASH_VM_ID, ..Default::default() };
+        animator.groups.insert(id!(hover), hover);
+        animator.groups.insert(id!(check), check);
+        let keys = [id!(hover), id!(check), id!(down)];
+
+        animator.play(&mut cx, &[id!(hover), id!(on)], Some(Play::Forward { duration: 0.1 })).unwrap();
+        frame_values(&mut animator, &mut cx, 0, 0.0, &keys);
+        assert_eq!(frame_values(&mut animator, &mut cx, 1, 0.2, &keys)[0], Some(1.0), "hover ends on");
+
+        animator.play(&mut cx, &[id!(check), id!(on)], Some(Play::Forward { duration: 1.0 })).unwrap();
+        for (frame, time, values) in [
+            (2, 1.0, [Some(1.0), Some(0.0), Some(0.25)]),
+            (3, 1.5, [Some(1.0), Some(0.5), Some(0.625)]),
+            (4, 2.1, [Some(1.0), Some(1.0), Some(1.0)]),
+        ] {
+            assert_eq!(frame_values(&mut animator, &mut cx, frame, time, &keys), values, "[hover, check, down] at {time} s");
+        }
+
+        // With nothing written yet the whole `draw_bg` comes from the default, snap included.
+        let mut animator = Animator { vm_id: MAIN_SPLASH_VM_ID, ..Default::default() };
+        animator.groups.insert(id!(check), check_alone);
+        animator.play(&mut cx, &[id!(check), id!(on)], Some(Play::Forward { duration: 1.0 })).unwrap();
+        for (frame, time, values) in [(5, 3.0, [None, Some(0.0), Some(0.25)]), (6, 3.5, [None, Some(0.5), Some(0.625)])] {
+            assert_eq!(frame_values(&mut animator, &mut cx, frame, time, &keys), values, "first play alone at {time} s");
+        }
+    }
 }
 
 /// Runtime state for a single animation track
@@ -858,30 +933,39 @@ impl Animator {
             for entry in vm.heap().proto_map_entries(target_apply) {
                 let key = entry.key;
 
-                // Try state_object first, fall back to default_apply
-                let from_val = if let Some(ref state_obj_ref) = self.state_object {
-                    let v = vm.value(state_obj_ref.as_object(), key);
-                    if !v.is_nil() && !v.is_err() {
-                        v
-                    } else if let Some(default_obj) = default_apply {
-                        vm.value(default_obj, key)
-                    } else {
-                        ScriptValue::NIL
-                    }
-                } else if let Some(default_obj) = default_apply {
-                    vm.value(default_obj, key)
-                } else {
-                    ScriptValue::NIL
-                };
+                let mut written = ScriptValue::NIL;
+                if let Some(ref state_obj_ref) = self.state_object {
+                    written = vm.value(state_obj_ref.as_object(), key);
+                }
+                let mut default_val = ScriptValue::NIL;
+                if let Some(default_obj) = default_apply {
+                    default_val = vm.value(default_obj, key);
+                    // A `snap()` stands for the value it applies, as in `merge_object`.
+                    default_val = vm.call_apply_transform(default_val).unwrap_or(default_val);
+                }
 
-                if !from_val.is_nil() && !from_val.is_err() {
+                if !written.is_nil() && !written.is_err() {
                     // Deep copy if it's an object
-                    if let Some(from_obj) = from_val.as_object() {
+                    if let Some(written_obj) = written.as_object() {
                         let new_obj = vm.new_object();
-                        Self::deep_copy_object(vm, new_obj, from_obj);
+                        Self::deep_copy_object(vm, new_obj, written_obj);
+                        // state_object holds only what tracks have written: after another
+                        // group animated `draw_bg.hover`, `draw_bg` has no `down` yet, and a
+                        // first play of `down` would start without a value and jump.
+                        if let Some(default_obj) = default_val.as_object() {
+                            Self::fill_missing(vm, new_obj, default_obj);
+                        }
                         vm.set_value_def(snapshot, key, new_obj);
                     } else {
-                        vm.set_value_def(snapshot, key, from_val);
+                        vm.set_value_def(snapshot, key, written);
+                    }
+                } else if !default_val.is_nil() && !default_val.is_err() {
+                    if let Some(default_obj) = default_val.as_object() {
+                        let new_obj = vm.new_object();
+                        Self::fill_missing(vm, new_obj, default_obj);
+                        vm.set_value_def(snapshot, key, new_obj);
+                    } else {
+                        vm.set_value_def(snapshot, key, default_val);
                     }
                 }
             }
@@ -1325,6 +1409,37 @@ impl Animator {
             } else {
                 // Primitive - copy directly
                 vm.set_value_def(dest, key, source_val);
+            }
+        }
+    }
+
+    /// Copies into `dest` the values of `fallback` that `dest` lacks, at any depth.
+    /// Each key takes the value `fallback` resolves to: `proto_map_entries` lists ancestors
+    /// first, so the walk goes backwards and keeps a key's first (most derived) entry. A
+    /// `snap()` or timeline stands for the value it applies, as in `merge_object`.
+    fn fill_missing(vm: &mut ScriptVm, dest: ScriptObject, fallback: ScriptObject) {
+        let entries = vm.heap().proto_map_entries(fallback);
+        let mut seen = Vec::with_capacity(entries.len());
+        for entry in entries.into_iter().rev() {
+            let key = entry.key;
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let value = vm.call_apply_transform(entry.value).unwrap_or(entry.value);
+            let existing = vm.heap().map_own_value(dest, key).unwrap_or(ScriptValue::NIL);
+            if let Some(existing_obj) = existing.as_object() {
+                if let Some(fallback_obj) = value.as_object() {
+                    Self::fill_missing(vm, existing_obj, fallback_obj);
+                }
+            } else if existing.is_nil() || existing.is_err() {
+                if let Some(fallback_obj) = value.as_object() {
+                    let new_obj = vm.new_object();
+                    Self::fill_missing(vm, new_obj, fallback_obj);
+                    vm.set_value_def(dest, key, new_obj);
+                } else {
+                    vm.set_value_def(dest, key, value);
+                }
             }
         }
     }

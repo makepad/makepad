@@ -820,6 +820,13 @@ impl Label {
     pub(crate) fn box_rect(&self, cx: &Cx) -> Rect {
         self.area.rect(cx)
     }
+
+    /// Whether its last draw cut the text short (`max_lines`, or `text_overflow: Ellipsis` on a
+    /// line too narrow for it), so a host can offer the whole text elsewhere, e.g. in a tooltip.
+    /// False while hidden.
+    pub fn is_truncated(&self) -> bool {
+        self.visible && self.laid.as_ref().is_some_and(|(_, laid)| laid.is_truncated)
+    }
 }
 
 impl Label {
@@ -889,6 +896,11 @@ impl LabelRef {
     /// See [`Label::selected_text`].
     pub fn selected_text(&self) -> Option<String> {
         self.borrow()?.selected_text().map(str::to_owned)
+    }
+
+    /// See [`Label::is_truncated`].
+    pub fn is_truncated(&self) -> bool {
+        self.borrow().is_some_and(|inner| inner.is_truncated())
     }
 
     pub fn text(&self) -> String {
@@ -1393,6 +1405,37 @@ mod pointer_capture_tests {
         let at = middle(&cx, &note);
         let actions = send(&mut cx, &root, &mouse_move(at));
         assert!(hovered(&actions, &note), "the pointer arriving is reported");
+    }
+
+    #[test]
+    fn a_label_reports_whether_its_last_draw_cut_the_text() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.with_vm(crate::script_mod);
+        let root = cx.with_vm(|vm| {
+            let value = crate::script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{
+                    width: Fill
+                    height: Fill
+                    flow: Down
+                    fits := Label{width: 300. max_lines: 1 text_overflow: Ellipsis text: "Short"}
+                    cut := Label{width: 60. max_lines: 1 text_overflow: Ellipsis text: "A title far too long for its line"}
+                    rows := Label{width: 120. max_lines: 2 draw_text +: {wrap: Words} text: "Words that wrap onto more than the two lines this label may show"}
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let [fits, cut, rows] = [ids!(fits), ids!(cut), ids!(rows)].map(|id| root.label(&cx, id));
+        assert!(!cut.is_truncated(), "nothing is cut before the first draw");
+        let mut target = Target::new(&mut cx);
+        target.draw(&mut cx, &root);
+        assert!(!fits.is_truncated(), "a text that fits is whole");
+        assert!(cut.is_truncated(), "a line too narrow for its text ends in an ellipsis");
+        assert!(rows.is_truncated(), "rows past max_lines are cut");
+        cut.set_visible(&mut cx, false);
+        assert!(!cut.is_truncated(), "a hidden label shows nothing cut");
     }
 
     #[test]
