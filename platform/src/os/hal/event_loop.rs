@@ -724,8 +724,12 @@ impl Cx {
                     self.hal.frames.w.frame_request(hal_window_id(id));
                 }
                 reasked = asked && requested.is_some();
-                requested = Some(std::time::Instant::now());
-                if asked { loop_watch::requested(requested.unwrap()); }
+                // With no window ready yet nothing was asked, so the first one to get ready asks right away.
+                if asked {
+                    let now = std::time::Instant::now();
+                    requested = Some(now);
+                    loop_watch::requested(now);
+                }
             }
             self.hal_run_tasks();
             self.hal_submit_batch();
