@@ -6,6 +6,7 @@
 use super::timing::*;
 use makepad_apple_sys::*;
 use crate::ledger::{Charge, Pool, Pools};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -87,6 +88,135 @@ impl Mailbox {
 pub enum AllocJob {
     Compile(Box<dyn FnOnce() + Send>),
     Release(Box<dyn Send>),
+}
+
+/// How many pipeline compiles a device hands Metal at once. Metal works on about two at a time
+/// (two on an M1 Pro, whatever it reports), so a few keep it busy and the rest wait their turn.
+const COMPILES_IN_FLIGHT: usize = 4;
+
+/// A pipeline's compile, started with the slot it gives back when it ends.
+pub type CompileJob = Box<dyn FnOnce(Arc<CompileSlot>) + Send>;
+
+/// The pipeline compiles of a device: a few run in Metal and the rest wait here in order, the
+/// ones a frame draws ([`Compiles::hurry`]) ahead of the others.
+pub struct Compiles {
+    queue: Mutex<CompileQueue>,
+}
+
+struct CompileQueue {
+    /// the allocator thread compiles start on, until the workers stop
+    tx: Option<SyncSender<AllocJob>>,
+    running: usize,
+    wanted: VecDeque<(usize, CompileJob)>,
+    waiting: VecDeque<(usize, CompileJob)>,
+}
+
+impl CompileQueue {
+    fn next(&mut self) -> Option<CompileJob> {
+        if self.running >= COMPILES_IN_FLIGHT {
+            return None;
+        }
+        let (_, job) = self.wanted.pop_front().or_else(|| self.waiting.pop_front())?;
+        self.running += 1;
+        Some(job)
+    }
+
+    /// The compiles that can start now, and the thread to start them on.
+    fn startable(&mut self) -> (Vec<CompileJob>, Option<SyncSender<AllocJob>>) {
+        let jobs: Vec<CompileJob> = std::iter::from_fn(|| self.next()).collect();
+        let tx = if jobs.is_empty() { None } else { self.tx.clone() };
+        (jobs, tx)
+    }
+}
+
+impl Compiles {
+    fn new(tx: SyncSender<AllocJob>) -> Arc<Self> {
+        Arc::new(Compiles {
+            queue: Mutex::new(CompileQueue { tx: Some(tx), running: 0, wanted: VecDeque::new(), waiting: VecDeque::new() }),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CompileQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queues the compile of pipeline `key` (its state's address), started at once if Metal has
+    /// room. Once the workers stop it never runs, as with [`Device::compile`].
+    pub fn push(self: &Arc<Self>, key: usize, job: CompileJob) {
+        let start = {
+            let mut q = self.lock();
+            if q.tx.is_none() {
+                return;
+            }
+            q.waiting.push_back((key, job));
+            q.startable()
+        };
+        self.start(start);
+    }
+
+    /// A frame draws pipeline `key` while its compile waits, so it starts before the ones no
+    /// frame draws.
+    pub fn hurry(&self, key: usize) {
+        let mut q = self.lock();
+        if let Some(job) = q.waiting.iter().position(|(k, _)| *k == key).and_then(|i| q.waiting.remove(i)) {
+            q.wanted.push_back(job);
+        }
+    }
+
+    fn finished(self: &Arc<Self>) {
+        let start = {
+            let mut q = self.lock();
+            q.running = q.running.saturating_sub(1);
+            q.startable()
+        };
+        self.start(start);
+    }
+
+    /// The workers stop: what still waits never compiles.
+    fn stop(&self) {
+        let mut q = self.lock();
+        q.tx = None;
+        q.wanted.clear();
+        q.waiting.clear();
+    }
+
+    /// Never called under the lock: a compile can end, and start the next one, before this
+    /// returns (when the allocator's queue is full it runs right here).
+    fn start(self: &Arc<Self>, (jobs, tx): (Vec<CompileJob>, Option<SyncSender<AllocJob>>)) {
+        // every job gets its slot first, so one that never runs still gives its place back
+        let runs: Vec<Box<dyn FnOnce() + Send>> = jobs.into_iter().map(|job| {
+            let slot = Arc::new(CompileSlot { compiles: self.clone(), released: AtomicBool::new(false) });
+            Box::new(move || job(slot)) as Box<dyn FnOnce() + Send>
+        }).collect();
+        for run in runs {
+            match tx.as_ref().map(|tx| tx.try_send(AllocJob::Compile(run))) {
+                Some(Ok(())) => {}
+                Some(Err(TrySendError::Full(AllocJob::Compile(run)) | TrySendError::Disconnected(AllocJob::Compile(run)))) => run(),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A compile Metal runs. Whichever completion ends it releases it, or dropping its last holder
+/// does, and that lets the next compile waiting start.
+pub struct CompileSlot {
+    compiles: Arc<Compiles>,
+    released: AtomicBool,
+}
+
+impl CompileSlot {
+    pub fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.compiles.finished();
+        }
+    }
+}
+
+impl Drop for CompileSlot {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// A committed command buffer on its way to the submit thread.
@@ -200,6 +330,7 @@ pub struct Device {
     /// frame completions waiting for a command buffer number (`when_completed`)
     waiters: Arc<Mutex<Vec<(u64, crate::completion::CompletionReply)>>>,
     pub mailbox: Mailbox,
+    pub compiles: Arc<Compiles>,
     alloc_tx: Option<SyncSender<AllocJob>>,
     alloc_thread: Option<std::thread::JoinHandle<()>>,
     submit_tx: Option<SyncSender<Submission>>,
@@ -321,6 +452,7 @@ impl Device {
             seq: 0,
             peak_in_flight: 0,
             mailbox,
+            compiles: Compiles::new(alloc_tx.clone()),
             alloc_tx: Some(alloc_tx),
             alloc_thread: Some(alloc_thread),
             submit_tx: Some(submit_tx),
@@ -666,14 +798,17 @@ impl Device {
 impl Device {
     /// The threads that call Metal stop and are joined: the submitter commits every buffer
     /// encoded so far (also those the saturated queue held back), the allocator runs its
-    /// compiles and releases. Afterwards `commit` keeps buffers back, `compile` drops its job and
-    /// `retire` releases on the caller. The end of the process (`Metal::before_exit`) and `Drop`.
+    /// compiles and releases. Afterwards `commit` keeps buffers back, `compile` drops its job, the
+    /// compiles still waiting are dropped and `retire` releases on the caller. The end of the
+    /// process (`Metal::before_exit`) and `Drop`.
     pub fn stop_workers(&mut self) {
         if let Some(tx) = self.submit_tx.take() {
             for submission in self.submit_retry.drain(..) {
                 if tx.send(submission).is_err() { break; }
             }
         }
+        // the queue holds a sender too, and the allocator only ends once every sender is gone
+        self.compiles.stop();
         self.alloc_tx = None;
         if let Some(t) = self.submit_thread.take() {
             if t.join().is_err() { eprintln!("[hal-metal] the submit thread panicked"); }
@@ -808,6 +943,57 @@ fn spawn_allocator(_mailbox: Mailbox) -> (SyncSender<AllocJob>, std::thread::Joi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Started = Arc<Mutex<Vec<(usize, Arc<CompileSlot>)>>>;
+
+    /// Runs what the queue handed the allocator thread.
+    fn run_started(rx: &Receiver<AllocJob>) {
+        while let Ok(job) = rx.try_recv() {
+            if let AllocJob::Compile(run) = job { run(); }
+        }
+    }
+
+    fn push_recording(compiles: &Arc<Compiles>, started: &Started, key: usize) {
+        let started = started.clone();
+        compiles.push(key, Box::new(move |slot| started.lock().unwrap().push((key, slot))));
+    }
+
+    fn keys(started: &Started) -> Vec<usize> {
+        started.lock().unwrap().iter().map(|(k, _)| *k).collect()
+    }
+
+    #[test]
+    fn a_compile_a_frame_draws_starts_before_the_ones_waiting() {
+        let (tx, rx) = sync_channel(64);
+        let compiles = Compiles::new(tx);
+        let started = Started::default();
+        let last = COMPILES_IN_FLIGHT + 3;
+        for key in 1..=last { push_recording(&compiles, &started, key); }
+        run_started(&rx);
+        assert_eq!(keys(&started), (1..=COMPILES_IN_FLIGHT).collect::<Vec<_>>(), "only so many run at once");
+        compiles.hurry(last);
+        let (_, slot) = started.lock().unwrap().remove(0);
+        slot.release();
+        run_started(&rx);
+        assert_eq!(keys(&started).last(), Some(&last), "the one a frame draws goes next");
+        slot.release();
+        drop(slot);
+        run_started(&rx);
+        assert_eq!(keys(&started).len(), COMPILES_IN_FLIGHT, "a slot released twice frees one place");
+    }
+
+    #[test]
+    fn compiles_still_waiting_when_the_workers_stop_never_run() {
+        let (tx, rx) = sync_channel(64);
+        let compiles = Compiles::new(tx);
+        let started = Started::default();
+        for key in 1..=COMPILES_IN_FLIGHT + 2 { push_recording(&compiles, &started, key); }
+        run_started(&rx);
+        compiles.stop();
+        started.lock().unwrap().clear();
+        compiles.push(99, Box::new(|_| panic!("queued after the workers stopped")));
+        assert!(rx.try_recv().is_err(), "nothing more starts, and the queue's sender is gone");
+    }
 
     fn read(dev: &Device, loc: Loc, len: usize) -> Vec<u8> {
         let chunk = dev.chunks.iter().find(|c| c.buffer.as_id() == loc.buffer).expect("chunk of the location");

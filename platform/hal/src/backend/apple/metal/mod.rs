@@ -991,6 +991,12 @@ impl Gpu for Metal {
         if ready { PipeStatus::Ready } else { PipeStatus::Pending }
     }
 
+    fn pipeline_wanted(&mut self, sid: u32, id: Id) {
+        if let Some(pipe) = self.pipe.get(sid, id.index).filter(|p| p.gen == id.gen) {
+            self.dev.compiles.hurry(Arc::as_ptr(&pipe.state) as usize);
+        }
+    }
+
     /// Only a live graphics pipeline has Metal render states to wait for. Other ids can
     /// take the executor's layout acknowledgement and still require their own base answer.
     fn pipeline_wanted_in(&mut self, s: &mut Session, id: Id, layout: u32, desc: &PipelineLayout) -> bool {
