@@ -3865,10 +3865,14 @@ impl App {
                     // A home tile's client hears which face to show before
                     // its first frame (mobile_app.rs).
                     self.replay_tile_face(cx, client);
-                    // a restarted image starts with none of what the WM told the previous one
-                    if again {
-                        self.resend_screens_event(client);
-                    }
+                    // Its screens again, now that it has a window to hear them: a
+                    // HAL-shell client (platform/hal/src/backend/linux/wm.rs) drops
+                    // a message that is not window state when it comes before the
+                    // first window, as the one sent at HubEvent::Connected usually
+                    // does, and screens_sent would keep it from going out again
+                    // until the tile moved. A restarted image, too, starts with
+                    // none of what the WM told the previous one.
+                    self.resend_screens_event(client);
                 }
             }
             AppToStudio::DrawCompleteAndFlip(pd) => {
