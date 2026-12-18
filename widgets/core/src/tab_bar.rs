@@ -3,6 +3,7 @@ use crate::{
     event::ScrollDirection,
     makepad_derive_widget::*,
     makepad_draw::*,
+    scan::ScanSpawned,
     scroll_bars::ScrollBars,
     tab::{Tab, TabAction},
     widget::*,
@@ -249,6 +250,9 @@ pub struct TabBar {
     /// this bar's child under its tab id (the design tweaker picks them).
     #[rust]
     tabs: ComponentMap<LiveId, (WidgetRef, LiveId)>,
+    /// A collect run's tabs, one per template (see `crate::scan`).
+    #[rust]
+    scan_spawned: ScanSpawned,
     /// The widget-tree node the tabs hang under. A bar embedded in a Dock
     /// is not a tree node itself (the Dock owns it by value), so the Dock
     /// hands in its own uid and the tabs read as `dock.<tab_id>`.
@@ -501,13 +505,20 @@ impl Widget for TabBar {
         }
     }
 
-    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, _walk: Walk) -> DrawStep {
+    /// Spawns a tab of each kind it can show.
+    fn scan(&mut self, cx: &mut Cx, scan: &ScanEvent, scope: &mut Scope) {
+        self.scan_spawned.spawn_templates(cx, scan, scope, self.source.as_object(), &self.templates);
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, _walk: Walk) -> DrawStep {
         if self.draw_state.begin(cx, ()) {
             return DrawStep::make_step();
         }
         if let Some(()) = self.draw_state.get() {
             self.draw_state.end();
         }
+        // the Dock draws its bars with `begin`/`end`, so only a bar a collect run spawned gets here
+        self.scan_spawned.draw(cx, scope);
         DrawStep::done()
     }
 }
