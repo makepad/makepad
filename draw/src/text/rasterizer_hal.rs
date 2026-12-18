@@ -66,11 +66,13 @@ pub struct Outbox {
     /// Requests referenced by this draw, including ones sent by an earlier draw.
     /// (font, glyph, kind, size bits); the Cx client decides which must precede presentation.
     pub pending: Vec<(u32, u32, u32, u32)>,
+    /// This draw looked up a glyph still on its way that no draw list took (`GlyphClient::take_uses`).
+    pub awaited_without_list: bool,
 }
 
 impl Outbox {
     pub fn is_empty(&self) -> bool {
-        self.opens.is_empty() && self.requests.is_empty() && self.background_requests.is_empty() && self.releases.is_empty() && self.touches.is_empty() && self.pending.is_empty()
+        self.opens.is_empty() && self.requests.is_empty() && self.background_requests.is_empty() && self.releases.is_empty() && self.touches.is_empty() && self.pending.is_empty() && !self.awaited_without_list
     }
 }
 
@@ -140,6 +142,9 @@ pub struct GlyphClient {
     /// Glyphs looked up since they were last handed to a draw list (`take_uses`): the keys
     /// the list that is drawing records, so a list kept on screen keeps its glyphs.
     uses: Vec<GlyphUse>,
+    /// One of `uses` is still on its way (drawn blank or with a stand-in).
+    uses_awaited: bool,
+    out_awaited_without_list: bool,
     out_touches: Vec<(u32, u32)>,
     frame: u64,
     /// The frame the slots in use were last touched at.
@@ -290,6 +295,7 @@ impl GlyphClient {
         if stand_in.is_none() && !no_room {
             self.draw_pending.insert((key, bits));
         }
+        self.uses_awaited = true;
         match stand_in {
             Some(entry) => Lookup::Ready(entry),
             None => Lookup::Pending,
@@ -353,6 +359,7 @@ impl GlyphClient {
         if let Some(used) = self.no_room.get_mut(&(key, bits)) {
             *used = frame;
             self.uses.push([local, glyph as u32, wire::kind::SDF]);
+            self.uses_awaited = true;
             return Some(OutlineSdf::Unavailable);
         }
         None
@@ -628,9 +635,11 @@ impl GlyphClient {
         }
     }
 
-    /// The glyphs looked up since the last call, for the draw list that drew them.
-    pub fn take_uses(&mut self, into: &mut Vec<GlyphUse>) {
+    /// The glyphs looked up since the last call, for the draw list that drew them. True when one
+    /// of them is still on its way, so that list draws again once it arrives.
+    pub fn take_uses(&mut self, into: &mut Vec<GlyphUse>) -> bool {
         into.append(&mut self.uses);
+        std::mem::take(&mut self.uses_awaited)
     }
 
     /// Whether this frame's end sweeps (`sweep`): the caller then names the glyphs its kept
@@ -670,8 +679,10 @@ impl GlyphClient {
     /// are touched at its end too: a resting screen draws too few frames to say what it still shows.
     pub fn end_frame(&mut self) {
         self.frame += 1;
-        // lookups no draw list took (a measurement) are no one's
+        // lookups no draw list took (a measurement) are no one's, so one still on its way
+        // redraws everything once it arrives
         self.uses.clear();
+        self.out_awaited_without_list |= std::mem::take(&mut self.uses_awaited);
         let sweep = self.frame.is_multiple_of(SWEEP_FRAMES);
         let soon = std::mem::take(&mut self.touch_soon);
         if !soon && !sweep {
@@ -761,7 +772,8 @@ impl GlyphClient {
         }
         let mut pending = std::mem::take(&mut self.out_pending);
         pending.extend(self.draw_pending.drain().map(|((font, glyph, kind), bits)| (font, glyph as u32, kind, bits)));
-        Outbox { opens: std::mem::take(&mut self.out_opens), requests, background_requests, releases: std::mem::take(&mut self.out_releases), touches: std::mem::take(&mut self.out_touches), pending }
+        let awaited_without_list = std::mem::take(&mut self.out_awaited_without_list);
+        Outbox { opens: std::mem::take(&mut self.out_opens), requests, background_requests, releases: std::mem::take(&mut self.out_releases), touches: std::mem::take(&mut self.out_touches), pending, awaited_without_list }
     }
 
     /// Takes back an outbox's pending list once the host has been told, for the next frame's.
@@ -876,7 +888,7 @@ impl Rasterizer {
     }
 
     /// See `GlyphClient::take_uses`.
-    pub fn take_glyph_uses(&mut self, into: &mut Vec<GlyphUse>) {
+    pub fn take_glyph_uses(&mut self, into: &mut Vec<GlyphUse>) -> bool {
         self.client.take_uses(into)
     }
 }
