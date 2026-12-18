@@ -352,43 +352,14 @@ pub struct DrawnSlot {
     pub size: f64,
 }
 
-/// Cache for computing average item height
-///
-/// It keeps the latest height measured at each item index, so an item counts once however often
-/// it's drawn, and an item whose height changes (like one that animates in or out) counts at its
-/// latest height rather than once for every step along the way.
-#[derive(Default)]
-struct HeightCache {
-    /// Latest height measured at each item index
-    heights: FastHashMap<usize, f64>,
-    /// Sum of `heights`
-    measured_sum: f64,
-}
+const DEFAULT_ITEM_HEIGHT: f64 = 30.0;
 
-impl HeightCache {
-    fn record_height(&mut self, index: usize, height: f64) {
-        let old = self.heights.insert(index, height).unwrap_or(0.0);
-        self.measured_sum += height - old;
-    }
-
-    fn forget(&mut self, index: usize) {
-        if let Some(old) = self.heights.remove(&index) {
-            self.measured_sum -= old;
-        }
-    }
-
-    fn average(&self) -> f64 {
-        if !self.heights.is_empty() {
-            self.measured_sum / self.heights.len() as f64
-        } else {
-            30.0 // reasonable default
-        }
-    }
-
-    fn _reset(&mut self) {
-        self.heights.clear();
-        self.measured_sum = 0.0;
-    }
+/// A skipped row stays at zero without contributing a sample, unlike a row measured at zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeightKind {
+    Estimated,
+    Measured,
+    Skipped,
 }
 
 /// Fenwick tree (Binary Indexed Tree) for O(log n) prefix sum queries on item heights.
@@ -400,46 +371,41 @@ struct HeightTree {
     size: usize,
     /// Default height for unmeasured items
     default_height: f64,
-    /// Tracks which items have been measured
-    measured: Vec<bool>,
+    kinds: Vec<HeightKind>,
+    /// Each measured row contributes once, at its latest height, even while animating.
+    measured_sum: f64,
+    measured_count: usize,
 }
 
 impl HeightTree {
     /// Create a new tree for `size` items, all initialized to `default_height`
     fn new(size: usize, default_height: f64) -> Self {
-        if size == 0 {
-            return HeightTree {
-                tree: Vec::new(),
-                size: 0,
-                default_height,
-                measured: Vec::new(),
-            };
-        }
-
-        // Build the tree with all items having default_height
-        let mut tree = vec![0.0; size + 1]; // 1-indexed
-
-        // Initialize: each position contributes default_height
-        for i in 1..=size {
-            tree[i] += default_height;
-            let parent = i + (i & i.wrapping_neg());
-            if parent <= size {
-                tree[parent] += tree[i];
-            }
-        }
-
-        HeightTree {
-            tree,
-            size,
+        let mut tree = Self {
+            tree: Vec::new(),
+            size: 0,
             default_height,
-            measured: vec![false; size],
+            kinds: Vec::new(),
+            measured_sum: 0.0,
+            measured_count: 0,
+        };
+        if size != 0 {
+            tree.reset(size, |_, _| {});
+        }
+        tree
+    }
+
+    fn average(&self) -> f64 {
+        if self.measured_count == 0 {
+            DEFAULT_ITEM_HEIGHT
+        } else {
+            self.measured_sum / self.measured_count as f64
         }
     }
 
-    /// Lets `edit` change each item's height and whether it was measured, then sums the tree back up.
+    /// Lets `edit` change each item's height and kind, then sums the tree back up.
     ///
     /// This works on the tree in place in O(n), which beats updating lots of items one at a time.
-    fn edit_heights(&mut self, edit: impl FnOnce(&mut [f64], &mut [bool])) {
+    fn edit_heights(&mut self, edit: impl FnOnce(&mut [f64], &mut [HeightKind])) {
         // Undo `sum_up()`: take each node out of the next node up, going down.
         for i in (1..=self.size).rev() {
             let parent = i + (i & i.wrapping_neg());
@@ -447,7 +413,7 @@ impl HeightTree {
                 self.tree[parent] -= self.tree[i];
             }
         }
-        edit(self.tree.get_mut(1..).unwrap_or_default(), &mut self.measured);
+        edit(self.tree.get_mut(1..).unwrap_or_default(), &mut self.kinds);
         self.sum_up();
     }
 
@@ -469,27 +435,36 @@ impl HeightTree {
             self.tree.push(0.0);
         }
         drop(self.tree.splice(at + 1..at + removed + 1, std::iter::repeat_n(self.default_height, added)));
-        drop(self.measured.splice(at..at + removed, std::iter::repeat_n(false, added)));
-        self.size = self.measured.len();
+        drop(self.kinds.splice(at..at + removed, std::iter::repeat_n(HeightKind::Estimated, added)));
+        self.size = self.kinds.len();
         self.sum_up();
     }
 
     /// Starts the tree over with `size` unmeasured items at the default height, which `edit` can then change.
     ///
     /// Unlike [`Self::new()`], this reuses the tree's memory.
-    fn reset(&mut self, size: usize, edit: impl FnOnce(&mut [f64], &mut [bool])) {
+    fn reset(&mut self, size: usize, edit: impl FnOnce(&mut [f64], &mut [HeightKind])) {
         self.tree.clear();
         self.tree.resize(size + 1, self.default_height);
         self.tree[0] = 0.0;
-        self.measured.clear();
-        self.measured.resize(size, false);
+        self.kinds.clear();
+        self.kinds.resize(size, HeightKind::Estimated);
         self.size = size;
-        edit(&mut self.tree[1..], &mut self.measured);
+        edit(&mut self.tree[1..], &mut self.kinds);
         self.sum_up();
     }
 
     /// Turns `tree[1..]` from each item's own height into the sums the tree keeps.
     fn sum_up(&mut self) {
+        // Bulk edits leave plain heights here. Count the survivors before building partial sums.
+        self.measured_sum = 0.0;
+        self.measured_count = 0;
+        for (&height, &kind) in self.tree.iter().skip(1).zip(&self.kinds) {
+            if kind == HeightKind::Measured {
+                self.measured_sum += height;
+                self.measured_count += 1;
+            }
+        }
         // Each node holds the sum of the items it covers, so add each one into the next node up.
         for i in 1..=self.size {
             let parent = i + (i & i.wrapping_neg());
@@ -501,11 +476,9 @@ impl HeightTree {
 
     /// Forgets the height measured at index `i`, so it's estimated with the default height again.
     fn forget(&mut self, i: usize) {
-        if i >= self.size || !self.measured[i] {
-            return;
+        if self.kinds.get(i) == Some(&HeightKind::Measured) {
+            self.set_height(i, self.default_height, HeightKind::Estimated);
         }
-        self.update(i, self.default_height);
-        self.measured[i] = false;
     }
 
     /// Get the prefix sum of heights from index 0 to i (inclusive)
@@ -539,19 +512,35 @@ impl HeightTree {
     /// Returns true when this is the item's first measurement or its stored
     /// height actually changed, so callers can react only to real changes.
     fn update(&mut self, i: usize, new_height: f64) -> bool {
-        if i >= self.size {
+        if i >= self.size || self.kinds[i] == HeightKind::Skipped {
             return false;
         }
+        self.set_height(i, new_height, HeightKind::Measured)
+    }
 
-        let first_measurement = !self.measured[i];
+    fn set_height(&mut self, i: usize, new_height: f64, kind: HeightKind) -> bool {
+        use HeightKind::Measured;
+
         let old_height = self.point_query(i);
         let delta = new_height - old_height;
-
-        self.measured[i] = true;
-
-        if delta.abs() < 0.001 {
-            // No significant change
-            return first_measurement;
+        if self.kinds[i] == kind && delta.abs() < 0.001 {
+            return false;
+        }
+        match (self.kinds[i], kind) {
+            (Measured, Measured) => self.measured_sum += delta,
+            (Measured, _) => {
+                self.measured_sum -= old_height;
+                self.measured_count -= 1;
+            }
+            (_, Measured) => {
+                self.measured_sum += new_height;
+                self.measured_count += 1;
+            }
+            _ => {}
+        }
+        self.kinds[i] = kind;
+        if delta == 0.0 {
+            return true;
         }
 
         let mut j = i + 1; // convert to 1-indexed
@@ -619,7 +608,7 @@ impl HeightTree {
             let old_size = self.size;
             self.size = new_size;
             self.tree.resize(new_size + 1, 0.0);
-            self.measured.resize(new_size, false);
+            self.kinds.resize(new_size, HeightKind::Estimated);
 
             // New parent nodes start at zero, so first add in the old heights they cover.
             let mut i = old_size;
@@ -661,7 +650,7 @@ impl HeightTree {
 
         // Update all unmeasured items
         for i in 0..self.size {
-            if !self.measured[i] {
+            if self.kinds[i] == HeightKind::Estimated {
                 let mut j = i + 1;
                 while j <= self.size {
                     self.tree[j] += delta;
@@ -747,29 +736,29 @@ impl SkippedRanges {
             // range moving after items get added before them), it's quicker to rebuild the tree in O(n).
             if num_changed > tree.size / 8 {
                 let (size, default_height) = (tree.size, tree.default_height);
-                tree.edit_heights(|heights, measured| {
+                tree.edit_heights(|heights, kinds| {
                     for range in unskipped {
                         for index in tree_indices(range, range_start, size) {
                             heights[index] = default_height;
-                            measured[index] = false;
+                            kinds[index] = HeightKind::Estimated;
                         }
                     }
                     for range in newly_skipped {
                         for index in tree_indices(range, range_start, size) {
                             heights[index] = 0.0;
-                            measured[index] = true;
+                            kinds[index] = HeightKind::Skipped;
                         }
                     }
                 });
             } else {
                 for range in unskipped {
                     for index in tree_indices(range, range_start, tree.size) {
-                        tree.forget(index);
+                        tree.set_height(index, tree.default_height, HeightKind::Estimated);
                     }
                 }
                 for range in newly_skipped {
                     for index in tree_indices(range, range_start, tree.size) {
-                        tree.update(index, 0.0);
+                        tree.set_height(index, 0.0, HeightKind::Skipped);
                     }
                 }
             }
@@ -786,11 +775,11 @@ impl SkippedRanges {
         // Growing keeps what's there, but shrinking starts the tree over, like a new one.
         // Those get built at once, with the skipped items already at zero.
         if tree.size == 0 || size < tree.size {
-            tree.reset(size, |heights, measured| {
+            tree.reset(size, |heights, kinds| {
                 for range in &self.0 {
                     for index in tree_indices(range.clone(), range_start, size) {
                         heights[index] = 0.0;
-                        measured[index] = true;
+                        kinds[index] = HeightKind::Skipped;
                     }
                 }
             });
@@ -801,7 +790,7 @@ impl SkippedRanges {
         for range in &self.0 {
             let indices = tree_indices(range.clone(), range_start, size);
             for index in indices.start.max(old_size)..indices.end {
-                tree.update(index, 0.0);
+                tree.set_height(index, 0.0, HeightKind::Skipped);
             }
         }
     }
@@ -1186,9 +1175,6 @@ pub struct PortalList {
     /// Height tree for O(log n) scroll position lookups
     #[rust]
     height_tree: Option<HeightTree>,
-    /// Cache for computing average item height
-    #[rust]
-    height_cache: HeightCache,
 }
 
 impl ScriptHook for PortalList {
@@ -1527,29 +1513,13 @@ impl PortalList {
                     }
                 }
 
-                // Capture measured heights into height_tree and height_cache
-                for item in list.iter() {
-                    if item.index >= self.range_start && item.index < self.range_end {
-                        let height = item.size.index(vi);
-                        let idx = item.index - self.range_start;
-
-                        if let Some(ref mut tree) = self.height_tree {
-                            tree.update(idx, height);
-                        }
-                        // The cache keeps one height per index, so recording every visible item
-                        // each frame doesn't weight the average by on-screen time, and an item
-                        // animating its height counts once, at the height it ends up with.
-                        // A skipped item drawn at zero size isn't a real height.
-                        if self.skipped.range_containing(item.index).is_none() {
-                            self.height_cache.record_height(item.index, height);
+                if let Some(tree) = &mut self.height_tree {
+                    for item in list.iter() {
+                        if item.index >= self.range_start && item.index < self.range_end {
+                            tree.update(item.index - self.range_start, item.size.index(vi));
                         }
                     }
-                }
-
-                // Update unmeasured items with new average if it changed significantly
-                if let Some(ref mut tree) = self.height_tree {
-                    let new_avg = self.height_cache.average();
-                    tree.update_default_height(new_avg);
+                    tree.update_default_height(tree.average());
                 }
 
                 // With `keep_nearby_items`, we keep the items within a viewport's length above
@@ -2397,6 +2367,10 @@ impl PortalList {
 
     pub fn set_item_range(&mut self, cx: &mut Cx, range_start: usize, range_end: usize) {
         let range_changed = self.range_start != range_start || self.range_end != range_end;
+        if self.range_start != range_start {
+            // Tree indices are relative to the first item.
+            self.height_tree = None;
+        }
         self.range_start = range_start;
 
         if range_changed {
@@ -2404,8 +2378,7 @@ impl PortalList {
 
             // Initialize or resize the height tree, where skipped items take up no space.
             let size = range_end.saturating_sub(range_start);
-            let average = self.height_cache.average();
-            let tree = self.height_tree.get_or_insert_with(|| HeightTree::new(0, average));
+            let tree = self.height_tree.get_or_insert_with(|| HeightTree::new(0, DEFAULT_ITEM_HEIGHT));
             self.skipped.resize_tree(tree, range_start, size);
 
             if self.tail_range {
@@ -2427,17 +2400,11 @@ impl PortalList {
     /// height. Forget those once they're done, or the scroll bar is off until they're drawn again.
     /// Nothing is drawn; the next draw shows the new estimates.
     pub fn forget_item_heights(&mut self, ids: Range<usize>) {
-        let ids = ids.start.max(self.range_start)..ids.end.min(self.range_end);
-        for id in ids.clone() {
-            self.height_cache.forget(id);
-        }
         if let Some(tree) = &mut self.height_tree {
-            for id in ids {
-                if self.skipped.range_containing(id).is_none() {
-                    tree.forget(id - self.range_start);
-                }
+            for index in tree_indices(ids, self.range_start, tree.size) {
+                tree.forget(index);
             }
-            tree.update_default_height(self.height_cache.average());
+            tree.update_default_height(tree.average());
         }
     }
 
@@ -5955,26 +5922,32 @@ mod tests {
         let heights = [11.0, 22.0, 30.0, 30.0, 30.0, 44.0, 55.0, 66.0];
         for (i, height) in heights.into_iter().enumerate() {
             assert_eq!(tree.point_query(i), height, "replacement height at {i}: survivors keep heights and new rows use the default");
-            assert_eq!(tree.measured[i], !(2..5).contains(&i), "replacement measured flag at {i}");
+            let kind = if (2..5).contains(&i) { HeightKind::Estimated } else { HeightKind::Measured };
+            assert_eq!(tree.kinds[i], kind, "replacement height kind at {i}");
             assert_eq!(tree.prefix_sum(i), heights[..=i].iter().sum::<f64>(), "replacement prefix sum at {i}");
         }
         assert_eq!(tree.total(), heights.iter().sum::<f64>(), "replacement total");
+        assert_eq!(tree.average(), 198.0 / 5.0, "only surviving measurements count after replacement");
         tree.splice(1, 6, 0);
         assert_eq!(tree.size, 2, "middle removal size");
         for (i, height) in [11.0, 66.0].into_iter().enumerate() {
             assert_eq!(tree.point_query(i), height, "middle removal survivor height at {i}");
-            assert!(tree.measured[i], "middle removal survivor measured flag at {i}");
+            assert_eq!(tree.kinds[i], HeightKind::Measured, "middle removal survivor at {i}");
         }
         assert_eq!(tree.prefix_sum(0), 11.0, "middle removal first prefix");
         assert_eq!(tree.prefix_sum(1), 77.0, "middle removal last prefix");
         assert_eq!(tree.total(), 77.0, "middle removal total");
+        assert_eq!(tree.average(), 38.5, "removed rows must leave the average");
+        tree.splice(0, 0, 1);
+        tree.update(1, 44.0);
+        assert_eq!(tree.average(), 55.0, "remeasuring a shifted item replaces its old height");
 
         let mut empty = HeightTree::new(0, 30.0);
         empty.splice(0, 0, 2);
         assert_eq!(empty.size, 2, "empty tree insertion size");
         for i in 0..2 {
             assert_eq!(empty.point_query(i), empty.default_height, "empty tree inserted height at {i}");
-            assert!(!empty.measured[i], "empty tree inserted measured flag at {i}");
+            assert_eq!(empty.kinds[i], HeightKind::Estimated, "empty tree insertion at {i}");
             assert_eq!(empty.prefix_sum(i), (i + 1) as f64 * empty.default_height, "empty tree inserted prefix at {i}");
         }
         assert_eq!(empty.total(), 60.0, "empty tree inserted total");
@@ -7158,7 +7131,7 @@ mod tests {
 
 #[cfg(test)]
 mod height_tree_tests {
-    use super::{ranges_minus, SkippedRanges, HeightCache, HeightTree};
+    use super::{ranges_minus, HeightKind, HeightTree, SkippedRanges};
 
     /// Checks every prefix sum against a plain vector of the same heights.
     fn assert_matches(tree: &HeightTree, heights: &[f64]) {
@@ -7173,21 +7146,25 @@ mod height_tree_tests {
 
     #[test]
     fn an_item_counts_once_in_the_average_height_at_its_latest_height() {
-        let mut cache = HeightCache::default();
-        assert_eq!(cache.average(), 30.0);
+        let mut tree = HeightTree::new(100, 30.0);
+        assert_eq!(tree.average(), 30.0);
         // Drawing the same items again and again doesn't weight the average.
         for _ in 0..3 {
-            cache.record_height(0, 50.0);
-            cache.record_height(1, 50.0);
+            tree.update(0, 50.0);
+            tree.update(1, 50.0);
         }
         // An item growing in (or shrinking away) counts at the height it ends up with.
-        for height in [0.0, 5.0, 20.0, 40.0, 20.0] {
-            cache.record_height(7, height);
+        tree.update(7, 0.0);
+        assert_eq!(tree.average(), 100.0 / 3.0, "zero is a measurement when the item isn't skipped");
+        for height in [10.0, 30.0, 50.0, 20.0] {
+            tree.update(7, height);
+            tree.update_default_height(tree.average());
         }
-        assert!((cache.average() - 40.0).abs() < 1e-9, "average {}", cache.average());
-        // A forgotten item doesn't count until it's measured again.
-        cache.forget(7);
-        assert!((cache.average() - 50.0).abs() < 1e-9, "average {}", cache.average());
+        assert!((tree.average() - 40.0).abs() < 1e-9, "average {}", tree.average());
+        assert!((tree.total() - 4000.0).abs() < 1e-6, "only undrawn rows use the estimate");
+        tree.forget(7);
+        tree.update_default_height(tree.average());
+        assert!((tree.total() - 5000.0).abs() < 1e-6, "a forgotten item no longer contributes");
     }
 
     #[test]
@@ -7218,7 +7195,12 @@ mod height_tree_tests {
         tree.update(2, 50.0);
         tree.update(5, 40.0);
         let mut skipped = SkippedRanges::default();
+        skipped.set(&[2..3], 0, Some(&mut tree));
+        assert_eq!(tree.average(), 40.0, "skipping one item removes its measurement");
+        tree.update(2, 0.0);
+        assert_eq!(tree.average(), 40.0, "drawing a skipped item at zero adds no sample");
         skipped.set(&[1..3, 5..7], 0, Some(&mut tree));
+        assert_eq!(tree.average(), 30.0, "bulk skipping the last sample restores the initial estimate");
         assert_matches(&tree, &[20.0, 0.0, 0.0, 20.0, 20.0, 0.0, 0.0, 20.0]);
         // When item 2 stops being skipped, it goes back to the default height, not its old 50...
         skipped.set(&[1..2, 4..7], 0, Some(&mut tree));
@@ -7226,6 +7208,9 @@ mod height_tree_tests {
         // ...and then changes along with the default height, while skipped items stay at zero.
         tree.update_default_height(30.0);
         assert_matches(&tree, &[30.0, 0.0, 30.0, 30.0, 0.0, 0.0, 0.0, 30.0]);
+        tree.update(2, 30.0);
+        tree.update(0, 50.0);
+        assert_eq!(tree.average(), 40.0, "a newly measured row counts even when it matches the estimate");
         // The tree's first item can be a later one in the list.
         let mut tree = HeightTree::new(4, 20.0);
         SkippedRanges::default().set(&[1..3, 5..9], 2, Some(&mut tree));
@@ -7262,13 +7247,15 @@ mod height_tree_tests {
         tree.edit_heights(|seen, _| assert!(seen.iter().zip(&heights).all(|(a, b)| (a - b).abs() < 1e-6)));
         assert_matches(&tree, &heights);
         // Starting over puts every item at the default height before `edit` changes any.
-        tree.reset(5, |seen, measured| {
-            assert!(seen.iter().all(|&height| height == 20.0) && !measured.contains(&true));
+        tree.reset(5, |seen, kinds| {
+            assert!(seen.iter().all(|&height| height == 20.0) && kinds.iter().all(|&kind| kind == HeightKind::Estimated));
             seen[1] = 0.0;
-            measured[1] = true;
+            kinds[1] = HeightKind::Skipped;
         });
         assert_matches(&tree, &[20.0, 0.0, 20.0, 20.0, 20.0]);
-        HeightTree::new(0, 20.0).edit_heights(|seen, measured| assert!(seen.is_empty() && measured.is_empty()));
+        tree.update(2, 60.0);
+        assert_eq!(tree.average(), 60.0, "reset discards all previous samples");
+        HeightTree::new(0, 20.0).edit_heights(|seen, kinds| assert!(seen.is_empty() && kinds.is_empty()));
     }
 
     #[test]
@@ -7512,6 +7499,28 @@ mod skipped_ranges_draw_tests {
         fn drew_filler(&self, cx: &Cx) -> bool {
             self.list(cx).borrow().unwrap().filler.draw_super.draw_vars.area.is_valid(cx)
         }
+    }
+
+    #[test]
+    fn collapsing_a_tall_row_keeps_the_other_rows_at_their_own_average() {
+        crate::on_test_cx(|| {
+            let mut cx = crate::checkout_test_cx();
+            let mut rows = Rows::new(&mut cx, 40, vec![]);
+            let list = rows.list(&cx);
+            let row = list.get_item(1).unwrap().1;
+            row.borrow_mut::<crate::view::View>().unwrap().walk.height = Size::Fixed(90.0);
+            rows.draw(&mut cx);
+            assert_eq!(list.drawn_slot(1).unwrap().size, 90.0);
+
+            rows.skipped = vec![1..2];
+            rows.draw(&mut cx);
+            let total = || list.borrow().unwrap().height_tree.as_ref().unwrap().total();
+            assert_eq!(total(), 39.0 * 20.0, "a collapsed row must not inflate the scrollbar estimate");
+            list.forget_item_heights(0..3);
+            assert_eq!(total(), 39.0 * 20.0, "forgetting a range must leave skipped rows at zero");
+            list.borrow_mut().unwrap().set_item_range(&mut cx, 40, 80);
+            assert_eq!(total(), 40.0 * DEFAULT_ITEM_HEIGHT, "a different range must not inherit measurements or skips");
+        });
     }
 
     /// Asking to keep a row that's already showing holds the list still, even past skipped items,
