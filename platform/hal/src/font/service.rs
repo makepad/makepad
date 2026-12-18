@@ -33,9 +33,9 @@ const SLUG_WIDTH: usize = ROW_TEXELS;
 const SLUG_ROWS: usize = 128;
 /// How much of an atlas at its base size an eviction frees (a grown one frees no more at once).
 const EVICT_FRACTION: f32 = 0.25;
-/// The most a grown raster atlas's texture takes up, as much as a 2048x8192 BGRA texture (the
-/// host keeps a copy of the same size). Under 4 GiB of GPU memory it's 1/64 of that memory.
-const MAX_RASTER_BYTES: u64 = 64 * 1024 * 1024;
+/// The most a grown raster atlas's texture takes up: 2048x16384 BGRA, which fits every emoji at
+/// Retina sizes (the host keeps a copy too). Under 2 GiB of GPU memory it's 1/16 of that memory.
+const MAX_RASTER_BYTES: u64 = 128 * 1024 * 1024;
 /// How long a grown raster atlas waits for new glyphs before it goes back to its base size.
 const RASTER_IDLE_NS: u64 = 300_000_000_000;
 /// Entries per `GlyphsReady` event.
@@ -973,7 +973,7 @@ impl FontService {
         }
         let Some(a) = self.raster.as_ref() else { return false };
         let working_set = crate::gpu_limits::gpu_working_set_bytes();
-        let cap = if working_set == 0 { MAX_RASTER_BYTES } else { MAX_RASTER_BYTES.min(working_set / 64) };
+        let cap = if working_set == 0 { MAX_RASTER_BYTES } else { MAX_RASTER_BYTES.min(working_set / 16) };
         let tallest = (cap as usize / (a.size.width * 4)).min(world.max_texture as usize);
         let (keep, height) = (a.size.height, (a.size.height * 2).min(tallest));
         if height <= keep {
