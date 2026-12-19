@@ -556,6 +556,10 @@ pub struct Window {
     demo: bool,
     #[live]
     show_caption_bar: bool,
+    /// Where the window has no chrome of its own (a phone, the web, a bare screen), an app's
+    /// caption controls show as a toolbar. An app whose caption holds only desktop controls turns this off.
+    #[live(true)]
+    caption_toolbar_without_chrome: bool,
     /// Whether the caption (with the app's controls in it) stays while the window is
     /// fullscreen. False: fullscreen is the content alone (a remote desktop's picture); the app
     /// keeps its keyboard shortcuts as the way around.
@@ -1460,7 +1464,7 @@ impl Window {
             // stay as a content toolbar without window buttons.
             _ => {
                 self.view(cx, ids!(caption_bar))
-                    .set_visible(cx, self.stock_caption() && has_content);
+                    .set_visible(cx, self.stock_caption() && has_content && self.caption_toolbar_without_chrome);
             }
         }
         self.view(cx, ids!(hosted_controls_gap)).set_visible(cx, self.hosted_mac_controls);
