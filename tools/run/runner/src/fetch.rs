@@ -860,6 +860,32 @@ mod tests {
         let (id, src) = unit(&graph(&[]).unwrap(), "gdep");
         assert!(id.starts_with("path+file://"), "{id}");
         assert_eq!(body(&src), "pub fn gdep() -> u32 { 4 }\n");
+
+        // [patch."<url>"] overrides path dependencies inside that git repository, including
+        // sibling paths outside the checkout (for example a multi-repo workspace referencing ../sibling/...).
+        let sw = dir.join("sibw");
+        write(&sw, &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"member\"]\n[workspace.dependencies]\nginner = { path = \"../missing-sibling/ginner\", version = \"0.1.0\" }\n"),
+            ("member/Cargo.toml", "[package]\nname = \"gsib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nginner = { workspace = true }\n"),
+            ("member/src/lib.rs", "pub fn gsib() { ginner::ginner(); }\n"),
+        ]);
+        git(&sw, &["init", "-q", "-b", "main"]);
+        git(&sw, &["add", "-A"]);
+        git(&sw, &["commit", "-q", "-m", "sib"]);
+        bare(&sw, &dir.join("sib.git"));
+        let sib = format!("http://127.0.0.1:{}/sib.git", serve(dir.join("sib.git")));
+        set_app(&format!("[dependencies]\ngsib = {{ git = \"{sib}\" }}\n[patch.\"{sib}\"]\nginner = {{ git = \"{inner}\" }}\n"));
+        let gs = graph(&[]).unwrap();
+        assert_eq!(unit(&gs, "gsib").0, format!("git+{sib}#gsib@0.1.0"));
+        assert_eq!(unit(&gs, "ginner").0, format!("git+{inner}#ginner@0.1.0"));
+        // Also redirect an intra-repo path dependency inside `dep` to a local path
+        write(&dir, &[("local/ghelper/Cargo.toml", "[package]\nname = \"ghelper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"), ("local/ghelper/src/lib.rs", "pub fn ghelper() -> u32 { 9 }\n")]);
+        set_app(&format!("[dependencies]\ngdep = {{ git = \"{dep}\", branch = \"dev\" }}\n[patch.\"{dep}\"]\nghelper = {{ path = \"../local/ghelper\" }}\n"));
+        let gh = graph(&[]).unwrap();
+        let (hid, hsrc) = unit(&gh, "ghelper");
+        assert!(hid.starts_with("path+file://"), "{hid}");
+        assert_eq!(body(&hsrc), "pub fn ghelper() -> u32 { 9 }\n");
+
         // a package the repository lacks, and a version it does not meet
         set_app(&format!("[dependencies]\nnope = {{ git = \"{dep}\" }}\n"));
         assert!(graph(&[]).unwrap_err().contains("no package named `nope`"));
