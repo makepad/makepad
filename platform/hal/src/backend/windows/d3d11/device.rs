@@ -219,16 +219,20 @@ impl Device {
             let factory = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0), &IDXGIFactory2::IID)
                 .and_then(|raw| IDXGIFactory2::from_raw(raw))
                 .map_err(|e| hr("CreateDXGIFactory2", e))?;
-            // the GPU with the most memory of its own (with a discrete GPU next to an iGPU the
-            // discrete one renders, the iGPU only scans out; DWM moves the frames across);
-            // adapter 0 (the primary output's) when none says more. The software adapter never.
+            // the first GPU Windows lists, which on a hybrid laptop is the one its graphics settings
+            // pick for this app; MAKEPAD_WIN_DISCRETE_GPU=1 takes the one with the most VRAM instead
+            let most_memory = std::env::var("MAKEPAD_WIN_DISCRETE_GPU").ok().as_deref() == Some("1");
+            let rank = |a: &IDXGIAdapter| match a.GetDesc() {
+                Ok(d) if d.VendorId != 0x1414 => if most_memory { d.DedicatedVideoMemory } else { 1 },
+                _ => 0,
+            };
             let mut adapter = factory.EnumAdapters(0).map_err(|e| hr("IDXGIFactory2::EnumAdapters(0)", e))?;
-            let mut best = adapter.GetDesc().map(|d| if d.VendorId == 0x1414 { 0 } else { d.DedicatedVideoMemory }).unwrap_or(0);
+            let mut best = rank(&adapter);
             let mut i = 1;
             while let Ok(a) = factory.EnumAdapters(i) {
-                let memory = a.GetDesc().map(|d| if d.VendorId == 0x1414 { 0 } else { d.DedicatedVideoMemory }).unwrap_or(0);
-                if memory > best {
-                    best = memory;
+                let r = rank(&a);
+                if r > best {
+                    best = r;
                     adapter = a;
                 }
                 i += 1;
