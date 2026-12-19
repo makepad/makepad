@@ -605,7 +605,7 @@ fn define_view_class() -> *const Class {
     extern "C" fn marked_range(this: &Object, _sel: Sel) -> NSRange {
         let length = marked_length(this);
         if length > 0 {
-            NSRange { location: 0, length: length - 1 }
+            NSRange { location: 0, length }
         } else {
             NSRange { location: i64::MAX as u64, length: 0 }
         }
@@ -634,7 +634,11 @@ fn define_view_class() -> *const Class {
             // echo the composition into the focused text field as an inline preview
             let characters: ObjcId = if has_attr { msg_send![string, string] } else { string };
             let composition = nsstring_to_string(characters);
-            win_of(this).composition(&composition, first);
+            if composition.is_empty() {
+                win_of(this).composition_cancelled();
+            } else {
+                win_of(this).composition(&composition, first);
+            }
         }));
     }
 

@@ -3145,10 +3145,12 @@ impl Widget for TextInput {
         let history_changed = self.history.clear();
         // The same text keeps its layout and asks for no draw: a widget that
         // writes its fields from its own draw would otherwise draw forever.
+        let composition_cleared = text_changed && self.has_composition();
         if text_changed {
+            self.clear_composition();
             self.laidout_text = None;
         }
-        if text_changed || marks_changed || selection_changed || history_changed {
+        if text_changed || marks_changed || selection_changed || history_changed || composition_cleared {
             self.draw_bg.redraw(cx);
         }
         self.check_text_is_empty(cx, Animate::Yes);
