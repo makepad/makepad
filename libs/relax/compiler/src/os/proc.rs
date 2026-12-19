@@ -981,14 +981,30 @@ mod imp {
     }
 
     fn find_import_library(name: &str) -> Option<PathBuf> {
-        let file = if name.to_ascii_lowercase().ends_with(".lib") { name.to_owned() } else { format!("{name}.lib") };
         // A drive-prefixed or rooted path would replace the search folder when joined.
-        if matches!(Path::new(&file).components().next(), Some(Component::Prefix(_) | Component::RootDir)) {
+        if matches!(Path::new(name).components().next(), Some(Component::Prefix(_) | Component::RootDir)) {
             return None;
         }
+        let lower = name.to_ascii_lowercase();
+        let candidates: Vec<String> = if lower.ends_with(".lib") || lower.ends_with(".a") {
+            vec![name.to_owned()]
+        } else {
+            // Search both MSVC (`foo.lib`) and GNU/MinGW (`libfoo.dll.a`, `libfoo.a`, `foo.dll.a`, `foo.a`)
+            // import archive names: Relax targets `x86_64-pc-windows-gnu`, where crates such as
+            // `winapi-x86_64-pc-windows-gnu` and `windows_x86_64_gnu` ship `lib*.a` archives.
+            vec![
+                format!("{name}.lib"),
+                format!("lib{name}.dll.a"),
+                format!("lib{name}.a"),
+                format!("{name}.dll.a"),
+                format!("{name}.a"),
+            ]
+        };
         let in_dir = |dir: &PathBuf| {
-            let path = dir.join(&file);
-            path.is_file().then_some(path)
+            candidates.iter().find_map(|file| {
+                let path = dir.join(file);
+                path.is_file().then_some(path)
+            })
         };
         let found = IMPORT_LIBS.lock().unwrap_or_else(|e| e.into_inner()).search.iter().find_map(&in_dir);
         found.or_else(|| system_lib_dirs().iter().find_map(in_dir))
@@ -1498,5 +1514,80 @@ mod windows_tests {
         super::unload(handle);
         let missing = super::load_path(&format!("{system}\\relax-no-such-library.dll")).unwrap_err();
         assert!(missing.contains("os error 126"), "the system's reason: {missing}");
+    }
+
+    #[test]
+    fn gnu_import_archive_resolves_windows_dll_export() {
+        let dir = std::env::temp_dir().join(format!("relax-gnu-implib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build a minimal GNU dlltool `librelax_ver_imp.a` importing GetFileVersionInfoSizeW from version.dll.
+        fn member(name: &str, data: &[u8]) -> Vec<u8> {
+            let mut out = format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n", 0, 0, 0, 0, data.len()).into_bytes();
+            out.extend_from_slice(data);
+            if data.len() % 2 == 1 { out.push(b'\n'); }
+            out
+        }
+        fn coff_obj(sections: &[(&str, &[u8])], symbols: &[(&str, i16, u8)]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut strtab = vec![0u8; 4];
+            let mut data_off = 20 + sections.len() * 40;
+            let mut raw_ptrs = Vec::with_capacity(sections.len());
+            for (_, data) in sections {
+                if data.is_empty() { raw_ptrs.push(0u32); } else { raw_ptrs.push(data_off as u32); data_off += data.len(); }
+            }
+            let sym_off = data_off;
+            out.extend_from_slice(&0x8664u16.to_le_bytes());
+            out.extend_from_slice(&(sections.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(sym_off as u32).to_le_bytes());
+            out.extend_from_slice(&(symbols.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            for ((name, data), ptr) in sections.iter().zip(raw_ptrs) {
+                let mut sh = [0u8; 40];
+                let nb = name.as_bytes();
+                sh[..nb.len().min(8)].copy_from_slice(&nb[..nb.len().min(8)]);
+                sh[16..20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                sh[20..24].copy_from_slice(&ptr.to_le_bytes());
+                out.extend_from_slice(&sh);
+            }
+            for (_, data) in sections { out.extend_from_slice(data); }
+            for &(name, sec, cls) in symbols {
+                let mut sym = [0u8; 18];
+                let nb = name.as_bytes();
+                if nb.len() <= 8 { sym[..nb.len()].copy_from_slice(nb); } else {
+                    let off = strtab.len() as u32;
+                    strtab.extend_from_slice(nb);
+                    strtab.push(0);
+                    sym[4..8].copy_from_slice(&off.to_le_bytes());
+                }
+                sym[12..14].copy_from_slice(&(sec as u16).to_le_bytes());
+                sym[16] = cls;
+                out.extend_from_slice(&sym);
+            }
+            let str_len = strtab.len() as u32;
+            strtab[..4].copy_from_slice(&str_len.to_le_bytes());
+            out.extend_from_slice(&strtab);
+            out
+        }
+        let tail = coff_obj(&[(".idata$7", b"version.dll\0")], &[("__ver_iname", 1, 2)]);
+        let head = coff_obj(&[(".idata$2", &[0; 20])], &[("_head_ver", 1, 2), ("__ver_iname", 0, 2)]);
+        let stub = coff_obj(
+            &[(".text", &[0xff, 0x25, 0, 0, 0, 0, 0x90, 0x90]), (".idata$5", &[0; 8]), (".idata$6", b"\x00\x00GetFileVersionInfoSizeW\0")],
+            &[("GetFileVersionInfoSizeW", 1, 2), ("__imp_GetFileVersionInfoSizeW", 2, 2), ("_head_ver", 0, 2)],
+        );
+        let mut archive = b"!<arch>\n".to_vec();
+        archive.extend(member("t.o/", &tail));
+        archive.extend(member("h.o/", &head));
+        archive.extend(member("s.o/", &stub));
+        std::fs::write(dir.join("librelax_ver_imp.a"), archive).unwrap();
+
+        super::add_link_search(&[dir.to_string_lossy().into_owned()]);
+        assert!(super::load_library("relax_ver_imp", false), "find librelax_ver_imp.a via link search");
+        let addr = unsafe { super::imp::find_imported(b"GetFileVersionInfoSizeW\0".as_ptr()) };
+        assert!(!addr.is_null(), "resolve GetFileVersionInfoSizeW via GNU import archive");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

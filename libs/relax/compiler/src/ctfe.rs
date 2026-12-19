@@ -55,21 +55,23 @@ pub(crate) fn trace_on() -> bool {
 /// Evaluates const/static `d` (instance `args`) into `buf` (its layout's size). Returns false
 /// (nothing reliable written) when the initializer is outside the subset.
 pub fn eval_into(u: &mut Unit, d: crate::program::DefId, args: &[TyId], buf: u64) -> bool {
+    let Some(v) = eval_bytes(u, d, args) else {
+        return false;
+    };
+    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), buf as *mut u8, v.len()) };
+    true
+}
+
+fn eval_bytes(u: &mut Unit, d: crate::program::DefId, args: &[TyId]) -> Option<Vec<u8>> {
     let options = &u.prog.session.clone().options;
     let _mem = crate::memstat::tag(crate::memstat::Tag::Ctfe);
     if off(options) || u.ptr_bytes() != 8 {
-        return false;
+        return None;
     }
-    let init = match relax_types::const_eval::const_body(&u.prog, d) { Some(e) => e, None => return false };
-    let t = match u.tcx.const_ty(&u.prog, d) {
-        Some(t) => u.tcx.tys.subst_erasing_regions(t, args),
-        None => return false,
-    };
+    let init = relax_types::const_eval::const_body(&u.prog, d)?;
+    let t = u.tcx.tys.subst_erasing_regions(u.tcx.const_ty(&u.prog, d)?, args);
     let epoch = u.tcx.collect_epoch.load(std::sync::atomic::Ordering::SeqCst);
-    let body = match check_quiet(u, d, args) {
-        Some(b) => b,
-        None => return false,
-    };
+    let body = check_quiet(u, d, args)?;
     let epoch = Some(epoch);
     if let Some(f) = u.prog.exec_profile_file(body.file) { f.note(crate::exec_profile::CTFE); }
     let trace = trace_on() || u.aot_target;
@@ -88,7 +90,7 @@ pub fn eval_into(u: &mut Unit, d: crate::program::DefId, args: &[TyId], buf: u64
             if !cx.u.aot_target {
                 crate::jit::ctfe_fallback_body(cx.u, epoch, body);
             }
-            return false;
+            return None;
         }
     };
     let size = cx.size(t) as usize;
@@ -99,10 +101,9 @@ pub fn eval_into(u: &mut Unit, d: crate::program::DefId, args: &[TyId], buf: u64
         if !cx.u.aot_target {
             crate::jit::ctfe_fallback_body(cx.u, epoch, body);
         }
-        return false;
+        return None;
     }
-    unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), buf as *mut u8, size) };
-    true
+    Some(v)
 }
 
 /// Evaluates the inline const block `bl` of the (instantiated) body `body` to the bytes of its
@@ -1398,7 +1399,9 @@ impl<'a> Ctx<'a> {
             }
             Pat::Ident { by_ref, sub, .. } => {
                 if let Some(&li) = b.pat_local.get(&pat.0) {
-                    if by_ref { return None; }
+                    // Explicit `ref` and match-ergonomics implicit by-ref bindings store a
+                    // reference to the scrutinee place rather than copying its value bytes.
+                    if by_ref || b.pat_bind_ref.contains_key(&pat.0) { return None; }
                     if let Some(sp) = sub.get() {
                         if !self.match_pat_inner(b, env, sp, val, ty, binds)? {
                             return Some(false);
@@ -1693,7 +1696,7 @@ impl<'a> Ctx<'a> {
              crate::ast::LetStmt { pat: fp, init: fi, else_: fe, .. }) = (ast.row(*r1), ast.row(*r2), ast.row(*r3));
         let (Some(ui), Some(bi), Some(fi), None, None, None) = (&ui.get(), &bi.get(), &fi.get(), ue.get(), be.get(), fe.get()) else { return None };
         for pat in [up, bp, fp] {
-            if !matches!(ast.pat(*pat), crate::ast::Pat::Ident { by_ref: false, mutbl: false, sub, .. } if sub.is_none()) { return None; }
+            if !matches!(ast.pat(*pat), crate::ast::Pat::Ident { by_ref: false, mutbl: false, sub, .. } if sub.is_none()) || b.pat_bind_ref.contains_key(&pat.0) { return None; }
         }
         let (ul, base, field) = (*b.pat_local.get(&up.0)?, *b.pat_local.get(&bp.0)?, *b.pat_local.get(&fp.0)?);
         let TyKind::Adt(mu, _, _) = self.kind(b.ty(*ui)) else { return None };
@@ -2084,9 +2087,6 @@ impl<'a> Ctx<'a> {
             return Some(a);
         }
         let t = u.tcx.tys.subst_erasing_regions(u.tcx.const_ty(&u.prog, d)?, &args);
-        let l = u.layout_of(t);
-        let buf = u.data(&vec![0u8; l.size.max(1) as usize], l.align.max(8) as u64, crate::syms::DataKind::Typed(t));
-        u.syms.set_data_name(buf, crate::jit::const_name(u, d, &args));
         // a constant that reads itself, directly or through others, is outside the subset (the
         // code path reports the cycle); each nested evaluation has a Ctx of its own, so
         // `depth` alone does not bound this recursion
@@ -2101,11 +2101,18 @@ impl<'a> Ctx<'a> {
         let _ = CONSTS_READING.try_with(|c| c.borrow_mut().push((d, args.clone())));
         self.depth += 1;
         let cert = crate::jit::CertGuard::begin(crate::jit::FnKey::Inst(d, args.clone()));
-        let ok = { let _pop = Pop; eval_into(self.u, d, &args, buf) };
+        let bytes = { let _pop = Pop; eval_bytes(self.u, d, &args) };
         self.depth -= 1;
-        if !ok {
-            return None;
-        }
+        let bytes = bytes?;
+        // Allocate into the unit's data arena only once CTFE succeeds so fallbacks do not
+        // permanently consume bump-allocated data memory or register phantom symbols.
+        let l = self.u.layout_of(t);
+        let buf = if bytes.is_empty() {
+            self.u.data(&[0u8], l.align.max(8) as u64, crate::syms::DataKind::Typed(t))
+        } else {
+            self.u.data(&bytes, l.align.max(8) as u64, crate::syms::DataKind::Typed(t))
+        };
+        self.u.syms.set_data_name(buf, crate::jit::const_name(self.u, d, &args));
         let cert = cert.finish();
         zero_undefined(self.u, t, buf);
         self.u.syms.set_data_kind(buf, crate::syms::DataKind::Typed(t));

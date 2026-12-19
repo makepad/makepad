@@ -143,7 +143,7 @@ pub struct Built {
     pub lib: Option<NativeLib>,
 }
 
-const BUILD_DEPS: [&str; 6] = ["cc", "cmake", "pkg_config", "bindgen", "vcpkg", "nasm_rs"];
+const BUILD_DEPS: [&str; 7] = ["cc", "cmake", "pkg_config", "bindgen", "vcpkg", "nasm_rs", "embed_resource"];
 
 /// An exported accessor for a native symbol whose own visibility may be hidden.
 /// Hex keeps arbitrary assembler names out of the generated C identifiers.
@@ -200,9 +200,29 @@ impl NativeReason {
 pub fn native_reason(g: &Graph, bs: &BuildScript) -> Option<NativeReason> {
     let (dir, name, _) = &g.pkg[bs.krate];
     let c_free = C_FREE_WITH_FEATURE.iter().any(|(p, f)| p == name && bs.features.iter().any(|x| x == f));
-    for (_, ext) in &bs.build_deps {
-        if BUILD_DEPS.contains(&ext.as_str()) && !c_free {
-            return Some(NativeReason::CompilesC(ext.clone()));
+    if !c_free {
+        for (_, ext) in &bs.build_deps {
+            if BUILD_DEPS.contains(&ext.as_str()) {
+                return Some(NativeReason::CompilesC(ext.clone()));
+            }
+        }
+        // Build-dependency wrappers (such as `embed-resource` or `winres`) pull in `cc` or
+        // similar native helpers as transitive library dependencies. Walk only non-script
+        // library edges so a C-free build-dependency like `blake3` with `pure` is not flagged
+        // through its own build script.
+        let mut seen = vec![false; g.raw.len()];
+        let mut stack: Vec<usize> = bs.build_deps.iter().map(|d| d.0).collect();
+        while let Some(u) = stack.pop() {
+            let Some(unit) = g.raw.get(u) else { continue; };
+            if unit.run_script || seen[u] { continue; }
+            seen[u] = true;
+            for &(dep, ref ext) in &unit.deps {
+                if g.raw.get(dep).is_some_and(|d| d.run_script) { continue; }
+                if BUILD_DEPS.contains(&ext.as_str()) {
+                    return Some(NativeReason::CompilesC(ext.clone()));
+                }
+                stack.push(dep);
+            }
         }
     }
     if links_static_archive(&crate::vfs::read_to_string(&bs.src_path).unwrap_or_default()) {
@@ -234,7 +254,8 @@ fn links_static_archive(src: &str) -> bool {
 
 #[cfg(test)]
 mod static_archive_tests {
-    use super::links_static_archive;
+    use super::{links_static_archive, native_reason, NativeReason};
+    use crate::unitgraph::{BuildScript, Graph, RawUnit};
 
     #[test]
     fn a_script_built_archive_is_native_and_a_toolchain_runtime_is_not() {
@@ -242,6 +263,83 @@ mod static_archive_tests {
         assert!(links_static_archive(r#"println!("cargo::rustc-link-lib=static:+whole-archive=foo");"#));
         assert!(!links_static_archive(r#"println!("cargo:rustc-link-lib=static:-bundle={rt}");"#));
         assert!(!links_static_archive(r#"println!("cargo:rustc-link-lib=framework=Speech");"#));
+    }
+
+    fn raw_unit(name: &str, run_script: bool, deps: Vec<(usize, &str)>) -> RawUnit {
+        RawUnit {
+            name: name.into(),
+            src_path: String::new(),
+            edition: 2021,
+            features: vec![],
+            proc_macro: false,
+            deps: deps.into_iter().map(|(i, e)| (i, e.into())).collect(),
+            run_script,
+            pkg: (String::new(), name.into(), "0.1.0".into()),
+            path_source: true,
+            registry: false,
+            git: false,
+            host_checks: None,
+        }
+    }
+
+    fn test_graph(pkg_name: &str, raw: Vec<RawUnit>) -> Graph {
+        Graph {
+            crates: vec![],
+            root: 0,
+            build_scripts: vec![],
+            build_units: None,
+            pkg: vec![(String::new(), pkg_name.into(), "0.1.0".into())],
+            cfgs: vec![],
+            env: vec![],
+            link_libs: vec![],
+            link_search: vec![],
+            workspace_root: String::new(),
+            native: None,
+            raw,
+            bins: vec![],
+        }
+    }
+
+    fn test_script(features: Vec<&str>, build_deps: Vec<(usize, &str)>) -> BuildScript {
+        BuildScript {
+            krate: 0,
+            also: vec![],
+            src_path: String::new(),
+            edition: 2021,
+            features: features.into_iter().map(Into::into).collect(),
+            build_deps: build_deps.into_iter().map(|(i, e)| (i, e.into())).collect(),
+            links_deps: vec![],
+            kept: false,
+            wants_units: false,
+            profile: crate::resolve::ScriptProfile::RUN,
+            host: false,
+        }
+    }
+
+    #[test]
+    fn native_reason_detects_embed_resource_and_transitive_library_build_deps_only() {
+        // Direct `embed_resource` build-dependency is flagged as native.
+        let g = test_graph("app", vec![raw_unit("embed_resource", false, vec![])]);
+        let bs = test_script(vec![], vec![(0, "embed_resource")]);
+        assert_eq!(native_reason(&g, &bs), Some(NativeReason::CompilesC("embed_resource".into())));
+
+        // Transitive library dependency (`wrapper -> embed_resource` or `wrapper -> cc`) is flagged.
+        let g = test_graph("app", vec![
+            raw_unit("wrapper", false, vec![(1, "cc")]),
+            raw_unit("cc", false, vec![]),
+        ]);
+        let bs = test_script(vec![], vec![(0, "wrapper")]);
+        assert_eq!(native_reason(&g, &bs), Some(NativeReason::CompilesC("cc".into())));
+
+        // A C-free build-dependency whose own `run_script` edge uses `cc` (e.g. `blake3` with `pure`)
+        // must not flag its dependent via `run_script` edges.
+        let g = test_graph("app", vec![
+            raw_unit("blake3", false, vec![(1, "build_script_build")]),
+            raw_unit("blake3", true, vec![(2, "cc")]),
+            raw_unit("cc", false, vec![]),
+        ]);
+        let bs = test_script(vec![], vec![(0, "blake3")]);
+        assert_eq!(native_reason(&g, &bs), None);
     }
 }
 
@@ -1767,6 +1865,21 @@ pub fn is_target_rustc_probe(args: &[String]) -> bool {
     is_target_out_dir(&out, std::path::Path::new(&target), &triple)
 }
 
+/// Cargo moves long rustc commands to an @file on Windows. Inspect its UTF-8 lines as
+/// arguments, without splitting paths on spaces or expanding @ arguments nested in the file.
+fn cargo_rustc_args(args: &[std::ffi::OsString]) -> Result<Vec<std::ffi::OsString>, String> {
+    let mut expanded = Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some(path) = arg.to_str().and_then(|s| s.strip_prefix('@')) {
+            let file = std::fs::read_to_string(path).map_err(|e| format!("cannot read cargo rustc argument file {path}: {e}"))?;
+            expanded.extend(file.lines().map(std::ffi::OsString::from));
+        } else {
+            expanded.push(arg.clone());
+        }
+    }
+    Ok(expanded)
+}
+
 /// This executable as cargo's `RUSTC_WRAPPER` (`RELAX_NATIVE_SCRIPTS` set) or as a stubbed
 /// build script. Returns the exit code when it acted, None when this is an ordinary start.
 pub fn wrapper() -> Option<i32> {
@@ -1774,14 +1887,13 @@ pub fn wrapper() -> Option<i32> {
     // cargo's arguments carry paths, which need not be Unicode: rustc gets them as they are, and
     // a stub reads its flags from a lossy copy (its files go where the paths say, as given)
     let os_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let args: Vec<String> = os_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     // a build script stub (cargo runs what the wrapper left as the script): nothing to do
     let stem = std::path::Path::new(&os_args[0]).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     if std::env::var_os("OUT_DIR").is_some() && (stem.starts_with("build_script_") || stem.starts_with("build-script-")) {
         return Some(0);
     }
     // cargo runs `<wrapper> <rustc> <args>`
-    if args.len() < 2 || std::env::var_os("RUSTC_WRAPPER").is_none() && std::env::var_os("CARGO_PKG_NAME").is_none() {
+    if os_args.len() < 2 || std::env::var_os("RUSTC_WRAPPER").is_none() && std::env::var_os("CARGO_PKG_NAME").is_none() {
         return None;
     }
     let native_rustc = std::env::var_os("RELAX_NATIVE_RUSTC");
@@ -1789,13 +1901,19 @@ pub fn wrapper() -> Option<i32> {
     let rustc = native_rustc.unwrap_or_else(|| os_args[1].clone());
     let rustc_name = rustc.to_string_lossy().into_owned();
     let from = if direct { 1 } else { 2 };
-    let (rest, os_rest) = (&args[from..], &os_args[from..]);
+    let original = &os_args[from..];
     if direct {
-        return Some(match Command::new(&rustc).args(os_rest).status() {
+        return Some(match Command::new(&rustc).args(original).status() {
             Ok(s) => s.code().unwrap_or(1),
             Err(e) => { eprintln!("relax run: native compiler probe: {}: {}", rustc_name, e); 1 }
         });
     }
+    let os_rest = match cargo_rustc_args(original) {
+        Ok(args) => args,
+        Err(e) => { eprintln!("relax run: native wrapper: {e}"); return Some(1); }
+    };
+    let args: Vec<String> = os_rest.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let rest = args.as_slice();
     let value = |flag: &str| -> Option<String> {
         let mut i = 0;
         while i < rest.len() {
@@ -1827,7 +1945,7 @@ pub fn wrapper() -> Option<i32> {
         }
     };
     if real {
-        return Some(match Command::new(&rustc).args(os_rest).status() {
+        return Some(match Command::new(&rustc).args(original).status() {
             Ok(s) => s.code().unwrap_or(1),
             Err(e) => {
                 eprintln!("relax run: native wrapper: cannot run {}: {}", rustc_name, e);
@@ -2260,6 +2378,18 @@ fn a_shared_path_packages_files_are_hashed_in_its_checkout() {
     std::fs::write(pkg.join("src/lib.rs"), "pub const LEVEL: u8 = 2;\n").unwrap();
     assert_ne!(one, hash(&virtual_dir), "an edit in the shared package changes its hash");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn cargo_argfile_preserves_stub_selection_and_output_arguments() {
+    use std::ffi::OsString;
+    let file = std::env::temp_dir().join(format!("relax-native-args-{}.txt", std::process::id()));
+    std::fs::write(&file, "--crate-name\r\napplication\r\n--out-dir\r\na path with spaces\r\n@inside\r\n").unwrap();
+    let args = [OsString::from("--test"), format!("@{}", file.display()).into()];
+    let parsed = cargo_rustc_args(&args).unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(parsed, ["--test", "--crate-name", "application", "--out-dir", "a path with spaces", "@inside"]);
 }
 
 #[cfg(test)]
