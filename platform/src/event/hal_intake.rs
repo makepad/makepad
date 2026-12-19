@@ -602,11 +602,13 @@ impl Cx {
             }
             HalEvent::Ime { window: _, kind, start, end, text } => {
                 let input = String::from_utf8_lossy(text).into_owned();
-                // a composition preview replaces the previous preview; a commit replaces it when
-                // it ends a composition or names a replaced range
+                // `replace_last: true` marks an active IME composition preview (or cancels it when
+                // `input` is empty). A non-empty `COMMIT` must send `replace_last: false` so
+                // `TextInput` replaces its tracked composition range and closes the composition
+                // instead of keeping the committed text stuck as uncommitted preedit.
                 let (input, replace_last) = match kind {
                     input::ime::START | input::ime::UPDATE => {
-                        self.hal.composing = true;
+                        self.hal.composing = !input.is_empty();
                         (input, true)
                     }
                     input::ime::CANCEL => {
@@ -615,7 +617,8 @@ impl Cx {
                     }
                     _ => {
                         self.hal.composing = false;
-                        (input, end != start)
+                        let replace_last = input.is_empty() && end != start;
+                        (input, replace_last)
                     }
                 };
                 self.call_event_handler(&Event::TextInput(TextInputEvent { input, replace_last, was_paste: false, ..Default::default() }));
@@ -1695,5 +1698,57 @@ mod tests {
         assert_eq!(touch_state(99), TouchState::Move);
         assert_eq!(pinch_phase(input::pinch::BEGIN), PinchPhase::Begin);
         assert_eq!(pinch_phase(7), PinchPhase::Update);
+    }
+
+    #[test]
+    fn ime_commit_finalizes_composition_with_replace_last_false() {
+        use std::{cell::RefCell, rc::Rc};
+        let events: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let mut cx = Cx::new(Box::new(move |_, event| {
+            if let Event::TextInput(e) = event {
+                seen.borrow_mut().push((e.input.clone(), e.replace_last));
+            }
+        }));
+        let w = hal_window_id(WindowId(0, 0));
+
+        // First Chinese word: "n" -> "ni" -> commit "你" (AppKit/Win32/Wayland pass start=0, end=1)
+        cx.hal_intake(0, HalEvent::Ime { window: w, kind: input::ime::START, start: 0, end: 0, text: b"n" });
+        assert!(cx.hal.composing);
+        cx.hal_intake(0, HalEvent::Ime { window: w, kind: input::ime::UPDATE, start: 0, end: 0, text: b"ni" });
+        assert!(cx.hal.composing);
+        cx.hal_intake(0, HalEvent::Ime { window: w, kind: input::ime::COMMIT, start: 0, end: 1, text: "你".as_bytes() });
+        assert!(!cx.hal.composing);
+
+        // Second Chinese word: "hao" -> commit "好"
+        cx.hal_intake(0, HalEvent::Ime { window: w, kind: input::ime::START, start: 0, end: 0, text: b"hao" });
+        assert!(cx.hal.composing);
+        cx.hal_intake(0, HalEvent::Ime { window: w, kind: input::ime::COMMIT, start: 0, end: 1, text: "好".as_bytes() });
+        assert!(!cx.hal.composing);
+
+        // Cancelled composition clears preview with replace_last=true
+        cx.hal_intake(0, HalEvent::Ime { window: w, kind: input::ime::START, start: 0, end: 0, text: b"a" });
+        cx.hal_intake(0, HalEvent::Ime { window: w, kind: input::ime::CANCEL, start: 0, end: 0, text: b"" });
+        assert!(!cx.hal.composing);
+
+        // Empty UPDATE (e.g. macOS setMarkedText("")) ends composing cleanly
+        cx.hal_intake(0, HalEvent::Ime { window: w, kind: input::ime::START, start: 0, end: 0, text: b"b" });
+        cx.hal_intake(0, HalEvent::Ime { window: w, kind: input::ime::UPDATE, start: 0, end: 0, text: b"" });
+        assert!(!cx.hal.composing);
+
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                ("n".to_owned(), true),
+                ("ni".to_owned(), true),
+                ("你".to_owned(), false),
+                ("hao".to_owned(), true),
+                ("好".to_owned(), false),
+                ("a".to_owned(), true),
+                (String::new(), true),
+                ("b".to_owned(), true),
+                (String::new(), true),
+            ]
+        );
     }
 }
