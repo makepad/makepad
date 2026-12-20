@@ -1,0 +1,25 @@
+{
+    copy_bytes: {
+        workgroup_size: 256
+        dst: shader.buffer_rw(u8)
+        src: shader.buffer(u8)
+        to_byte: shader.uniform(u32)
+        from_byte: shader.uniform(u32)
+        n: shader.uniform(u32)
+        main: fn() {
+            let i = global_id().x
+            if i < self.n { self.dst[self.to_byte + i] = self.src[self.from_byte + i] }
+        }
+    }
+    fill_bytes: {
+        workgroup_size: 256
+        dst: shader.buffer_rw(u8)
+        to_byte: shader.uniform(u32)
+        value: shader.uniform(u32)
+        n: shader.uniform(u32)
+        main: fn() {
+            let i = global_id().x
+            if i < self.n { self.dst[self.to_byte + i] = u8(self.value) }
+        }
+    }
+}

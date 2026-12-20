@@ -1,0 +1,22 @@
+[package]
+name = "makepad-os-vmm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS userspace Linux VMM: direct Linux boot, virtual interrupt controllers, 16550A UART and VirtIO-MMIO devices, safe Rust, host-testable"
+publish = false
+
+[lib]
+name = "makepad_os_vmm"
+
+# Zero external crates, by rule: the VMM runs in host tests and inside MakepadOS's JIT host.
+[dependencies]
+makepad-os-core = { path = "../core", features = ["alloc"] }
+makepad-os-gpu-exec = { path = "../gpu_exec" }
+makepad-os-net = { path = "../net" }
+
+[dev-dependencies]
+# The test backend that clones files on a real volume.
+makepad-os-fs-mpfs = { path = "../drivers/fs/fs_mpfs" }
+# The guest side of the emulated network controller.
+makepad-os-driver-intel-nic = { path = "../drivers/net/intel_nic" }

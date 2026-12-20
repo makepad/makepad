@@ -1,0 +1,13 @@
+[package]
+name = "makepad-os-driver-usb-printer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS USB printers: IPP-over-USB and raw printer class"
+publish = false
+
+[lib]
+name = "usb_printer"
+
+[dependencies]
+makepad-os-core = { path = "../../../core" }

@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "makepad-os-apple-img"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Offline MakepadOS Apple Silicon payload and device tree tool"
+publish = false
+
+[[bin]]
+name = "apple-img"
+path = "src/main.rs"
+
+[dependencies]
+makepad-os-apple-core = { path = "../../platforms/apple/core" }
+makepad-os-core = { path = "../../core", features = ["alloc"] }
+makepad-os-driver-wireless = { path = "../../drivers/net/wireless" }
+makepad-os-apple-installer = { path = "../../platforms/apple/installer", default-features = false }
+makepad-fast-inflate = { path = "../../../libs/fast_inflate" }

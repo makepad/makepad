@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "makepad-os-agx-isa"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Makepad ShaderIr draw and compute compiler for Apple AGX G16G"
+publish = false
+
+[dependencies]
+relax-api = { path = "../../../../libs/relax_api" }
+apple-agx = { package = "makepad-os-driver-apple-agx", path = "../drivers/apple_agx" }
+makepad-shader = { path = "../../../../platform/shader" }
+makepad-os-amd-isa = { path = "../../x86_64/amd_isa" }
+makepad-os-core = { path = "../../../core" }
+makepad-os-gpu-exec = { path = "../../../gpu_exec" }
+
+[dev-dependencies]
+makepad-script = { path = "../../../../platform/script" }

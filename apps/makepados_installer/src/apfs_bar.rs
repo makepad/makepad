@@ -1,6 +1,6 @@
 //! `ApfsBarView`: the internal APFS container as one proportional,
 //! segmented bar with a one-line legend. The booted macOS group and its
-//! system support volumes are drawn as one locked "safe" segment, MakepadOS
+//! system support volumes are drawn as one locked segment, MakepadOS
 //! mint (with the space a planned boot stub and Store will take) and free
 //! space as the recessed track. Every non-empty segment keeps a visible sliver
 //! (`MIN_SLIVER`) so a 128 MiB volume beside 250 GiB still shows.
@@ -110,10 +110,9 @@ pub fn segments_from_container_with_allocated(
         };
         sums[k] += v.used;
     }
-    let mp_label = if allocated > 0 && planned == 0 { "MakepadOS (ready)" } else { "MakepadOS" };
     let mut out = vec![
-        BarSegment { label: format!("{} (safe)", boot.name), kind: SegmentKind::LockedMacos, bytes: sums[0], locked: true },
-        BarSegment { label: mp_label.into(), kind: SegmentKind::MakepadOs, bytes: sums[1] + planned + allocated, locked: false },
+        BarSegment { label: boot.name.clone(), kind: SegmentKind::LockedMacos, bytes: sums[0], locked: true },
+        BarSegment { label: "MakepadOS".into(), kind: SegmentKind::MakepadOs, bytes: sums[1] + planned + allocated, locked: false },
     ];
     if sums[2] > 0 {
         out.push(BarSegment { label: "Other".into(), kind: SegmentKind::Other, bytes: sums[2], locked: false });
@@ -234,7 +233,7 @@ impl Widget for ApfsBarView {
         let (x0, y0) = (rect.pos.x.floor(), rect.pos.y.floor());
         let width = rect.size.x.floor();
         if self.segments.is_empty() {
-            self.draw_muted.draw_abs(cx, dvec2(x0, y0 + 4.0), "Scanning the internal APFS container…");
+            self.draw_muted.draw_abs(cx, dvec2(x0, y0 + 4.0), "Reading this Mac's disk…");
             return DrawStep::done();
         }
         let bar = Rect { pos: dvec2(x0, y0), size: dvec2(width, BAR_HEIGHT) };
@@ -311,6 +310,6 @@ mod tests {
         let ready = segments_from_container_with_allocated(&c, &host.boot_volume, 0, 128 << 30);
         assert_eq!(bytes(&ready, SegmentKind::MakepadOs), (128 << 20) + (128 << 30));
         assert_eq!(bytes(&ready, SegmentKind::Free), bytes(&segs, SegmentKind::Free));
-        assert!(ready.iter().any(|s| s.label == "MakepadOS (ready)"));
+        assert_eq!(ready.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["Macintosh HD", "MakepadOS", "Free"]);
     }
 }

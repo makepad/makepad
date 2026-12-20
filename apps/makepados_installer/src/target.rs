@@ -1,17 +1,22 @@
 //! The installer's hardware targets (the switcher at the top of the window)
-//! and the Rigol sub-modes. Each target says what it installs from and how.
+//! and what a USB stick is made for. Each target says what it installs from and how.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InstallerTarget {
     #[default]
     AppleSilicon,
+    /// Bootable removable media made on this computer.
+    UsbStick,
+    X86Pc,
     RigolDho,
-    X86Nvidia,
+    VmImage,
+    RaspberryPi5,
 }
 
 impl InstallerTarget {
     /// In the switcher's order.
-    pub const ALL: [InstallerTarget; 3] = [InstallerTarget::AppleSilicon, InstallerTarget::RigolDho, InstallerTarget::X86Nvidia];
+    pub const ALL: [InstallerTarget; 6] =
+        [Self::AppleSilicon, Self::UsbStick, Self::X86Pc, Self::RigolDho, Self::VmImage, Self::RaspberryPi5];
 
     pub fn index(self) -> usize {
         Self::ALL.iter().position(|t| *t == self).unwrap_or(0)
@@ -24,8 +29,11 @@ impl InstallerTarget {
     pub fn label(self) -> &'static str {
         match self {
             InstallerTarget::AppleSilicon => "Apple Silicon Mac",
-            InstallerTarget::RigolDho => "Rigol DHO800/900",
-            InstallerTarget::X86Nvidia => "x86-64 / NVIDIA",
+            InstallerTarget::UsbStick => "USB Stick",
+            InstallerTarget::X86Pc => "x86-64 PC",
+            InstallerTarget::RigolDho => "Rigol DHO",
+            InstallerTarget::VmImage => "MakepadOS VM / USB Image",
+            InstallerTarget::RaspberryPi5 => "Raspberry Pi 5",
         }
     }
 
@@ -33,35 +41,39 @@ impl InstallerTarget {
     pub fn subtitle(self) -> &'static str {
         match self {
             InstallerTarget::AppleSilicon => "This Mac",
-            InstallerTarget::RigolDho => "Rigol DHO800 / DHO900 oscilloscope · signed .mkp-dho900 package · stock firmware kept",
-            InstallerTarget::X86Nvidia => "x86-64 PC with an NVIDIA GPU · UEFI USB stick or ESP · signed .mkp-* bundle",
+            InstallerTarget::UsbStick => "Make a bootable USB stick",
+            InstallerTarget::X86Pc => "This PC, beside Windows or Linux",
+            InstallerTarget::RigolDho => "Rigol DHO800 / DHO900 oscilloscope",
+            InstallerTarget::VmImage => "MakepadOS VM / USB Image",
+            InstallerTarget::RaspberryPi5 => "Raspberry Pi 5 SD card or tryboot kit",
         }
     }
 
-    /// The signed release package this target installs from (`None`: this Mac's stage-1 folder).
+    /// The signed release package this target installs from (`None`: this Mac's stage-1
+    /// folder, or the stick's own choice of device).
     pub fn package_extension(self) -> Option<&'static str> {
         match self {
-            InstallerTarget::AppleSilicon => None,
+            InstallerTarget::AppleSilicon | InstallerTarget::UsbStick | InstallerTarget::VmImage | InstallerTarget::RaspberryPi5 => None,
             InstallerTarget::RigolDho => Some(dho900_pkg::pkg::EXTENSION),
-            InstallerTarget::X86Nvidia => Some("mkp-x86"),
+            InstallerTarget::X86Pc => Some("mkp-x86"),
         }
     }
 }
 
-/// The Rigol panel's three ways in.
+/// What a USB stick is made for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RigolMode {
+pub enum UsbKind {
     #[default]
-    UsbStick,
-    Ethernet,
-    LiveHotReload,
+    X86Pc,
+    RigolDho,
+    RaspberryPi5,
 }
 
-impl RigolMode {
-    pub const ALL: [RigolMode; 3] = [RigolMode::UsbStick, RigolMode::Ethernet, RigolMode::LiveHotReload];
+impl UsbKind {
+    pub const ALL: [UsbKind; 3] = [Self::X86Pc, Self::RigolDho, Self::RaspberryPi5];
 
     pub fn index(self) -> usize {
-        Self::ALL.iter().position(|m| *m == self).unwrap_or(0)
+        Self::ALL.iter().position(|k| *k == self).unwrap_or(0)
     }
 
     pub fn from_index(i: usize) -> Self {
@@ -70,9 +82,9 @@ impl RigolMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            RigolMode::UsbStick => "USB Stick",
-            RigolMode::Ethernet => "Ethernet Install",
-            RigolMode::LiveHotReload => "Live Hot-Reload & AI",
+            UsbKind::X86Pc => "x86-64 PC",
+            UsbKind::RigolDho => "Rigol DHO800/900",
+            UsbKind::RaspberryPi5 => "Raspberry Pi 5 SD",
         }
     }
 }
@@ -91,10 +103,13 @@ mod tests {
         assert_eq!(InstallerTarget::RigolDho.package_extension(), Some("mkp-dho900"));
         assert_eq!(InstallerTarget::AppleSilicon.package_extension(), None);
         let labels: Vec<_> = InstallerTarget::ALL.iter().map(|t| t.label()).collect();
-        assert_eq!(labels, ["Apple Silicon Mac", "Rigol DHO800/900", "x86-64 / NVIDIA"]);
-        for (i, m) in RigolMode::ALL.into_iter().enumerate() {
-            assert_eq!((m.index(), RigolMode::from_index(i)), (i, m));
+        assert_eq!(labels, ["Apple Silicon Mac", "USB Stick", "x86-64 PC", "Rigol DHO", "MakepadOS VM / USB Image", "Raspberry Pi 5"]);
+        assert_eq!(InstallerTarget::RaspberryPi5.subtitle(), "Raspberry Pi 5 SD card or tryboot kit");
+        assert_eq!(InstallerTarget::RaspberryPi5.package_extension(), None);
+        assert_eq!(InstallerTarget::UsbStick.package_extension(), None, "a stick takes its device's own files");
+        for (i, k) in UsbKind::ALL.into_iter().enumerate() {
+            assert_eq!((k.index(), UsbKind::from_index(i)), (i, k));
         }
-        assert_eq!(RigolMode::ALL.map(RigolMode::label), ["USB Stick", "Ethernet Install", "Live Hot-Reload & AI"]);
+        assert_eq!(UsbKind::ALL.map(UsbKind::label), ["x86-64 PC", "Rigol DHO800/900", "Raspberry Pi 5 SD"]);
     }
 }

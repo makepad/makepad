@@ -1,0 +1,10 @@
+[package]
+name = "makepad-os-abi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Shared MakepadOS kernel and host ABI"
+publish = false
+
+[features]
+alloc = []

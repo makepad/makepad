@@ -1,0 +1,694 @@
+//! A copy-on-write disk: a read-only base and a private delta that takes every write.
+//!
+//! [`CowDisk`] never writes its base. The first write to a block copies what the write leaves
+//! of it into a free slot of the delta and then points the index at the slot, so a failed or
+//! refused write leaves the old block readable. Dropping the index ([`CowDisk::reset`]) is the
+//! whole way back to the base image.
+//!
+//! The index is sparse: a tree of 512-entry leaves, one entry per block, present only where the
+//! guest wrote. Its size follows the dirty data (8 bytes per block), never the disk. Larger
+//! blocks make it smaller and copy more on a small write.
+//!
+//! [`BlockBackend::save_state`] writes the index as runs. The delta's bytes are not in it: the
+//! host freezes the delta beside the guest's RAM and gives each clone a private view, for
+//! which a clone of a [`RamDelta`], a clone of a file or a further `CowDisk` over it all serve.
+//! An `Arc<Mutex<RamDelta>>` as the delta leaves the host a handle to clone it by.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::snapshot::{save_count, SaveState, SnapError, StateReader};
+use crate::virtio_blk::BlockBackend;
+
+pub const BLOCK_4K: u32 = 4096;
+pub const BLOCK_64K: u32 = 65536;
+
+const LEAF: usize = 512;
+/// Index entries: the base's block, zeros, or the delta slot `entry - SLOT`.
+const BASE: u64 = 0;
+const ZERO: u64 = 1;
+const SLOT: u64 = 2;
+
+/// Which delta slots hold a block. The lowest free one is always next, so the same index
+/// gives the same allocations in the machine that saved it and in every clone.
+#[derive(Default)]
+struct Slots {
+    words: Vec<u64>,
+    /// No word before this one has a free bit.
+    first_free: usize,
+    used: u64,
+}
+
+impl Slots {
+    /// Claims `slot`; `false` if it is taken.
+    fn claim(&mut self, slot: u64) -> bool {
+        let (word, bit) = ((slot / 64) as usize, 1 << (slot % 64));
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        let free = self.words[word] & bit == 0;
+        self.words[word] |= bit;
+        self.used += u64::from(free);
+        free
+    }
+
+    fn take(&mut self, capacity: u64) -> Option<u64> {
+        while self.words.get(self.first_free).is_some_and(|&word| word == u64::MAX) {
+            self.first_free += 1;
+        }
+        let word = self.words.get(self.first_free).copied().unwrap_or(0);
+        let slot = self.first_free as u64 * 64 + u64::from(word.trailing_ones());
+        (slot < capacity && self.claim(slot)).then_some(slot)
+    }
+
+    fn release(&mut self, slot: u64) {
+        let word = (slot / 64) as usize;
+        self.words[word] &= !(1 << (slot % 64));
+        self.first_free = self.first_free.min(word);
+        self.used -= 1;
+    }
+}
+
+pub struct CowDisk<B, D> {
+    base: B,
+    delta: D,
+    len: u64,
+    shift: u32,
+    index: BTreeMap<u64, Box<[u64; LEAF]>>,
+    slots: Slots,
+    full: bool,
+    /// One block, for a write that covers only part of it.
+    scratch: Vec<u8>,
+}
+
+/// A stretch of blocks with one source: consecutive in the base, zeros, or consecutive slots.
+#[derive(Clone, Copy)]
+struct Run {
+    block: u64,
+    count: u64,
+    entry: u64,
+}
+
+impl Run {
+    /// Whether `entry` at the block after this run continues it.
+    fn continues(&self, entry: u64) -> bool {
+        entry == if self.entry >= SLOT { self.entry + self.count } else { self.entry }
+    }
+}
+
+impl<B: BlockBackend, D: BlockBackend> CowDisk<B, D> {
+    /// `block_size` is [`BLOCK_4K`], [`BLOCK_64K`] or another power of two from 512 bytes.
+    /// `None` for any other size. The delta's length is the most the overlay can hold.
+    pub fn new(base: B, delta: D, block_size: u32) -> Option<Self> {
+        if !block_size.is_power_of_two() || block_size < 512 {
+            return None;
+        }
+        Some(Self {
+            len: base.len(), base, delta, shift: block_size.trailing_zeros(),
+            index: BTreeMap::new(), slots: Slots::default(), full: false, scratch: vec![0; block_size as usize],
+        })
+    }
+
+    /// Forgets every write: the disk is the base image again.
+    pub fn reset(&mut self) -> bool {
+        self.index.clear();
+        let end = (self.slots.words.len() as u64 * 64).min(self.capacity()) << self.shift;
+        self.slots = Slots::default();
+        self.full = false;
+        self.delta.discard(0, end)
+    }
+
+    /// Bytes of the delta in use.
+    pub fn dirty_bytes(&self) -> u64 {
+        self.slots.used << self.shift
+    }
+
+    pub fn delta(&self) -> &D {
+        &self.delta
+    }
+
+    fn capacity(&self) -> u64 {
+        self.delta.len() >> self.shift
+    }
+
+    fn entry(&self, block: u64) -> u64 {
+        self.index.get(&(block / LEAF as u64)).map_or(BASE, |leaf| leaf[(block % LEAF as u64) as usize])
+    }
+
+    fn set(&mut self, block: u64, entry: u64) {
+        self.index.entry(block / LEAF as u64).or_insert_with(|| Box::new([BASE; LEAF]))[(block % LEAF as u64) as usize] = entry;
+    }
+
+    fn contains(&self, offset: u64, len: u64) -> bool {
+        offset.checked_add(len).is_some_and(|end| end <= self.len)
+    }
+
+    /// The blocks wholly inside `offset..end`. The disk's last block may be short.
+    fn whole_blocks(&self, offset: u64, end: u64) -> std::ops::Range<u64> {
+        let last = if end == self.len { end.div_ceil(1 << self.shift) } else { end >> self.shift };
+        offset.div_ceil(1 << self.shift)..last
+    }
+
+    /// Writes `data`, whole blocks from `block` on, to runs of consecutive slots. Blocks that
+    /// have a slot keep it. An unmapped block is mapped only once its slot holds the data.
+    fn write_blocks(&mut self, mut block: u64, mut data: &[u8]) -> bool {
+        while !data.is_empty() {
+            let mut run: Option<Run> = None;
+            let mut fresh = Vec::new();
+            for next in block..block + (data.len() as u64).div_ceil(1 << self.shift) {
+                let mut entry = self.entry(next);
+                let mapped = entry >= SLOT;
+                if !mapped {
+                    let Some(slot) = self.slots.take(self.capacity()) else {
+                        self.full = true;
+                        break;
+                    };
+                    entry = SLOT + slot;
+                }
+                let continues = match &mut run {
+                    None => {
+                        run = Some(Run { block: next, count: 1, entry });
+                        true
+                    }
+                    Some(run) if run.continues(entry) => {
+                        run.count += 1;
+                        true
+                    }
+                    Some(_) => false,
+                };
+                if !continues {
+                    if !mapped {
+                        self.slots.release(entry - SLOT);
+                    }
+                    break;
+                }
+                if !mapped {
+                    fresh.push((next, entry));
+                }
+            }
+            let Some(run) = run else { return false };
+            let (now, rest) = data.split_at(((run.count << self.shift) as usize).min(data.len()));
+            if !self.delta.write_at((run.entry - SLOT) << self.shift, now) {
+                self.full = self.delta.is_full();
+                for (_, entry) in fresh {
+                    self.slots.release(entry - SLOT);
+                }
+                return false;
+            }
+            for (next, entry) in fresh {
+                self.set(next, entry);
+            }
+            block += run.count;
+            data = rest;
+        }
+        true
+    }
+
+    /// Writes part of one block.
+    fn write_part(&mut self, offset: u64, data: &[u8]) -> bool {
+        let block = offset >> self.shift;
+        let within = offset - (block << self.shift);
+        let entry = self.entry(block);
+        if entry >= SLOT {
+            let ok = self.delta.write_at(((entry - SLOT) << self.shift) + within, data);
+            self.full = !ok && self.delta.is_full();
+            return ok;
+        }
+        let mut merged = std::mem::take(&mut self.scratch);
+        merged.fill(0);
+        let start = block << self.shift;
+        let valid = (self.len - start).min(1 << self.shift) as usize;
+        let ok = entry == ZERO || self.base.read_at(start, &mut merged[..valid]);
+        let ok = ok && {
+            merged[within as usize..within as usize + data.len()].copy_from_slice(data);
+            self.write_blocks(block, &merged)
+        };
+        self.scratch = merged;
+        ok
+    }
+
+    /// Splits `offset..offset + len` into the part before the first whole block, the whole
+    /// blocks and the rest; each is a byte count.
+    fn split(&self, offset: u64, len: u64) -> (u64, u64, u64) {
+        let whole = self.whole_blocks(offset, offset + len);
+        if whole.is_empty() {
+            let head = ((((offset >> self.shift) + 1) << self.shift) - offset).min(len);
+            return (head, 0, len - head);
+        }
+        let head = (whole.start << self.shift) - offset;
+        let body = ((whole.end - whole.start) << self.shift).min(len - head);
+        (head, body, len - head - body)
+    }
+
+    fn runs(&self) -> Vec<Run> {
+        let mut runs: Vec<Run> = Vec::new();
+        for (leaf, entries) in &self.index {
+            for (i, &entry) in entries.iter().enumerate().filter(|(_, &entry)| entry != BASE) {
+                let block = leaf * LEAF as u64 + i as u64;
+                match runs.last_mut() {
+                    Some(run) if run.block + run.count == block && run.continues(entry) => run.count += 1,
+                    _ => runs.push(Run { block, count: 1, entry }),
+                }
+            }
+        }
+        runs
+    }
+}
+
+impl<B: BlockBackend, D: BlockBackend> BlockBackend for CowDisk<B, D> {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> bool {
+        if !self.contains(offset, buf.len() as u64) {
+            return false;
+        }
+        while !buf.is_empty() {
+            let end = offset + buf.len() as u64;
+            let block = offset >> self.shift;
+            let mut run = Run { block, count: 1, entry: self.entry(block) };
+            while (block + run.count) << self.shift < end && run.continues(self.entry(block + run.count)) {
+                run.count += 1;
+            }
+            let n = (((block + run.count) << self.shift).min(end) - offset) as usize;
+            let (now, rest) = buf.split_at_mut(n);
+            let ok = match run.entry {
+                BASE => self.base.read_at(offset, now),
+                ZERO => {
+                    now.fill(0);
+                    true
+                }
+                slot => self.delta.read_at(((slot - SLOT) << self.shift) + (offset - (block << self.shift)), now),
+            };
+            if !ok {
+                return false;
+            }
+            offset += n as u64;
+            buf = rest;
+        }
+        true
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> bool {
+        self.full = false;
+        if !self.contains(offset, data.len() as u64) {
+            return false;
+        }
+        let (head, body, tail) = self.split(offset, data.len() as u64);
+        let (first, rest) = data.split_at(head as usize);
+        let (blocks, last) = rest.split_at(body as usize);
+        (head == 0 || self.write_part(offset, first))
+            && (body == 0 || self.write_blocks((offset + head) >> self.shift, blocks))
+            && (tail == 0 || self.write_part(offset + head + body, last))
+    }
+
+    fn flush(&mut self) -> bool {
+        self.delta.flush()
+    }
+
+    fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// Frees the slots of whole blocks. Blocks the guest never wrote stay the base's, so
+    /// trimming a large empty volume costs nothing.
+    fn discard(&mut self, offset: u64, len: u64) -> bool {
+        if !self.contains(offset, len) {
+            return false;
+        }
+        let blocks = self.whole_blocks(offset, offset + len);
+        if blocks.is_empty() {
+            return true;
+        }
+        let mut freed = Vec::new();
+        for (leaf, entries) in self.index.range_mut(blocks.start / LEAF as u64..=(blocks.end - 1) / LEAF as u64) {
+            for (i, entry) in entries.iter_mut().enumerate() {
+                if *entry >= SLOT && blocks.contains(&(leaf * LEAF as u64 + i as u64)) {
+                    freed.push(*entry - SLOT);
+                    *entry = ZERO;
+                }
+            }
+        }
+        let mut ok = true;
+        for slot in freed {
+            self.slots.release(slot);
+            ok &= self.delta.discard(slot << self.shift, 1 << self.shift);
+        }
+        ok
+    }
+
+    fn write_zeroes(&mut self, offset: u64, len: u64) -> bool {
+        self.full = false;
+        if !self.contains(offset, len) {
+            return false;
+        }
+        let (head, body, tail) = self.split(offset, len);
+        let zeros = vec![0; head.max(tail) as usize];
+        if (head != 0 && !self.write_part(offset, &zeros[..head as usize]))
+            || (tail != 0 && !self.write_part(offset + head + body, &zeros[..tail as usize])) {
+            return false;
+        }
+        let first = (offset + head) >> self.shift;
+        for block in first..first + body.div_ceil(1 << self.shift) {
+            let entry = self.entry(block);
+            self.set(block, ZERO);
+            if entry >= SLOT {
+                self.slots.release(entry - SLOT);
+                self.delta.discard((entry - SLOT) << self.shift, 1 << self.shift);
+            }
+        }
+        true
+    }
+
+    fn save_state(&self, out: &mut Vec<u8>) -> Result<(), SnapError> {
+        true.save(out)?;
+        self.len.save(out)?;
+        self.shift.save(out)?;
+        let runs = self.runs();
+        save_count(out, runs.len())?;
+        for run in runs {
+            run.block.save(out)?;
+            run.count.save(out)?;
+            run.entry.save(out)?;
+        }
+        self.delta.save_state(out)?;
+        self.base.save_state(out)
+    }
+
+    fn load_state(&mut self, r: &mut StateReader<'_>) -> Result<(), SnapError> {
+        if !r.read::<bool>()? {
+            // The saved disk had no overlay here. This one adds a private, still empty layer.
+            return if self.index.is_empty() { Ok(()) } else { Err(SnapError::Layout) };
+        }
+        if r.read::<u64>()? != self.len || r.read::<u32>()? != self.shift {
+            return Err(SnapError::Layout);
+        }
+        self.index.clear();
+        self.slots = Slots::default();
+        let blocks = self.len.div_ceil(1 << self.shift);
+        let mut next = 0;
+        for _ in 0..r.count(usize::MAX)? {
+            let run = Run { block: r.read()?, count: r.read()?, entry: r.read()? };
+            let end = run.block.checked_add(run.count).filter(|&end| run.count != 0 && run.block >= next && end <= blocks);
+            next = end.ok_or(SnapError::Invalid)?;
+            if run.entry == BASE {
+                return Err(SnapError::Invalid);
+            }
+            let slots = run.entry >= SLOT;
+            if slots && (run.entry - SLOT).checked_add(run.count).is_none_or(|end| end > self.capacity()) {
+                return Err(SnapError::Layout);
+            }
+            for i in 0..run.count {
+                if slots && !self.slots.claim(run.entry - SLOT + i) {
+                    return Err(SnapError::Invalid);
+                }
+                self.set(run.block + i, if slots { run.entry + i } else { run.entry });
+            }
+        }
+        self.delta.load_state(r)?;
+        self.base.load_state(r)
+    }
+}
+
+/// A delta in host memory. It takes memory only for chunks written, gives it back on discard,
+/// and a clone shares every chunk until either side writes it.
+#[derive(Clone, Default)]
+pub struct RamDelta {
+    chunks: Vec<Option<Arc<Vec<u8>>>>,
+    len: u64,
+    full: bool,
+}
+
+/// The unit it shares and frees in: no larger than the smallest block size in common use.
+const CHUNK: usize = BLOCK_4K as usize;
+
+impl RamDelta {
+    /// `len` is the most it may hold.
+    pub fn new(len: u64) -> Self {
+        Self { len, ..Self::default() }
+    }
+
+    /// Host memory the chunks take, shared ones included.
+    pub fn resident_bytes(&self) -> u64 {
+        self.chunks.iter().flatten().count() as u64 * CHUNK as u64
+    }
+
+    fn contains(&self, offset: u64, len: usize) -> bool {
+        offset.checked_add(len as u64).is_some_and(|end| end <= self.len)
+    }
+
+    /// A chunk this delta alone owns, or `None` when the host has no memory for it.
+    fn chunk_mut(&mut self, index: usize) -> Option<&mut Vec<u8>> {
+        if index >= self.chunks.len() {
+            self.chunks.try_reserve(index + 1 - self.chunks.len()).ok()?;
+            self.chunks.resize(index + 1, None);
+        }
+        let chunk = &mut self.chunks[index];
+        if chunk.as_mut().is_none_or(|bytes| Arc::get_mut(bytes).is_none()) {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(CHUNK).ok()?;
+            match chunk {
+                Some(shared) => bytes.extend_from_slice(shared),
+                None => bytes.resize(CHUNK, 0),
+            }
+            *chunk = Some(Arc::new(bytes));
+        }
+        Arc::get_mut(chunk.as_mut()?)
+    }
+}
+
+impl BlockBackend for RamDelta {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> bool {
+        if !self.contains(offset, buf.len()) {
+            return false;
+        }
+        let (mut at, mut rest) = (offset as usize, buf);
+        while !rest.is_empty() {
+            let within = at % CHUNK;
+            let (now, later) = rest.split_at_mut((CHUNK - within).min(rest.len()));
+            match self.chunks.get(at / CHUNK).and_then(Option::as_ref) {
+                Some(bytes) => now.copy_from_slice(&bytes[within..within + now.len()]),
+                None => now.fill(0),
+            }
+            at += now.len();
+            rest = later;
+        }
+        true
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> bool {
+        self.full = false;
+        if !self.contains(offset, data.len()) {
+            return false;
+        }
+        let (mut at, mut rest) = (offset as usize, data);
+        while !rest.is_empty() {
+            let within = at % CHUNK;
+            let (now, later) = rest.split_at((CHUNK - within).min(rest.len()));
+            let Some(bytes) = self.chunk_mut(at / CHUNK) else {
+                self.full = true;
+                return false;
+            };
+            bytes[within..within + now.len()].copy_from_slice(now);
+            at += now.len();
+            rest = later;
+        }
+        true
+    }
+
+    fn is_full(&self) -> bool {
+        self.full
+    }
+
+    fn discard(&mut self, offset: u64, len: u64) -> bool {
+        if !self.contains(offset, usize::try_from(len).unwrap_or(usize::MAX)) {
+            return false;
+        }
+        let first = offset.div_ceil(CHUNK as u64) as usize;
+        let end = (((offset + len) / CHUNK as u64) as usize).min(self.chunks.len());
+        if first < end {
+            self.chunks[first..end].fill(None);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtio_blk::VecBlockBackend;
+
+    const B: u64 = BLOCK_4K as u64;
+
+    fn pattern(len: usize, seed: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 7 + i / 251 + seed) % 256) as u8).collect()
+    }
+
+    fn read(disk: &mut impl BlockBackend, offset: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0xEE; len];
+        assert!(disk.read_at(offset, &mut out), "read {len} at {offset}");
+        out
+    }
+
+    /// A base that refuses writes, so a test fails if the overlay ever tries one.
+    struct Golden(Vec<u8>);
+
+    impl BlockBackend for Golden {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> bool {
+            buf.copy_from_slice(&self.0[offset as usize..offset as usize + buf.len()]);
+            true
+        }
+        fn write_at(&mut self, _: u64, _: &[u8]) -> bool {
+            panic!("the base is read-only")
+        }
+        fn discard(&mut self, _: u64, _: u64) -> bool {
+            panic!("the base is read-only")
+        }
+    }
+
+    #[test]
+    fn overlay_matches_a_flat_disk_under_mixed_operations() {
+        // The last block is short: the disk ends inside it.
+        let len = 70 * B + 512;
+        for block in [BLOCK_4K, BLOCK_64K] {
+            let mut flat = pattern(len as usize, 3);
+            let mut disk = CowDisk::new(Golden(flat.clone()), RamDelta::new(1 << 30), block).unwrap();
+            let mut random = 0x9E37_79B9_7F4A_7C15u64;
+            for step in 0..400usize {
+                random = random.wrapping_mul(0xD134_2543_DE82_EF95).wrapping_add(1);
+                let offset = (random >> 20) % (len / 512) * 512;
+                let n = (((random >> 40) % 40 + 1) * 512).min(len - offset);
+                let range = offset as usize..(offset + n) as usize;
+                match step % 5 {
+                    4 => {
+                        assert!(disk.write_zeroes(offset, n));
+                        flat[range].fill(0);
+                    }
+                    3 => {
+                        assert!(disk.discard(offset, n));
+                        // A discarded range reads zeros or its last data: accept what it is.
+                        let now = read(&mut disk, offset, n as usize);
+                        for (old, new) in flat[range].iter_mut().zip(now) {
+                            assert!(new == *old || new == 0);
+                            *old = new;
+                        }
+                    }
+                    _ => {
+                        let data = pattern(n as usize, step);
+                        assert!(disk.write_at(offset, &data));
+                        flat[range].copy_from_slice(&data);
+                    }
+                }
+            }
+            assert_eq!(read(&mut disk, 0, len as usize), flat, "block size {block}");
+            assert!(!disk.write_at(len - 511, &[0; 512]) && !disk.read_at(len, &mut [0]) && !disk.is_full());
+            assert!(disk.reset());
+            assert_eq!(read(&mut disk, 0, len as usize), pattern(len as usize, 3), "reset is the base");
+            assert_eq!((disk.dirty_bytes(), disk.delta().resident_bytes()), (0, 0));
+        }
+        assert!(CowDisk::new(Golden(vec![]), RamDelta::new(0), 3000).is_none());
+    }
+
+    #[test]
+    fn sequential_writes_reach_the_delta_as_one_run() {
+        struct Counting(VecBlockBackend, u32);
+        impl BlockBackend for Counting {
+            fn len(&self) -> u64 { self.0.len() }
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> bool { self.1 += 1; self.0.read_at(offset, buf) }
+            fn write_at(&mut self, offset: u64, data: &[u8]) -> bool { self.1 += 1; self.0.write_at(offset, data) }
+        }
+        let mut disk = CowDisk::new(Golden(vec![1; 64 * B as usize]), Counting(VecBlockBackend::new(vec![0; 64 * B as usize]), 0), BLOCK_4K).unwrap();
+        let data = pattern(32 * B as usize, 1);
+        assert!(disk.write_at(8 * B, &data));
+        assert_eq!(read(&mut disk, 8 * B, data.len()), data);
+        assert!(disk.write_at(8 * B, &data), "rewritten in place");
+        assert_eq!(disk.delta().1, 3);
+        assert_eq!(disk.dirty_bytes(), 32 * B);
+    }
+
+    #[test]
+    fn full_delta_refuses_the_write_and_keeps_every_block() {
+        let base = pattern(8 * B as usize, 9);
+        let mut disk = CowDisk::new(Golden(base.clone()), RamDelta::new(2 * B), BLOCK_4K).unwrap();
+        assert!(disk.write_at(0, &[7; 2 * BLOCK_4K as usize]));
+        assert!(!disk.write_at(4 * B + 512, &[8; 512]));
+        assert!(disk.is_full());
+        assert_eq!(read(&mut disk, 2 * B, 6 * B as usize), base[2 * B as usize..], "nothing lost");
+        assert!(disk.write_at(512, &[9; 512]), "a block with a slot still takes writes");
+        assert!(!disk.is_full());
+        // Trimming a block makes room again.
+        assert!(disk.discard(0, B));
+        assert!(disk.write_at(4 * B, &[8; BLOCK_4K as usize]));
+        assert_eq!(read(&mut disk, 0, 1), [0]);
+        assert_eq!(read(&mut disk, 4 * B, 1), [8]);
+
+        // A delta that fails mid-life: the block still reads as the base has it.
+        struct Broken;
+        impl BlockBackend for Broken {
+            fn len(&self) -> u64 { 1 << 20 }
+            fn read_at(&mut self, _: u64, _: &mut [u8]) -> bool { false }
+            fn write_at(&mut self, _: u64, _: &[u8]) -> bool { false }
+        }
+        let mut disk = CowDisk::new(Golden(base.clone()), Broken, BLOCK_4K).unwrap();
+        assert!(!disk.write_at(0, &[1; BLOCK_4K as usize]) && !disk.is_full());
+        assert_eq!((read(&mut disk, 0, base.len()), disk.dirty_bytes()), (base, 0));
+    }
+
+    #[test]
+    fn saved_index_restores_exactly_and_clones_diverge() {
+        let base = pattern(2048 * B as usize, 5);
+        let mut disk = CowDisk::new(Golden(base.clone()), RamDelta::new(1 << 30), BLOCK_4K).unwrap();
+        for (offset, byte) in [(3 * B, 1), (700 * B + 512, 2), (4 * B, 3), (2047 * B, 4)] {
+            assert!(disk.write_at(offset, &vec![byte; 1024]));
+        }
+        assert!(disk.write_zeroes(1000 * B, 600 * B) && disk.discard(4 * B, B));
+        let mut saved = Vec::new();
+        disk.save_state(&mut saved).unwrap();
+        assert!(saved.len() < 256, "runs, not blocks: {} bytes", saved.len());
+        let image = read(&mut disk, 0, base.len());
+        let restore = |bytes: &[u8], delta: RamDelta| {
+            let mut disk = CowDisk::new(Golden(base.clone()), delta, BLOCK_4K).unwrap();
+            let mut r = StateReader::new(bytes);
+            disk.load_state(&mut r)?;
+            r.finish().map(|()| disk)
+        };
+        let mut a = restore(&saved, disk.delta().clone()).unwrap();
+        let mut again = Vec::new();
+        a.save_state(&mut again).unwrap();
+        assert_eq!(again, saved);
+        assert_eq!(read(&mut a, 0, base.len()), image);
+        // Both allocate the same slot next, and neither sees the other's write.
+        assert!(a.write_at(9 * B, &[0xAA; 512]) && disk.write_at(9 * B, &[0xBB; 512]));
+        assert_eq!(a.entry(9), disk.entry(9));
+        assert_eq!((read(&mut a, 9 * B, 1), read(&mut disk, 9 * B, 1)), (vec![0xAA], vec![0xBB]));
+
+        // A second overlay over the frozen delta is a private view too.
+        let frozen = restore(&saved, disk.delta().clone()).unwrap().delta;
+        let view = CowDisk::new(frozen, RamDelta::new(1 << 30), BLOCK_4K).unwrap();
+        let mut nested = CowDisk::new(Golden(base.clone()), view, BLOCK_4K).unwrap();
+        nested.load_state(&mut StateReader::new(&saved)).unwrap();
+        assert_eq!(read(&mut nested, 700 * B, 1024), image[700 * B as usize..][..1024]);
+
+        for n in 0..saved.len() {
+            assert!(restore(&saved[..n], RamDelta::new(1 << 30)).is_err(), "prefix {n}");
+        }
+        let edit = |at: usize, byte: u8| {
+            let mut bad = saved.clone();
+            bad[at] ^= byte;
+            restore(&bad, RamDelta::new(1 << 30)).err()
+        };
+        // Length, block size, then the first run: block, count and entry.
+        assert_eq!([edit(1, 1), edit(9, 1)], [Some(SnapError::Layout); 2]);
+        assert_eq!([edit(17 + 7, 0x80), edit(25, 1), edit(33 + 7, 0x80)], [Some(SnapError::Invalid), Some(SnapError::Invalid), Some(SnapError::Layout)]);
+        assert_eq!(restore(&saved, RamDelta::new(B)).err(), Some(SnapError::Layout), "delta too small");
+        assert_eq!(VecBlockBackend::default().load_state(&mut StateReader::new(&saved)), Err(SnapError::Layout));
+    }
+}

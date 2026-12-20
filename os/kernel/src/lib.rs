@@ -1,0 +1,29 @@
+//! Kernel device support shared by the boot images and their host tests.
+#![cfg_attr(not(test), no_std)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+
+#[path = "dev/usb_class.rs"]
+mod usb_class;
+pub use usb_class::*;
+
+#[cfg(all(test, feature = "gb202-host-rehearsal"))]
+#[path = "dev/gb202_host.rs"]
+mod gb202_host;
+
+#[cfg(all(test, feature = "gb202-fsp-probe"))]
+#[path = "dev/gb202_resources.rs"]
+mod gb202_resources;
+
+#[cfg(test)]
+#[path = "arch/arm64/jit_trace.rs"]
+mod jit_trace;
+#[cfg(test)]
+#[path = "arch/arm64/hv_pal.rs"]
+mod hv_pal;
+pub mod telemetry;
+
+#[cfg(all(target_arch = "aarch64", feature = "board-rk3399"))]
+#[path = "arch/arm64/board/rk3399/devices.rs"]
+pub mod rk3399;

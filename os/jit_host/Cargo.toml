@@ -1,0 +1,266 @@
+# Standalone workspace: MakepadOS's resident JIT image, `makepad-jit`. A Linux x86-64 build of
+# the Relax compiler with the system's own prebuilt std, linked statically at 1 GiB against
+# std_shim instead of a C library. The kernel loads it and calls its entry with the
+# KernelPalTable. Always build from this directory with
+# `cargo build --release --target x86_64-unknown-linux-gnu`, so .cargo/config.toml here applies
+# and build scripts get no target flags.
+[workspace]
+members = ["src/hal_agx", "src/audio_host"]
+default-members = ["."]
+resolver = "2"
+
+[package]
+name = "makepad-os-jit-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS resident JIT image"
+publish = false
+
+# `cfg(makepad_os)`: the MakepadOS image; `cfg(relax)`: the static effect contracts (`makepad check`)
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(relax)'] }
+
+[lib]
+name = "makepad_os_jit_host"
+path = "src/lib.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "makepad-jit"
+path = "src/main.rs"
+required-features = ["relax"]
+test = false
+bench = false
+
+[[test]]
+name = "nv_desklink_input"
+path = "src/hal_nv/remote_input.rs"
+
+[[test]]
+name = "desk_link_config"
+path = "src/app_boot/board_gpu/desktop.rs"
+
+[[test]]
+name = "provided_host"
+path = "src/provided_host.rs"
+required-features = ["relax"]
+
+[features]
+default = ["relax", "gpu-pci", "gpu-mali", "vm-host"]
+gpu-mali = [
+    "dep:makepad-platform",
+    "dep:makepad-os-mali",
+    "dep:makepad-os-mali-midgard",
+    "dep:makepad-os-driver-dho900-fpga",
+    "dep:makepad-os-driver-rk3399-pcie-xdma",
+    "dep:makepad-os-driver-rk3399-display",
+    "dep:makepad-os-driver-dho900-input",
+]
+gpu-apple-agx = ["vm-host", "dep:makepad-os-hal-agx", "dep:apple-agx", "dep:makepad-os-agx-isa"]
+# PCIe AMD/Intel GPU drivers and shader compilers (omitted on ARM64 SoCs like Rigol DHO900).
+gpu-pci = [
+    "vm-host",
+    "dep:makepad-os-amd",
+    "dep:makepad-os-amd-isa",
+    "dep:makepad-os-intel",
+    "dep:makepad-os-intel-isa",
+]
+# The trial-boot health check also runs on boards updated by OTA alone.
+kernel-aot = ["relax-compiler?/cross-backends"]
+vm-host = [
+    "kernel-aot",
+    "dep:makepad-os-apple-core",
+    "makepad-os-driver-usb-hid?/apple-magic",
+    "dep:makepad-os-arm64-softvm",
+    "dep:makepad-os-vmm",
+    "dep:makepad-agent-vm",
+    "dep:makepad-agent-vm-proto",
+]
+# The provided crates (src/provided_host.rs) and their `#[relax_api]` tables come with the JIT
+# only: a static app image (default-features = false) builds them as plain crates.
+relax = [
+    "dep:makepad-os-audio-host",
+    "dep:makepad-os-driver-usb-hid",
+    "dep:makepad-os-fs-common",
+    "dep:makepad-os-fs-part",
+    "dep:makepad-os-fs-exfat",
+    "dep:makepad-os-net",
+    # Domain leases share the source overlay defined in vmm::src_pack_fs.
+    "dep:makepad-os-vmm",
+    "dep:makepad-devhub",
+    "dep:makepad-devhub-conf",
+    "dep:relax-compiler",
+    "dep:makepad-core-util",
+    "dep:relax-api",
+    "relax-api/host-shims",
+    "dep:makepad-live-id",
+    "makepad-live-id/host-shims",
+    "dep:makepad-script",
+    "makepad-script/host-shims",
+    "dep:makepad-script-std",
+    "makepad-script-std/host-shims",
+    "dep:makepad-script-census",
+    "makepad-script-census/host-shims",
+    "dep:makepad-script-compute",
+    "makepad-script-compute/host-shims",
+    "makepad-script-compute/vm",
+    "dep:makepad-cpu-budget",
+    "makepad-cpu-budget/host-shims",
+    "makepad-shader/host-shims",
+    "makepad-hal/host-shims",
+    "dep:relax-boot",
+    "dep:makepad-git",
+    "dep:makepad-fast-inflate",
+    "dep:relax-native-macros",
+    "dep:makepad-run-native-macros",
+]
+# Opt-in software SASS execution for KVM framebuffer tests.
+cpu-gop = ["makepad-os-nv/mock-hw", "dep:makepad-os-desklink", "dep:makepad-lock-free"]
+perf-trace = []
+gb202-nvenc-trial = []
+gb202-m4a-trial = []
+gb202-m4b-trial = []
+# Legacy bring-up / KVM slice-gate harnesses (s1a..s6e, /mali/verify, /amd/verify, /intel/verify).
+selftest = [
+    "vm-host",
+    "gpu-mali",
+    "dep:makepad-draw",
+    "dep:makepad-widgets",
+]
+
+[dependencies]
+makepad-os-vmm = { path = "../vmm", optional = true }
+makepad-os-arm64-softvm = { path = "../arm64_softvm", optional = true }
+makepad-os-net = { path = "../net", optional = true }
+makepad-agent-vm = { path = "../../libs/agent_vm", optional = true }
+makepad-agent-vm-proto = { path = "../../libs/agent_vm_proto", optional = true }
+makepad-devhub = { path = "../../libs/devhub", default-features = false, optional = true }
+makepad-devhub-conf = { path = "../../libs/devhub_conf", optional = true }
+makepad-os-apple-core = { path = "../platforms/apple/core", optional = true }
+makepad-os-core = { path = "../core", features = ["alloc", "boot-font"] }
+makepad-os-std-shim = { path = "../std_shim" }
+makepad-os-driver-usb-hid = { path = "../drivers/usb/usb_hid", default-features = false, optional = true }
+makepad-os-fs-common = { path = "../drivers/fs/fs_common", optional = true }
+makepad-os-fs-part = { path = "../drivers/fs/fs_part", optional = true }
+makepad-os-fs-exfat = { path = "../drivers/fs/fs_exfat", optional = true }
+relax-compiler = { path = "../../libs/relax/compiler", default-features = false, features = ["makepados"], optional = true }
+# SHA-256 on the processor's own instructions (the pool's digests too, through relax-compiler)
+makepad-core-util = { path = "../../libs/core_util", optional = true }
+# ARM Mali-T860 MP4 hardware GPU driver, Midgard VLIW compiler, and Rigol DHO924S drivers.
+makepad-os-mali = { path = "../platforms/rk3399/mali", optional = true }
+makepad-os-mali-midgard = { path = "../platforms/rk3399/mali_midgard", optional = true }
+makepad-os-driver-dho900-fpga = { path = "../platforms/rk3399/drivers/dho900_fpga", optional = true }
+makepad-os-driver-rk3399-pcie-xdma = { path = "../platforms/rk3399/drivers/rk3399_pcie_xdma", optional = true }
+makepad-os-driver-rk3399-display = { path = "../platforms/rk3399/drivers/rk3399_display", optional = true }
+makepad-os-driver-dho900-input = { path = "../platforms/rk3399/drivers/dho900_input", optional = true }
+makepad-shader = { path = "../../platform/shader" }
+# The crates makepad-jit provides to JIT code natively (src/provided_host.rs), under `relax`.
+relax-api = { path = "../../libs/relax_api", optional = true }
+makepad-live-id = { path = "../../libs/live_id", optional = true }
+makepad-script = { path = "../../platform/script", optional = true }
+makepad-script-std = { path = "../../platform/script/std", optional = true }
+makepad-script-census = { path = "../../platform/script/census", optional = true }
+makepad-script-compute = { path = "../../platform/script/compute", optional = true }
+makepad-cpu-budget = { path = "../../libs/cpu_budget", optional = true }
+# Slice 6C: the HAL below Cx, its core alone (`--cfg makepad_os` in .cargo/config.toml).
+makepad-hal = { path = "../../platform/hal" }
+makepad-os-audio-host = { path = "src/audio_host", optional = true }
+makepad-platform = { path = "../../platform", optional = true }
+makepad-draw = { path = "../../draw", optional = true }
+makepad-widgets = { path = "../../widgets", default-features = false, optional = true }
+# makepad-jit only (src/main.rs: the verify gates, dso_host, app_boot), never the static app library
+relax-boot = { path = "../../tools/run/boot", default-features = false, features = ["baremetal"], optional = true }
+# src/git_sync.rs
+makepad-git = { path = "../../libs/git", optional = true }
+makepad-fast-inflate = { path = "../../libs/fast_inflate", optional = true }
+# Makepad's script and widget derives, run natively by the JIT (src/provided_host.rs registers the set)
+relax-native-macros = { path = "../../libs/relax/native_macros", optional = true }
+makepad-run-native-macros = { path = "../../tools/run/native_macros", optional = true }
+
+# its host test, which builds without `relax`
+[dev-dependencies]
+makepad-git = { path = "../../libs/git" }
+makepad-fast-inflate = { path = "../../libs/fast_inflate" }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+makepad-os-hal-agx = { path = "src/hal_agx", optional = true }
+apple-agx = { package = "makepad-os-driver-apple-agx", path = "../platforms/apple/drivers/apple_agx", optional = true }
+makepad-os-agx-isa = { path = "../platforms/apple/agx_isa", optional = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+makepad-platform = { path = "../../platform" }
+makepad-os-net = { path = "../net" }
+makepad-os-desklink = { path = "../desklink", optional = true }
+makepad-os-wm = { path = "../wm" }
+makepad-lock-free = { path = "../../libs/lock_free", optional = true }
+# Clean-room AMD GCN5 / RDNA2 / RDNA3 / RDNA3.5 / RDNA4 hardware GPU driver and shader compiler.
+makepad-os-amd = { path = "../platforms/x86_64/amd", optional = true }
+makepad-os-amd-isa = { path = "../platforms/x86_64/amd_isa", optional = true }
+# Clean-room Intel Gen12 / Xe-LP / Xe-HPG / Xe-LPG / Xe2 hardware GPU driver and EU/XVE shader compiler.
+makepad-os-intel = { path = "../platforms/x86_64/intel", optional = true }
+makepad-os-intel-isa = { path = "../platforms/x86_64/intel_isa", optional = true }
+# Slice 3B: the NVIDIA driver, and the SASS compiler and shader IR the gate compiles with.
+makepad-os-nv = { path = "../platforms/x86_64/nv" }
+makepad-os-nv-sass = { path = "../platforms/x86_64/nv_sass" }
+# PCI HDA audio on x86_64 (USB Audio runs on all architectures via makepad-os-audio-host).
+makepad-os-audio-host = { path = "src/audio_host", features = ["pci-hda"] }
+
+[profile.release]
+panic = "unwind"
+opt-level = "z"
+# The no_builtins shim needs the linker to see cross-crate references.
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = "symbols"
+incremental = false
+
+# Every guest instruction goes through the interpreter in the terminal reader.
+[profile.release.package.makepad-os-arm64-softvm]
+opt-level = 3
+
+# The compiler, native macros and DevHub use the release size default.
+# Speed up the linker, storage, scripts and graphics on the first frame.
+[profile.release.package.makepad-os-std-shim]
+opt-level = 3
+
+[profile.release.package.makepad-fast-inflate]
+opt-level = 3
+
+[profile.release.package.makepad-core-util]
+opt-level = 3
+
+[profile.release.package.relax-pool-wire]
+opt-level = 3
+
+[profile.release.package.makepad-os-core]
+opt-level = 3
+
+[profile.release.package.makepad-script]
+opt-level = 3
+
+[profile.release.package.makepad-live-id]
+opt-level = 3
+
+[profile.release.package.makepad-hal]
+opt-level = 3
+
+[profile.release.package.makepad-os-mali]
+opt-level = 3
+
+[profile.release.package.makepad-os-mali-midgard]
+opt-level = 3
+
+[profile.release.package.makepad-os-driver-dho900-fpga]
+opt-level = 3
+
+[profile.release.package.makepad-os-driver-rk3399-pcie-xdma]
+opt-level = 3
+
+[profile.release.package.makepad-os-driver-rk3399-display]
+opt-level = 3
+
+[profile.release.package.makepad-os-driver-dho900-input]
+opt-level = 3

@@ -1,0 +1,32 @@
+# Clean-room Apple Silicon EL2 Hypervisor Tracer (`apple_hv.Image`).
+#
+# Hotloaded at EL=2 straight from unmodified MakepadOS Stage-1 (`v15`) via
+# `apple-img elf-to-image` + `apple-img hotload /dev/cu.usbmodemMAKEPAD11 apple_hv.Image`.
+# Own standalone workspace for `aarch64-unknown-none` (`cargo build --release`).
+[package]
+name = "makepad-os-apple-hv"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Clean-room Apple Silicon EL2 hypervisor tracer with Stage-2 watchpoints and live USB-C RPC"
+publish = false
+
+[[bin]]
+name = "makepad-apple-hv"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+makepad-os-apple-core = { path = "../core" }
+makepad-os-core = { path = "../../../core" }
+
+[workspace]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+opt-level = "s"

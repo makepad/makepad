@@ -2,21 +2,20 @@
 //! `AppView` helpers that write it from the state (`app_view.rs`).
 //!
 //! The main flow is one calm screen in three states (Setup, Installing,
-//! Done); the USB-C Console and Uninstall are back-navigable sub-views
-//! reached from quiet footer links, so no developer detail shows by default.
+//! Done). Setup shows either the install form or, once MakepadOS is on this
+//! Mac, its status with Reboot, Update and Uninstall. Paths, hashes and the
+//! boot setup sit in the Advanced drawer, closed by default; the USB-C
+//! Console, Uninstall and Startup OS are back-navigable sub-views.
 //!
-//! Palette: canvas #0d131c, card #151e2b with a #243144 border, mint
-//! #b8e8d6 / #8fe2bf on ink #102820, amber #2d2418 / #f2bd8a, command
-//! wells #0a0f16 in the theme's code face.
+//! Coral marks the installer, mint marks the primary action, and amber calls out missing files.
 
 use crate::apfs_bar::ApfsBarView;
-use crate::app_view::{group_id, short_hash, AppView, CopyButton, Removal, Screen, CONSOLE_SHOWN, MACOS_HEADROOM_GIB};
+use crate::app_view::{short_hash, AppView, CopyButton, Removal, Screen, CONSOLE_SHOWN};
 use crate::qr_view::QrCodeView;
-use crate::target::InstallerTarget;
-use crate::worker::dedicated_store_gib;
+use crate::target::{InstallerTarget, UsbKind};
 use makepad_os_apple_installer::{
     check_volume_name, classify_container, ApfsContainer, BootOutcome, ContainerKind, ExistingEmptyStub, Stage1PingInfo,
-    StubMode, VerifiedPayload, DEFAULT_STUB_CONTAINER_GIB, STORE_NAME,
+    StartupDisks, StartupOs, StubMode, VerifiedPayload,
 };
 use makepad_widgets::*;
 
@@ -26,8 +25,12 @@ script_mod! {
 
     let Ink = Label{padding: 0 draw_text.color: #dce5ef draw_text.text_style.font_size: 10.5}
     let Muted = Ink{draw_text.color: #8493a8 draw_text.text_style.font_size: 9.5}
-    let Caps = Ink{draw_text.color: #8fe2bf draw_text.text_style.font_size: 8.5}
+    let Caps = Ink{draw_text.color: #ff977e draw_text.text_style.font_size: 8.5}
     let Body = Ink{width: Fill draw_text.wrap: Words}
+    let PairingNotice = Body{
+        visible: false draw_text.color: #c3d4e5 draw_text.text_style.font_size: 9.5
+        text: "Connect your Bluetooth keyboard, mouse or trackpad first. After administrator approval, macOS Keychain may ask separately for each device’s pairing key."
+    }
     let Title = Ink{draw_text.color: #f1f6fb draw_text.text_style.font_size: 15}
     let Code = Label{
         width: Fill padding: 0
@@ -36,8 +39,8 @@ script_mod! {
     }
     let Card = RoundedView{
         width: Fill height: Fit flow: Down spacing: 12 padding: 18
-        draw_bg.color: #151e2b draw_bg.border_radius: 12
-        draw_bg.border_size: 1.0 draw_bg.border_color: #243144
+        draw_bg.color: #192434 draw_bg.border_radius: 12
+        draw_bg.border_size: 1.0 draw_bg.border_color: #34445a
     }
     let Well = RoundedView{
         width: Fill height: Fit flow: Down spacing: 4 padding: Inset{top: 10 right: 14 bottom: 10 left: 14}
@@ -49,11 +52,12 @@ script_mod! {
     let Key = Ink{width: 150 draw_text.color: #a5b6ca}
     let Badge = RoundedView{
         width: Fit height: Fit padding: Inset{top: 4 right: 10 bottom: 4 left: 10} align: Align{y: 0.5}
-        draw_bg.color: #14332c draw_bg.border_radius: 10
+        draw_bg.color: #15362f draw_bg.border_radius: 12
+        draw_bg.border_size: 1.0 draw_bg.border_color: #316150
         text := Ink{draw_text.color: #8fe2bf draw_text.text_style.font_size: 9}
     }
     let AmberBadge = Badge{
-        draw_bg.color: #2d2418
+        draw_bg.color: #2d2418 draw_bg.border_color: #674a32
         text.draw_text.color: #f2bd8a
     }
     let MintButton = ButtonFlat{
@@ -62,9 +66,25 @@ script_mod! {
         draw_text +: {color: #102820 color_hover: #102820 color_down: #102820 color_focus: #102820}
     }
     let SmallButton = Button{height: 30}
+    let QuietButton = Button{height: 38 padding: Inset{left: 18 right: 18}}
+    let DangerButton = ButtonFlat{
+        height: 38 padding: Inset{left: 18 right: 18}
+        draw_bg +: {color: #5a3328 color_hover: #6e3e30 color_down: #4a2a21 color_focus: #5a3328 border_size: 0 border_radius: 8}
+        draw_text +: {color: #ffd9c7 color_hover: #ffd9c7 color_down: #ffd9c7 color_focus: #ffd9c7}
+    }
     let Link = ButtonFlatter{height: 30 padding: Inset{left: 6 right: 6} draw_text +: {color: #8493a8 color_hover: #dce5ef}}
     let MintLink = Link{draw_text +: {color: #8fe2bf color_hover: #b8e8d6}}
     let MintProgress = ProgressBar{height: 6 draw_bg +: {color_primary: #8fe2bf track_color: #243144}}
+    let Tab = RadioButtonTab{
+        height: 32 align: Align{y: 0.5} padding: Inset{top: 0 right: 16 bottom: 0 left: 16}
+        label_walk +: {margin: 0.}
+        draw_bg +: {
+            color: #151e2b color_active: #b8e8d6 border_radius: 8.0
+            border_color: #243144 border_color_hover: #35465f border_color_down: #35465f
+            border_color_active: #b8e8d6 border_color_focus: #35465f
+        }
+        draw_text +: {color: #a5b6ca color_active: #102820}
+    }
     let SpaceSlider = SliderMinimal{
         width: Fill height: 12 margin: 0
         min: 0.0 max: 1.0 step: 0.0 default: 0.5 text: ""
@@ -79,7 +99,7 @@ script_mod! {
         }
     }
     let Step = View{
-        width: Fill height: Fit flow: Right spacing: 12
+        width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
         RoundedView{width: 24 height: 24 align: Center draw_bg.color: #b8e8d6 draw_bg.border_radius: 12
             num := Ink{draw_text.color: #102820 draw_text.text_style.font_size: 10}
         }
@@ -89,15 +109,27 @@ script_mod! {
         }
     }
 
-    mod.widgets.SetupView = View{
+    mod.widgets.SetupView = ScrollYView{
         width: Fill height: Fill flow: Down spacing: 14
         Card{apfs_bar := ApfsBarView{}}
         Card{
-            space_slider_row := Row{
-                Key{text: "Space for MakepadOS"}
-                size_min := Muted{width: Fit text: "16 GiB"}
+            spacing: 16
+            installed_head := View{
+                visible: false width: Fill height: Fit flow: Down spacing: 8
+                Row{
+                    RoundedView{width: 10 height: 10 draw_bg.color: #8fe2bf draw_bg.border_radius: 5}
+                    Title{text: "MakepadOS is installed"}
+                }
+                installed_note := Muted{width: Fill draw_text.wrap: Words text: ""}
+            }
+            payload_row := Row{
+                visible: false
+                payload_badge := Badge{text.text: "Ready"}
+                payload_summary := Body{draw_text.color: #c3d4e5 text: ""}
+            }
+            space_row := Row{
+                Key{text: "MakepadOS space"}
                 size_slider := SpaceSlider{}
-                size_max := Muted{width: Fit text: "128 GiB"}
                 RoundedView{
                     width: 78 height: 30 align: Center draw_bg.color: #16332a draw_bg.border_radius: 8
                     size_value := Ink{text: "64 GiB" draw_text.color: #9fe0c4 draw_text.text_style.font_size: 11}
@@ -105,40 +137,57 @@ script_mod! {
             }
             space_ready_row := Row{
                 visible: false
-                Key{text: "Space for MakepadOS"}
-                space_ready_badge := Badge{text.text: "Partitions ready"}
+                Key{text: "MakepadOS space"}
+                space_ready_badge := Badge{text.text: "Ready"}
             }
-            View{width: Fill height: Fit padding: Inset{left: 160}
-                space_note := Muted{width: Fill draw_text.wrap: Words text: ""}
+            files_row := Row{
+                visible: false
+                Ink{text: "Installer files needed" draw_text.color: #f2bd8a}
+                choose_folder := SmallButton{text: "Choose Folder…"}
             }
+            install_pairings := PairingNotice{}
+            install_actions := Row{
+                status := Muted{width: Fill draw_text.wrap: Words text: ""}
+                primary := MintButton{text: "Install MakepadOS"}
+            }
+            installed_actions := View{
+                visible: false width: Fill height: Fit flow: Down spacing: 12
+                Row{
+                    update_primary := MintButton{visible: false text: "Update"}
+                    reboot_makepados := MintButton{text: "Reboot into MakepadOS"}
+                    reboot_quiet := QuietButton{visible: false text: "Reboot into MakepadOS"}
+                    update := QuietButton{text: "Update"}
+                    Spacer{}
+                    uninstall_link := DangerButton{text: "Uninstall"}
+                }
+                Row{
+                    sync_keys := MintLink{text: "Sync Bluetooth & Fleet Keys"}
+                    sync_pairings := PairingNotice{}
+                }
+                installed_status := Muted{width: Fill draw_text.wrap: Words text: ""}
+            }
+        }
+        advanced := Card{
+            visible: false
             Row{
-                Key{text: "Volume name"}
+                Key{text: "Name"}
                 volume_name := TextInput{width: 220 height: 32 text: "MakepadOS"}
                 name_error := Muted{width: Fill draw_text.color: #f2bd8a text: ""}
             }
             Row{
-                Key{text: "Stage-1"}
-                pay_ok := Badge{visible: false}
-                pay_missing := AmberBadge{visible: false text.text: "Stage-1 not found"}
-                change := MintLink{text: "Change…"}
+                Key{text: "Boot setup"}
+                stub_mode := DropDown{width: 300 height: 30 labels: ["Own 4 GiB boot volume (recommended)" "Existing boot volume" "Quick local boot volume" "Apple Recovery boot volume"]}
             }
-            advanced := View{
-                visible: false width: Fill height: Fit flow: Down spacing: 8 padding: Inset{left: 160}
-                Row{
-                    payload_dir := TextInput{width: Fill height: 30 empty_text: "Folder with makepad-stage1.bin"}
-                    auto_find := SmallButton{text: "Find"}
-                }
-                Row{
-                    Muted{text: "Boot stub"}
-                    stub_mode := DropDown{width: 300 height: 30 labels: ["Dedicated 4 GiB boot stub (recommended)" "Existing ready stub volume" "Fast local stub volume (~30 s)" "Official Apple Recovery stub"]}
-                }
-                pay_detail := Code{text: "" draw_text.color: #8493a8 draw_text.text_style: theme.font_code{font_size: 8.5}}
+            Row{
+                Key{text: "Installer files"}
+                payload_dir := TextInput{width: Fill height: 30 empty_text: "Folder"}
+                auto_find := SmallButton{text: "Find"}
             }
-            password_row := Row{
-                visible: false
-                Key{text: "Mac password"}
-                admin_password := TextInput{width: 220 height: 32 is_password: true empty_text: "Password"}
-                password_note := Muted{width: Fill text: "For the Startup Security step · never stored"}
+            pay_detail := Code{text: "" draw_text.color: #8493a8 draw_text.text_style: theme.font_code{font_size: 8.5}}
+            Row{
+                startup_link := Link{text: "Startup OS…"}
+                adv_uninstall := Link{text: "Uninstall…"}
+                Spacer{}
             }
         }
     }
@@ -150,6 +199,7 @@ script_mod! {
             phase := Title{text: "Starting…"}
             Row{progress := MintProgress{width: Fill value: 0.0} percent := Muted{width: 40 text: "0%"}}
             phase_detail := Muted{width: Fill draw_text.wrap: Words text: ""}
+            progress_pairings := PairingNotice{}
             install_note := Body{text: "" draw_text.color: #f2bd8a draw_text.text_style.font_size: 9.5}
             Row{details := Link{text: "Show details"} Spacer{} cancel := SmallButton{text: "Cancel"}}
             log_well := Well{
@@ -164,9 +214,9 @@ script_mod! {
     mod.widgets.DoneView = View{
         width: Fill height: Fill flow: Down spacing: 14
         Card{
-            flow: Right spacing: 22
+            flow: Right spacing: 22 align: Align{y: 0.5}
             View{width: Fill height: Fit flow: Down spacing: 14
-                done_title := Title{text: "MakepadOS is ready to switch on"}
+                done_title := Title{text: "One last step: switch MakepadOS on"}
                 step1 := Step{}
                 step2 := Step{}
                 command_block := View{width: Fill height: Fit flow: Down spacing: 4 padding: Inset{left: 36}
@@ -180,12 +230,12 @@ script_mod! {
             }
             View{width: 172 height: Fit flow: Down spacing: 8 align: Align{x: 0.5}
                 qr := QrCodeView{width: 168 height: 168}
-                Muted{text: "Scan to take the steps along"}
+                Muted{text: "Scan to take along"}
             }
         }
         Row{
             fallback := CheckBox{
-                text: "Having trouble? Use the Mach-O fallback"
+                text: "Not starting? Use the fallback boot file"
                 draw_bg +: {border_size: 1.0 border_color: #6f8299 border_color_hover: #95a8bf border_color_focus: #95a8bf}
             }
             Spacer{}
@@ -202,7 +252,7 @@ script_mod! {
             Spacer{}
             lamp_off := RoundedView{width: 9 height: 9 draw_bg.color: #f2bd8a draw_bg.border_radius: 4.5}
             lamp_on := RoundedView{visible: false width: 9 height: 9 draw_bg.color: #8fe2bf draw_bg.border_radius: 4.5}
-            usb_status := Muted{text: "Waiting for the USB-C (DFU) cable…"}
+            usb_status := Muted{text: "Waiting for the USB-C cable…"}
         }
         Card{
             spacing: 10 padding: 14
@@ -231,44 +281,148 @@ script_mod! {
         }
     }
 
-    mod.widgets.UninstallView = View{
-        width: Fill height: Fill flow: Down spacing: 12
+    mod.widgets.UninstallView = ScrollYView{
+        width: Fill height: Fill flow: Down spacing: 14
         Row{uninstall_back := Link{text: "‹ Back"} Title{text: "Uninstall MakepadOS"}}
         Card{
-            Body{text: "Only MakepadOS boot stubs and volume groups are listed: Macintosh HD can never be chosen." draw_text.color: #a5b6ca draw_text.text_style.font_size: 9.5}
-            rb_target := DropDown{width: Fill height: 32 labels: ["No MakepadOS volume found"]}
+            spacing: 16
+            rb_summary := Body{text: ""}
+            rb_target := DropDown{visible: false width: Fill height: 32 labels: ["MakepadOS"]}
             rb_boot_warning := Body{visible: false text: "" draw_text.color: #f2bd8a draw_text.text_style.font_size: 9.5}
-            rb_cmd_head := Muted{width: Fill draw_text.wrap: Words text: "Remove it yourself in Terminal:"}
-            rb_cmd_row := Row{Well{width: Fill rb_cmd := Code{text: ""}} copy_diskutil := SmallButton{text: "Copy" width: 92}}
-            Muted{text: "Or remove it here: type the volume name and confirm."}
+            rb_confirm_row := Row{
+                rb_confirm := TextInput{width: 220 height: 32 empty_text: "Type its name to confirm"}
+                rb_check := CheckBox{
+                    text: "Delete everything in it"
+                    draw_bg +: {border_size: 1.0 border_color: #6f8299 border_color_hover: #95a8bf border_color_focus: #95a8bf}
+                }
+                Spacer{}
+                rb_run := DangerButton{text: "Uninstall"}
+            }
+            rb_status := Muted{width: Fill draw_text.wrap: Words text: ""}
+        }
+        Row{rb_details := Link{text: "Details ▸"} Spacer{}}
+        rb_detail := Card{
+            visible: false
+            Muted{text: "Or remove it yourself in Terminal"}
+            Row{Well{width: Fill rb_cmd := Code{text: ""}} copy_diskutil := SmallButton{text: "Copy" width: 92}}
+        }
+    }
+
+    mod.widgets.StartupView = ScrollYView{
+        width: Fill height: Fill flow: Down spacing: 14
+        Row{startup_back := Link{text: "‹ Back"} Title{text: "Startup OS"}}
+        Card{
+            spacing: 16
             Row{
-                rb_confirm := TextInput{width: 220 height: 32 empty_text: "Volume name"}
-                rb_check := CheckBox{text: "Delete this volume group and everything in it"}
+                Key{text: "Starts by default"}
+                startup_current := Badge{text.text: "Unknown"}
             }
             Row{
-                rb_status := Body{text: "" draw_text.color: #a5b6ca draw_text.text_style.font_size: 9.5}
-                rb_run := ButtonFlat{
-                    text: "Remove" width: 150 height: 34
-                    draw_bg +: {color: #5a3328 color_hover: #6e3e30 color_down: #4a2a21 color_focus: #5a3328 border_size: 0 border_radius: 8}
-                    draw_text +: {color: #ffd9c7 color_hover: #ffd9c7 color_down: #ffd9c7 color_focus: #ffd9c7}
+                Key{text: "Boot into"}
+                RoundedView{
+                    width: Fit height: Fit flow: Right spacing: 6 padding: 5 align: Align{y: 0.5}
+                    draw_bg.color: #101823 draw_bg.border_radius: 11
+                    draw_bg.border_size: 1.0 draw_bg.border_color: #34445a
+                    startup_macos := Tab{text: "macOS"}
+                    startup_makepados := Tab{text: "MakepadOS" animator +: {active: {default: @on}}}
+                }
+                startup_next_only := CheckBox{
+                    text: "Next boot only"
+                    draw_bg +: {border_size: 1.0 border_color: #6f8299 border_color_hover: #95a8bf border_color_focus: #95a8bf}
                 }
             }
+            Row{
+                startup_status := Muted{width: Fill draw_text.wrap: Words text: ""}
+                startup_set_default := QuietButton{text: "Set as Default"}
+                startup_reboot := MintButton{text: "Reboot into MakepadOS"}
+            }
+        }
+        Row{startup_details := Link{text: "Details ▸"} Spacer{}}
+        startup_commands := Card{
+            visible: false
+            Muted{text: "Runs after one administrator prompt"}
+            Well{startup_preview := Code{text: "" draw_text.color: #b8e8d6 draw_text.text_style: theme.font_code{font_size: 9}}}
+        }
+    }
+
+    let VmField = TextInput{width: Fill height: 32}
+    let VmKey = Key{width: 108}
+    mod.widgets.VmImagePanel = View{
+        width: Fill height: Fill flow: Down spacing: 12
+        vm_form := ScrollYView{
+            width: Fill height: Fill flow: Down spacing: 14
+            Card{
+                Row{
+                    Title{text: "Build an image"}
+                    Spacer{}
+                    vm_arch := DropDown{width: 118 height: 32 labels: ["x86_64" "aarch64"]}
+                    vm_app := DropDown{width: 146 height: 32 labels: ["Desktop WM" "Rigol DSO"]}
+                }
+                Row{
+                    VmKey{text: "Kernel"}
+                    vm_kernel := VmField{empty_text: "Kernel ELF or arm64 Image"}
+                    vm_kernel_pick := SmallButton{text: "Choose…"}
+                }
+                Row{
+                    vm_options := MintLink{text: "Boot files ▸"}
+                    Spacer{}
+                    vm_prewarm := CheckBox{text: "Prewarm JIT cache"}
+                }
+                vm_files := View{
+                    visible: false width: Fill height: Fit flow: Down spacing: 8
+                    Row{VmKey{text: "JIT host"} vm_jit := VmField{empty_text: "makepad-jit.elf"}}
+                    Row{VmKey{text: "Standard library"} vm_std := VmField{empty_text: "std.bundle"}}
+                    Row{VmKey{text: "Source pack"} vm_git := VmField{empty_text: "git.pack"}}
+                    Row{VmKey{text: "Commercial"} vm_commercial := VmField{empty_text: "commercial.pack"}}
+                    Row{VmKey{text: "JIT cache"} vm_cache := VmField{empty_text: "Prebuilt jit-cache.pack"}}
+                    Row{VmKey{text: "UEFI loader"} vm_loader := VmField{empty_text: "BOOTX64.EFI or BOOTAA64.EFI for USB"}}
+                    Row{VmKey{text: "Signature"} vm_sig := VmField{empty_text: "Detached kernel signature"}}
+                }
+            }
+            Card{
+                Row{
+                    Title{text: "Disk image"}
+                    Spacer{}
+                    vm_open := SmallButton{text: "Open existing…"}
+                    vm_save := SmallButton{text: "Save as…"}
+                }
+                vm_path := VmField{empty_text: "Path to a .mkpos.img file"}
+                Row{
+                    vm_make := MintButton{width: Fill text: "Make MakepadOS Image"}
+                    vm_run := QuietButton{width: Fill text: "Run MakepadOS Image"}
+                }
+            }
+            vm_status := Body{draw_text.color: #a5b6ca text: "Choose a kernel to build a new image, or open an image to run it here."}
+        }
+        vm_live := View{
+            visible: false width: Fill height: Fill flow: Down spacing: 8
+            Row{
+                vm_badge := Badge{text.text: "Starting virtual machine…"}
+                Spacer{}
+                vm_stop := DangerButton{text: "Stop"}
+            }
+            SolidView{
+                width: Fill height: Fill align: Center draw_bg.color: #06090d
+                vm_frame := Image{width: Fill height: Fill fit: ImageFit.Smallest}
+            }
+            vm_serial := Code{height: 32 text: "Waiting for serial output…"}
         }
     }
 
     mod.widgets.InstallerShell = View{
-        width: Fill height: Fill flow: Down spacing: 16 padding: Inset{top: 22 right: 24 bottom: 18 left: 24}
+        width: Fill height: Fill flow: Down spacing: 16 padding: Inset{top: 22 right: 24 bottom: 16 left: 24}
         Row{
-            spacing: 14
+            height: 56 spacing: 14
             RoundedView{
-                width: 44 height: 44 align: Center draw_bg.color: #b8e8d6 draw_bg.border_radius: 11
-                Ink{text: "↗" draw_text.color: #102820 draw_text.text_style.font_size: 20}
+                width: 44 height: 44 align: Center draw_bg.color: #ff5a36 draw_bg.border_radius: 11
+                draw_bg.border_size: 1.0 draw_bg.border_color: #ff9879
+                Ink{text: "↗" draw_text.color: #32140f draw_text.text_style.font_size: 20}
             }
             View{width: Fill height: Fit flow: Down spacing: 5
                 Ink{text: "Install MakepadOS" draw_text.color: #f1f6fb draw_text.text_style.font_size: 22}
-                host_line := Muted{text: "Looking at this Mac…"}
+                host_line := Muted{width: Fill draw_text.wrap: Words text: "Looking at this Mac…"}
             }
-            dry_pill := Badge{visible: false text.text: "Dry Run — no disk changes"}
+            dry_pill := Badge{visible: false text.text: "Dry Run"}
         }
         target_bar := TargetSwitcher{}
         setup := SetupView{}
@@ -276,13 +430,14 @@ script_mod! {
         done := DoneView{visible: false}
         console_view := ConsoleView{visible: false}
         uninstall_view := UninstallView{visible: false}
-        rigol_view := RigolPanel{visible: false}
-        x86_view := X86Panel{visible: false}
+        startup_view := StartupView{visible: false}
+        device_view := DevicePanel{visible: false}
+        vm_view := VmImagePanel{visible: false}
         footer := Row{
             console_link := Link{text: "USB-C Console"}
-            uninstall_link := Link{text: "Uninstall"}
-            status := Muted{width: Fill draw_text.wrap: Words text: ""}
-            primary := MintButton{text: "Test Install (Dry Run)"}
+            Muted{text: "·"}
+            change := Link{text: "Advanced ▸"}
+            Spacer{}
         }
     }
 }
@@ -294,8 +449,8 @@ pub(crate) fn done_steps(mode: StubMode, volume: &str) -> [(&'static str, String
     let last = match mode {
         StubMode::DedicatedStubLocal | StubMode::DedicatedStubIpsw => (
             "3",
-            "MakepadOS boots automatically (3…2…1)".into(),
-            "go.sh verifies the policy and reboots into Stage-1. Hold Power at startup to choose macOS, or plug in the DFU USB-C cable for Console / Hotload.".into(),
+            "MakepadOS starts by itself".into(),
+            "Hold Power at startup to choose macOS again.".into(),
         ),
         StubMode::ExistingStub | StubMode::LocalHostClone | StubMode::IpswRangeFetch => (
             "3",
@@ -310,7 +465,7 @@ pub(crate) fn done_steps(mode: StubMode, volume: &str) -> [(&'static str, String
     };
     [
         ("1", shutdown.into(), format!("{options} → Utilities › Terminal.")),
-        ("2", "Type this one line and enter your Mac admin user name and password".into(), String::new()),
+        ("2", "Type this line, then your Mac user name and password".into(), String::new()),
         last,
     ]
 }
@@ -359,6 +514,11 @@ impl AppView {
         self.is_dedicated() && self.blessed_stub.as_ref().is_some_and(|s| s.stub_name == self.volume_name)
     }
 
+    fn shows_pairing_notice(&self) -> bool {
+        !self.simulated && self.mode() != StubMode::GuidedRecovery
+            && (self.payloads.raw.is_some() || self.updating_stub())
+    }
+
     pub(crate) fn existing_empty_stub_info(&self) -> Option<&ExistingEmptyStub> {
         self.existing_stub.as_ref().filter(|s| s.stub_name == self.volume_name)
     }
@@ -393,46 +553,83 @@ impl AppView {
 
     pub(crate) fn render_header(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         if self.rigol.target != InstallerTarget::AppleSilicon {
-            ui.label(cx, ids!(host_line)).set_text(cx, self.rigol.target.subtitle());
-            let dry = self.rigol.target == InstallerTarget::RigolDho && self.rigol.dry_run;
-            ui.widget(cx, ids!(dry_pill)).set_visible(cx, dry);
-            ui.label(cx, ids!(dry_pill.text)).set_text(cx, "Dry Run — nothing written or sent");
+            let target = if self.rigol.kind() == UsbKind::RaspberryPi5 { InstallerTarget::RaspberryPi5 } else { self.rigol.target };
+            ui.label(cx, ids!(host_line)).set_text(cx, target.subtitle());
+            ui.widget(cx, ids!(dry_pill)).set_visible(cx, self.rigol.dry_run && self.rigol.target != InstallerTarget::VmImage);
             return;
         }
         let line = match &self.host {
             None => "Looking at this Mac…".to_string(),
-            Some(h) => format!(
-                "{} ({}) · {} GiB free · Macintosh HD stays untouched{}",
-                h.cpu_brand,
-                h.model,
-                self.free_gib(),
-                if h.supported_apple_silicon { "" } else { " · not a supported Apple Silicon Mac" }
-            ),
+            Some(h) if !h.supported_apple_silicon => format!("{} · not a supported Apple Silicon Mac", h.cpu_brand),
+            Some(h) => format!("{} · {} GiB free", h.cpu_brand, self.free_gib()),
         };
         ui.label(cx, ids!(host_line)).set_text(cx, &line);
         ui.widget(cx, ids!(dry_pill)).set_visible(cx, self.simulated);
-        if self.simulated {
-            ui.label(cx, ids!(dry_pill.text)).set_text(cx, "Dry Run — no disk changes");
+    }
+
+    /// The one line under "MakepadOS is installed": a macOS update since setup, else which
+    /// OS starts by default.
+    pub(crate) fn installed_note(&self) -> String {
+        match &self.host {
+            Some(h) if self.firmware_stale() => {
+                format!("macOS updated to {} — update the boot firmware.", h.macos_version)
+            }
+            _ => match self.startup.disks.as_ref().and_then(StartupDisks::default_os) {
+                Some(StartupOs::MakepadOs) => "MakepadOS starts when this Mac turns on.".into(),
+                _ => "macOS still starts by default.".into(),
+            },
         }
     }
 
+    /// macOS was updated since the installed stub got its firmware: Update refreshes it.
+    pub(crate) fn firmware_stale(&self) -> bool {
+        match (&self.blessed_stub, &self.host) {
+            (Some(stub), Some(h)) => self.updating_stub() && stub.firmware_stale(h),
+            _ => false,
+        }
+    }
+
+    /// Every technical fact the main card leaves out, for the Advanced drawer.
+    pub(crate) fn payload_detail(&self) -> String {
+        let row = |name: &str, p: Option<&VerifiedPayload>| match p {
+            Some(p) => format!("{name}: {} · sha256 {}…", p.path.display(), short_hash(p)),
+            None => format!("{name}: not found"),
+        };
+        let mut detail = vec![
+            row("stage-1", self.payloads.raw.as_ref()),
+            row("mach-o fallback", self.payloads.macho.as_ref()),
+            row("kernel", self.payloads.kernel.as_ref()),
+            row("OS Store", self.payloads.store.as_ref()),
+        ];
+        detail.extend(self.payloads.notes.iter().cloned());
+        if !self.limits_error.is_empty() {
+            detail.push(format!("resize limits: {}", self.limits_error));
+        }
+        detail.join("\n")
+    }
+
     pub(crate) fn render_setup(&mut self, cx: &mut Cx, ui: &WidgetRef) {
-        let updating = self.updating_stub();
-        let resuming = self.is_dedicated() && self.existing_empty_stub();
-        ui.widget(cx, ids!(space_slider_row)).set_visible(cx, !(resuming || updating));
-        ui.widget(cx, ids!(space_ready_row)).set_visible(cx, resuming || updating);
-        ui.text_input(cx, ids!(volume_name)).set_is_read_only(cx, resuming || updating);
-        if updating {
-            ui.label(cx, ids!(space_ready_badge.text)).set_text(cx, "Configured boot stub");
+        let installed = self.updating_stub();
+        let resuming = !installed && self.is_dedicated() && self.existing_empty_stub();
+        ui.widget(cx, ids!(installed_head)).set_visible(cx, installed);
+        let ready = self.is_dedicated() && self.payloads.raw.is_some();
+        ui.widget(cx, ids!(payload_row)).set_visible(cx, ready);
+        if ready {
+            let summary = match (self.payloads.store.is_some(), installed) {
+                (true, true) => "Refresh Stage-1, replace the OS Store and copy Bluetooth and fleet keys.",
+                (true, false) => "Stage-1, OS Store, Bluetooth and fleet keys",
+                (false, _) => "Stage-1 only. Add store.img or store.img.lz4 to include apps and the OS Store.",
+            };
+            ui.label(cx, ids!(payload_summary)).set_text(cx, summary);
+        }
+        ui.widget(cx, ids!(space_row)).set_visible(cx, !(resuming || installed));
+        ui.widget(cx, ids!(space_ready_row)).set_visible(cx, resuming);
+        if installed {
+            ui.label(cx, ids!(installed_note)).set_text(cx, &self.installed_note());
         } else if resuming {
             let badge = match self.existing_empty_stub_info() {
-                Some(s) if s.store_bytes > 0 => {
-                    let stub_g = (s.stub_bytes + (1 << 29)) >> 30;
-                    let store_g = (s.store_bytes + (1 << 29)) >> 30;
-                    format!("{} GiB ready ({stub_g} GiB boot + {store_g} GiB Store)", stub_g + store_g)
-                }
-                Some(s) => format!("{} GiB boot stub ready", (s.stub_bytes + (1 << 29)) >> 30),
-                None => "Existing partition ready".into(),
+                Some(s) => format!("{} GiB ready", (s.stub_bytes + s.store_bytes + (1 << 29)) >> 30),
+                None => "Ready".into(),
             };
             ui.label(cx, ids!(space_ready_badge.text)).set_text(cx, &badge);
         } else {
@@ -444,8 +641,6 @@ impl AppView {
             };
             ui.slider(cx, ids!(size_slider)).set_value(cx, norm);
             ui.widget(cx, ids!(size_slider)).set_disabled(cx, hi <= lo || self.is_busy());
-            ui.label(cx, ids!(size_min)).set_text(cx, &if hi > 0 { format!("{lo} GiB") } else { "—".into() });
-            ui.label(cx, ids!(size_max)).set_text(cx, &if hi > 0 { format!("{hi} GiB") } else { "—".into() });
             ui.label(cx, ids!(size_value)).set_text(
                 cx,
                 &if self.data_store_gib > 0 { format!("{} GiB", self.data_store_gib) } else { "—".into() },
@@ -455,88 +650,55 @@ impl AppView {
             bar.set_allocated(cx, self.allocated_bytes());
             bar.set_planned(cx, self.planned_bytes());
         }
-        let stub = crate::app_view::mode_min_gib(self.mode());
-        let note = match &self.host {
-            None => "Waiting for the scan of the internal disk…".to_string(),
-            Some(_) if updating => "Refreshes Stage-1 on System and Data. Macintosh HD, Preboot, Recovery and LocalPolicy stay untouched.".into(),
-            Some(_) if resuming => {
-                "Already carved on this Mac — Macintosh HD will NOT be resized (~15 s to finish setup).".into()
-            }
-            Some(_) if self.is_dedicated() && self.limits.is_none() => "Measuring how far Macintosh HD can shrink…".into(),
-            Some(_) if self.is_dedicated() && self.space_fits(self.data_store_gib) => {
-                let left = self.free_gib().saturating_sub(self.data_store_gib.max(stub));
-                match dedicated_store_gib(self.data_store_gib) {
-                    0 => format!("A {DEFAULT_STUB_CONTAINER_GIB} GiB boot stub only · macOS keeps {left} GiB free"),
-                    store => format!(
-                        "A {DEFAULT_STUB_CONTAINER_GIB} GiB boot stub + {store} GiB {STORE_NAME} · macOS keeps {left} GiB free"
-                    ),
-                }
-            }
-            Some(_) if self.data_store_gib == 0 || self.is_dedicated() => {
-                format!("Not enough free space for MakepadOS storage: macOS keeps at least {MACOS_HEADROOM_GIB} GiB free.")
-            }
-            Some(_) => {
-                let left = self.free_gib().saturating_sub(self.data_store_gib.max(stub));
-                if self.mode() == StubMode::ExistingStub {
-                    format!("Uses the boot stub already on {} · macOS keeps {left} GiB free", self.volume_name)
-                } else {
-                    format!("Includes a {stub} GiB boot stub + dedicated MakepadOS storage · macOS keeps {left} GiB free")
-                }
-            }
+        let files_missing = self.discovered && self.payloads.raw.is_none();
+        ui.widget(cx, ids!(files_row)).set_visible(cx, files_missing);
+        ui.button(cx, ids!(choose_folder)).set_enabled(cx, !self.is_busy());
+        // The files row already says what is missing.
+        let blocker = self.blocker();
+        let status = match (&blocker, self.status.is_empty()) {
+            (_, false) => self.status.clone(),
+            (Some(_), true) if files_missing => String::new(),
+            (why, true) => why.clone().unwrap_or_default(),
         };
-        ui.label(cx, ids!(space_note)).set_text(cx, &note);
-        let name_error = check_volume_name(&self.volume_name).err().map(|e| e.to_string()).unwrap_or_default();
-        ui.label(cx, ids!(name_error)).set_text(cx, &name_error);
-        let raw = self.payloads.raw.as_ref();
-        ui.widget(cx, ids!(pay_ok)).set_visible(cx, raw.is_some());
-        ui.widget(cx, ids!(pay_missing)).set_visible(cx, raw.is_none() && self.discovered);
-        if let Some(p) = raw {
-            let text = format!("Stage-1 ready ({:.0} KiB, verified)", p.len as f64 / 1024.0);
-            ui.label(cx, ids!(pay_ok.text)).set_text(cx, &text);
+        let pairings = self.shows_pairing_notice();
+        ui.widget(cx, ids!(install_pairings)).set_visible(cx, pairings && !installed);
+        ui.widget(cx, ids!(sync_pairings)).set_visible(cx, pairings && installed);
+        ui.widget(cx, ids!(install_actions)).set_visible(cx, !installed);
+        ui.widget(cx, ids!(installed_actions)).set_visible(cx, installed);
+        if installed {
+            ui.label(cx, ids!(installed_status)).set_text(cx, &status);
+            ui.widget(cx, ids!(installed_status)).set_visible(cx, !status.is_empty());
+            // A stale firmware makes Update the one mint action; else Reboot is.
+            let stale = self.firmware_stale();
+            for (id, shown) in [(ids!(update_primary), stale), (ids!(reboot_quiet), stale), (ids!(reboot_makepados), !stale), (ids!(update), !stale)] {
+                ui.widget(cx, id).set_visible(cx, shown);
+            }
+            if let (true, Some(h)) = (stale, &self.host) {
+                ui.button(cx, ids!(update_primary)).set_text(cx, &format!("Update for macOS {}", h.macos_version));
+            }
+            for id in [ids!(reboot_makepados), ids!(reboot_quiet)] {
+                ui.button(cx, id).set_enabled(cx, !self.is_busy());
+            }
+            for id in [ids!(update), ids!(update_primary)] {
+                ui.button(cx, id).set_enabled(cx, blocker.is_none());
+            }
+            ui.button(cx, ids!(sync_keys)).set_enabled(cx, !self.is_busy());
+            ui.button(cx, ids!(uninstall_link)).set_enabled(cx, !self.is_busy());
+        } else {
+            ui.label(cx, ids!(status)).set_text(cx, &status);
+            ui.button(cx, ids!(primary)).set_text(cx, if resuming { "Finish Setup" } else { "Install MakepadOS" });
+            ui.button(cx, ids!(primary)).set_enabled(cx, blocker.is_none());
         }
-        let advanced = self.advanced || (self.discovered && raw.is_none());
-        ui.widget(cx, ids!(advanced)).set_visible(cx, advanced);
-        ui.button(cx, ids!(change)).set_text(cx, if self.advanced { "Hide" } else { "Change…" });
-        if advanced {
+        ui.widget(cx, ids!(advanced)).set_visible(cx, self.advanced);
+        ui.button(cx, ids!(change)).set_text(cx, if self.advanced { "Advanced ▾" } else { "Advanced ▸" });
+        if self.advanced {
+            ui.text_input(cx, ids!(volume_name)).set_is_read_only(cx, resuming || installed);
+            let name_error = check_volume_name(&self.volume_name).err().map(|e| e.to_string()).unwrap_or_default();
+            ui.label(cx, ids!(name_error)).set_text(cx, &name_error);
             ui.drop_down(cx, ids!(stub_mode)).set_selected_item(cx, self.stub_choice);
             ui.button(cx, ids!(auto_find)).set_enabled(cx, !self.is_busy());
-            let row = |name: &str, p: Option<&VerifiedPayload>| match p {
-                Some(p) => format!("{name}: {} · sha256 {}…", p.path.display(), short_hash(p)),
-                None => format!("{name}: not found"),
-            };
-            let mut detail = vec![
-                row("stage-1", raw),
-                row("mach-o fallback", self.payloads.macho.as_ref()),
-                row("kernel", self.payloads.kernel.as_ref()),
-            ];
-            detail.extend(self.payloads.notes.iter().cloned());
-            ui.label(cx, ids!(pay_detail)).set_text(cx, &detail.join("\n"));
+            ui.label(cx, ids!(pay_detail)).set_text(cx, &self.payload_detail());
         }
-        // Only a live install of the dedicated stub blesses it: the password
-        // row never shows in Dry Run.
-        let password = !self.simulated && self.is_dedicated() && !updating;
-        ui.widget(cx, ids!(password_row)).set_visible(cx, password);
-        if password {
-            let note = if self.admin_user.is_empty() {
-                "For the Startup Security step · never stored".to_string()
-            } else {
-                format!("For {} · Startup Security step · never stored", self.admin_user)
-            };
-            ui.label(cx, ids!(password_note)).set_text(cx, &note);
-        }
-        let status = if self.status.is_empty() { self.blocker().unwrap_or_default() } else { self.status.clone() };
-        ui.label(cx, ids!(status)).set_text(cx, &status);
-        let cta = if updating {
-            "Update Stage-1 (~5 s)"
-        } else if self.simulated {
-            "Test Install (Dry Run)"
-        } else if resuming {
-            "Finish Setup (~15 s)"
-        } else {
-            "Install MakepadOS"
-        };
-        ui.button(cx, ids!(primary)).set_text(cx, cta);
-        ui.button(cx, ids!(primary)).set_enabled(cx, self.blocker().is_none());
     }
 
     pub(crate) fn render_installing(&mut self, cx: &mut Cx, ui: &WidgetRef) {
@@ -546,6 +708,7 @@ impl AppView {
         ui.progress_bar(cx, ids!(progress)).set_value(cx, self.percent as f64 / 100.0);
         ui.label(cx, ids!(phase_detail)).set_text(cx, &self.phase_detail);
         ui.widget(cx, ids!(phase_detail)).set_visible(cx, self.install_busy && !self.phase_detail.is_empty());
+        ui.widget(cx, ids!(progress_pairings)).set_visible(cx, self.install_busy && self.shows_pairing_notice());
         ui.label(cx, ids!(install_note)).set_text(cx, &self.status);
         ui.button(cx, ids!(cancel)).set_text(
             cx,
@@ -569,9 +732,9 @@ impl AppView {
     pub(crate) fn render_done(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         let volume = self.activation.as_ref().map_or(self.volume_name.as_str(), |a| a.volume_name.as_str());
         let title = match &self.activation {
-            Some(a) if a.simulated => "Dry run finished: here is how you would switch it on".to_string(),
+            Some(a) if a.simulated => "Dry run finished: this is the last step".to_string(),
             _ if self.mode() == StubMode::GuidedRecovery => format!("{volume} is ready for macOS Recovery"),
-            _ => "MakepadOS is staged: switch it on in Recovery".to_string(),
+            _ => "One last step: switch MakepadOS on".to_string(),
         };
         ui.label(cx, ids!(done_title)).set_text(cx, &title);
         let paths = [ids!(step1), ids!(step2), ids!(step3)];
@@ -599,7 +762,7 @@ impl AppView {
 
     pub(crate) fn render_console(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         let labels: Vec<String> = if self.ports.is_empty() {
-            vec!["No /dev/cu.usbmodem* ports yet".into()]
+            vec!["No USB-C port yet".into()]
         } else {
             self.ports.iter().map(|p| format!("{}  ·  {}", p.label, p.path.display())).collect()
         };
@@ -612,7 +775,7 @@ impl AppView {
             (Some(p), _, Some(ping)) => format_ping_status(&p.label, ping),
             (Some(p), _, None) => format!("{} connected", p.label),
             (None, Some(p), _) => format!("{} found · press Connect", p.label),
-            (None, None, _) => "Waiting for the USB-C (DFU) cable…".into(),
+            (None, None, _) => "Waiting for the USB-C cable…".into(),
         };
         ui.label(cx, ids!(usb_status)).set_text(cx, &status);
         ui.button(cx, ids!(usb_connect)).set_text(cx, if on { "Disconnect" } else { "Connect" });
@@ -642,48 +805,45 @@ impl AppView {
 
     pub(crate) fn render_uninstall(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         let removals = self.removals();
+        // A second MakepadOS volume is told apart by its device.
         let labels: Vec<String> = if removals.is_empty() {
-            vec!["No MakepadOS volume found".into()]
+            vec!["MakepadOS".into()]
         } else {
-            removals
-                .iter()
-                .map(|r| match &r.stub_container {
-                    Some(_) => format!("{}  ·  boot stub {} + {STORE_NAME}", r.name, r.device),
-                    None => format!("{}  ·  {}  ·  {}", r.name, r.device, r.id),
-                })
-                .collect()
+            removals.iter().map(|r| format!("{}  ·  {}", r.name, r.device)).collect()
         };
         ui.drop_down(cx, ids!(rb_target)).set_labels(cx, labels);
         ui.drop_down(cx, ids!(rb_target)).set_selected_item(cx, self.rollback_index);
+        ui.widget(cx, ids!(rb_target)).set_visible(cx, removals.len() > 1);
         let target = removals.get(self.rollback_index);
+        let summary = match target {
+            Some(r) => format!("Removes {} and gives its space back to macOS.", r.name),
+            None if self.host.is_none() => "Looking at this Mac…".into(),
+            None => "MakepadOS is not installed on this Mac.".into(),
+        };
+        ui.label(cx, ids!(rb_summary)).set_text(cx, &summary);
         // Removing a dedicated stub gives the startup disk back to macOS itself.
         let warning = match (target.and_then(|r| r.volume.as_ref()), self.host.as_ref().and_then(|h| h.default_boot_device.as_deref())) {
             (Some(t), Some(boot)) if boot.trim_start_matches("/dev/") == t.system_device => format!(
-                "{} is the default startup disk: choose Macintosh HD in System Settings › Startup Disk first.",
+                "{} starts by default: choose Macintosh HD in System Settings › Startup Disk first.",
                 t.volume_name
             ),
             _ => String::new(),
         };
         ui.label(cx, ids!(rb_boot_warning)).set_text(cx, &warning);
         ui.widget(cx, ids!(rb_boot_warning)).set_visible(cx, !warning.is_empty());
+        let has_target = target.is_some();
+        ui.widget(cx, ids!(rb_confirm_row)).set_visible(cx, has_target);
+        ui.button(cx, ids!(rb_run)).set_enabled(cx, has_target && !self.is_busy());
+        ui.label(cx, ids!(rb_status)).set_text(cx, &self.rollback_text);
+        ui.widget(cx, ids!(rb_status)).set_visible(cx, !self.rollback_text.is_empty());
         // A boot stub has no one-line Terminal removal: its Store goes and
         // Macintosh HD grows back in the same reviewed step.
         let cmd = self.rollback_command();
-        let stub = target.is_some_and(|r| r.stub_container.is_some());
-        let head = if stub {
-            format!("Remove deletes this boot stub and {STORE_NAME}, then grows Macintosh HD back.")
-        } else {
-            "Remove it yourself in Terminal:".into()
-        };
-        ui.label(cx, ids!(rb_cmd_head)).set_text(cx, &head);
-        ui.widget(cx, ids!(rb_cmd_row)).set_visible(cx, !stub);
-        ui.label(cx, ids!(rb_cmd)).set_text(cx, cmd.as_deref().unwrap_or("Nothing to remove."));
-        let has_target = target.is_some();
-        ui.button(cx, ids!(copy_diskutil)).set_enabled(cx, cmd.is_some());
+        ui.widget(cx, ids!(rb_details)).set_visible(cx, cmd.is_some());
+        ui.button(cx, ids!(rb_details)).set_text(cx, if self.rb_details { "Details ▾" } else { "Details ▸" });
+        ui.widget(cx, ids!(rb_detail)).set_visible(cx, self.rb_details && cmd.is_some());
+        ui.label(cx, ids!(rb_cmd)).set_text(cx, cmd.as_deref().unwrap_or_default());
         ui.button(cx, ids!(copy_diskutil)).set_text(cx, self.copy_label(CopyButton::Diskutil));
-        ui.button(cx, ids!(rb_run)).set_enabled(cx, has_target && !self.is_busy());
-        ui.button(cx, ids!(rb_run)).set_text(cx, if self.simulated { "Test Removal" } else { "Remove…" });
-        ui.label(cx, ids!(rb_status)).set_text(cx, &self.rollback_text);
     }
 
     /// What Uninstall can remove: dedicated stub containers first, then
@@ -699,7 +859,6 @@ impl AppView {
                 Some(Removal {
                     name: sys.name.clone(),
                     device: c.reference.clone(),
-                    id: sys.group.clone(),
                     stub_container: Some(c.reference.clone()),
                     volume: None,
                 })
@@ -707,7 +866,6 @@ impl AppView {
         let volumes = h.candidates.iter().map(|t| Removal {
             name: t.volume_name.clone(),
             device: t.system_device.clone(),
-            id: group_id(t).into(),
             stub_container: None,
             volume: Some(t.clone()),
         });
@@ -744,6 +902,7 @@ impl AppView {
             (ids!(done), Screen::Done),
             (ids!(console_view), Screen::Console),
             (ids!(uninstall_view), Screen::Uninstall),
+            (ids!(startup_view), Screen::Startup),
         ];
         // Another target's panel replaces this Mac's screens; their state stays.
         let apple = self.rigol.target == InstallerTarget::AppleSilicon;
@@ -752,6 +911,13 @@ impl AppView {
         }
         ui.widget(cx, ids!(footer)).set_visible(cx, apple && self.screen == Screen::Setup);
         self.rigol.render(cx, ui);
+        if self.rigol.kind() == UsbKind::RaspberryPi5 { self.rigol.render_pi(cx, ui); }
+        let vm = self.rigol.target == InstallerTarget::VmImage;
+        ui.widget(cx, ids!(vm_view)).set_visible(cx, vm);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if vm { self.vm.render(cx, ui); }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        ui.widget(cx, ids!(target_vm)).set_visible(cx, false);
         if !apple {
             return;
         }
@@ -761,6 +927,7 @@ impl AppView {
             Screen::Done => self.render_done(cx, ui),
             Screen::Console => self.render_console(cx, ui),
             Screen::Uninstall => self.render_uninstall(cx, ui),
+            Screen::Startup => self.render_startup(cx, ui),
         }
     }
 }
@@ -775,9 +942,9 @@ mod tests {
         for mode in [StubMode::DedicatedStubLocal, StubMode::DedicatedStubIpsw] {
             let [first, second, third] = done_steps(mode, volume);
             assert!(first.1.contains("Shut down") && first.2.contains("Terminal"));
-            assert!(second.1.contains("admin user name and password"));
-            assert!(third.1.contains("automatically") && third.2.contains("Hold Power at startup to choose macOS"));
-            assert!(third.2.contains("USB-C") && !third.1.contains("Type reboot"));
+            assert!(second.1.contains("user name and password"));
+            assert!(third.1.contains("starts by itself") && third.2.contains("Hold Power at startup to choose macOS"));
+            assert!(!third.1.contains("Type reboot") && !third.2.contains("go.sh"), "no script names on the main steps");
         }
         for mode in [StubMode::ExistingStub, StubMode::LocalHostClone, StubMode::IpswRangeFetch] {
             let [_, _, third] = done_steps(mode, volume);
@@ -786,6 +953,54 @@ mod tests {
         let [_, second, third] = done_steps(StubMode::GuidedRecovery, volume);
         assert_eq!(second.1, "Reinstall macOS onto MakepadOS-Boot");
         assert!(third.1.contains("Existing Stub"));
+    }
+
+    #[test]
+    fn pairing_notice_precedes_live_installs_that_can_read_keychain() {
+        let mut v = AppView::default();
+        assert!(!v.shows_pairing_notice());
+        v.payloads.raw = makepad_os_apple_installer::sim::payloads().raw;
+        for (i, mode) in crate::app_view::STUB_CHOICES.into_iter().enumerate() {
+            v.stub_choice = i;
+            v.simulated = false;
+            assert_eq!(v.shows_pairing_notice(), mode != StubMode::GuidedRecovery);
+            v.simulated = true;
+            assert!(!v.shows_pairing_notice());
+        }
+    }
+
+    #[test]
+    fn installed_note_names_a_macos_update_since_setup_in_one_line() {
+        let mut v = AppView::default();
+        assert_eq!(v.installed_note(), "macOS still starts by default.");
+        let host = makepad_os_apple_installer::sim::host().unwrap();
+        let build = host.macos_build.clone();
+        let stub = |version: &str, build: &str, is_startup_disk: bool| makepad_os_apple_installer::ExistingBlessedStub {
+            stub_name: "MakepadOS".into(), container_ref: "disk4".into(), stub_vg_uuid: String::new(), system_device: "disk4s1".into(),
+            data_device: "disk4s2".into(), stub_bytes: 4 << 30, store_bytes: 60 << 30, macos_version: Some(version.into()),
+            macos_build: build.into(), is_startup_disk,
+        };
+        v.volume_name = "MakepadOS".into();
+        v.blessed_stub = Some(stub(&host.macos_version, &build, true));
+        v.host = Some(host.clone());
+        assert!(v.updating_stub() && !v.firmware_stale());
+        assert!(v.shows_pairing_notice(), "Sync can request pairing keys even without installer files");
+        assert_eq!(v.installed_note(), "macOS still starts by default.", "the same macOS as at setup says nothing");
+        v.payloads.raw = makepad_os_apple_installer::sim::payloads().raw;
+        v.blessed_stub = Some(stub(&host.macos_version, &build, false));
+        assert_eq!(v.blocker(), None, "Update never waits for a password: the worker asks when bless needs one");
+        const STALE: &str = "macOS updated to 26.1 — update the boot firmware.";
+        for old in [stub("25.9", &build, true), stub(&host.macos_version, "25A1", true)] {
+            v.blessed_stub = Some(old);
+            assert!(v.firmware_stale());
+            assert_eq!(v.installed_note(), STALE);
+            assert_eq!(v.blocker(), None, "a firmware update is one click too");
+        }
+        v.volume_name = "Other".into();
+        assert!(!v.firmware_stale(), "only the installed stub is updated");
+        assert_eq!(v.installed_note(), "macOS still starts by default.");
+        v.payloads.notes.push("a/raw/path: expected Raw stage-1 image".into());
+        assert!(v.payload_detail().contains("expected Raw stage-1 image") && v.blocker().is_some_and(|why| !why.contains('/')), "paths stay in Advanced");
     }
 
     #[test]

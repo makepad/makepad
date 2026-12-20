@@ -1,0 +1,32 @@
+[package]
+name = "makepad-os-fs-common"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS safe-Rust filesystem traits, bounded LRU block cache, binary helpers, and symlink path resolver"
+publish = false
+
+[lib]
+name = "fs_common"
+path = "src/lib.rs"
+
+# The sandbox loads the read-only driver API standalone, without Cargo features.
+[features]
+default = ["mpfs"]
+mpfs = ["dep:makepad-os-fs-mpfs"]
+
+[dependencies]
+makepad-os-fs-mpfs = { path = "../fs_mpfs", optional = true }
+
+# Only the native resident image owns a mount table. The desktop test
+# harness uses the mock PAL and the sandbox loads the driver traits alone.
+[target.'cfg(makepad_os)'.dependencies]
+makepad-os-std-shim = { path = "../../../std_shim" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+
+[dev-dependencies]
+makepad-os-core = { path = "../../../core" }
+makepad-git = { path = "../../../../libs/git" }
+makepad-sqlite = { path = "../../../../libs/sqlite_query" }

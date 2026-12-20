@@ -11,7 +11,7 @@
 use makepad_os_apple_installer::{
     discover_usb_ports, sim, InstallerError, Result, Stage1PingInfo, UsbPortInfo, UsbSession,
 };
-use makepad_os_core::apple_adt::AdtHardwareSummary;
+use makepad_os_apple_core::apple_adt::AdtHardwareSummary;
 use makepad_widgets::SignalToUI;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};

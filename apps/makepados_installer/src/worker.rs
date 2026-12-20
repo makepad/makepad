@@ -10,15 +10,21 @@
 //! last scan. A simulated dedicated stub lives on one `sim::DedicatedDisk` that the
 //! worker keeps for the session, so a dry-run install shows on the next scan
 //! and its uninstall gives the space back.
+//!
+//! A live job whose `bless` needs the Machine Owner asks for the Mac password
+//! here, in a system dialog (`owner_prompt`), once its plan is checked and just
+//! before it runs. Dry Run never asks.
 
 use makepad_os_apple_installer::{
     execute_dedicated_stage1_update, inspect_blessed_dedicated_stub, plan_dedicated_stage1_update,
-    DedicatedStage1UpdateRequest, ExistingBlessedStub, discover_payloads, execute_dedicated_phase1, execute_install_with_ipsw_confirmation, execute_uninstall,
+    sync_stub_host_assets, DedicatedStage1UpdateRequest, ExistingBlessedStub, discover_payloads, execute_dedicated_phase1, execute_install_with_ipsw_confirmation, execute_uninstall,
     execute_uninstall_stub_container, inspect_any_existing_empty_stub, inspect_host, inspect_resize_limits,
     local_firmware_source, plan_dedicated_stub, plan_uninstall_stub_container, sim, verify_payload_file, ActivationSummary,
     DedicatedStubRequest, CancelFlag, DiscoveredPayloads, ExistingEmptyStub, HostInfo, InstallPlan, InstallerError,
     PayloadKind, ProgressEvent, ResizeLimits, Result, UninstallRequest, VerifiedPayload, DEFAULT_STUB_CONTAINER_GIB,
 };
+use makepad_os_apple_installer::{boot_select::set_startup_os, StartupChoice, StartupDisks};
+use crate::owner_prompt::{self, AskOwner};
 use makepad_widgets::SignalToUI;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
@@ -30,11 +36,9 @@ use std::sync::{Arc, Mutex};
 pub struct Secret(pub Vec<u8>);
 
 impl Secret {
-    /// Takes the text's bytes and wipes the `String` it came from.
-    pub fn take(text: &mut String) -> Self {
-        let bytes = text.as_bytes().to_vec();
-        wipe_string(text);
-        Self(bytes)
+    /// What `bless --stdinpass` is fed: nothing when no password was needed.
+    fn pipe(&mut self) -> Option<&mut [u8]> {
+        (!self.0.is_empty()).then_some(&mut self.0[..])
     }
 }
 
@@ -52,12 +56,6 @@ fn wipe(bytes: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Zeroes a `String`'s buffer before clearing it.
-pub fn wipe_string(text: &mut String) {
-    let mut bytes = std::mem::take(text).into_bytes();
-    wipe(&mut bytes);
-}
-
 /// Short single-line summary for the inline error banner (keeps Back/Show details clickable).
 pub fn short_error_summary(err: &InstallerError, full: &str) -> String {
     if matches!(err, InstallerError::Cancelled) {
@@ -71,6 +69,17 @@ pub fn short_error_summary(err: &InstallerError, full: &str) -> String {
         let head: String = trimmed.chars().take(150).collect();
         format!("{head}… (click Show details for full log)")
     }
+}
+
+/// `MAKEPAD_APPLE_INSTALLER_SIM_ACTIVATED=1`: a simulated install ends with the simulated
+/// Mac's Recovery step done, so Dry Run shows the installed state. `=macos-updated` also
+/// updates the simulated macOS after that install, so Dry Run shows the firmware update.
+fn sim_activated() -> bool {
+    matches!(std::env::var("MAKEPAD_APPLE_INSTALLER_SIM_ACTIVATED").as_deref(), Ok("1" | "macos-updated"))
+}
+
+fn sim_macos_updated() -> bool {
+    std::env::var("MAKEPAD_APPLE_INSTALLER_SIM_ACTIVATED").as_deref() == Ok("macos-updated")
 }
 
 /// The Space preset splits into the 4 GiB boot stub and the Store: the
@@ -91,8 +100,7 @@ pub struct DedicatedInstall {
     pub raw: VerifiedPayload,
     pub macho: Option<VerifiedPayload>,
     pub kernel: Option<VerifiedPayload>,
-    /// Empty in Dry Run; otherwise piped to `bless --stdinpass` and wiped.
-    pub password: Secret,
+    pub store: Option<VerifiedPayload>,
 }
 
 /// Commands the UI may queue; at most `QUEUE` wait at once.
@@ -103,11 +111,32 @@ pub enum InstallerCmd {
     VerifySinglePayload { path: PathBuf, kind: PayloadKind },
     RunInstall(InstallPlan),
     RunDedicatedInstall(Box<DedicatedInstall>),
-    RunDedicatedStage1Update { host: Box<HostInfo>, stub: ExistingBlessedStub, req: DedicatedStage1UpdateRequest },
+    RunDedicatedStage1Update {
+        host: Box<HostInfo>,
+        stub: ExistingBlessedStub,
+        req: DedicatedStage1UpdateRequest,
+    },
     RunUninstall(UninstallRequest),
     /// Deletes a dedicated stub container and its Store and grows
     /// Macintosh HD back.
     RunUninstallStub { container_ref: String, name: String, simulated: bool },
+    /// Switches the startup disk as reviewed on the Startup OS screen, with
+    /// a restart when the choice asks for one.
+    SetStartup(Box<StartupJob>),
+    /// Copies Broadcom Bluetooth firmware, macOS Bluetooth pairings, and DeskLink fleet keys
+    /// onto an existing owned MakepadOS stub's Data volume without changing Stage-1 or partitions.
+    SyncHostAssets {
+        host: Box<HostInfo>,
+        stub: ExistingBlessedStub,
+    },
+}
+
+/// A reviewed startup disk switch.
+pub struct StartupJob {
+    pub host: HostInfo,
+    pub disks: StartupDisks,
+    pub choice: StartupChoice,
+    pub admin_user: String,
 }
 
 pub enum InstallerEvent {
@@ -122,6 +151,12 @@ pub enum InstallerEvent {
     LogLine(String),
     InstallComplete(Result<ActivationSummary>),
     UninstallComplete(Result<String>),
+    /// What the switch did, and the disk afterwards when the Mac keeps running.
+    StartupSet { result: Result<String>, host: Option<HostInfo> },
+    /// The password dialog was cancelled: the job in flight ended before it changed anything.
+    OwnerDeclined,
+    /// Result of syncing macOS Bluetooth firmware, paired keys, and DeskLink fleet identity.
+    HostAssetsSynced(Result<String>),
 }
 
 const QUEUE: usize = 4;
@@ -136,13 +171,18 @@ pub struct InstallerWorker {
 
 impl InstallerWorker {
     pub fn start() -> std::io::Result<Self> {
+        Self::start_with(owner_prompt::ask)
+    }
+
+    /// `ask` gets the Mac password for a live job that needs the Machine Owner.
+    pub fn start_with(ask: AskOwner) -> std::io::Result<Self> {
         let (commands, jobs) = mpsc::sync_channel::<InstallerCmd>(QUEUE);
         let (results, events) = mpsc::channel();
         let cancel = Arc::new(Mutex::new(CancelFlag::default()));
         let worker_cancel = cancel.clone();
         std::thread::Builder::new()
             .name("makepados-installer".into())
-            .spawn(move || run(jobs, results, worker_cancel))?;
+            .spawn(move || run(jobs, results, worker_cancel, ask))?;
         Ok(Self { commands, events, cancel })
     }
 
@@ -169,19 +209,40 @@ impl InstallerWorker {
     }
 }
 
-/// Where a copied release binary finds its payloads with no typing: the
-/// `apple_stage1/` folder beside it or in its bundle's Resources, and the
-/// checkout's `local/apple_stage1`.
+/// Where a copied release binary or repo checkout finds its payloads with no
+/// typing: `MAKEPAD_APPLE_STAGE1_DIR`, the `apple_stage1/` folder beside the
+/// binary or in its bundle's Resources, a checkout's `local/apple_stage1`, or
+/// `$HOME/.makepad/apple_stage1` / `$HOME/makepad/local/apple_stage1`.
 pub fn default_payload_roots() -> Vec<PathBuf> {
-    let mut roots = vec![PathBuf::from("local/apple_stage1")];
+    let mut roots = Vec::new();
+    if let Ok(dir) = std::env::var("MAKEPAD_APPLE_STAGE1_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            roots.push(PathBuf::from(dir));
+        }
+    }
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
         roots.push(dir.join("apple_stage1"));
         roots.push(dir.join("../Resources/apple_stage1"));
     }
+    roots.push(PathBuf::from("local/apple_stage1"));
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().skip(1) {
+            let candidate = ancestor.join("local/apple_stage1");
+            if candidate.is_dir() {
+                roots.push(candidate);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home = PathBuf::from(home);
+        roots.push(home.join(".makepad/apple_stage1"));
+        roots.push(home.join("makepad/local/apple_stage1"));
+    }
     roots
 }
 
-/// The macOS account that authorizes the install: `$USER`, else `id -un`.
+/// The macOS account that authorizes the job: the given one, else `id -un`.
 fn admin_user(given: &str) -> String {
     if !given.is_empty() {
         return given.into();
@@ -195,7 +256,7 @@ fn admin_user(given: &str) -> String {
         .unwrap_or_default()
 }
 
-fn run(jobs: Receiver<InstallerCmd>, results: mpsc::Sender<InstallerEvent>, cancel: Arc<Mutex<CancelFlag>>) {
+fn run(jobs: Receiver<InstallerCmd>, results: mpsc::Sender<InstallerEvent>, cancel: Arc<Mutex<CancelFlag>>, ask: AskOwner) {
     let send = |e: InstallerEvent| {
         let ok = results.send(e).is_ok();
         SignalToUI::set_ui_signal();
@@ -292,6 +353,16 @@ fn run(jobs: Receiver<InstallerCmd>, results: mpsc::Sender<InstallerEvent>, canc
             }
             InstallerCmd::RunDedicatedStage1Update { host, stub, req } => {
                 let flag = fresh_flag();
+                send(InstallerEvent::LogLine(format!(
+                    "{}{} {}",
+                    if simulated { "Simulation: " } else { "" },
+                    if req.refresh_firmware { "update macOS firmware and MakepadOS on" } else { "update MakepadOS on" },
+                    stub.stub_name
+                )));
+                let progress = |p: ProgressEvent| {
+                    send(InstallerEvent::LogLine(format!("[{:>3}%] {}: {}", p.percent, p.phase, p.detail)));
+                    send(InstallerEvent::Progress(p));
+                };
                 let result = (|| {
                     if flag.is_cancelled() { return Err(InstallerError::Cancelled); }
                     let changed = || InstallerError::ElevatedRejected("reviewed dedicated stub changed".into());
@@ -299,21 +370,28 @@ fn run(jobs: Receiver<InstallerCmd>, results: mpsc::Sender<InstallerEvent>, canc
                     if simulated {
                         let disk = sim_disk.as_mut().ok_or_else(changed)?;
                         if disk.inspect_blessed_stub().as_ref() != Some(&stub) { return Err(changed()); }
-                        disk.plan_stage1_update(&req).and_then(|p| disk.update_stage1(&p))
+                        let done = disk.plan_stage1_update(&req).and_then(|p| disk.update_stage1(&p, &flag, progress));
+                        disk.blessed_coih |= done.is_ok() && sim_activated();
+                        done.map(Some)
                     } else {
                         let plan = plan_dedicated_stage1_update(&host, &req)?;
                         if plan.stub.stub_vg_uuid != stub.stub_vg_uuid || plan.stub.system_device != stub.system_device
                             || plan.stub.data_device != stub.data_device || plan.stub.container_ref != stub.container_ref {
                             return Err(changed());
                         }
-                        execute_dedicated_stage1_update(&plan, &flag, |p| { send(InstallerEvent::Progress(p)); })
+                        let mut password = Secret::default();
+                        if plan.needs_owner_password() {
+                            let Some(given) = ask(&admin_user(""))? else { return Ok(None) };
+                            password = given;
+                        }
+                        execute_dedicated_stage1_update(&plan, password.pipe(), &flag, progress).map(Some)
                     }
                 })();
-                send(InstallerEvent::InstallComplete(result))
+                install_done(&send, "Update", result)
             }
             InstallerCmd::RunDedicatedInstall(job) => {
                 let flag = fresh_flag();
-                let mut job = *job;
+                let job = *job;
                 let existing = (!job.host.simulated)
                     .then(|| inspect_any_existing_empty_stub(&job.host))
                     .flatten()
@@ -350,21 +428,28 @@ fn run(jobs: Receiver<InstallerCmd>, results: mpsc::Sender<InstallerEvent>, canc
                         raw: job.raw.clone(),
                         macho: job.macho.clone(),
                         kernel: job.kernel.clone(),
+                        store: job.store.clone(),
                     };
                     let plan = plan_dedicated_stub(&job.host, &job.limits, &req)?;
                     match (&mut sim_disk, plan.simulated) {
-                        (Some(disk), true) => disk.install(&plan, &flag, progress),
-                        _ => {
-                            let pipe = (!job.password.0.is_empty()).then_some(&mut job.password.0[..]);
-                            execute_dedicated_phase1(&plan, pipe, &flag, progress)
+                        (Some(disk), true) => {
+                            let done = disk.install(&plan, &flag, progress);
+                            // Dry Run can also show the Mac after its Recovery step.
+                            disk.blessed_coih |= done.is_ok() && sim_activated();
+                            if done.is_ok() && sim_macos_updated() {
+                                disk.update_macos("26.2", "25C56");
+                            }
+                            done.map(Some)
                         }
+                        // The install blesses the new stub: always the owner's call.
+                        (_, false) => {
+                            let Some(mut password) = ask(&req.admin_user)? else { return Ok(None) };
+                            execute_dedicated_phase1(&plan, password.pipe(), &flag, progress).map(Some)
+                        }
+                        (None, true) => execute_dedicated_phase1(&plan, None, &flag, progress).map(Some),
                     }
                 })();
-                drop(job);
-                if let Err(e) = &result {
-                    send(InstallerEvent::LogLine(format!("Install stopped: {e}")));
-                }
-                send(InstallerEvent::InstallComplete(result))
+                install_done(&send, "Install", result)
             }
             InstallerCmd::RunUninstall(req) => {
                 send(InstallerEvent::LogLine(format!(
@@ -381,22 +466,78 @@ fn run(jobs: Receiver<InstallerCmd>, results: mpsc::Sender<InstallerEvent>, canc
                 )));
                 let result = if simulated {
                     match &mut sim_disk {
-                        Some(disk) => disk.plan_uninstall(&container_ref).and_then(|plan| disk.uninstall(&plan)),
+                        Some(disk) => disk.plan_uninstall(&container_ref).and_then(|plan| disk.uninstall(&plan)).map(Some),
                         None => Err(InstallerError::Io("no simulated disk".into())),
                     }
                 } else {
-                    // The macOS administrator sheet authorizes the removal.
-                    inspect_host(false)
-                        .and_then(|h| plan_uninstall_stub_container(&h, &container_ref))
-                        .and_then(|plan| execute_uninstall_stub_container(&plan, None))
+                    // The macOS administrator sheet authorizes the removal; handing the
+                    // startup disk back to macOS first is the owner's call.
+                    inspect_host(false).and_then(|h| plan_uninstall_stub_container(&h, &container_ref)).and_then(|plan| {
+                        let mut password = Secret::default();
+                        if plan.restore_macos_default_boot {
+                            let Some(given) = ask(&admin_user(""))? else { return Ok(None) };
+                            password = given;
+                        }
+                        execute_uninstall_stub_container(&plan, password.pipe()).map(Some)
+                    })
                 };
-                let result = result.map(|()| {
-                    format!(
-                        "{}Removed {name} and its Store: the space is back in Macintosh HD.",
-                        if simulated { "Simulation: " } else { "" }
-                    )
-                });
-                send(InstallerEvent::UninstallComplete(result))
+                match result.transpose() {
+                    None => send(InstallerEvent::OwnerDeclined),
+                    Some(result) => send(InstallerEvent::UninstallComplete(result.map(|()| {
+                        format!(
+                            "{}Removed {name} and its Store: the space is back in Macintosh HD.",
+                            if simulated { "Simulation: " } else { "" }
+                        )
+                    }))),
+                }
+            }
+            InstallerCmd::SetStartup(job) => {
+                let job = *job;
+                let done = if job.host.simulated {
+                    Some(match &mut sim_disk {
+                        Some(disk) if disk.startup_disks().as_ref() == Ok(&job.disks) => {
+                            let result = disk.set_startup(job.choice, &admin_user(&job.admin_user));
+                            (result, Some(disk.host.clone()))
+                        }
+                        _ => (Err(InstallerError::ElevatedRejected("the simulated startup disks changed".into())), None),
+                    })
+                } else {
+                    // Every switch runs `bless`: always the owner's call.
+                    match ask(&admin_user(&job.admin_user)) {
+                        Ok(None) => None,
+                        Ok(Some(mut password)) => {
+                            let result = set_startup_os(&job.host, &job.disks, job.choice, password.pipe());
+                            let keeps_running = result.is_err() || !job.choice.action.restarts();
+                            Some((result, keeps_running.then(|| inspect_host(false).ok()).flatten()))
+                        }
+                        Err(e) => Some((Err(e), inspect_host(false).ok())),
+                    }
+                };
+                match done {
+                    Some((result, host)) => send(InstallerEvent::StartupSet { result, host }),
+                    None => send(InstallerEvent::OwnerDeclined),
+                }
+            }
+            InstallerCmd::SyncHostAssets { host, stub } => {
+                send(InstallerEvent::LogLine(format!(
+                    "{}syncing Broadcom Bluetooth firmware, macOS Bluetooth pairings, and DeskLink fleet keys onto {}-Data and checking for an owned runtime Store",
+                    if simulated { "Simulation: " } else { "" },
+                    stub.stub_name
+                )));
+                let result = if host.simulated != simulated {
+                    Err(InstallerError::ElevatedRejected("reviewed dedicated stub changed".into()))
+                } else {
+                    sync_stub_host_assets(&host, &stub)
+                };
+                match &result {
+                    Ok(summary) => {
+                        send(InstallerEvent::LogLine(summary.clone()));
+                    }
+                    Err(e) => {
+                        send(InstallerEvent::LogLine(format!("Bluetooth & fleet sync stopped: {e}")));
+                    }
+                }
+                send(InstallerEvent::HostAssetsSynced(result))
             }
         };
         if !alive {
@@ -405,11 +546,25 @@ fn run(jobs: Receiver<InstallerCmd>, results: mpsc::Sender<InstallerEvent>, canc
     }
 }
 
+/// Reports an install or update: finished, stopped, or declined at the password dialog.
+fn install_done(send: &impl Fn(InstallerEvent) -> bool, what: &str, result: Result<Option<ActivationSummary>>) -> bool {
+    let Some(result) = result.transpose() else { return send(InstallerEvent::OwnerDeclined) };
+    if let Err(e) = &result {
+        send(InstallerEvent::LogLine(format!("{what} stopped: {e}")));
+    }
+    send(InstallerEvent::InstallComplete(result))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use makepad_os_apple_installer::{build_install_plan, InstallRequest, StubMode, DEFAULT_VOLUME};
     use std::time::Duration;
+
+    /// Dry Run never asks for a password: a call here stops the worker and fails the test.
+    fn never_ask(user: &str) -> Result<Option<Secret>> {
+        panic!("Dry Run asked {user} for the Mac password")
+    }
 
     fn next(w: &InstallerWorker) -> InstallerEvent {
         w.events.recv_timeout(Duration::from_secs(20)).expect("installer worker stopped answering")
@@ -417,7 +572,7 @@ mod tests {
 
     #[test]
     fn simulation_mode_completes_full_install_and_never_invokes_diskutil() {
-        let w = InstallerWorker::start().unwrap();
+        let w = InstallerWorker::start_with(never_ask).unwrap();
         assert!(w.send(InstallerCmd::Scan { simulated: true }).is_ok());
         let host = loop {
             match next(&w) {
@@ -515,7 +670,7 @@ mod tests {
     #[test]
     fn dedicated_stub_dry_run_takes_64_gib_then_uninstall_gives_it_back() {
         use makepad_os_apple_installer::{classify_container, ContainerKind};
-        let w = InstallerWorker::start().unwrap();
+        let w = InstallerWorker::start_with(never_ask).unwrap();
         let (host, limits) = scan(&w);
         let before = boot_ceiling(&host);
         assert!(w.send(InstallerCmd::DiscoverPayloads { extra_paths: vec![] }).is_ok());
@@ -535,7 +690,7 @@ mod tests {
             raw: found.raw.expect("simulated stage-1"),
             macho: found.macho,
             kernel: found.kernel,
-            password: Secret::default(),
+            store: found.store,
         };
         assert!(w.send(InstallerCmd::RunDedicatedInstall(Box::new(job))).is_ok());
         let mut last = 0;
@@ -565,6 +720,19 @@ mod tests {
             .expect("the dedicated stub container is listed");
         assert_eq!(stub.ceiling, 4 << 30, "the stub container is 4 GiB");
 
+        // A dry-run startup switch answers from the simulated disk and asks nobody.
+        let disks = StartupDisks::inspect(&after, None).expect("simulated startup disks");
+        let choice = StartupChoice { os: makepad_os_apple_installer::StartupOs::MacOs, action: makepad_os_apple_installer::StartupAction::SetDefault };
+        let job = StartupJob { host: after.clone(), disks, choice, admin_user: "owner".into() };
+        assert!(w.send(InstallerCmd::SetStartup(Box::new(job))).is_ok());
+        loop {
+            match next(&w) {
+                InstallerEvent::StartupSet { .. } => break,
+                InstallerEvent::OwnerDeclined => panic!("Dry Run has no password dialog to decline"),
+                _ => {}
+            }
+        }
+
         assert!(w
             .send(InstallerCmd::RunUninstallStub {
                 container_ref: stub.reference.clone(),
@@ -587,14 +755,44 @@ mod tests {
     }
 
     #[test]
-    fn secret_take_wipes_the_source_and_payload_roots_cover_a_copied_binary() {
-        let mut text = String::from("hunter2");
-        let secret = Secret::take(&mut text);
-        assert!(text.is_empty() && secret.0 == b"hunter2");
+    fn payload_roots_cover_a_copied_binary() {
+        let mut none = Secret::default();
+        assert!(none.pipe().is_none(), "no password, nothing piped to bless");
+        assert_eq!(Secret(b"pw".to_vec()).pipe().map(|p| p.len()), Some(2));
         let roots = default_payload_roots();
         assert!(roots.contains(&PathBuf::from("local/apple_stage1")));
         let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
         assert!(roots.contains(&exe_dir.join("apple_stage1")), "beside the binary: {roots:?}");
         assert!(roots.contains(&exe_dir.join("../Resources/apple_stage1")), "in the bundle: {roots:?}");
+        if let Ok(home) = std::env::var("HOME") {
+            let home = PathBuf::from(home);
+            assert!(roots.contains(&home.join(".makepad/apple_stage1")), "in ~/.makepad: {roots:?}");
+            assert!(roots.contains(&home.join("makepad/local/apple_stage1")), "in ~/makepad: {roots:?}");
+        }
+    }
+
+    #[test]
+    fn sync_host_assets_dry_run_succeeds_without_touching_host() {
+        let w = InstallerWorker::start_with(never_ask).unwrap();
+        let (host, _) = scan(&w);
+        let stub = ExistingBlessedStub {
+            stub_name: "MakepadOS".into(),
+            container_ref: "disk4".into(),
+            stub_vg_uuid: "50000000-0000-4000-8000-000000000002".into(),
+            system_device: "disk4s1".into(),
+            data_device: "disk4s2".into(),
+            stub_bytes: 4 << 30,
+            store_bytes: 60 << 30,
+            macos_version: None,
+            macos_build: host.macos_build.clone(),
+            is_startup_disk: true,
+        };
+        assert!(w.send(InstallerCmd::SyncHostAssets { host: Box::new(host), stub }).is_ok());
+        let summary = loop {
+            if let InstallerEvent::HostAssetsSynced(res) = next(&w) {
+                break res.expect("simulated companion sync");
+            }
+        };
+        assert!(summary.starts_with("Simulation: "), "{summary}");
     }
 }

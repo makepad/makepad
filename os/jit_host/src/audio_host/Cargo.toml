@@ -1,0 +1,26 @@
+[package]
+name = "makepad-os-audio-host"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS unified PCI HDA and USB Audio host for makepad-hal"
+publish = false
+
+[package.metadata.makepad.native-tests]
+lib = "exercises the MakepadOS HAL audio_host ABI on a host built with --cfg makepad_os"
+
+[lib]
+name = "makepad_os_audio_host"
+path = "../audio_bridge.rs"
+
+[features]
+default = []
+pci-hda = ["dep:makepad-os-driver-intel-hda"]
+
+[dependencies]
+makepad-hal = { path = "../../../../platform/hal" }
+makepad-os-core = { path = "../../../core", features = ["alloc"] }
+makepad-os-driver-intel-hda = { path = "../../../drivers/audio/intel_hda", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)', 'cfg(relax)'] }

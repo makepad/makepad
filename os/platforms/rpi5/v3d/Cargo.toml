@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "makepad-os-v3d"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Bare-metal BCM2712 VideoCore VII graphics for MakepadOS"
+publish = false
+
+[features]
+default = ["std"]
+std = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(makepad_os)'] }
+
+[target.'cfg(makepad_os)'.dev-dependencies]
+makepad-hal = { path = "../../../../platform/hal" }
+makepad-os-core = { path = "../../../core", features = ["alloc", "boot-font"] }
+makepad-os-v3d-isa = { path = "../v3d_isa" }

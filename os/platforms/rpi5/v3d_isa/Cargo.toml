@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "makepad-os-v3d-isa"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Makepad ShaderIR to VideoCore VII QPU programs"
+publish = false
+
+[features]
+default = ["std"]
+std = ["dep:makepad-shader"]
+
+[dependencies]
+makepad-shader = { path = "../../../../platform/shader", optional = true }
+
+[dev-dependencies]
+makepad-script = { path = "../../../../platform/script" }

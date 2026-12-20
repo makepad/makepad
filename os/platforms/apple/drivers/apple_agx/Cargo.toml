@@ -1,0 +1,16 @@
+[package]
+name = "makepad-os-driver-apple-agx"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS source driver: Apple M4 (t8132) AGX G16G GPU core (UAT, gfx-asc RTKit v12 boot, rings/SKU, descriptors, AGX3B ISA)"
+publish = false
+
+[lib]
+name = "apple_agx"
+path = "src/lib.rs"
+
+# Zero external crates, by rule: the same sources are shipped to the device as a source driver
+# (see driver.toml) and compiled there against MakepadOS's core only.
+[dependencies]
+makepad-os-core = { path = "../../../../core" }

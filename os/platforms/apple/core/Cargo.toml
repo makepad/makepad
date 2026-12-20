@@ -1,0 +1,10 @@
+[package]
+name = "makepad-os-apple-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Apple Silicon boot contracts, hardware descriptions and protocols"
+publish = false
+
+[dependencies]
+makepad-os-core = { path = "../../../core" }

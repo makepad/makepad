@@ -2,7 +2,7 @@
 
 - **Target ID / Silicon:** Rockchip RK3399 (dual Cortex-A72 + quad Cortex-A53) + ARM Mali-T860 MP4 + Xilinx Zynq-7000 (`XC7Z015`, PCIe `10ee:7022`)
 - **Policy:** Clean-room Stage-A factual specification per [PROVENANCE-AND-CLEAN-ROOM.md](../legal/PROVENANCE-AND-CLEAN-ROOM.md)
-- **Permitted Sources:** Rockchip RK3399 TRM, ARM Architecture / GICv3 / Midgard LPAE specifications, Xilinx PG195 XDMA documentation, TI LMX2582 (`SNAS680E`) & FocalTech FT5422 register specs, Synopsys DW-HDMI/DW-WDT/DW-MMC specs, live hardware probes on owned DHO800/DHO900 units, and [`os/makepad_os/docs/hw/dho900/`](../../os/makepad_os/docs/hw/dho900/README.md).
+- **Permitted Sources:** Rockchip RK3399 TRM, ARM Architecture / GICv3 / Midgard LPAE specifications, Xilinx PG195 XDMA documentation, TI LMX2582 (`SNAS680E`) & FocalTech FT5422 register specs, Synopsys DW-HDMI/DW-WDT/DW-MMC specs, live hardware probes on owned DHO800/DHO900 units, and [`os/docs/hw/dho900/`](../../os/docs/hw/dho900/README.md).
 
 ---
 

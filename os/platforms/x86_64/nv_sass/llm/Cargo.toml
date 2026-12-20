@@ -1,0 +1,22 @@
+[package]
+name = "makepad-os-nv-llm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+cuda = ["makepad-ai-cuda/cuda"]
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+makepad-ai-cuda = { path = "../../../../../libs/ai/cuda" }
+
+[dependencies]
+makepad-os-core = { path = "../../../../core" }
+makepad-ai-llm = { path = "../../../../../libs/ai/llm" }
+makepad-os-nv-sass = { path = ".." }
+makepad-os-nv = { path = "../../nv" }
+makepad-script = { path = "../../../../../platform/script" }
+
+[dev-dependencies]
+makepad-os-nv = { path = "../../nv", features = ["mock-hw"] }

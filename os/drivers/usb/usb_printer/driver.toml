@@ -1,0 +1,9 @@
+[driver]
+name = "usb_printer"
+version = "0.1.0"
+root = "src/lib.rs"
+probe = "usb_printer_probe"
+stage = "both"
+allow_unsafe = false
+usb_class = "07:01:*"
+caps = ["usb"]

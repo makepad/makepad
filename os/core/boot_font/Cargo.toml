@@ -1,0 +1,14 @@
+[package]
+name = "makepad-os-boot-font"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Rasterize the boot lettering on the build host. Early boot cannot use floating point.
+[build-dependencies]
+ttf-parser = { path = "../../../libs/ttf-parser" }
+ab_glyph_rasterizer = { path = "../../../libs/ab_glyph_rasterizer" }
+
+[package.metadata.commercial]
+include = ["../../../widgets/resources/IBMPlexSans-Text.ttf", "../../../widgets/resources/IBMPlexSans-OFL.txt"]

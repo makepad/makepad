@@ -1,0 +1,13 @@
+[package]
+name = "makepad-os-dwc3-gadget"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+makepad-os-apple-core = { path = "../../../apple/core" }
+makepad-os-core = { path = "../../../../core" }
+
+[dev-dependencies]
+makepad-os-core = { path = "../../../../core", features = ["alloc"] }

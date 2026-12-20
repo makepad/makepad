@@ -1,0 +1,26 @@
+[workspace]
+exclude = ["tests/peer"]
+
+[package]
+name = "makepad-os-agx-ai"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Apple9 compute worker for Makepad AI"
+publish = false
+
+[features]
+# The renderer exports its worker ABI only when built with --cfg makepad_os.
+hal = ["dep:makepad-os-hal-agx"]
+
+[dependencies]
+makepad-ai-accel = { path = "../../../../libs/ai/accel" }
+makepad-os-gpu-exec = { path = "../../../gpu_exec" }
+makepad-os-agx-isa = { path = "../agx_isa" }
+makepad-os-hal-agx = { path = "../../../jit_host/src/hal_agx", optional = true }
+apple-agx = { package = "makepad-os-driver-apple-agx", path = "../drivers/apple_agx" }
+makepad-script = { path = "../../../../platform/script" }
+makepad-shader = { path = "../../../../platform/shader" }
+
+[dev-dependencies]
+makepad-os-agx-test-peer = { path = "tests/peer" }

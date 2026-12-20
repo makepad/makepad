@@ -1,0 +1,494 @@
+//! Host-only context. Transfers execute in submission order, while timeline
+//! progress is scripted separately. Dispatch and draw record the native ABI bytes.
+
+use super::*;
+use makepad_shader::shader_ir::IrStage;
+use makepad_shader::shader_ir_compute::{compute_target_layout, ComputeTarget};
+use std::ops::Range;
+
+/// Exercise the shared device-address layout without compiling an ISA.
+pub struct MockIsaBackend;
+
+impl IsaBackend for MockIsaBackend {
+    fn compile_compute(&self, ir: &IrModule, entry: FuncId) -> Result<(NativeKernel, ComputeLayout), String> {
+        let stage = ir.functions.get(entry as usize).and_then(|f| f.entry.as_ref()).map(|e| e.stage);
+        if stage != Some(IrStage::Compute) { return Err("invalid compute entry".into()) }
+        let layout = compute_target_layout(ir, ComputeTarget::Spirv)?;
+        Ok((NativeKernel { code: Arc::from(entry.to_le_bytes()), meta: KernelMeta::Soft }, layout))
+    }
+
+    fn compile_draw(&self, ir: &IrModule, info: &SassDrawInfo) -> Result<NativeDraw, String> {
+        let stages = [info.vertex, info.fragment];
+        if info.vertex == info.fragment || stages.iter().any(|&id| {
+            ir.functions.get(id as usize).is_none_or(|f| f.entry.is_some() || !f.params.is_empty())
+        }) {
+            return Err("invalid draw entries".into())
+        }
+        let meta = DrawMeta::Soft {
+            geometry_words: u32::try_from(info.geometry_words).map_err(|_| "vertex stride overflow")?,
+            instance_words: u32::try_from(info.instance_words).map_err(|_| "instance stride overflow")?,
+            cbuf0_bytes: info.cbuf0_bytes,
+            texture_count: u32::try_from(info.textures.len()).map_err(|_| "texture count overflow")?,
+        };
+        Ok(NativeDraw { code: stages.map(u32::to_le_bytes).concat().into(), meta })
+    }
+}
+
+/// Non-transfer commands accepted by the software queue.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SoftCmd {
+    Dispatch { kernel: KernelId, params: Vec<u8>, groups: [u32; 3] },
+    Barrier,
+    BeginPass { color: Target, depth: Option<Target>, clear: Clear },
+    Draw {
+        prog: DrawProgId, state: DrawState, params: Vec<u8>, vertex: Vec<VertexBind>,
+        textures: Vec<TextureBind>,
+        index: Option<IndexBind>, count: u32, instances: u32, first: u32,
+        base_vertex: i32, first_instance: u32,
+    },
+    EndPass,
+}
+
+enum Action<'a> {
+    Copy(Range<usize>, usize),
+    Fill(Range<usize>, [u8; 4]),
+    Write(Range<usize>, &'a [u8]),
+    CopyRows { src: usize, dst: usize, src_pitch: usize, dst_pitch: usize, width: usize, height: usize },
+    BeginPass { color: Surface, depth: Option<Surface>, clear: Clear },
+    Record(SoftCmd),
+}
+
+struct Surface {
+    target: Target,
+    bytes: Range<usize>,
+}
+
+impl Surface {
+    fn clear(&self, pool: &mut [u8], pixel: [u8; 4]) {
+        let width = self.target.width as usize * 4;
+        for row in pool[self.bytes.clone()].chunks_exact_mut(self.target.row_pitch as usize) {
+            for texel in row[..width].chunks_exact_mut(4) { texel.copy_from_slice(&pixel); }
+        }
+    }
+}
+
+struct DrawProgram {
+    geometry_bytes: u32,
+    instance_bytes: u32,
+    cbuf0_bytes: u32,
+    texture_count: u32,
+}
+
+struct Allocation {
+    bytes: Range<usize>,
+    place: Placement,
+    pending: bool,
+}
+
+/// A synthetic VA space backed by one private byte pool. No synthetic address
+/// is a process pointer. Only a live MemId can resolve a range in the pool.
+pub struct SoftContext {
+    caps: GpuCaps,
+    budget: Budget,
+    next_va: u64,
+    pool: Vec<u8>,
+    end: usize,
+    allocations: Vec<Option<Allocation>>,
+    pending: Vec<(MemId, u64)>,
+    frees: Vec<(MemId, u64)>,
+    kernels: u32,
+    programs: Vec<DrawProgram>,
+    commands: Vec<SoftCmd>,
+    submitted: u64,
+    progress: Progress,
+    ring_full: bool,
+}
+
+impl SoftContext {
+    pub fn new(cap: u64) -> Self {
+        Self {
+            caps: GpuCaps::default(),
+            budget: Budget { cap, used: 0 },
+            next_va: 1 << 32,
+            pool: Vec::new(),
+            end: 0,
+            allocations: Vec::new(),
+            pending: Vec::new(),
+            frees: Vec::new(),
+            kernels: 0,
+            programs: Vec::new(),
+            commands: Vec::new(),
+            submitted: 0,
+            progress: Progress { done: 0, fault: None },
+            ring_full: false,
+        }
+    }
+
+    pub fn commands(&self) -> &[SoftCmd] { &self.commands }
+
+    pub fn frees(&self) -> &[(MemId, u64)] { &self.frees }
+
+    /// While full, all submissions return Ok(None) without side effects.
+    pub fn set_ring_full(&mut self, full: bool) { self.ring_full = full }
+
+    pub fn inject_fault(&mut self, fault: Fault) {
+        self.progress.fault.get_or_insert(fault);
+    }
+
+    /// Complete at most the accepted work and retire only frees covered by it.
+    pub fn advance_to(&mut self, seq: u64) {
+        if self.progress.fault.is_some() { return }
+        let done = seq.min(self.submitted);
+        if done <= self.progress.done { return }
+        self.progress.done = done;
+        self.pending.retain(|&(id, after)| {
+            if after > done { return true }
+            if let Some(mem) = self.allocations[id.0 as usize].take() {
+                self.budget.used -= mem.bytes.len() as u64;
+            }
+            false
+        });
+    }
+
+    fn check_live(&self) -> Result<(), GpuError> {
+        if let Some(fault) = self.progress.fault { return Err(GpuError::ContextLost(fault)) }
+        Ok(())
+    }
+
+    fn range(&self, id: MemId, off: u64, len: u64, host: bool) -> Result<Range<usize>, GpuError> {
+        let mem = self.allocations.get(id.0 as usize).and_then(Option::as_ref)
+            .filter(|m| !m.pending).ok_or(GpuError::InvalidHandle)?;
+        if host && mem.place != Placement::HostVisible { return Err(GpuError::Unsupported) }
+        check_range(off, len, mem.bytes.len() as u64)?;
+        let start = mem.bytes.start + off as usize;
+        Ok(start..start + len as usize)
+    }
+
+    fn surface(&self, target: Target) -> Result<Surface, GpuError> {
+        let bytes = self.range(target.mem, target.offset, target.byte_len()?, false)?;
+        Ok(Surface { target, bytes })
+    }
+
+    fn copy_rows(&self, image: Target, rect: [u32; 4], buf: MemId, off: u64, pitch: u32, to_image: bool)
+        -> Result<Action<'static>, GpuError> {
+        let region = image.copy_region(rect, pitch)?;
+        region.check_buffer(buf, off)?;
+        let buffer = self.range(buf, off, region.buffer_bytes, false)?;
+        let surface = self.surface(image)?;
+        let start = surface.bytes.start + (region.image_offset - image.offset) as usize;
+        let width = region.width_bytes as usize;
+        let height = rect[3] as usize;
+        let image = (start, image.row_pitch as usize);
+        let buffer = (buffer.start, pitch as usize);
+        let ((src, src_pitch), (dst, dst_pitch)) = if to_image { (buffer, image) } else { (image, buffer) };
+        Ok(Action::CopyRows { src, dst, src_pitch, dst_pitch, width, height })
+    }
+}
+
+impl GpuContext for SoftContext {
+    fn caps(&self) -> &GpuCaps { &self.caps }
+
+    fn budget(&self) -> Budget { self.budget }
+
+    fn alloc(&mut self, len: u64, align: u64, place: Placement) -> Result<GpuMem, GpuError> {
+        self.check_live()?;
+        if len == 0 { return Err(GpuError::OutOfBounds) }
+        check_alignment(0, align)?;
+        if len > self.budget.cap - self.budget.used { return Err(GpuError::BudgetExceeded) }
+        let id = MemId(u32::try_from(self.allocations.len()).map_err(|_| GpuError::OutOfMemory)?);
+        let va = self.next_va.checked_next_multiple_of(align.max(4096)).ok_or(GpuError::OutOfMemory)?;
+        let next_va = va.checked_add(len).ok_or(GpuError::OutOfMemory)?;
+        let used = self.budget.used + len;
+        let end = usize::try_from(used).map_err(|_| GpuError::OutOfMemory)?;
+        self.allocations.try_reserve(1).map_err(|_| GpuError::OutOfMemory)?;
+        let old_len = self.pool.len();
+        if end > old_len {
+            self.pool.try_reserve_exact(end - old_len).map_err(|_| GpuError::OutOfMemory)?;
+            self.pool.resize(end, 0);
+        }
+        // After retirements, compact in allocation order. VAs stay stable.
+        if self.budget.used == 0 {
+            self.end = 0;
+        } else if self.end as u64 != self.budget.used {
+            self.end = 0;
+            for mem in self.allocations.iter_mut().flatten() {
+                let len = mem.bytes.len();
+                if self.end != mem.bytes.start {
+                    self.pool.copy_within(mem.bytes.clone(), self.end);
+                    mem.bytes = self.end..self.end + len;
+                }
+                self.end += len;
+            }
+        }
+        let bytes = self.end..end;
+        self.pool[self.end..end.min(old_len)].fill(0);
+        self.allocations.push(Some(Allocation { bytes, place, pending: false }));
+        self.end = end;
+        self.next_va = next_va;
+        self.budget.used = used;
+        let host = (place == Placement::HostVisible).then_some(HostPages { kva: va, bus: va, len });
+        Ok(GpuMem { id, va, len, host })
+    }
+
+    fn free(&mut self, id: MemId, after: u64) {
+        let Some(slot) = self.allocations.get_mut(id.0 as usize) else { return };
+        let Some(mem) = slot else { return };
+        if mem.pending { return }
+        self.frees.push((id, after));
+        if after > self.progress.done {
+            mem.pending = true;
+            self.pending.push((id, after));
+        } else {
+            self.budget.used -= mem.bytes.len() as u64;
+            *slot = None;
+        }
+    }
+
+    fn read_host(&self, mem: MemId, off: u64, dst: &mut [u8]) -> Result<(), GpuError> {
+        self.check_live()?;
+        let bytes = self.range(mem, off, dst.len() as u64, true)?;
+        dst.copy_from_slice(&self.pool[bytes]);
+        Ok(())
+    }
+
+    fn write_host(&mut self, mem: MemId, off: u64, data: &[u8]) -> Result<(), GpuError> {
+        self.check_live()?;
+        let bytes = self.range(mem, off, data.len() as u64, true)?;
+        self.pool[bytes].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn load_kernel(&mut self, k: &NativeKernel) -> Result<KernelId, GpuError> {
+        self.check_live()?;
+        if !matches!(k.meta, KernelMeta::Soft) { return Err(GpuError::Unsupported) }
+        self.kernels = self.kernels.checked_add(1).ok_or(GpuError::OutOfMemory)?;
+        Ok(KernelId(self.kernels))
+    }
+
+    fn load_draw(&mut self, d: &NativeDraw) -> Result<DrawProgId, GpuError> {
+        self.check_live()?;
+        let DrawMeta::Soft { geometry_words, instance_words, cbuf0_bytes, texture_count } = d.meta else {
+            return Err(GpuError::Unsupported)
+        };
+        check_alignment(cbuf0_bytes.into(), 4)?;
+        if cbuf0_bytes > self.caps.max_draw_bytes { return Err(GpuError::OutOfBounds) }
+        let program = DrawProgram {
+            geometry_bytes: geometry_words.checked_mul(4).ok_or(GpuError::OutOfBounds)?,
+            instance_bytes: instance_words.checked_mul(4).ok_or(GpuError::OutOfBounds)?,
+            cbuf0_bytes, texture_count,
+        };
+        let id = u32::try_from(self.programs.len() + 1).map_err(|_| GpuError::OutOfMemory)?;
+        self.programs.try_reserve(1).map_err(|_| GpuError::OutOfMemory)?;
+        self.programs.push(program);
+        Ok(DrawProgId(id))
+    }
+
+    fn try_submit(&mut self, cmds: &[Cmd<'_>]) -> Result<Option<u64>, GpuError> {
+        self.check_live()?;
+        if self.ring_full { return Ok(None) }
+        let seq = self.submitted.checked_add(1).ok_or(GpuError::OutOfMemory)?;
+        // Resolve every range before changing memory, command history or the timeline.
+        let mut actions = Vec::new();
+        actions.try_reserve(cmds.len()).map_err(|_| GpuError::OutOfMemory)?;
+        let mut pass_depth = None;
+        for cmd in cmds {
+            if pass_depth.is_some() && !matches!(cmd, Cmd::Draw { .. } | Cmd::EndPass | Cmd::Barrier) {
+                return Err(GpuError::InvalidHandle)
+            }
+            actions.push(match *cmd {
+                Cmd::Copy { src, src_off, dst, dst_off, len } => {
+                    if len == 0 { return Err(GpuError::OutOfBounds) }
+                    let from = self.range(src, src_off, len, false)?;
+                    let to = self.range(dst, dst_off, len, false)?;
+                    if from.start < to.end && to.start < from.end { return Err(GpuError::OutOfBounds) }
+                    Action::Copy(from, to.start)
+                }
+                Cmd::Fill { dst, off, len, word } => {
+                    if len == 0 { return Err(GpuError::OutOfBounds) }
+                    check_alignment(off | len, 4)?;
+                    Action::Fill(self.range(dst, off, len, false)?, word.to_le_bytes())
+                }
+                Cmd::Write { dst, off, data } => {
+                    if data.is_empty() || data.len() > MAX_UPDATE_BYTES { return Err(GpuError::OutOfBounds) }
+                    let len = data.len() as u64;
+                    check_alignment(off | len, 4)?;
+                    Action::Write(self.range(dst, off, len, false)?, data)
+                }
+                Cmd::Dispatch { kernel, params, groups } => {
+                    if kernel.0 == 0 || kernel.0 > self.kernels { return Err(GpuError::InvalidHandle) }
+                    if groups.iter().zip(self.caps.max_groups).any(|(&n, max)| n > max) {
+                        return Err(GpuError::OutOfBounds)
+                    }
+                    Action::Record(SoftCmd::Dispatch { kernel, params: params.to_vec(), groups })
+                }
+                Cmd::Barrier => Action::Record(SoftCmd::Barrier),
+                Cmd::ImageToBuffer { src, rect, dst, dst_off, row_pitch } =>
+                    self.copy_rows(src, rect, dst, dst_off, row_pitch, false)?,
+                Cmd::BufferToImage { src, src_off, row_pitch, dst, rect } =>
+                    self.copy_rows(dst, rect, src, src_off, row_pitch, true)?,
+                Cmd::BeginPass { color, depth, clear } => {
+                    if color.format == ImageFormat::D32F || depth.is_some_and(|d| d.format != ImageFormat::D32F) {
+                        return Err(GpuError::Unsupported)
+                    }
+                    if depth.is_some_and(|d| d.width != color.width || d.height != color.height)
+                        || (clear.depth.is_some() && depth.is_none()) {
+                        return Err(GpuError::OutOfBounds)
+                    }
+                    pass_depth = Some(depth.is_some());
+                    let color = self.surface(color)?;
+                    let depth = depth.map(|d| self.surface(d)).transpose()?;
+                    Action::BeginPass { color, depth, clear }
+                }
+                Cmd::Draw { prog, state, params, vertex, textures, index, count, instances, first, base_vertex, first_instance } => {
+                    let depth = pass_depth.ok_or(GpuError::InvalidHandle)?;
+                    if !depth && (state.depth_test || state.depth_write) { return Err(GpuError::InvalidHandle) }
+                    let p = self.programs.get(prog.0.wrapping_sub(1) as usize).ok_or(GpuError::InvalidHandle)?;
+                    if params.len() != p.cbuf0_bytes as usize || textures.len() != p.texture_count as usize {
+                        return Err(GpuError::OutOfBounds)
+                    }
+                    let (start, vertices) = if let Some(i) = index {
+                        let size = i.ty.byte_len();
+                        check_alignment(i.offset, size)?;
+                        self.range(i.mem, i.offset, (u64::from(first) + u64::from(count)) * size, false)?;
+                        (0, u32::from(count != 0))
+                    } else { (first, count) };
+                    let mut streams = vertex.iter();
+                    for (bytes, start, n) in [(p.geometry_bytes, start, vertices), (p.instance_bytes, first_instance, instances)] {
+                        if bytes == 0 { continue }
+                        let stream = streams.next().ok_or(GpuError::InvalidHandle)?;
+                        self.range(stream.mem, stream.offset, stream.len, false)?;
+                        stream.check_range(start, n, bytes)?;
+                    }
+                    if streams.next().is_some() { return Err(GpuError::InvalidHandle) }
+                    let mut params = params.to_vec();
+                    for (i, texture) in textures.iter().enumerate() {
+                        self.surface(texture.target())?;
+                        // Software handles are one-based indices into this draw's snapshot.
+                        texture.write_params(&mut params, i as u32 + 1)?;
+                    }
+                    Action::Record(SoftCmd::Draw {
+                        prog, state: *state, params, vertex: vertex.to_vec(), textures: textures.to_vec(), index,
+                        count, instances, first, base_vertex, first_instance,
+                    })
+                }
+                Cmd::EndPass => {
+                    pass_depth.take().ok_or(GpuError::InvalidHandle)?;
+                    Action::Record(SoftCmd::EndPass)
+                }
+            });
+        }
+        if pass_depth.is_some() { return Err(GpuError::InvalidHandle) }
+        let records = actions.iter().filter(|a| matches!(a, Action::Record(_) | Action::BeginPass { .. })).count();
+        self.commands.try_reserve(records).map_err(|_| GpuError::OutOfMemory)?;
+        for action in actions {
+            match action {
+                Action::Copy(from, to) => self.pool.copy_within(from, to),
+                Action::Fill(bytes, word) => {
+                    for chunk in self.pool[bytes].chunks_exact_mut(4) { chunk.copy_from_slice(&word); }
+                }
+                Action::Write(bytes, data) => self.pool[bytes].copy_from_slice(data),
+                Action::CopyRows { src, dst, src_pitch, dst_pitch, width, height } => {
+                    for y in 0..height {
+                        let at = src + y * src_pitch;
+                        self.pool.copy_within(at..at + width, dst + y * dst_pitch);
+                    }
+                }
+                Action::BeginPass { color, depth, clear } => {
+                    if let Some(rgba) = clear.color {
+                        let mut pixel = rgba.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                        if color.target.format == ImageFormat::Bgra8 { pixel.swap(0, 2); }
+                        color.clear(&mut self.pool, pixel);
+                    }
+                    if let (Some(surface), Some(value)) = (&depth, clear.depth) {
+                        surface.clear(&mut self.pool, value.to_le_bytes());
+                    }
+                    self.commands.push(SoftCmd::BeginPass {
+                        color: color.target, depth: depth.map(|d| d.target), clear,
+                    });
+                }
+                Action::Record(cmd) => self.commands.push(cmd),
+            }
+        }
+        self.submitted = seq;
+        Ok(Some(seq))
+    }
+
+    fn poll(&mut self) -> Progress { self.progress }
+
+    fn destroy(self: Box<Self>) -> Teardown {
+        // No DMA can outlive the software queue, even on a scripted fault.
+        Teardown { reclaimed_bytes: self.pool.len() as u64, quarantined_bytes: 0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_tail_rejects_the_whole_submission() {
+        let mut ctx = SoftContext::new(16);
+        let dst = ctx.alloc(16, 16, Placement::HostVisible).unwrap().id;
+        let cmds = [
+            Cmd::Write { dst, off: 4, data: &[1, 2, 3, 4] },
+            Cmd::Barrier,
+            Cmd::Copy { src: dst, src_off: 4, dst, dst_off: u64::MAX, len: 4 },
+        ];
+        assert_eq!(ctx.try_submit(&cmds), Err(GpuError::OutOfBounds));
+        assert!(ctx.commands().is_empty());
+        let mut bytes = [0xff; 4];
+        ctx.read_host(dst, 4, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 4]);
+        assert_eq!(ctx.try_submit(&cmds[..2]), Ok(Some(1)));
+        ctx.read_host(dst, 4, &mut bytes).unwrap();
+        assert_eq!(bytes, [1, 2, 3, 4]);
+        assert_eq!(ctx.commands(), &[SoftCmd::Barrier]);
+    }
+
+    #[test]
+    fn invalid_image_copy_does_not_commit_a_prior_clear() {
+        let mut ctx = SoftContext::new(32);
+        let mem = ctx.alloc(32, 16, Placement::HostVisible).unwrap().id;
+        let color = Target { mem, offset: 0, width: 2, height: 2, row_pitch: 8, format: ImageFormat::Rgba8 };
+        let cmds = [
+            Cmd::BeginPass { color, depth: None, clear: Clear { color: Some([1.0; 4]), depth: None } },
+            Cmd::EndPass,
+            Cmd::ImageToBuffer { src: color, rect: [0, 0, 2, 2], dst: mem, dst_off: 16, row_pitch: 12 },
+        ];
+        assert_eq!(ctx.try_submit(&cmds[..1]), Err(GpuError::InvalidHandle));
+        assert_eq!(ctx.try_submit(&cmds), Err(GpuError::OutOfBounds));
+        assert!(ctx.commands().is_empty());
+        let mut bytes = [0xff; 16];
+        ctx.read_host(mem, 0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 16]);
+        assert_eq!(ctx.try_submit(&cmds[..2]), Ok(Some(1)));
+        ctx.read_host(mem, 0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0xff; 16]);
+    }
+
+    #[test]
+    fn retired_bytes_stay_in_the_pool_and_are_zeroed_before_reuse() {
+        let mut ctx = SoftContext::new(48);
+        let a = ctx.alloc(16, 16, Placement::Device).unwrap();
+        let b = ctx.alloc(16, 16, Placement::HostVisible).unwrap();
+        let c = ctx.alloc(16, 16, Placement::HostVisible).unwrap();
+        ctx.write_host(c.id, 0, &[7; 16]).unwrap();
+        assert_eq!(ctx.try_submit(&[Cmd::Fill { dst: b.id, off: 0, len: 16, word: u32::MAX }]), Ok(Some(1)));
+        ctx.free(b.id, 1);
+        ctx.free(a.id, 0);
+        assert_eq!(ctx.budget().used, 32);
+        assert_eq!(ctx.alloc(17, 16, Placement::Device), Err(GpuError::BudgetExceeded));
+        let d = ctx.alloc(16, 16, Placement::HostVisible).unwrap();
+        let mut bytes = [0xff; 16];
+        assert_eq!(ctx.read_host(b.id, 0, &mut bytes), Err(GpuError::InvalidHandle));
+        ctx.read_host(d.id, 0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 16]);
+        ctx.advance_to(u64::MAX);
+        assert_eq!(ctx.poll().done, 1);
+        assert_eq!(ctx.budget().used, 32);
+        ctx.alloc(16, 16, Placement::Device).unwrap();
+        ctx.read_host(c.id, 0, &mut bytes).unwrap();
+        assert_eq!(bytes, [7; 16]);
+        assert_eq!(Box::new(ctx).destroy(), Teardown { reclaimed_bytes: 48, quarantined_bytes: 0 });
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "makepad-device-pair"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Pairing a device on the local network: one-time PIN and client registry, pairing URI and QR code, mDNS service discovery"
+publish = false
+
+[lib]
+name = "makepad_device_pair"
+path = "src/lib.rs"
+
+[dependencies]
+makepad-network = { path = "../../platform/network" }
+makepad-strict-json = { path = "../strict_json" }
+makepad-qr = { path = "../qr" }

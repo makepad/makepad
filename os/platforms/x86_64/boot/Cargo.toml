@@ -1,0 +1,41 @@
+# Standalone workspace: the UEFI loader (BOOTX64.EFI) for x86_64-unknown-uefi.
+# Always build from this directory, so .cargo/config.toml here applies.
+[workspace]
+
+[package]
+name = "makepad-os-boot"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS UEFI loader"
+publish = false
+
+[lib]
+name = "makepad_os_boot_volume"
+path = "src/volume.rs"
+doctest = false
+
+[[bin]]
+name = "BOOTX64"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+makepad-os-core = { path = "../../../core", features = ["alloc", "boot-font"] }
+makepad-os-fs-common = { path = "../../../drivers/fs/fs_common" }
+makepad-os-fs-exfat = { path = "../../../drivers/fs/fs_exfat", features = ["mkpos-img"] }
+makepad-os-fs-mpfs = { path = "../../../drivers/fs/fs_mpfs" }
+makepad-os-fs-part = { path = "../../../drivers/fs/fs_part" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+[profile.release.package.makepad-os-core]
+opt-level = 3

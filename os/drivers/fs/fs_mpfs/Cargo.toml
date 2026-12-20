@@ -1,0 +1,20 @@
+[package]
+name = "makepad-os-fs-mpfs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS copy-on-write filesystem and recovery tools"
+publish = false
+
+[lib]
+name = "fs_mpfs"
+path = "src/lib.rs"
+
+[features]
+# The host accessor: brings in std. The kernel builds without it.
+cli = []
+
+[[bin]]
+name = "mpfs"
+path = "src/bin/mpfs.rs"
+required-features = ["cli"]

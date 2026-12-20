@@ -1,0 +1,19 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "apple_ave"
+crate = "makepad-os-driver-apple-ave"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+allow_unsafe = false
+load_stage = "runtime"
+
+[match]
+dtb_compatible = ["ave2", "apple,ave2"]
+
+[capabilities]
+mmio = "dtb"
+irq = true
+dma = "coherent"

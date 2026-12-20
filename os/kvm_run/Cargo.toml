@@ -1,0 +1,27 @@
+# Standalone workspace: the pure-Rust /dev/kvm monitor that boots the MakepadOS kernel for tests.
+# Direct kernel runs need Linux x86_64. Unified images use the native VM runner.
+[workspace]
+
+[package]
+name = "makepad-os-kvm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS test monitor on Linux KVM"
+publish = false
+
+[[bin]]
+name = "makepad-kvm"
+path = "src/main.rs"
+
+[dependencies]
+makepad-lz4 = { path = "../../libs/lz4" }
+makepad-os-core = { path = "../core", features = ["alloc"] }
+makepad-os-fs-exfat = { path = "../drivers/fs/fs_exfat", features = ["mkpos-img"] }
+makepad-os-vm-runner = { path = "../vm_runner" }
+makepad-shared-bytes = { path = "../../libs/shared_bytes" }
+
+# The Mock-Blackwell device `--mock-nv` puts on the PCIe bus. Only the monitor uses it; the
+# `disk` and `ota` subcommands, the mock NIC's model and their tests build on any host.
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+makepad-os-nv = { path = "../platforms/x86_64/nv", features = ["mock-hw"] }

@@ -1,0 +1,29 @@
+# The installer's path dependency makes this a member of its workspace.
+[package]
+name = "makepad-rpi5-img"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Raspberry Pi 5 MakepadOS SD images and one-shot SSH deployment kits"
+
+[lib]
+name = "rpi5_img"
+
+[[bin]]
+name = "makepad-rpi5-img"
+path = "src/main.rs"
+
+[dependencies]
+makepad-git = { path = "../../../libs/git" }
+makepad-shared-bytes = { path = "../../../libs/shared_bytes" }
+makepad-strict-json = { path = "../../../libs/strict_json" }
+makepad-os-core = { path = "../../core", features = ["alloc"] }
+makepad-os-fs-exfat = { path = "../../drivers/fs/fs_exfat", features = ["mkpos-img"] }
+makepad-os-fs-mpfs = { path = "../../drivers/fs/fs_mpfs" }
+makepad-os-apple-installer = { path = "../../platforms/apple/installer", default-features = false }
+makepad-os-dho900-pkg = { path = "../dho900_img/pkg" }
+
+[dev-dependencies]
+makepad-os-fs-common = { path = "../../drivers/fs/fs_common" }
+makepad-os-fs-fat = { path = "../../drivers/fs/fs_fat" }

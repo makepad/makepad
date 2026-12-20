@@ -6,15 +6,29 @@
 //!
 //! Package verification always runs for real: it streams the file
 //! (Ed25519 signature first, then the layout, then every entry's SHA-256),
-//! so memory use does not grow with the file. Everything that writes (a USB
-//! image, the scope's flash, an OTA push) runs the `dho900-img` tool in Live
+//! then checks v2 cache contents against the signed inputs. Writes (a USB
+//! image, the scope's flash, an OTA push) run the `dho900-img` tool in Live
 //! mode, the same code paths as its command line, bound to the release that
 //! was verified (its signer and manifest SHA-256). Dry Run reads and checks
 //! every input the real run would (the package entries' contents, the backup
 //! folder, the overlay file) and simulates the rest: nothing is written and
 //! nothing is sent to the scope. OTA keys reach the tool in its environment
 //! (`MAKEPAD_OTA_KEY`), never on its command line.
+//!
+//! The x86-64 PC's jobs run here too: the boot selector (`uefi_boot`), the
+//! payload check that stages a checked copy and its stick image
+//! (`x86_esp_image`), USB stick scans and writes (`usb_stick`), and the
+//! dual-boot preflight, install and uninstall (`pc_dualboot`). Each live
+//! change runs after one administrator prompt; Dry Run scans and changes a
+//! simulated PC and writes a simulated stick (a scratch file). The staged
+//! payload folder is this worker's: it is removed when a newer check replaces
+//! it and when the worker stops.
 
+use crate::pc_dualboot::{self, DualAction, DualPlan, PcHost, Preflight};
+use crate::rpi5_worker::{self, Destination};
+use crate::uefi_boot::{self, BootAction, FirmwareBoot, PcOs};
+use crate::usb_stick::{self, Phase, UsbDrive, UsbScan, WriteJob};
+use crate::x86_esp_image::{self, mib, scratch_dir, StagedPayload};
 use dho900_pkg::pkg::{self, names, VerifiedFile};
 use dho900_pkg::{entries, hex, load_key32};
 use makepad_widgets::SignalToUI;
@@ -41,6 +55,33 @@ pub struct Scope {
     pub adb_port: u16,
 }
 
+/// The firmware a Boot OS switch starts next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RigolBoot {
+    #[default]
+    MakepadOs,
+    Stock,
+}
+
+impl RigolBoot {
+    pub fn from_index(i: usize) -> Self {
+        if i == 0 { Self::MakepadOs } else { Self::Stock }
+    }
+    /// `dho900-img boot-select --target`.
+    pub fn arg(self) -> &'static str {
+        match self {
+            Self::MakepadOs => "makepados",
+            Self::Stock => "stock",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MakepadOs => "MakepadOS",
+            Self::Stock => "Stock Rigol",
+        }
+    }
+}
+
 /// The release a write is bound to: the package file, the signer it verified against and the
 /// SHA-256 of its signed manifest. The tool refuses any other release at that path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,16 +91,46 @@ pub struct Release {
     pub manifest_sha256: String,
 }
 
+/// Where the x86-64 stick image goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsbDest {
+    /// A new image file.
+    File(PathBuf),
+    Stick(UsbDrive),
+}
+
 #[derive(Clone, Debug)]
 pub enum RigolCmd {
     Verify { pkg: PathBuf, pubkey: String },
-    UsbMake { release: Release, out: PathBuf, ota_key: Option<String>, dry_run: bool },
+    /// `stick`: the image goes to a scratch file and then onto this stick (`out` is unused).
+    UsbMake { release: Release, out: PathBuf, ota_key: Option<String>, stick: Option<UsbDrive>, dry_run: bool },
     Backup { scope: Scope, dir: PathBuf, dry_run: bool },
     /// `net_ip`: the address MakepadOS answers at after the install (`A.B.C.D/prefix`).
     Install { release: Release, scope: Scope, backup_dir: PathBuf, ota_key: String, net_ip: Option<String>, dry_run: bool },
     Restore { scope: Scope, backup_dir: Option<PathBuf>, dry_run: bool },
     Ping { scope: Scope, ota_key: Option<String>, dry_run: bool },
     PushOverlay { scope: Scope, ota_key: Option<String>, file: PathBuf, store_key: String, dry_run: bool },
+    /// Switches an installed scope's next boot. `from_makepados`: the scope runs MakepadOS and
+    /// is asked over the signed OTA link (`target` is then `Stock`); otherwise its stock
+    /// firmware is reached over ADB.
+    BootSelect { scope: Scope, target: RigolBoot, from_makepados: bool, ota_key: Option<String>, dry_run: bool },
+    /// Reads the x86-64 PC's firmware boot entries; Dry Run reads a simulated PC.
+    PcScan { dry_run: bool },
+    /// Switches the PC's next or default boot entry as scanned, after one administrator prompt.
+    PcSwitch { boot: FirmwareBoot, os: PcOs, action: BootAction, dry_run: bool },
+    /// Checks an x86-64 payload folder or image and stages a checked copy (read-only on the
+    /// source; Dry Run makes no difference).
+    X86Check { source: PathBuf },
+    /// Publishes the staged stick image as a new file, or writes it to a stick.
+    X86Usb { staged: StagedPayload, dest: UsbDest, dry_run: bool },
+    /// Builds a Pi 5 card image or SSH kit, or writes and verifies the selected card.
+    RaspberryPi5 { build: rpi5_img::Build, dest: Destination, dry_run: bool },
+    /// Lists the removable USB sticks; Dry Run lists the simulated one.
+    UsbScan { dry_run: bool },
+    /// The PC's read-only dual-boot preflight; Dry Run probes the simulated `sim` PC.
+    DualPreflight { dry_run: bool, sim: PcHost },
+    /// Runs a reviewed install or uninstall plan made from `made_from` (and `staged`).
+    DualRun { plan: DualPlan, made_from: Preflight, staged: Option<StagedPayload>, dry_run: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +142,16 @@ pub enum RigolJob {
     Restore,
     Ping,
     PushOverlay,
+    BootSelect,
+    PcScan,
+    PcSwitch,
+    X86Check,
+    X86Usb,
+    RaspberryPi5,
+    UsbScan,
+    DualPreflight,
+    DualInstall,
+    DualUninstall,
 }
 
 impl RigolCmd {
@@ -83,18 +164,38 @@ impl RigolCmd {
             RigolCmd::Restore { .. } => RigolJob::Restore,
             RigolCmd::Ping { .. } => RigolJob::Ping,
             RigolCmd::PushOverlay { .. } => RigolJob::PushOverlay,
+            RigolCmd::BootSelect { .. } => RigolJob::BootSelect,
+            RigolCmd::PcScan { .. } => RigolJob::PcScan,
+            RigolCmd::PcSwitch { .. } => RigolJob::PcSwitch,
+            RigolCmd::X86Check { .. } => RigolJob::X86Check,
+            RigolCmd::X86Usb { .. } => RigolJob::X86Usb,
+            RigolCmd::RaspberryPi5 { .. } => RigolJob::RaspberryPi5,
+            RigolCmd::UsbScan { .. } => RigolJob::UsbScan,
+            RigolCmd::DualPreflight { .. } => RigolJob::DualPreflight,
+            RigolCmd::DualRun { plan, .. } => match plan.action {
+                DualAction::Install => RigolJob::DualInstall,
+                DualAction::Uninstall => RigolJob::DualUninstall,
+            },
         }
     }
 
     pub fn dry_run(&self) -> bool {
         match self {
-            RigolCmd::Verify { .. } => false,
+            RigolCmd::Verify { .. } | RigolCmd::X86Check { .. } => false,
             RigolCmd::UsbMake { dry_run, .. }
             | RigolCmd::Backup { dry_run, .. }
             | RigolCmd::Install { dry_run, .. }
             | RigolCmd::Restore { dry_run, .. }
             | RigolCmd::Ping { dry_run, .. }
-            | RigolCmd::PushOverlay { dry_run, .. } => *dry_run,
+            | RigolCmd::PushOverlay { dry_run, .. }
+            | RigolCmd::BootSelect { dry_run, .. }
+            | RigolCmd::PcScan { dry_run }
+            | RigolCmd::PcSwitch { dry_run, .. }
+            | RigolCmd::X86Usb { dry_run, .. }
+            | RigolCmd::RaspberryPi5 { dry_run, .. }
+            | RigolCmd::UsbScan { dry_run }
+            | RigolCmd::DualPreflight { dry_run, .. }
+            | RigolCmd::DualRun { dry_run, .. } => *dry_run,
         }
     }
 }
@@ -113,6 +214,7 @@ pub struct PkgSummary {
     /// Name, length, compression.
     pub entries: Vec<(String, u64, &'static str)>,
     pub total_bytes: u64,
+    pub pool: Option<String>,
 }
 
 impl PkgSummary {
@@ -153,6 +255,11 @@ impl PkgSummary {
             (false, true) => "USB stick: generic MakepadOS without makepad-dso (no commercial.pack)".into(),
             (false, false) => "USB stick: not possible (needs makepad-jit.elf, std-bundle, makepad.pack)".into(),
         });
+        if let Some(pool) = &self.pool {
+            lines.push(format!("USB pool seed · {pool}"));
+        } else if self.has(names::JIT_CACHE) {
+            lines.push("USB CodeDB · MKPJCP01".into());
+        }
         if !self.notes.is_empty() {
             let first = self.notes.lines().next().unwrap_or_default();
             lines.push(format!("notes: {}", first.chars().map(|c| if c.is_control() { '·' } else { c }).collect::<String>()));
@@ -176,6 +283,7 @@ pub fn verify_package(path: &Path, pubkey: &str) -> Result<PkgSummary, String> {
         manifest_sha256: hex(&v.manifest_sha256()),
         entries: m.entries.iter().map(|e| (e.name.clone(), e.len, e.compression.as_str())).collect(),
         total_bytes: v.file_len(),
+        pool: entries::verified_pool(&v, false)?.map(|pool| pool.summary()),
     })
 }
 
@@ -190,9 +298,15 @@ pub fn check_release(release: &Release, need: &[&str]) -> Result<VerifiedFile, S
         let bytes = v.read_entry(name)?.ok_or_else(|| format!("the package has no {name}"))?;
         entries::check_entry(name, &bytes)?;
     }
-    for name in [names::COMMERCIAL_PACK, names::KERNEL] {
+    let pool = entries::verified_pool(&v, false)?;
+    for name in [names::COMMERCIAL_PACK, names::KERNEL, names::JIT_CACHE] {
+        if pool.is_some() && matches!(name, names::COMMERCIAL_PACK | names::JIT_CACHE) { continue; }
         if let Some(bytes) = v.read_entry(name)? {
-            entries::check_entry(name, &bytes)?;
+            if name == names::JIT_CACHE {
+                dho900_pkg::jit_cache::JitCache::unpack_codedb(&bytes).map_err(|why| format!("{name}: {why}"))?;
+            } else {
+                entries::check_entry(name, &bytes)?;
+            }
         }
     }
     Ok(v)
@@ -275,6 +389,10 @@ pub enum RigolEvent {
     Log(String),
     Progress { job: RigolJob, percent: u8, text: String },
     Verified(Result<PkgSummary, String>),
+    PcScanned(Result<FirmwareBoot, String>),
+    X86Checked(Result<StagedPayload, String>),
+    UsbScanned(Result<UsbScan, String>),
+    DualChecked(Result<Preflight, String>),
     Done { job: RigolJob, dry_run: bool, result: Result<String, String> },
 }
 
@@ -301,7 +419,15 @@ pub fn invocations(cmd: &RigolCmd) -> Result<Vec<Invocation>, String> {
         ["install-pkg", "--pkg", pkg.as_str(), "--pubkey", r.signer.as_str(), "--manifest-sha256", r.manifest_sha256.as_str()].iter().map(|a| a.to_string()).collect()
     };
     Ok(match cmd {
-        RigolCmd::Verify { .. } => vec![],
+        RigolCmd::Verify { .. }
+        | RigolCmd::PcScan { .. }
+        | RigolCmd::PcSwitch { .. }
+        | RigolCmd::X86Check { .. }
+        | RigolCmd::X86Usb { .. }
+        | RigolCmd::RaspberryPi5 { .. }
+        | RigolCmd::UsbScan { .. }
+        | RigolCmd::DualPreflight { .. }
+        | RigolCmd::DualRun { .. } => vec![],
         RigolCmd::UsbMake { release, out, ota_key, .. } => {
             let mut args = bound(release);
             args.extend(["--usb-out".into(), s(out)]);
@@ -335,6 +461,16 @@ pub fn invocations(cmd: &RigolCmd) -> Result<Vec<Invocation>, String> {
             invocation(&["ota", "put", &scope.ip.to_string(), store_key, &s(file)], ota_key.as_deref()),
             invocation(&["ota", "reboot", &scope.ip.to_string()], ota_key.as_deref()),
         ],
+        // The stock firmware's ADB port does not apply to a running MakepadOS, and only the
+        // signed OTA request needs the key.
+        RigolCmd::BootSelect { scope, target, from_makepados: true, ota_key, .. } => vec![invocation(
+            &["boot-select", "--ip", &scope.ip.to_string(), "--target", target.arg(), "--from", "makepados"],
+            ota_key.as_deref(),
+        )],
+        RigolCmd::BootSelect { scope, target, from_makepados: false, .. } => vec![invocation(
+            &["boot-select", "--ip", &scope.ip.to_string(), "--port", &scope.adb_port.to_string(), "--target", target.arg()],
+            None,
+        )],
     })
 }
 
@@ -371,21 +507,29 @@ pub fn find_tool() -> Result<PathBuf, String> {
         .chain(on_path)
         .find(|p| is_executable(p))
         .and_then(|p| std::fs::canonicalize(p).ok())
-        .ok_or_else(|| format!("{name} not found: build it (cargo build --release in os/makepad_os/tools/dho900_img) and set {TOOL_ENV} to its path"))
+        .ok_or_else(|| format!("{name} not found: build it (cargo build --release in os/tools/dho900_img) and set {TOOL_ENV} to its path"))
 }
 
 /// The simulated steps of a Dry Run, with what each would do.
 fn dry_steps(cmd: &RigolCmd) -> Vec<String> {
     match cmd {
-        RigolCmd::Verify { .. } => vec![],
-        RigolCmd::UsbMake { out, ota_key, .. } => vec![
+        RigolCmd::Verify { .. } | RigolCmd::PcScan { .. } | RigolCmd::X86Check { .. } | RigolCmd::X86Usb { .. }
+        | RigolCmd::RaspberryPi5 { .. } | RigolCmd::UsbScan { .. } | RigolCmd::DualPreflight { .. } => vec![],
+        RigolCmd::DualRun { plan, .. } => plan.steps.clone(),
+        RigolCmd::PcSwitch { boot, os, action, .. } => {
+            boot.commands(*os, *action).unwrap_or_default().iter().map(|c| format!("Run {}", c.join(" "))).collect()
+        }
+        RigolCmd::UsbMake { out, ota_key, stick, .. } => vec![
             "Partition the stick: GPT, FAT32 boot files + makepad-store".into(),
-            "Store makepad-jit.elf (MKPLZ401), std-bundle and the git packs".into(),
+            "Store makepad-jit.elf, std-bundle, git packs and any verified cache seed".into(),
             match ota_key {
                 Some(_) => "OTA key on the stick: set (the image file is written readable by you only)".into(),
                 None => "OTA key on the stick: not set".into(),
             },
-            format!("Publish the image at {}", out.display()),
+            match stick {
+                Some(d) => format!("Write the image (a scratch file, removed after) to {}, read it back and compare SHA-256", d.label()),
+                None => format!("Publish the image at {}", out.display()),
+            },
         ],
         RigolCmd::Backup { scope, dir, .. } => vec![
             format!("Connect to ADB at {}:{} and check root", scope.ip, scope.adb_port),
@@ -421,7 +565,40 @@ fn dry_steps(cmd: &RigolCmd) -> Vec<String> {
             format!("Put {} at {store_key} on {}", file.display(), scope.ip),
             "Warm reboot (about 4 s): makepad-dso recompiles with the overlay".into(),
         ],
+        RigolCmd::BootSelect { scope, from_makepados: true, .. } => vec![
+            format!("Ask MakepadOS at {} over the signed OTA link: reboot-stock", scope.ip),
+            "MakepadOS flips boot MKPB → KRNL, resets the strike records and keeps recovery".into(),
+            "The scope restarts into the stock Rigol firmware".into(),
+        ],
+        RigolCmd::BootSelect { scope, target, .. } => {
+            let mut steps = vec![
+                format!("Connect to ADB at {}:{}, check root and the PARM table", scope.ip, scope.adb_port),
+                "Safety interlock: backup holds the stock KRNL kernel and boot differs from it only in its 4-byte selector".into(),
+            ];
+            let flip = match target {
+                RigolBoot::MakepadOs => {
+                    steps.push("Check that recovery holds a valid MakepadOS loader (never written)".into());
+                    "Reset the strike records in misc, then flip boot KRNL → MKPB (readback verified)"
+                }
+                RigolBoot::Stock => "Flip boot MKPB → KRNL (readback verified), then reset the strike records in misc",
+            };
+            steps.push(flip.into());
+            steps.push("Recovery and backup are kept as they are".into());
+            steps.push(format!("Clean temp files, sync, and trigger a clean Android reboot into {}", target.label()));
+            steps
+        }
     }
+}
+
+/// The exact `dho900-img` command a Boot OS switch runs, and what it does.
+pub fn boot_preview(cmd: &RigolCmd) -> Result<String, String> {
+    let mut lines = Vec::new();
+    for inv in invocations(cmd)? {
+        let key = if inv.env.is_empty() { "" } else { "MAKEPAD_OTA_KEY=<OTA key> " };
+        lines.push(format!("{key}{TOOL} {}", inv.args.join(" ")));
+    }
+    lines.extend(dry_steps(cmd).iter().enumerate().map(|(i, step)| format!("{}. {step}", i + 1)));
+    Ok(lines.join("\n"))
 }
 
 /// What a Dry Run checks for real before it simulates: every input it can read, as the live
@@ -430,11 +607,16 @@ fn dry_check(cmd: &RigolCmd) -> Result<String, String> {
     match cmd {
         RigolCmd::UsbMake { release, .. } => {
             let v = check_release(release, &[names::JIT_ELF, names::STD_BUNDLE, names::GIT_PACK])?;
-            Ok(format!("package {} verified; every entry the stick uses checked", v.manifest().version))
+            let seed = match v.manifest().entry(names::JIT_CACHE).map(|e| e.compression) {
+                Some(pkg::Compression::None) => "MKPJCP02 LL/SC pool checked for USB seeding",
+                Some(pkg::Compression::Lz4) => "MKPJCP01 CodeDB checked",
+                None => "no cache seed",
+            };
+            Ok(format!("package {} verified · {seed}", v.manifest().version))
         }
         RigolCmd::Install { release, .. } => {
             let v = check_release(release, &[names::RECOVERY])?;
-            Ok(format!("package {} verified; stage1-recovery.img checked", v.manifest().version))
+            Ok(format!("package {} verified · recovery only, no internal store change", v.manifest().version))
         }
         _ => local_check(cmd),
     }
@@ -452,6 +634,7 @@ fn local_check(cmd: &RigolCmd) -> Result<String, String> {
             let len = check_overlay(file)?;
             Ok(format!("overlay {} ({len} bytes, UTF-8) readable", file.display()))
         }
+        RigolCmd::PcSwitch { boot, os, .. } => boot.entry(*os).map(|e| format!("boot entry {} ({})", e.id, e.label)),
         _ => Ok(String::new()),
     }
 }
@@ -474,7 +657,7 @@ impl RigolWorker {
     pub fn start() -> std::io::Result<Self> {
         let (commands, jobs) = mpsc::sync_channel::<RigolCmd>(QUEUE);
         let (results, events) = mpsc::channel();
-        std::thread::Builder::new().name("makepados-rigol".into()).spawn(move || Runner { results }.run(jobs))?;
+        std::thread::Builder::new().name("makepados-rigol".into()).spawn(move || Runner { results, staged: None }.run(jobs))?;
         Ok(Self { commands, events })
     }
 
@@ -509,6 +692,8 @@ impl RigolWorker {
 
 struct Runner {
     results: mpsc::Sender<RigolEvent>,
+    /// The folder of the latest staged x86-64 payload: this worker's to remove.
+    staged: Option<PathBuf>,
 }
 
 impl Runner {
@@ -518,24 +703,99 @@ impl Runner {
         ok
     }
 
-    fn run(self, jobs: Receiver<RigolCmd>) {
+    fn run(mut self, jobs: Receiver<RigolCmd>) {
         while let Ok(cmd) = jobs.recv() {
             let job = cmd.job();
-            let ok = if let RigolCmd::Verify { pkg, pubkey } = &cmd {
-                self.send(RigolEvent::Verified(verify_package(pkg, pubkey)))
-            } else {
-                let dry_run = cmd.dry_run();
-                let result = if dry_run { self.simulate(&cmd) } else { self.live(&cmd) };
-                self.send(RigolEvent::Done { job, dry_run, result })
+            let ok = match &cmd {
+                RigolCmd::Verify { pkg, pubkey } => self.send(RigolEvent::Verified(verify_package(pkg, pubkey))),
+                RigolCmd::PcScan { dry_run } => {
+                    self.send(RigolEvent::PcScanned(if *dry_run { Ok(uefi_boot::simulated_pc()) } else { uefi_boot::scan_this_pc() }))
+                }
+                RigolCmd::X86Check { source } => {
+                    let staged = x86_esp_image::stage_payload(source, &mut |done, total| {
+                        self.send(RigolEvent::Progress { job, percent: (done * 100 / total.max(1)) as u8, text: format!("Building the stick image: {} of {}", mib(done), mib(total)) });
+                    });
+                    if let Ok(s) = &staged {
+                        self.forget_staged();
+                        self.staged = Some(s.dir.clone());
+                    }
+                    self.send(RigolEvent::X86Checked(staged))
+                }
+                RigolCmd::UsbScan { dry_run } => self.send(RigolEvent::UsbScanned(usb_stick::scan(*dry_run))),
+                RigolCmd::DualPreflight { dry_run, sim } => self.send(RigolEvent::DualChecked(pc_dualboot::probe(*dry_run, *sim))),
+                _ => {
+                    let dry_run = cmd.dry_run();
+                    let result = match &cmd {
+                        RigolCmd::X86Usb { staged, dest, dry_run } => self.x86_usb(staged, dest, *dry_run),
+                        RigolCmd::RaspberryPi5 { build, dest, dry_run } => rpi5_worker::run(build, dest, *dry_run, |percent, text| {
+                            self.send(RigolEvent::Progress { job, percent, text });
+                        }),
+                        _ if dry_run => self.simulate(&cmd),
+                        _ => self.live(&cmd),
+                    };
+                    self.send(RigolEvent::Done { job, dry_run, result })
+                }
             };
             if !ok {
-                return;
+                break;
+            }
+        }
+        self.forget_staged();
+    }
+
+    fn forget_staged(&mut self) {
+        if let Some(dir) = self.staged.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A progress callback for writes: the phase and how far it is.
+    fn usb_progress(&self, job: RigolJob) -> impl FnMut(Phase, u64, u64) + '_ {
+        move |phase, done, total| {
+            let what = if phase == Phase::Writing { "Writing" } else { "Reading back" };
+            self.send(RigolEvent::Progress { job, percent: (done * 100 / total.max(1)) as u8, text: format!("{what}: {} of {}", mib(done), mib(total)) });
+        }
+    }
+
+    /// The staged image to a new file, or onto a stick (Dry Run: the simulated one).
+    fn x86_usb(&self, staged: &StagedPayload, dest: &UsbDest, dry_run: bool) -> Result<String, String> {
+        if self.staged.as_deref() != Some(staged.dir.as_path()) {
+            return Err("The payload check is out of date: check the payload again.".into());
+        }
+        let image = &staged.image;
+        match dest {
+            UsbDest::File(_) if staged.image_is_source => Err("The payload is an image file already: write it to a USB stick, or copy the file itself.".into()),
+            UsbDest::File(out) if dry_run => {
+                x86_esp_image::refuse_device_path(out)?;
+                if std::fs::symlink_metadata(out).is_ok() {
+                    return Err(format!("{}: exists already; nothing is overwritten (name a new file)", out.display()));
+                }
+                Ok(format!("Dry run: the stick image is built and read back ({}, SHA-256 {}); nothing written at {}.", mib(image.bytes), image.sha256, out.display()))
+            }
+            UsbDest::File(out) => {
+                x86_esp_image::publish_image(image, out)?;
+                Ok(format!("Wrote {} ({}) and read it back: SHA-256 {}. Write it to a stick with any image writer, or choose Removable USB Stick.", out.display(), mib(image.bytes), image.sha256))
+            }
+            UsbDest::Stick(drive) => {
+                let job = WriteJob { image: image.path.clone(), bytes: image.bytes, sha256: image.sha256.clone(), drive: drive.clone() };
+                self.send(RigolEvent::Log(job.preview(usb_stick::HostOs::this(), &std::env::current_exe().unwrap_or_default())));
+                let mut progress = self.usb_progress(RigolJob::X86Usb);
+                if dry_run { usb_stick::write_simulated(&job, &mut progress) } else { usb_stick::write_live(&job, &mut progress) }
             }
         }
     }
 
     fn simulate(&self, cmd: &RigolCmd) -> Result<String, String> {
         let job = cmd.job();
+        if let RigolCmd::DualRun { staged: Some(staged), .. } = cmd {
+            // The very files the live script would copy, by their SHA-256.
+            for f in &staged.files {
+                if x86_esp_image::sha256_file(&staged.dir.join(f.name), &mut |_, _| {})? != f.sha256 {
+                    return Err(format!("the staged {} changed since the check: check the payload again", f.name));
+                }
+            }
+            self.send(RigolEvent::Log(format!("[dry run] {} staged files match their SHA-256; {}", staged.files.len(), pc_dualboot::loader_note())));
+        }
         let checked = dry_check(cmd)?;
         if !checked.is_empty() {
             self.send(RigolEvent::Log(format!("[dry run] {checked}")));
@@ -550,6 +810,17 @@ impl Runner {
     }
 
     fn live(&self, cmd: &RigolCmd) -> Result<String, String> {
+        match cmd {
+            RigolCmd::PcSwitch { boot, os, action, .. } => return uefi_boot::switch_this_pc(boot, *os, *action),
+            RigolCmd::DualRun { plan, made_from, .. } => {
+                let report = pc_dualboot::report_path();
+                let result = pc_dualboot::run_live(plan, made_from, &report);
+                let _ = std::fs::remove_file(report);
+                return result;
+            }
+            RigolCmd::UsbMake { stick: Some(drive), .. } => return self.rigol_stick(cmd, drive),
+            _ => {}
+        }
         let checked = local_check(cmd)?;
         if !checked.is_empty() {
             self.send(RigolEvent::Log(checked));
@@ -558,12 +829,33 @@ impl Runner {
         let runs = invocations(cmd)?;
         let mut last = String::new();
         for (i, inv) in runs.iter().enumerate() {
-            let text = format!("{TOOL} {}", inv.args.iter().take(2).cloned().collect::<Vec<_>>().join(" "));
+            let text = match cmd {
+                RigolCmd::UsbMake { .. } => "Verifying the signed release and building the USB store".to_string(),
+                RigolCmd::Install { .. } => "Installing recovery only, leaving the internal store unchanged".to_string(),
+                _ => format!("{TOOL} {}", inv.args.iter().take(2).cloned().collect::<Vec<_>>().join(" ")),
+            };
             self.send(RigolEvent::Progress { job: cmd.job(), percent: (i * 100 / runs.len()) as u8, text });
             last = self.run_tool(&tool, inv)?;
         }
         self.send(RigolEvent::Progress { job: cmd.job(), percent: 100, text: last.clone() });
         Ok(last)
+    }
+
+    /// The Rigol image into a scratch file through `dho900-img`, then onto the stick.
+    fn rigol_stick(&self, cmd: &RigolCmd, drive: &UsbDrive) -> Result<String, String> {
+        let RigolCmd::UsbMake { release, ota_key, dry_run, .. } = cmd else { return Err("not a USB stick job".into()) };
+        let dir = scratch_dir("rigol-usb")?;
+        let out = dir.join("makepados-dho900-usb.img");
+        let build = RigolCmd::UsbMake { release: release.clone(), out: out.clone(), ota_key: ota_key.clone(), stick: None, dry_run: *dry_run };
+        let result = self.live(&build).and_then(|_| {
+            let bytes = std::fs::metadata(&out).map_err(|e| format!("{}: {e}", out.display()))?.len();
+            let sha256 = x86_esp_image::sha256_file(&out, &mut |_, _| {})?;
+            let job = WriteJob { image: out.clone(), bytes, sha256, drive: drive.clone() };
+            self.send(RigolEvent::Log(job.preview(usb_stick::HostOs::this(), &std::env::current_exe().unwrap_or_default())));
+            usb_stick::write_live(&job, &mut self.usb_progress(RigolJob::UsbMake))
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        result
     }
 
     /// Runs the tool, streaming its stdout into the log while its stderr (the error) is read on
@@ -631,6 +923,10 @@ pub(crate) mod tests {
         ];
         if with_commercial {
             inputs.push(Input { name: names::COMMERCIAL_PACK.into(), data: git, compression: Compression::None });
+            let mut cache = dho900_pkg::jit_cache::TableWriter::default();
+            cache.push(&format!("/cache/codedb/{}/root", "ab".repeat(32)), &[7; 192]).unwrap();
+            let cache = entries::test_mkplz4(&cache.finish().unwrap());
+            inputs.push(Input { name: names::JIT_CACHE.into(), data: cache, compression: Compression::Lz4 });
         }
         if with_recovery {
             let mut rec = b"ANDROID!".to_vec();
@@ -671,8 +967,23 @@ pub(crate) mod tests {
         let dso = pkg::pack(&notes, &valid_entries(true, true), &key).unwrap();
         std::fs::write(&path, &dso).unwrap();
         assert!(check_release(&release, &[]).err().expect("a swapped release is refused").contains("not the release that was verified"));
-        assert!(verify_package(&path, &public).unwrap().can_boot_dso());
+        let dso_summary = verify_package(&path, &public).unwrap();
+        assert!(dso_summary.can_boot_dso() && dso_summary.detail().contains("CodeDB"), "{}", dso_summary.detail());
+        assert!(!s.detail().contains("CodeDB"));
+        check_release(&dso_summary.release(), &[]).unwrap();
         // Signed but with bad content: the Dry Run refuses what the live run would.
+        let mut bad = valid_entries(true, true);
+        bad[5].data = entries::test_mkplz4(b"MKPJCP01 not a table");
+        std::fs::write(&path, pkg::pack(&notes, &bad, &key).unwrap()).unwrap();
+        let s = verify_package(&path, &public).unwrap();
+        assert!(check_release(&s.release(), &[]).err().expect("a bad warm cache is refused").contains(names::JIT_CACHE));
+        let mut mixed = dho900_pkg::jit_cache::TableWriter::default();
+        mixed.push(makepad_os_core::jit_manifest::POOL_SELECTOR_KEY, b"selector").unwrap();
+        mixed.push(&format!("/cache/codedb/{}/root", "ab".repeat(32)), b"root").unwrap();
+        bad[5].data = entries::test_mkplz4(&mixed.finish().unwrap());
+        std::fs::write(&path, pkg::pack(&notes, &bad, &key).unwrap()).unwrap();
+        let s = verify_package(&path, &public).unwrap();
+        assert!(check_release(&s.release(), &[]).err().expect("a mixed table is refused").contains(names::JIT_CACHE));
         let mut bad = valid_entries(true, false);
         bad[2].data = b"not a bundle".to_vec();
         std::fs::write(&path, pkg::pack(&notes, &bad, &key).unwrap()).unwrap();
@@ -691,6 +1002,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn signed_malformed_pool_is_refused_before_usb_simulation() {
+        let (path, public) = test_package("bad-pool", false);
+        let mut inputs = valid_entries(false, false);
+        inputs.push(Input { name: names::JIT_CACHE.into(), data: b"MKPJCP02".to_vec(), compression: Compression::None });
+        let release = PkgRelease { version: "1".into(), created_unix: 1, min_recovery_version: "1".into(), release_notes: String::new() };
+        let bytes = pkg::pack(&release, &inputs, &SigningKey::from_seed(&[0x5c; 32])).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(verify_package(&path, &public).unwrap_err().contains("MKPJCP02"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn live_commands_map_to_dho900_img_and_keep_the_ota_key_off_the_command_line() {
         let key = Some(OTA_KEY.to_string());
         let backup = std::env::temp_dir().join(format!("makepados-rigol-backup-{}", std::process::id()));
@@ -698,7 +1021,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&backup).unwrap();
         let release = Release { pkg: "r.mkp-dho900".into(), signer: "5".repeat(64), manifest_sha256: "6".repeat(64) };
         let cmds = [
-            RigolCmd::UsbMake { release: release.clone(), out: "stick.img".into(), ota_key: key.clone(), dry_run: false },
+            RigolCmd::UsbMake { release: release.clone(), out: "stick.img".into(), ota_key: key.clone(), stick: None, dry_run: false },
             RigolCmd::Install { release: release.clone(), scope: scope(), backup_dir: backup.clone(), ota_key: OTA_KEY.into(), net_ip: Some("192.0.2.20/24".into()), dry_run: false },
             RigolCmd::PushOverlay { scope: scope(), ota_key: key.clone(), file: "app.rs".into(), store_key: "/overlay/src/a.rs".into(), dry_run: false },
             RigolCmd::Ping { scope: scope(), ota_key: key.clone(), dry_run: false },
@@ -735,6 +1058,19 @@ pub(crate) mod tests {
         assert!(invocations(&restore).unwrap_err().contains("does not match"));
         assert!(check_backup_folder(&backup).unwrap_err().contains("never overwritten"));
         std::fs::remove_dir_all(&backup).unwrap();
+        let boot = |target, from_makepados| RigolCmd::BootSelect { scope: scope(), target, from_makepados, ota_key: key.clone(), dry_run: false };
+        let to_makepad = invocations(&boot(RigolBoot::MakepadOs, false)).unwrap();
+        assert_eq!(to_makepad[0].args.join(" "), "boot-select --ip 192.0.2.10 --port 55555 --target makepados");
+        assert!(to_makepad[0].env.is_empty(), "ADB needs no key");
+        assert_eq!(invocations(&boot(RigolBoot::Stock, false)).unwrap()[0].args.join(" "), "boot-select --ip 192.0.2.10 --port 55555 --target stock");
+        let ota = invocations(&boot(RigolBoot::Stock, true)).unwrap();
+        assert_eq!(ota[0].args.join(" "), "boot-select --ip 192.0.2.10 --target stock --from makepados", "no ADB port over OTA");
+        assert_eq!(ota[0].env, vec![(OTA_KEY_ENV.to_string(), OTA_KEY.to_string())]);
+        let preview = boot_preview(&boot(RigolBoot::MakepadOs, false)).unwrap();
+        assert!(preview.starts_with("dho900-img boot-select --ip 192.0.2.10 --port 55555 --target makepados\n1. Connect"), "{preview}");
+        assert!(preview.contains("KRNL → MKPB") && preview.contains("Recovery and backup are kept") && !preview.contains("abab"));
+        let back = boot_preview(&boot(RigolBoot::Stock, true)).unwrap();
+        assert!(back.starts_with("MAKEPAD_OTA_KEY=<OTA key> dho900-img boot-select") && back.contains("MKPB → KRNL") && !back.contains("abab"), "{back}");
         // A stopped worker says so instead of swallowing the command.
         assert!(matches!(RigolWorker::stopped().send(cmds[3].clone()), Err(SendError::Stopped)));
         assert!(tool_name().starts_with(TOOL));

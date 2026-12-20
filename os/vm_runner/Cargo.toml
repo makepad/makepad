@@ -1,0 +1,21 @@
+# Like os/kvm_run, this monitor builds independently of the desktop workspace.
+[workspace]
+
+[package]
+name = "makepad-os-vm-runner"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Native MakepadOS virtual machine runner for KVM and Hypervisor.framework"
+publish = false
+
+[package.metadata.makepad.native-tests]
+lib = "Uses host KVM ioctls, native signal delivery and Apple Hypervisor.framework"
+
+[dependencies]
+makepad-os-core = { path = "../core", features = ["alloc"] }
+makepad-os-vmm = { path = "../vmm" }
+makepad-os-fs-common = { path = "../drivers/fs/fs_common" }
+makepad-os-fs-exfat = { path = "../drivers/fs/fs_exfat" }
+makepad-os-fs-part = { path = "../drivers/fs/fs_part" }
+makepad-toml-parser = { path = "../../libs/toml_parser" }

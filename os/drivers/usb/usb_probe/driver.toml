@@ -1,0 +1,8 @@
+name = "usb_probe"
+version = "1.0.0"
+root = "src/lib.rs"
+probe = "driver_probe"
+remove = "driver_remove"
+deps = ["makepados_driver_api"]
+role = "usb"
+stage = "hotplug"

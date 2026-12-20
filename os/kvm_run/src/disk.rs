@@ -1,0 +1,990 @@
+//! A disk image file as the store's block device and as the VirtIO block device's backend,
+//! and the `makepad-kvm disk` subcommands that prepare and inspect one from the host.
+//!
+//! I/O is `pread`/`pwrite`/`fdatasync` on the file (through `std`); nothing is cached here.
+
+#[path = "git_pack.rs"]
+pub mod git_pack;
+
+use makepad_os_core::abi::{BootArch, BootSlotConfig, SLOT_A, SLOT_B, SLOT_FLAG_CONFIRMED, SLOT_FLAG_LAST_ROLLED_BACK};
+use makepad_os_core::ed25519::{boot_message, verify_boot_signature, SigningKey};
+use makepad_os_core::extent_blk::ExtentBlockDevice;
+use makepad_os_core::hal::HalError;
+use makepad_os_core::jit_cache_pack::JitCache;
+use makepad_os_core::jit_manifest::PoolApp;
+use makepad_os_core::mkpos_img::{inspect_mkpos_image, inspect_pool_store, BootConfig, ImageInfo, ImageVolume, PoolState, Slot};
+use makepad_os_core::store::{
+    bundle_encode, bundle_len, read_boot_slot, workspace_len, write_boot_slot, BlockDevice, Bundle, Store, EXTENT_KIND_STD_BUNDLE, STORE_BLOCK_SIZE, STORE_EXTENT_ID_STD_BUNDLE,
+    STORE_MIN_BLOCKS,
+};
+use makepad_os_core::virtio::SectorBackend;
+use makepad_os_kvm::cache::{stage_vm_pool, vm_target, VmCache};
+use makepad_os_vm_runner::{VmArch, VmRunConfig};
+use makepad_shared_bytes::HostBuf;
+use fs_exfat::image::MakepadVolume;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::Path;
+
+const BLOCK: u64 = STORE_BLOCK_SIZE as u64;
+
+pub struct DiskFile {
+    file: File,
+    len: u64, // whole 4 KiB blocks only
+}
+
+impl DiskFile {
+    pub fn open(path: &str) -> Result<Self, String> {
+        let file = OpenOptions::new().read(true).write(true).open(path).map_err(|e| format!("{path}: {e}"))?;
+        let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len() / BLOCK * BLOCK;
+        if len < STORE_MIN_BLOCKS * BLOCK {
+            return Err(format!("{path}: {len} bytes is too small for a disk image (at least {} KiB)", STORE_MIN_BLOCKS * BLOCK >> 10));
+        }
+        Ok(Self { file, len })
+    }
+
+    /// A new image of `megabytes` MiB, all zero (sparse where the host file system allows).
+    pub fn create(path: &str, megabytes: u64) -> Result<Self, String> {
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path).map_err(|e| format!("{path}: {e}"))?;
+        file.set_len(megabytes << 20).map_err(|e| format!("{path}: {e}"))?;
+        drop(file);
+        Self::open(path)
+    }
+}
+
+impl SectorBackend for DiskFile {
+    fn len_bytes(&self) -> u64 {
+        self.len
+    }
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> bool {
+        self.file.read_exact_at(out, offset).is_ok()
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> bool {
+        self.file.write_all_at(data, offset).is_ok()
+    }
+    fn flush(&mut self) -> bool {
+        self.file.sync_data().is_ok()
+    }
+}
+
+impl BlockDevice for DiskFile {
+    fn block_count(&self) -> u64 {
+        self.len / BLOCK
+    }
+    fn read_blocks(&mut self, start_block: u64, buf: &mut [u8]) -> Result<(), HalError> {
+        if SectorBackend::read_at(self, start_block * BLOCK, buf) {
+            Ok(())
+        } else {
+            Err(HalError::Io)
+        }
+    }
+    fn write_blocks(&mut self, start_block: u64, buf: &[u8]) -> Result<(), HalError> {
+        if SectorBackend::write_at(self, start_block * BLOCK, buf) {
+            Ok(())
+        } else {
+            Err(HalError::Io)
+        }
+    }
+    fn flush(&mut self) -> Result<(), HalError> {
+        if SectorBackend::flush(self) {
+            Ok(())
+        } else {
+            Err(HalError::Io)
+        }
+    }
+}
+
+fn slot_name(slot: u8) -> &'static str {
+    match slot {
+        SLOT_A => "A",
+        SLOT_B => "B",
+        _ => "?",
+    }
+}
+
+fn show_boot_slot(disk: &mut DiskFile) -> Result<(), String> {
+    let mut block = vec![0u8; STORE_BLOCK_SIZE];
+    match read_boot_slot(disk, &mut block).map_err(|e| format!("boot-slot record: {e:?}"))? {
+        Some(rec) => println!(
+            "boot_slot: seq={} copy={} active={} pending={} tries={} flags={:#x} confirmed={} rolled_back={} boot_epoch={}",
+            rec.seq,
+            rec.block,
+            slot_name(rec.config.active_slot),
+            slot_name(rec.config.pending_slot),
+            rec.config.pending_tries,
+            rec.config.flags,
+            if rec.config.flags & SLOT_FLAG_CONFIRMED != 0 { "yes" } else { "no" },
+            if rec.config.flags & SLOT_FLAG_LAST_ROLLED_BACK != 0 { "yes" } else { "no" },
+            rec.config.boot_epoch
+        ),
+        None => println!("boot_slot: none"),
+    }
+    Ok(())
+}
+
+fn show(disk: &mut DiskFile) -> Result<(), String> {
+    show_boot_slot(disk)?;
+    let mut workspace = vec![0u8; workspace_len(disk.block_count())];
+    let mut store = match Store::mount(&mut *disk, &mut workspace) {
+        Ok(store) => store,
+        Err(HalError::NotFound) => {
+            println!("store: none");
+            return Ok(());
+        }
+        Err(e) => return Err(format!("store: {e:?}")),
+    };
+    let sb = *store.superblock();
+    println!("store: generation={} blocks={} free={} keys={} extents={}", sb.generation, sb.total_blocks, store.free_blocks(), store.kv_count(), store.extent_count());
+    let mut keys = Vec::new();
+    store.for_each_kv(b"", |rec| keys.push(*rec)).map_err(|e| format!("key directory: {e:?}"))?;
+    for rec in &keys {
+        println!("key: name={} bytes={} start_block={} blocks={} crc32={:#010x}", String::from_utf8_lossy(rec.key()), rec.byte_len, rec.start_block, rec.block_count, rec.payload_crc32);
+    }
+    let mut extents = Vec::new();
+    store.for_each_extent(|e| extents.push(*e)).map_err(|e| format!("extent table: {e:?}"))?;
+    for e in &extents {
+        println!("extent: id={:#x} start_block={} blocks={} bytes={} align_2m={} kind={}", e.id, e.start_block, e.block_count, e.byte_len, e.align_2m, e.kind);
+    }
+    Ok(())
+}
+
+fn get(disk: &mut DiskFile, key: &str) -> Result<(), String> {
+    let mut workspace = vec![0u8; workspace_len(disk.block_count())];
+    let mut store = Store::mount(&mut *disk, &mut workspace).map_err(|e| format!("store: {e:?}"))?;
+    let rec = store.stat_kv(key.as_bytes()).map_err(|e| format!("{key}: {e:?}"))?.ok_or_else(|| format!("{key}: no such key"))?;
+    let mut value = vec![0u8; rec.byte_len as usize];
+    let len = store.get_kv(key.as_bytes(), &mut value).map_err(|e| format!("{key}: {e:?}"))?;
+    std::io::stdout().write_all(&value[..len]).map_err(|e| e.to_string())
+}
+
+/// Stores `file`'s bytes under `key`, replacing what the key held.
+fn put(disk: &mut DiskFile, key: &str, file: &str) -> Result<(), String> {
+    let data = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let mut workspace = vec![0u8; workspace_len(disk.block_count())];
+    let mut store = Store::mount(&mut *disk, &mut workspace).map_err(|e| format!("store: {e:?}"))?;
+    store.put_kv(key.as_bytes(), &data).map_err(|e| format!("{key}: {e:?}"))?;
+    let rec = store.stat_kv(key.as_bytes()).map_err(|e| format!("{key}: {e:?}"))?.ok_or_else(|| format!("{key}: not stored"))?;
+    println!("key: name={key} bytes={} start_block={} blocks={} crc32={:#010x}", rec.byte_len, rec.start_block, rec.block_count, rec.payload_crc32);
+    Ok(())
+}
+
+/// Stage all CodeDB roots and segments in one transaction, independent of pool selection.
+fn install_cache<D: BlockDevice>(store: &mut Store<'_, D>, cache: &JitCache) -> Result<(), String> {
+    let failure = |e| format!("--jit-cache: store: {e:?}");
+    for (key, bytes) in cache.iter() { store.stage_put_kv(key.as_bytes(), bytes).map_err(failure)?; }
+    store.commit().map_err(failure)
+}
+
+pub const MAKE_USAGE: &str = "makepad-kvm owner-pk --owner-key FILE
+makepad-kvm make-image --arch x86_64|aarch64 --kernel FILE --out FILE.mkpos.img
+    [--owner-key FILE | --kernel-sig FILE] [--uefi-loader FILE] [--app wm|dso]
+    [--jit-elf FILE] [--std-bundle FILE] [--git-pack FILE] [--commercial-pack FILE]
+    [--pool-v2] [--jit-cache PACK [--jit-codedb FILE] | --prewarm [--qualification FILE]] [--home-mib N]
+The owner seed file must be private (0600), 32 raw bytes or 64 hex digits.
+Set MAKEPAD_OS_INSTALLER to the makepad-app-makepados-installer executable.";
+
+/// The installer formats MPFS and writes the sparse image. Only the detached signature
+/// crosses that boundary. Keep the private key out of both the image and the child process.
+struct ImageBuild<'a> {
+    installer_args: Vec<&'a str>,
+    output: &'a str,
+    kernel: &'a str,
+    owner_key: Option<&'a str>,
+    config: BootConfig<'a>,
+}
+
+impl<'a> ImageBuild<'a> {
+    fn parse(args: &'a [String]) -> Result<Self, String> {
+        let mut options = std::collections::BTreeMap::new();
+        let mut installer_args = Vec::new();
+        let mut args = args.iter().map(String::as_str);
+        while let Some(flag) = args.next() {
+            let value = match flag {
+                "--prewarm" | "--pool-v2" => "",
+                "--arch" | "--kernel" | "--owner-key" | "--kernel-sig" | "--uefi-loader" | "--app"
+                | "--jit-elf" | "--std-bundle" | "--git-pack" | "--commercial-pack" | "--jit-cache"
+                | "--jit-codedb" | "--qualification" | "--home-mib" | "--out" => args.next().filter(|v| !v.is_empty() && !v.starts_with("--"))
+                    .ok_or_else(|| format!("{flag} needs a value"))?,
+                _ => return Err(format!("unknown option {flag}\n{MAKE_USAGE}")),
+            };
+            if options.insert(flag, value).is_some() { return Err(format!("duplicate {flag}")); }
+            if flag != "--owner-key" {
+                installer_args.push(flag);
+                if !value.is_empty() { installer_args.push(value); }
+            }
+        }
+        let get = |flag: &str| options.get(flag).copied();
+        let owner_key = get("--owner-key");
+        if owner_key.is_some() && get("--kernel-sig").is_some() { return Err("choose --owner-key or --kernel-sig".into()); }
+        if get("--jit-cache").is_some() && get("--prewarm").is_some() { return Err("choose --jit-cache or --prewarm".into()); }
+        if get("--jit-codedb").is_some() && get("--jit-cache").is_none() { return Err("--jit-codedb requires --jit-cache POOL".into()); }
+        let vm = makepad_os_kvm::parse_arch(get("--arch").ok_or(MAKE_USAGE)?)?;
+        let arch = match vm { VmArch::Aarch64 => BootArch::Aarch64, VmArch::X86_64 => BootArch::X86_64 };
+        let target_tag = vm_target(vm).tag();
+        if get("--pool-v2").is_some() && get("--app").is_some_and(|app| app != PoolApp::Wm.id()) {
+            return Err("VM pools require --app wm".into());
+        }
+        let config = BootConfig {
+            arch, active_slot: Slot::A, default_app: get("--app").unwrap_or("wm"), target_tag,
+            bootargs: if get("--jit-elf").is_some() { "" } else { makepad_os_kvm::KERNEL_ONLY },
+            next_picker: false,
+        };
+        Ok(Self {
+            installer_args, output: get("--out").ok_or(MAKE_USAGE)?, kernel: get("--kernel").ok_or(MAKE_USAGE)?,
+            owner_key, config,
+        })
+    }
+
+    fn sign(&self, path: &str) -> Result<([u8; 32], [u8; 64]), String> {
+        use makepad_os_core::kernel_verify::{verify_arm64_kernel_image, verify_x86_64_kernel_elf};
+        let kernel = std::fs::read(self.kernel).map_err(|e| format!("--kernel: {e}"))?;
+        match self.config.arch {
+            BootArch::X86_64 => verify_x86_64_kernel_elf(&kernel),
+            BootArch::Aarch64 => verify_arm64_kernel_image(&kernel),
+        }.map_err(|e| format!("--kernel: {e:?}"))?;
+        let config = self.config.toml().map_err(|e| format!("boot config: {e:?}"))?;
+        let key = owner_key(path, &self.installer_args)?;
+        Ok((key.public_key(), key.sign(&boot_message(&kernel, config.as_bytes()))))
+    }
+}
+
+fn owner_key(path: &str, inputs: &[&str]) -> Result<SigningKey, String> {
+    let file = File::open(path).map_err(|e| format!("--owner-key: {e}"))?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.mode() & 0o077 != 0 {
+        return Err("--owner-key needs a private regular file (chmod 600)".into());
+    }
+    for &arg in inputs {
+        if std::fs::metadata(arg).is_ok_and(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino())) {
+            return Err("owner key must be separate from image inputs".into());
+        }
+    }
+    // At most a hex key with CRLF, plus one byte to detect trailing input.
+    let mut bytes = Vec::with_capacity(67);
+    let read = file.take(67).read_to_end(&mut bytes);
+    let seed = match bytes.len() {
+        32 => bytes.as_slice().try_into().ok(),
+        64..=66 => std::str::from_utf8(&bytes).ok().and_then(|s| makepad_os_core::arm64::parse_ota_key(s.trim_end())),
+        _ => None,
+    };
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+    read.map_err(|e| format!("--owner-key: {e}"))?;
+    let mut seed = seed.ok_or("--owner-key needs a 32-byte Ed25519 seed or 64 hex digits")?;
+    let key = SigningKey::from_seed(&seed);
+    seed.fill(0);
+    std::hint::black_box(&seed);
+    Ok(key)
+}
+
+fn print_pin(owner: &[u8; 32]) {
+    let pin: String = owner.iter().map(|byte| format!("{byte:02x}")).collect();
+    println!("MAKEPAD_OWNER_PK={pin}");
+}
+
+pub fn owner_pk(args: &[String]) -> Result<i32, String> {
+    let [flag, path] = args else { return Err(MAKE_USAGE.into()); };
+    if flag != "--owner-key" { return Err(MAKE_USAGE.into()); }
+    print_pin(&owner_key(path, &[])?.public_key());
+    Ok(0)
+}
+
+/// Verify what the installer actually serialized, including its exact TOML bytes.
+fn verify_signed_image(path: &str, owner: &[u8; 32], expected: &[u8; 64]) -> Result<(), String> {
+    let file = File::open(path).map_err(|e| format!("open built image: {e}"))?;
+    file.try_lock_shared().map_err(|e| format!("lock built image: {e}"))?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let disk = HostBuf::map_fd_range(file.as_raw_fd(), 0, len.try_into().map_err(|_| "image too large")?)
+        .map_err(|e| format!("map built image: {e}"))?;
+    let info = inspect_mkpos_image::<MakepadVolume>(&disk).map_err(|e| format!("inspect built image: {e:?}"))?;
+    if info.active_slot != Slot::A { return Err("unexpected active slot on fresh image".into()); }
+    verify_signed_volume(&disk[info.makepados], info.arch, owner, expected)
+}
+
+fn verify_signed_volume(partition: &[u8], arch: BootArch, owner: &[u8; 32], expected: &[u8; 64]) -> Result<(), String> {
+    let files = MakepadVolume::inspect(partition).map_err(|e| format!("read boot files: {e:?}"))?;
+    let read = |name: &str| {
+        let file = files.iter().find(|f| f.path == name).ok_or_else(|| format!("missing {name}"))?;
+        let &[(at, len)] = file.runs.as_slice() else { return Err(format!("fragmented {name}")); };
+        partition.get(at as usize..).and_then(|rest| rest.get(..len as usize)).ok_or_else(|| format!("truncated {name}"))
+    };
+    let kernel = match arch { BootArch::X86_64 => "/boot/kernel-x86_64", BootArch::Aarch64 => "/boot/kernel-aarch64" };
+    if read(&format!("{kernel}.sig"))? != expected
+        || !verify_boot_signature(owner, read(kernel)?, read("/boot/makepados.toml")?, expected) {
+        return Err("image signature does not match the owner, kernel and boot config".into());
+    }
+    Ok(())
+}
+
+pub fn make_image(args: &[String]) -> Result<i32, String> {
+    let build = ImageBuild::parse(args)?;
+    let installer = std::env::var_os("MAKEPAD_OS_INSTALLER").unwrap_or_else(|| "makepad-app-makepados-installer".into());
+    let mut command = std::process::Command::new(installer);
+    command.arg("make-image").args(&build.installer_args);
+    let signed = build.owner_key.map(|path| build.sign(path)).transpose()?;
+    let signature_file = std::env::temp_dir().join(format!("makepad-kernel-{}.sig", std::process::id()));
+    if let Some((_, signature)) = signed {
+        let mut file = File::create_new(&signature_file).map_err(|e| format!("create detached signature: {e}"))?;
+        if let Err(e) = file.write_all(&signature) {
+            let _ = std::fs::remove_file(&signature_file);
+            return Err(format!("write detached signature: {e}"));
+        }
+        command.arg("--kernel-sig").arg(&signature_file);
+    }
+    let status = command.status();
+    if signed.is_some() { let _ = std::fs::remove_file(&signature_file); }
+    let status = status.map_err(|e| format!("start installer (set MAKEPAD_OS_INSTALLER): {e}"))?;
+    if !status.success() { return Err(format!("make-image failed: {status}")); }
+    if let Some((owner, signature)) = signed {
+        verify_signed_image(build.output, &owner, &signature)?;
+        print_pin(&owner);
+    }
+    Ok(0)
+}
+
+/// Store can write unselected blocks before discovering fragmentation, a bad
+/// trailer or a full selector transaction. Keep only the writes, in order, and
+/// preserve every flush barrier when publishing under the exclusive disk lock.
+struct Staged<D> {
+    dev: D,
+    writes: Vec<(u64, Vec<u8>)>, // empty data marks a flush
+    latest: HashMap<u64, (usize, usize)>,
+}
+
+impl<D: BlockDevice> Staged<D> {
+    fn new(dev: D) -> Self {
+        Self { dev, writes: Vec::new(), latest: HashMap::new() }
+    }
+
+    fn blocks(&self, start: u64, len: usize) -> Result<usize, HalError> {
+        let count = len / STORE_BLOCK_SIZE;
+        if len % STORE_BLOCK_SIZE != 0 || start > self.block_count() || count as u64 > self.block_count() - start {
+            return Err(HalError::InvalidArg);
+        }
+        Ok(count)
+    }
+
+    fn publish(self) -> Result<D, HalError> {
+        let mut dev = self.dev;
+        for (block, data) in self.writes {
+            if data.is_empty() { dev.flush()?; } else { dev.write_blocks(block, &data)?; }
+        }
+        Ok(dev)
+    }
+}
+
+impl<D: BlockDevice> BlockDevice for Staged<D> {
+    fn block_count(&self) -> u64 { self.dev.block_count() }
+
+    fn read_blocks(&mut self, start: u64, buf: &mut [u8]) -> Result<(), HalError> {
+        // Reads of a newly imported pack need no disk I/O. For mixed reads
+        // fetch the backing range once, then overlay the staged blocks.
+        let count = self.blocks(start, buf.len())?;
+        let mut backing = false;
+        for i in 0..count {
+            let at = i * STORE_BLOCK_SIZE;
+            if let Some(&(write, offset)) = self.latest.get(&(start + i as u64)) {
+                buf[at..at + STORE_BLOCK_SIZE].copy_from_slice(&self.writes[write].1[offset..offset + STORE_BLOCK_SIZE]);
+            } else if !backing {
+                self.dev.read_blocks(start + i as u64, &mut buf[at..])?;
+                backing = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, start: u64, buf: &[u8]) -> Result<(), HalError> {
+        let count = self.blocks(start, buf.len())?;
+        if buf.is_empty() { return Ok(()); }
+        self.writes.try_reserve(1).map_err(|_| HalError::OutOfMemory)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(buf.len()).map_err(|_| HalError::OutOfMemory)?;
+        data.extend_from_slice(buf);
+        self.latest.try_reserve(count).map_err(|_| HalError::OutOfMemory)?;
+        for i in 0..count {
+            self.latest.insert(start + i as u64, (self.writes.len(), i * STORE_BLOCK_SIZE));
+        }
+        self.writes.push((start, data));
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), HalError> {
+        self.writes.try_reserve(1).map_err(|_| HalError::OutOfMemory)?;
+        self.writes.push((0, Vec::new()));
+        Ok(())
+    }
+}
+
+fn update_pool<D: BlockDevice>(dev: D, archive: &[u8], arch: VmArch, format: bool, codedb: Option<&JitCache>) -> Result<(), String> {
+    let mut work = vec![0; workspace_len(dev.block_count())];
+    let staged = Staged::new(dev);
+    let mut store = if format { Store::format(staged, &mut work) } else { Store::mount(staged, &mut work) }
+        .map_err(|e| format!("cache store: {e:?}"))?;
+    if let Some(db) = codedb { install_cache(&mut store, db)?; }
+    let selector = stage_vm_pool(&mut store, archive, arch, None).map_err(|e| format!("--jit-cache: {e}"))?;
+    let dev = store.into_device().publish().map_err(|e| format!("cache publication uncertain, remount before retry: {e:?}"))?;
+    let mut store = Store::mount(dev, &mut work).map_err(|e| format!("remount cache: {e:?}"))?;
+    let state = inspect_pool_store(&mut store, vm_target(arch).tag(), PoolApp::Wm.id()).map_err(|e| e.to_string())?;
+    match state {
+        PoolState::Warm { current, previous } if current.tuple == selector.current
+            && previous.map(|p| p.tuple) == selector.previous => Ok(()),
+        _ => Err("remounted cache does not select the installed pool".into()),
+    }
+}
+
+// A cold store has no selector from which to infer the primary or CPU class.
+// Check the actual boot config and exclusive ownership of the inspected run.
+fn check_pool_image(bytes: &[u8], info: &ImageInfo, arch: VmArch) -> Result<(), String> {
+    let volume = &bytes[info.makepados.clone()];
+    let target = vm_target(arch).tag();
+    let cache = format!("/images/cache-{target}.mkpcache");
+    let mut config = None;
+    for file in MakepadVolume::inspect(volume).map_err(|e| format!("image directory: {e:?}"))? {
+        let &[(off, len)] = file.runs.as_slice() else { return Err("fragmented image file".into()); };
+        let start = info.makepados.start + off as usize;
+        let end = start + len as usize;
+        if start < info.cache.end && info.cache.start < end && file.path != cache {
+            return Err("wrong VM cache target or overlapping image files".into());
+        }
+        if file.path == "/boot/makepados.toml" {
+            config = std::str::from_utf8(&bytes[start..end]).ok();
+        }
+    }
+    let config = config.ok_or("missing boot config")?;
+    if !config.lines().any(|line| line == "default_app = \"wm\"")
+        || config.lines().any(|line| !matches!(line.split_once(" = ").map(|(key, _)| key),
+            Some("active_slot" | "arch" | "default_app" | "target_tag" | "bootargs" | "boot_next"))) {
+        return Err("expected a VM boot config with primary wm".into());
+    }
+    Ok(())
+}
+
+/// Only the inspected .mkpcache extent is writable. Never format a GPT disk
+/// as a raw Store or write into the adjacent home.mpfs volume.
+pub fn inject_image_cache(config: &VmRunConfig, pack: &str) -> Result<(), String> {
+    let path = config.image_path.to_str().ok_or("expected a UTF-8 image path")?;
+    let cache = VmCache::read(Path::new(pack), config.arch)?;
+    let disk = DiskFile::open(path)?;
+    disk.file.try_lock().map_err(|e| format!("lock {path}: {e}"))?;
+    let len = disk.file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+    let bytes = HostBuf::map_fd_range(disk.file.as_raw_fd(), 0, len.try_into().map_err(|_| "image too large")?)
+        .map_err(|e| format!("map {path}: {e}"))?;
+    let info = inspect_mkpos_image::<MakepadVolume>(&bytes)
+        .map_err(|e| format!("inspect {path}: {e:?}"))?;
+    let arch = match info.arch { BootArch::X86_64 => VmArch::X86_64, BootArch::Aarch64 => VmArch::Aarch64 };
+    if arch != config.arch || arch != VmRunConfig::default().arch {
+        return Err("--jit-cache: image and runner architectures must match the host".into());
+    }
+    if matches!(cache, VmCache::Pool(_)) { check_pool_image(&bytes, &info, arch)?; }
+    drop(bytes);
+    let runs = [(info.cache.start as u64, info.cache.len() as u64)];
+    let dev = ExtentBlockDevice::new(disk, &runs).map_err(|e| format!("cache extent: {e:?}"))?;
+    let cache = match cache {
+        VmCache::Pool(archive) => return update_pool(dev, &archive, arch, false, None),
+        VmCache::CodeDb(cache) => cache,
+    };
+    let mut work = vec![0; workspace_len(dev.block_count())];
+    let mut store = Store::mount(dev, &mut work).map_err(|e| format!("cache store: {e:?}"))?;
+    install_cache(&mut store, &cache)
+}
+
+/// Every regular file under `dir`, as (path relative to `root` with `/` separators, bytes).
+fn collect_tree(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?;
+        if kind.is_dir() {
+            collect_tree(root, &path, files)?;
+        } else if kind.is_file() {
+            let relative = path.strip_prefix(root).ok().and_then(Path::to_str).ok_or_else(|| format!("{}: not a UTF-8 path under {}", path.display(), root.display()))?;
+            files.push((relative.replace('\\', "/"), std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?));
+        } else {
+            return Err(format!("{}: only regular files and folders can be packed", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// The same bundle serves as a Store extent and as the unified image's /boot/std.bundle.
+fn pack_std(dir: &str, path: &str, raw_extent: bool) -> Result<(), String> {
+    let root = Path::new(dir);
+    let mut files = Vec::new();
+    collect_tree(root, root, &mut files)?;
+    if files.is_empty() {
+        return Err(format!("{dir}: no files to pack"));
+    }
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let refs: Vec<(&[u8], &[u8])> = files.iter().map(|(path, data)| (path.as_bytes(), data.as_slice())).collect();
+    let len = bundle_len(refs.iter().map(|(path, data)| (path.len(), data.len())));
+    // Extents are written in whole blocks; the tail of the last one stays zero.
+    let mut bytes = vec![0u8; len.next_multiple_of(STORE_BLOCK_SIZE)];
+    bundle_encode(&refs, &mut bytes).map_err(|e| format!("{dir}: the bundle was not encoded: {e:?}"))?;
+    let bundle = Bundle::parse(&bytes).map_err(|e| format!("{dir}: the bundle does not read back: {e:?}"))?;
+    if raw_extent {
+        std::fs::write(path, &bytes[..len]).map_err(|e| format!("{path}: {e}"))?;
+        println!("std bundle: files={} bytes={len}", bundle.len());
+        return Ok(());
+    }
+
+    let mut disk = DiskFile::open(path)?;
+    let mut workspace = vec![0u8; workspace_len(disk.block_count())];
+    let mut store = Store::mount(&mut disk, &mut workspace).map_err(|e| format!("store: {e:?}"))?;
+    if store.find_extent(STORE_EXTENT_ID_STD_BUNDLE).map_err(|e| format!("extent table: {e:?}"))?.is_some() {
+        store.free_extent(STORE_EXTENT_ID_STD_BUNDLE).map_err(|e| format!("the old bundle was not freed: {e:?}"))?;
+    }
+    let extent = store.alloc_extent(STORE_EXTENT_ID_STD_BUNDLE, len as u64, false, EXTENT_KIND_STD_BUNDLE).map_err(|e| format!("no extent of {len} bytes: {e:?}"))?;
+    store.write_extent(&extent, 0, &bytes).map_err(|e| format!("the bundle was not written: {e:?}"))?;
+    store.flush().map_err(|e| format!("flush: {e:?}"))?;
+    println!("std bundle: files={} bytes={len} start_block={} blocks={}", bundle.len(), extent.start_block, extent.block_count);
+    Ok(())
+}
+
+fn stage(disk: &mut DiskFile, slot: &str, tries: &str) -> Result<(), String> {
+    let slot = match slot {
+        "a" | "A" => SLOT_A,
+        "b" | "B" => SLOT_B,
+        other => return Err(format!("slot `{other}`: expected a or b")),
+    };
+    let tries: u8 = tries.parse().map_err(|_| format!("tries `{tries}`: expected 1..=255"))?;
+    let mut block = vec![0u8; STORE_BLOCK_SIZE];
+    let current = read_boot_slot(disk, &mut block).map_err(|e| format!("boot-slot record: {e:?}"))?;
+    let mut config = current.map_or_else(BootSlotConfig::new_default, |rec| rec.config);
+    config.stage_pending_slot(slot, tries, [0; 16]).map_err(|e| format!("stage: {e:?}"))?;
+    write_boot_slot(disk, &config, &mut block).map_err(|e| format!("boot-slot record: {e:?}"))?;
+    show_boot_slot(disk)
+}
+
+pub const USAGE: &str = "makepad-kvm disk create <image> <megabytes>
+makepad-kvm disk format <image> [--jit-cache <pack> [--jit-codedb <pack>]]
+makepad-kvm disk show <image>
+makepad-kvm disk get <image> <key>
+makepad-kvm disk put <image> <key> <file>
+makepad-kvm disk pack-std <image> <std folder>
+makepad-kvm disk pack-std --out-extent <file> <std folder>
+makepad-kvm disk pack-git [--repo <dir>] [--manifest <file>] [--profile <name>] (--out <image> | --out-extent <file>)
+makepad-kvm disk boot-slot <image> stage <a|b> <tries>";
+
+fn pack_git_cmd(args: &[&str]) -> Result<(), String> {
+    let mut repo = Path::new(".");
+    let mut manifest = None;
+    let mut profile = "os-core";
+    let mut out_image = None;
+    let mut out_extent = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--repo" if i + 1 < args.len() => {
+                repo = Path::new(args[i + 1]);
+                i += 2;
+            }
+            "--manifest" if i + 1 < args.len() => {
+                manifest = Some(Path::new(args[i + 1]));
+                i += 2;
+            }
+            "--profile" if i + 1 < args.len() => {
+                profile = args[i + 1];
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_image = Some(args[i + 1]);
+                i += 2;
+            }
+            "--out-extent" if i + 1 < args.len() => {
+                out_extent = Some(args[i + 1]);
+                i += 2;
+            }
+            pos if !pos.starts_with('-') && out_image.is_none() => {
+                out_image = Some(pos);
+                i += 1;
+            }
+            other => return Err(format!("pack-git: unknown argument `{other}`")),
+        }
+    }
+    let (path, raw_extent) = match (out_image, out_extent) {
+        (Some(path), None) => (path, false),
+        (None, Some(path)) => (path, true),
+        _ => return Err("pack-git: specify exactly one of --out <store.img> and --out-extent <file>".into()),
+    };
+    let default_manifest = repo.join("os/sparse-manifest.toml");
+    let result = git_pack::build_sparse_git_pack(repo, manifest.unwrap_or(&default_manifest), profile)?;
+    let location = if raw_extent {
+        let bytes = &result.extent_image[..result.extent_byte_len as usize];
+        std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?;
+        format!("extent_bytes={}", bytes.len())
+    } else {
+        let mut disk = DiskFile::open(path)?;
+        let (start_block, blocks) = git_pack::install_sparse_git_pack(&mut disk, &result)?;
+        format!("start_block={start_block} blocks={blocks}")
+    };
+    println!(
+        "git pack: profile={} mode={} head={} root={} std={} files={} source_bytes={} blobs={} trees={} objs={} ofs_deltas={} pack={} idx={} {location}",
+        profile,
+        if result.real_git_mode { "git" } else { "snapshot" },
+        git_pack::oid_to_hex(&result.head_commit_oid),
+        git_pack::oid_to_hex(&result.root_tree_oid),
+        result.contains_std,
+        result.materialized_blobs.len(),
+        result.raw_source_bytes,
+        result.blob_count,
+        result.tree_count,
+        result.object_count,
+        result.ofs_delta_count,
+        result.pack.len(),
+        result.idx.len()
+    );
+    Ok(())
+}
+
+/// `makepad-kvm disk ...`. `gpt` and `esp` have their own subcommands (`gpt_image`, `esp_image`).
+pub fn command(args: &[String]) -> Result<i32, String> {
+    match args.first().map(String::as_str) {
+        Some("gpt") => return crate::gpt_image::command(&args[1..]),
+        Some("esp") => return crate::esp_image::command(&args[1..]),
+        _ => {}
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        ["create", path, megabytes] => {
+            let megabytes: u64 = megabytes.parse().ok().filter(|&m| m != 0).ok_or_else(|| format!("size `{megabytes}`: expected megabytes"))?;
+            let disk = DiskFile::create(path, megabytes)?;
+            println!("{path}: {} blocks of 4 KiB", disk.block_count());
+        }
+        ["format", path] | ["format", path, "--jit-cache", _] | ["format", path, "--jit-cache", _, "--jit-codedb", _] => {
+            let cache = args.get(3).map(|p| VmCache::read(Path::new(p), VmRunConfig::default().arch)).transpose()?;
+            let db = args.get(5).map(|p| makepad_os_kvm::cache::read_cache(Path::new(p), VmRunConfig::default().arch)).transpose()?;
+            if db.is_some() && !matches!(cache, Some(VmCache::Pool(_))) { return Err("--jit-codedb requires --jit-cache POOL".into()); }
+            let mut disk = DiskFile::open(path)?;
+            disk.file.try_lock().map_err(|e| format!("lock {path}: {e}"))?;
+            let mut first = [0; STORE_BLOCK_SIZE];
+            disk.read_blocks(0, &mut first).map_err(|e| format!("disk header: {e:?}"))?;
+            if &first[512..520] == b"EFI PART" || (first[450] == 0xee && first[510..512] == [0x55, 0xaa]) {
+                return Err("refusing to format a GPT image as a raw Store".into());
+            }
+            if let Some(VmCache::Pool(archive)) = cache {
+                update_pool(&mut disk, &archive, VmRunConfig::default().arch, true, db.as_ref())?;
+            } else {
+                let mut workspace = vec![0u8; workspace_len(disk.block_count())];
+                let mut store = Store::format(&mut disk, &mut workspace).map_err(|e| format!("format: {e:?}"))?;
+                if let Some(VmCache::CodeDb(cache)) = cache { install_cache(&mut store, &cache)?; }
+            }
+            show(&mut disk)?;
+        }
+        ["show", path] => show(&mut DiskFile::open(path)?)?,
+        ["get", path, key] => get(&mut DiskFile::open(path)?, key)?,
+        ["put", path, key, file] => put(&mut DiskFile::open(path)?, key, file)?,
+        ["pack-std", path, dir] => pack_std(dir, path, false)?,
+        ["pack-std", "--out-extent", path, dir] => pack_std(dir, path, true)?,
+        ["pack-git", ref rest @ ..] => pack_git_cmd(rest)?,
+        ["boot-slot", path, "stage", slot, tries] => stage(&mut DiskFile::open(path)?, slot, tries)?,
+        _ => return Err(format!("usage:\n{USAGE}")),
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_os_core::jit_cache_pack::TableWriter;
+    use makepad_os_kvm::cache::read_cache;
+    use makepad_os_core::{jit_cache_pack::CODEDB_DIR, jit_manifest::POOL_SELECTOR_KEY};
+
+    fn cache_table(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut table = TableWriter::default();
+        for (key, value) in files { table.push(key, value).unwrap(); }
+        crate::esp_image::encode_mkplz4(&table.finish().unwrap(), 0, 1)
+    }
+
+    #[test]
+    fn signed_image_options_bind_the_exact_config_and_seed_both_caches() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("makepad-signed-image-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Temp(dir.clone());
+        let kernel_path = dir.join("kernel");
+        let key_path = dir.join("owner");
+        let pack_path = dir.join("jit-cache.pack");
+        let mut kernel = [0; 128];
+        kernel[..4].copy_from_slice(&0x1400_0010u32.to_le_bytes());
+        kernel[16..24].copy_from_slice(&16384u64.to_le_bytes());
+        kernel[56..60].copy_from_slice(b"ARM\x64");
+        fs::write(&kernel_path, kernel).unwrap();
+        let mut key_file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&key_path).unwrap();
+        key_file.write_all(&[7; 32]).unwrap();
+        let seal = "ab".repeat(32);
+        let db_path = dir.join("codedb.pack");
+        let archive = pool_archive(vm_target(VmArch::Aarch64), "wm", 1, false).0;
+        fs::write(&pack_path, archive).unwrap();
+        fs::write(&db_path, cache_table(&[(format!("{CODEDB_DIR}{seal}/root"), b"root".to_vec())])).unwrap();
+        let args = ["--arch", "aarch64", "--kernel", kernel_path.to_str().unwrap(), "--jit-elf", "jit",
+            "--jit-cache", pack_path.to_str().unwrap(), "--jit-codedb", db_path.to_str().unwrap(),
+            "--owner-key", key_path.to_str().unwrap(),
+            "--out", "disk.mkpos.img"].map(String::from);
+        let build = ImageBuild::parse(&args).unwrap();
+        assert!(!build.installer_args.contains(&"--owner-key"));
+        assert!(!build.installer_args.contains(&key_path.to_str().unwrap()));
+        let (owner, sig) = build.sign(build.owner_key.unwrap()).unwrap();
+        assert_eq!(owner, SigningKey::from_seed(&[7; 32]).public_key());
+        fs::write(&key_path, format!("{}\n", "07".repeat(32))).unwrap();
+        let path = key_path.to_str().unwrap();
+        assert_eq!(owner_key(path, &[]).unwrap().public_key(), owner);
+        assert!(owner_key(path, &[path]).is_err());
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(owner_key(path, &[]).is_err());
+        let config = build.config.toml().unwrap();
+        assert!(verify_boot_signature(&owner, &kernel, config.as_bytes(), &sig));
+        assert!(!verify_boot_signature(&owner, &kernel, b"altered", &sig));
+        let arg = |key| Path::new(build.installer_args.windows(2).find(|arg| arg[0] == key).unwrap()[1]);
+        let VmCache::Pool(archive) = VmCache::read(arg("--jit-cache"), VmArch::Aarch64).unwrap() else { panic!() };
+        let pack = read_cache(arg("--jit-codedb"), VmArch::Aarch64).unwrap();
+        let mut image = vec![0; 64 * STORE_BLOCK_SIZE];
+        update_pool(&mut image[..], &archive, VmArch::Aarch64, true, Some(&pack)).unwrap();
+        let files = [
+            ("/boot/kernel-aarch64", &kernel[..]), ("/boot/kernel-aarch64.sig", &sig[..]),
+            ("/boot/makepados.toml", config.as_bytes()), ("/images/cache-aarch64-linux-lse.mkpcache", &image[..]),
+        ];
+        let mut volume = vec![0; MakepadVolume::volume_size(&files).unwrap() as usize];
+        MakepadVolume::format(&files, 2048, &mut |at, bytes| {
+            volume[at as usize..][..bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }).unwrap();
+        verify_signed_volume(&volume, build.config.arch, &owner, &sig).unwrap();
+        let dir = MakepadVolume::inspect(&volume).unwrap();
+        let runs = |path: &str| &dir.iter().find(|f| f.path == path).unwrap().runs;
+        volume[runs("/boot/kernel-aarch64")[0].0 as usize + 64] ^= 1;
+        assert!(verify_signed_volume(&volume, build.config.arch, &owner, &sig).is_err());
+        let dev = ExtentBlockDevice::new(&volume[..], runs("/images/cache-aarch64-linux-lse.mkpcache")).unwrap();
+        let mut work = vec![0; workspace_len(64)];
+        let mut store = Store::mount(dev, &mut work).unwrap();
+        assert_eq!(pack.len(), 1);
+        assert!(matches!(inspect_pool_store(&mut store, vm_target(VmArch::Aarch64).tag(), "wm").unwrap(), PoolState::Warm { .. }));
+        for (key, value) in pack.iter() {
+            let mut out = vec![0; value.len()];
+            let len = store.get_kv(key.as_bytes(), &mut out).unwrap();
+            assert_eq!(&out[..len], value);
+        }
+        assert!(store.stat_kv(POOL_SELECTOR_KEY.as_bytes()).unwrap().is_some());
+    }
+
+    use makepad_os_core::{
+        jit_cache_pack::{V2Entry, V2Kind, V2Writer, V2_MIN_CHUNK},
+        jit_manifest::{overlay_hasher, pool_app_digest, pool_app_seal, pristine_pool_source_seal, release_closure_digest,
+            PackIdentity, PoolSealInputs, PoolTarget, ReleaseQualification},
+        mkpos_img::seed_cold_cache_store, ota::Sha256,
+        pool_wire::{frame::PackBuilder, index::{encode_index, AppEntry, Binding, DataEntry, DataKind, FunctionEntry, Identity,
+            Index, PackEntry, Page, Section}, recipe::{AppRecipe, Ordinals},
+            record::{self, DataRecord, DiagTail, Record, Table, ABI_A64_LSE}, Digest32, FileId16, FrameLocator,
+            GenTuple, LaunchVerdict, LoweringMode, NeverCancel, PoolFeatureFlags, TierRank, TierVerdict, WireWriter},
+    };
+
+    // As in the volume tests, one record supplies both locators. The transport
+    // verifies frames and spans without executing any target instructions.
+    fn pool_archive(target: PoolTarget, app: &str, revision: u8, qualify: bool) -> (Vec<u8>, ReleaseQualification) {
+        let sha = |bytes: &[u8]| Digest32(Sha256::digest(bytes));
+        let inputs = PoolSealInputs {
+            app: "wm", target, profile: "release", cpu_features: if target == PoolTarget::Aarch64LinuxLse { ABI_A64_LSE } else { 0 },
+            base: PackIdentity { head: [1; 20], root: [2; 20], idx_trailer: [3; 40] }, commercial: None, std_digest: "std",
+            cfgs: &[], binary: [4; 32], codegen_id: [5; 16], front_id: [6; 16], codegen_opts_hash: 1, host_abi: [7; 32],
+            overlay_diff_sha256: overlay_hasher().finalize(),
+        };
+        let mut seal = pool_app_seal(&inputs, &pristine_pool_source_seal(&inputs).unwrap()).unwrap();
+        seal.key.app_id_digest = pool_app_digest(app);
+        let (data_id, init) = (Digest32([revision; 32]), [revision; 64]);
+        let mut builder = PackBuilder::new(64 << 10).unwrap();
+        let entry = builder.push(&Record::Data(DataRecord { data_id, kind: record::DataKind::Rodata, align: 8, size: 64, init: &init,
+            syms: Table::new(&[]), relocs: Table::new(&[]), diag: DiagTail::EMPTY })).unwrap();
+        let pack = builder.finish(&sha).unwrap();
+        let pack_id = FileId16([revision; 16]);
+        let locator = FrameLocator { pack_id, frame_id: 0, raw_offset: entry.stream_off, raw_len: entry.len };
+        let verdict = TierVerdict { rank: TierRank::O3Baseline, mode: LoweringMode::Normal, verified: true, provisional: false,
+            counting_eligible: true, capped: false, profile_present: false, profile_gen: 0 };
+        let function = FunctionEntry { fn_code_key: Digest32([11; 32]), cert_digest: Digest32([12; 32]), object_id: data_id, verdict,
+            locator, cert_locator: None, dep_summary_digest: Digest32([13; 32]) };
+        let mut rows: [Vec<u8>; 8] = Default::default();
+        PackEntry { pack_id, file_len: pack.len() as u64, sha256: sha(&pack), pack_flags: 0 }.encode(&mut rows[0]).unwrap();
+        function.encode(&mut rows[1]).unwrap();
+        DataEntry { data_id, locator, size: 64, align: 8, kind: DataKind::Immutable }.encode(&mut rows[2]).unwrap();
+        Identity { namespace: Digest32([14; 32]), tag: 1, payload: b"main" }.encode(&mut rows[5]).unwrap();
+        Binding { symbol: sha(&rows[5]), identity_off: 0, identity_len: rows[5].len() as u64, fn_code_key: function.fn_code_key,
+            mode: LoweringMode::Normal, selected: Some(function.selection()) }.encode(&mut rows[3]).unwrap();
+        rows[4].put_u64(0).unwrap();
+        let none = Ordinals::new(&[]);
+        AppRecipe { seal, entry: 0, main: 0, lang_item: None, startup: Ordinals::new(&[0]), cold: none, data: Ordinals::new(&[0]),
+            statics: none, vtables: none, ctors: none, order: none }.encode(&mut rows[7]).unwrap();
+        AppEntry { key: seal.key, first_binding: 0, binding_count: 1, recipe_off: 0, recipe_len: rows[7].len() as u64 }
+            .encode(&mut rows[6]).unwrap();
+        let sections = [Section::Packs, Section::Functions, Section::Data, Section::Bindings, Section::Symbols, Section::Identities,
+            Section::Apps, Section::Recipes];
+        let pages: Vec<Page<'_>> = sections.iter().zip(&rows).map(|(&section, bytes)| Page { section, bytes }).collect();
+        let mut root = Vec::new();
+        encode_index(1, PoolFeatureFlags::NONE, PoolFeatureFlags::NONE, &pages, &mut root, &NeverCancel).unwrap();
+        let tuple = GenTuple { generation: 1, index_id: FileId16([15; 16]), root_len: root.len() as u64, root_sha256: sha(&root) };
+        let index = Index::decode(&root, tuple, &NeverCancel).unwrap();
+        let receipt = ReleaseQualification {
+            seal, closure: release_closure_digest(&index, &seal, &NeverCancel).unwrap(),
+            verdict: LaunchVerdict::parse("relax-pool-launch v1 hit gen=1 required=1 linked=1 missing=0 compiled=0 demand=0 urgent=0 front=ready first_present_us=0 elapsed_us=0").unwrap(),
+        };
+        let mut meta = Vec::new();
+        receipt.encode(&mut meta).unwrap();
+        let mut entries = vec![
+            V2Entry { kind: V2Kind::Index, id: tuple.index_id, len: tuple.root_len, sha256: tuple.root_sha256 },
+            V2Entry { kind: V2Kind::Pack, id: pack_id, len: pack.len() as u64, sha256: sha(&pack) },
+        ];
+        let mut bodies = vec![root, pack];
+        if qualify {
+            entries.push(V2Entry { kind: V2Kind::Meta, id: FileId16::ZERO, len: meta.len() as u64, sha256: sha(&meta) });
+            bodies.push(meta);
+        }
+        let mut w = V2Writer::new(Vec::new(), V2_MIN_CHUNK, tuple, entries).unwrap();
+        for bytes in bodies {
+            w.write(&bytes).unwrap();
+            w.end_entry().unwrap();
+        }
+        (w.finish().unwrap(), receipt)
+    }
+
+    // KVM has no MPFS dependency. Use a known home payload and require every
+    // byte to survive inspection. GPT, EFI, exFAT and Store use the real codecs.
+    struct TestVolume;
+    impl ImageVolume for TestVolume {
+        fn check_home(image: &[u8]) -> Result<(), HalError> {
+            if image == [3; STORE_BLOCK_SIZE] { Ok(()) } else { Err(HalError::Corrupt) }
+        }
+        fn volume_size(files: &[(&str, &[u8])]) -> Result<u64, HalError> {
+            MakepadVolume::volume_size(files)
+        }
+        fn format(files: &[(&str, &[u8])], lba: u64, write: &mut makepad_os_core::mkpos_img::WriteAt<'_>) -> Result<(), HalError> {
+            MakepadVolume::format(files, lba, write)
+        }
+        fn inspect(volume: &[u8]) -> Result<Vec<makepad_os_core::mkpos_img::VolumeFile>, HalError> {
+            MakepadVolume::inspect(volume)
+        }
+    }
+
+    #[test]
+    fn vm_pool_updates_only_the_cache_extent_and_keeps_the_previous_generation() {
+        use makepad_os_core::mkpos_img::{build_mkpos_image, Kernel, MkposImage};
+        for arch in [VmArch::X86_64, VmArch::Aarch64] {
+            let target = vm_target(arch);
+            let mut cold = vec![0; 64 * STORE_BLOCK_SIZE];
+            seed_cold_cache_store(&mut cold).unwrap();
+            let config = BootConfig {
+                arch: match arch { VmArch::X86_64 => BootArch::X86_64, VmArch::Aarch64 => BootArch::Aarch64 },
+                active_slot: Slot::A, default_app: "wm", target_tag: target.tag(), bootargs: "", next_picker: false,
+            };
+            let image = MkposImage {
+                disk_guid: [1; 16], config, kernel: Kernel { bytes: b"kernel", signature: None }, previous: None,
+                jit_lz4: b"jit", std_bundle: b"std", git_pack: b"git", commercial_pack: None, boot_x64: Some(b"EFI"),
+                boot_aa64: Some(b"loader"), cache_store: &cold, home_mpfs: &[3; STORE_BLOCK_SIZE],
+            };
+            let mut disk = Vec::new();
+            build_mkpos_image::<TestVolume>(&image, |offset, bytes| {
+                let start = offset as usize;
+                let end = start + bytes.len();
+                if disk.len() < end { disk.resize(end, 0); }
+                disk[start..end].copy_from_slice(bytes);
+                Ok(())
+            }).unwrap();
+            let info = inspect_mkpos_image::<TestVolume>(&disk).unwrap();
+            assert_eq!(info.cache_state.pool, PoolState::Cold);
+            check_pool_image(&disk, &info, arch).unwrap();
+            let runs = [(info.cache.start as u64, info.cache.len() as u64)];
+            let before = disk.clone();
+            for revision in 1..=2 {
+                let (archive, _) = pool_archive(target, "wm", revision, false);
+                update_pool(ExtentBlockDevice::new(&mut disk[..], &runs).unwrap(), &archive, arch, false, None).unwrap();
+                assert!(disk[..info.cache.start] == before[..info.cache.start]);
+                assert!(disk[info.cache.end..] == before[info.cache.end..]);
+                let remount = inspect_mkpos_image::<TestVolume>(&disk).unwrap();
+                let PoolState::Warm { current, previous } = remount.cache_state.pool else { panic!() };
+                assert_eq!(current.tuple.generation, revision as u64);
+                assert_eq!(previous.map(|p| p.tuple.generation), (revision == 2).then_some(1));
+                let installed = disk[info.cache.clone()].to_vec();
+                update_pool(ExtentBlockDevice::new(&mut disk[..], &runs).unwrap(), &archive, arch, false, None).unwrap();
+                assert!(disk[info.cache.clone()] == installed);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_or_oversized_pool_never_writes_even_unselected_blocks() {
+        for arch in [VmArch::X86_64, VmArch::Aarch64] {
+            let target = vm_target(arch);
+            let other = if arch == VmArch::X86_64 { PoolTarget::Aarch64LinuxLse } else { PoolTarget::X86_64Linux };
+            let mut disk = vec![0; 32 * STORE_BLOCK_SIZE];
+            seed_cold_cache_store(&mut disk).unwrap();
+            let mut damaged = pool_archive(target, "wm", 1, false).0;
+            *damaged.last_mut().unwrap() ^= 1;
+            let bad = [pool_archive(other, "wm", 1, false).0, pool_archive(PoolTarget::Aarch64LinuxLlsc, "wm", 1, false).0,
+                pool_archive(target, "dso", 1, false).0, damaged];
+            for format in [false, true] {
+                for archive in &bad {
+                    let before = disk.clone();
+                    assert!(update_pool(&mut disk[..], archive, arch, format, None).is_err());
+                    assert_eq!(disk, before);
+                }
+            }
+            let mut work = vec![0; workspace_len(32)];
+            let mut store = Store::mount(&mut disk[..], &mut work).unwrap();
+            store.put_kv(b"/keep", &vec![7; 22 * STORE_BLOCK_SIZE]).unwrap();
+            let before = disk.clone();
+            let archive = pool_archive(target, "wm", 1, false).0;
+            let error = update_pool(&mut disk[..], &archive, arch, false, None).unwrap_err();
+            assert!(error.contains("NoSpace") || error.contains("space"), "{error}");
+            assert_eq!(disk, before);
+        }
+    }
+
+    #[test]
+    fn strict_pool_requires_the_requested_observed_closure() {
+        let arch = VmArch::Aarch64;
+        let (archive, receipt) = pool_archive(vm_target(arch), "wm", 1, true);
+        let (plain, _) = pool_archive(vm_target(arch), "wm", 1, false);
+        let (_, other) = pool_archive(vm_target(arch), "wm", 2, true);
+        let seed = |bytes: &[u8], q| {
+            let mut disk = vec![0; 32 * STORE_BLOCK_SIZE];
+            let mut work = vec![0; workspace_len(32)];
+            let mut store = Store::format(&mut disk[..], &mut work).unwrap();
+            stage_vm_pool(&mut store, bytes, arch, Some(q))
+        };
+        assert!(seed(&plain, &receipt).is_err());
+        assert!(seed(&archive, &other).is_err());
+        assert_eq!(seed(&archive, &receipt).unwrap().current.generation, 1);
+    }
+
+    #[test]
+    fn failed_cache_update_leaves_the_previous_generation_mounted() {
+        let mut disk = vec![0; 32 * STORE_BLOCK_SIZE];
+        let mut work = vec![0; workspace_len(disk.as_slice().block_count())];
+        let mut store = Store::format(&mut disk[..], &mut work).unwrap();
+        store.put_kv(b"/keep", b"yes").unwrap();
+        let seal = "ab".repeat(32);
+        let (root, meta) = (format!("{CODEDB_DIR}{seal}/root"), format!("{CODEDB_DIR}{seal}/{seal}.meta"));
+        let pack = |root_bytes: &[u8], extra: &[u8]| {
+            let mut table = TableWriter::default();
+            if !extra.is_empty() { table.push(&meta, extra).unwrap(); }
+            table.push(&root, root_bytes).unwrap();
+            JitCache::decode(table.finish().unwrap()).unwrap()
+        };
+        install_cache(&mut store, &pack(b"old", &[])).unwrap();
+        let generation = store.superblock().generation;
+        let large = pack(b"new", &vec![1; 32 * STORE_BLOCK_SIZE]);
+        assert!(install_cache(&mut store, &large).unwrap_err().contains("NoSpace"));
+        let mut store = Store::mount(store.into_device(), &mut work).unwrap();
+        assert_eq!(store.superblock().generation, generation);
+        for (key, expected) in [(root.as_str(), b"old"), ("/keep", b"yes")] {
+            let mut bytes = [0; 3];
+            assert_eq!(store.get_kv(key.as_bytes(), &mut bytes).unwrap(), bytes.len());
+            assert_eq!(&bytes, expected);
+        }
+    }
+}

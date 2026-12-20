@@ -1,0 +1,18 @@
+# Clean-room 1-variable Apple Silicon macOS hardware probe suite for EL2 differential tracing.
+#
+# Runs over Ethernet via `devhub` on any Apple Silicon Mac (M1-M5) booted under `apple_hv`,
+# exercising Metal (AGX), VideoToolbox encode (AVE), VideoToolbox decode (AVD), and
+# VTPixelTransferSession (Scaler0) using public Apple macOS frameworks only (zero third-party deps).
+[package]
+name = "makepad-os-apple-probe"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "1-variable Apple Silicon macOS workload probes (Metal/VT/Scaler) for EL2 tracing"
+publish = false
+
+[[bin]]
+name = "apple-probe"
+path = "src/main.rs"
+
+[workspace]

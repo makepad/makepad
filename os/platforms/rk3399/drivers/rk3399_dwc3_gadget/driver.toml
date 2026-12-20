@@ -1,0 +1,17 @@
+[driver]
+name = "rk3399_dwc3_gadget"
+crate = "makepad-os-dwc3-gadget"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+allow_unsafe = false
+load_stage = "both"
+
+[match]
+dtb_compatible = ["rockchip,rk3399-dwc3", "snps,dwc3"]
+
+[capabilities]
+mmio = [{ name = "usb3_otg", base = 0xfe800000, len = 0x00100000 }]
+clocks = ["aclk_usb3", "ref_clk_usb3otg0", "suspend_clk_usb3otg0"]
+irq = true
+dma = "noncoherent"

@@ -1,0 +1,17 @@
+[package]
+name = "makepad-os-gpu-exec"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "MakepadOS GPU context and host-side execution of a Vulkan compute subset"
+publish = false
+
+[lib]
+name = "makepad_os_gpu_exec"
+
+[dependencies]
+makepad-shader = { path = "../../platform/shader" }
+
+# `cfg(relax)`: the static effect contracts (`makepad check`)
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(relax)'] }

@@ -1,0 +1,25 @@
+[package]
+name = "makepad-os-hal-agx"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata.makepad.native-tests]
+"test:hal_agx" = "exercises the MakepadOS HAL ABI and firmware transport on a host built with --cfg makepad_os"
+
+[lib]
+path = "../hal_agx.rs"
+
+[[test]]
+name = "hal_agx"
+path = "host_tests.rs"
+
+[dependencies]
+makepad-os-apple-core = { path = "../../../platforms/apple/core" }
+makepad-os-wm = { path = "../../../wm" }
+apple-agx = { package = "makepad-os-driver-apple-agx", path = "../../../platforms/apple/drivers/apple_agx" }
+makepad-os-agx-isa = { path = "../../../platforms/apple/agx_isa" }
+makepad-hal = { path = "../../../../platform/hal" }
+makepad-script = { path = "../../../../platform/script" }
+makepad-shader = { path = "../../../../platform/shader" }

@@ -12,7 +12,7 @@ hand or with a coding agent. It covers:
 5. working with an AI coding agent, and sharing what you changed.
 
 The board details (boot chain, partitions, the four ways back to stock) are in
-[`os/makepad_os/docs/hw/dho900/USB-BOOT-GUIDE.md`](../../os/makepad_os/docs/hw/dho900/USB-BOOT-GUIDE.md).
+[`os/docs/hw/dho900/USB-BOOT-GUIDE.md`](../../os/docs/hw/dho900/USB-BOOT-GUIDE.md).
 Example addresses here are documentation addresses (`192.0.2.10`); use your scope's own.
 
 ## 1. How MakepadOS runs on the scope
@@ -57,6 +57,7 @@ The manifest names the release (`version`, `board` = `"dho800-dho900"`, `created
 | `std-bundle` | the standard library bundle |
 | `makepad.pack` | the source of the apps (git pack) |
 | `commercial.pack` | the commercial app sources (optional) |
+| `jit-cache.pack` | a warm Relax JIT cache for the stick's or internal store's `/cache` (optional) |
 | `live-hotload.md` | this guide, shipped with the release (optional) |
 
 A package never carries Rigol partitions, the calibration of a particular scope or an OTA key.
@@ -68,13 +69,13 @@ reader: known keys only, whole numbers only, no duplicate keys, at most 8 levels
 members per object or array), then the layout (safe plain file names, unique even when case is
 ignored; every byte after the signature belongs to exactly one entry: no gaps, overlaps or
 unsigned tail), then the SHA-256 of every entry, streamed from the file. Nothing in a package is used before all of
-that passes. The code is `os/makepad_os/tools/dho900_img/pkg` (pure Rust, no external crates).
+that passes. The code is `os/tools/dho900_img/pkg` (pure Rust, no external crates).
 
 ### Build the tool
 
 ```sh
-cargo build --release --manifest-path os/makepad_os/tools/dho900_img/Cargo.toml
-# the binary: os/makepad_os/tools/dho900_img/target/release/dho900-img
+cargo build --release --manifest-path os/tools/dho900_img/Cargo.toml
+# the binary: os/tools/dho900_img/target/release/dho900-img
 ```
 
 ### Make a release key, once
@@ -99,8 +100,8 @@ dho900-img pack --out MakepadOS-1.0.0.mkp-dho900 --sign-key release.key --versio
 ```
 
 `--jit-elf`, `--std-bundle` (a bundle file or a source directory) and `--git-pack` are
-required; `--recovery`, `--kernel`, `--commercial-pack`, `--notes`, `--min-recovery` and
-`--hotload-doc` are optional. `--recovery` is needed for Ethernet installs, and it must be the
+required; `--recovery`, `--kernel`, `--commercial-pack`, `--notes`, `--min-recovery`,
+`--hotload-doc`, `--warm-store` and `--jit-cache` are optional. `--recovery` is needed for Ethernet installs, and it must be the
 generic loader: `pack` refuses a recovery image whose device tree carries `mkp_ota_key=`, because
 every install puts the scope's own key in (section 3). Without `--commercial-pack` the stick
 boots MakepadOS without `makepad-dso`, and the installer says so.
@@ -110,6 +111,49 @@ an arm64 `Image`, the JIT host as an ELF64 little-endian AArch64 executable (als
 already packed as `MKPLZ401`), the git packs and the bundle by their headers. The JIT host is
 LZ4-compressed, and the finished package is verified again before it is published. Set
 `SOURCE_DATE_EPOCH` for a reproducible `created_unix`.
+
+**Shipping a warm JIT cache.** Start with a fresh, disposable store on a trusted reference
+scope. Use only the exact release inputs. The export can include artifacts from previous
+revisions even after local edits have been removed. Avoid exporting a development store.
+Allow background O3 to settle and confirm the startup snapshot was
+recorded and flushed. Take a consistent offline copy of the internal store or stick image.
+For example, to sign a DSO release with this cache, run
+
+```sh
+dho900-img pack --out MakepadOS-1.0.0.mkp-dho900 --sign-key release.key --version 1.0.0 \
+  --recovery recovery.img --kernel kernel.Image \
+  --jit-elf makepad-jit.elf --std-bundle std.bundle --git-pack makepad.pack \
+  --commercial-pack commercial.pack --warm-store makepad_store.img
+```
+
+`--warm-store` compares the stored JIT, standard library and source packs byte for byte
+with the package inputs. It expects DSO with a commercial pack and WM without one. It
+checks the manifest, target, source revisions, empty overlay digest, O3 and snapshot
+flags and presence of startup data. The installer copies the resulting cache on USB
+and internal installs. The target checks the full seal and can fall back to source.
+The host build alone cannot populate a target cache. Startup can still compile new
+paths and upgrade lower tiers as the app runs.
+
+On a successful cold cache refresh, the Rigol schedules the primary app after first
+frame. An unchanged warm boot skips this automatic pass. An explicit
+`MAKEPAD_OS_PREWARM_O3` setting takes precedence, including `off`, `all` or a list of app IDs.
+
+For a separate export step, use `--jit-cache jit-cache.pack` in place of `--warm-store`.
+This carries the boot manifest (`/cache/jit_boot_manifest.bin`), code snapshot
+(`/cache/jit_code_snap.bin`) and Relax stores (`/cache/relax/...`). This path accepts a
+previously exported pack without comparing the reference store to this release.
+
+```sh
+dho900-img export-jit-cache --store makepad_store.img --out jit-cache.pack
+```
+
+`--store` is a store image (an internal `makepad_store.img`) or a stick image from `usb-make` or
+`install-pkg --usb-out`; the export only reads it and leaves out half-written `.tmp` files and
+every other `/cache` file. The pack is a sorted key/value table in an `MKPLZ401` container;
+`pack` and every install check it strictly (container CRCs and SHA-256, every length, keys only
+under `/cache/` with no `..`, no empty segment, no duplicates). The JIT still checks the cache
+against the sources, its own build and the host before it uses any of it: with a cache from
+another release it recompiles what differs, as after any update.
 
 ### Verify and inspect
 
@@ -161,7 +205,8 @@ runs with `--simulate`).
    checks, flashes the loader, flips the boot selector last, and ends with `sync` plus a clean
    Android `reboot` so `/data` is unmounted cleanly before U-Boot starts MakepadOS.
 4. Wait for the scope to reboot into MakepadOS from the stick in the front USB-A port. The first
-   boot fills the JIT cache; later boots are warm (~3.9 s). **Never yank or cut power while
+   boot fills the JIT cache (with the package's warm JIT cache it starts warm); later boots are
+   warm (~3.9 s). **Never yank or cut power while
    stock Android is running:** Android mounts `/data` read-write, so pulling power leaves `/data`
    with a dirty ext4 journal (`EXT4_FEATURE_INCOMPAT_RECOVER` / `DirtyJournal`), and MakepadOS
    will safely refuse to mount `/data` store images. If you ever need to power off from Android
@@ -199,7 +244,8 @@ export MAKEPAD_OTA_KEY="$(cat scope.otakey)"
 # Dry run: verify the package, check its entries and show what the stick would hold
 dho900-img install-pkg --pkg MakepadOS-1.0.0.mkp-dho900 --pubkey release.pub \
   --usb-out makepad-usb.img --dry-run
-# The stick image; the store is 2048 MiB unless --size-mib says otherwise (at least 512)
+# The stick image; the store is 2048 MiB unless --size-mib says otherwise (at least 512),
+# or larger when the package's warm JIT cache needs more to stay within the JIT's cache budget
 dho900-img install-pkg --pkg MakepadOS-1.0.0.mkp-dho900 --pubkey release.pub \
   --usb-out makepad-usb.img
 
@@ -223,6 +269,12 @@ that belong to the other target, the addresses, the strike count, the key format
 the package and the content of the entries it uses before it builds or connects. With
 `--manifest-sha256` it also refuses any file but the release you reviewed. `--usb-out` writes an
 image file and refuses a device node.
+
+A package's warm JIT cache goes into the stick's store, or with `--internal-store-mib` into the
+internal `/data/makepad_store.img` together with the JIT, the sources and the kernel (laid out
+before the scope is touched, uploaded in runs of contiguous blocks, its superblocks last). Either
+store must leave the JIT a cache budget (half the store, less copy-on-write headroom) that holds
+the whole cache; when it would not, the install is refused with the size that fits.
 
 **The OTA key.** `--ota-key` falls back to `MAKEPAD_OTA_KEY`. A release never carries a key: an
 Ethernet install requires one and writes it into the recovery loader's device tree
@@ -267,11 +319,13 @@ dho900-img ota console 192.0.2.20              # the console log
 
 Here `192.0.2.20` is the MakepadOS address (`--net-ip` above), not the stock ADB address.
 
-**The loop.** The app's source is `apps/commercial/dso` in a Makepad checkout. A file stored at
+**The loop.** The app's source is `apps/apps/dso` in a Makepad checkout. `apps/apps` is the public,
+open-source `makepad/apps` repository, so `makepad-dso` needs no private commercial checkout:
+`git clone https://github.com/makepad/apps.git apps/apps` in the Makepad checkout. A file stored at
 `/overlay/src/<repository path>` replaces that file of the packed source.
 
 1. Change a file and check it on the desktop: `makepad check -p makepad-dso`.
-2. Push it: `dho900-img ota put 192.0.2.20 /overlay/src/apps/commercial/dso/src/app.rs app.rs`.
+2. Push it: `dho900-img ota put 192.0.2.20 /overlay/src/apps/apps/dso/src/app.rs app.rs`.
    A source overlay is stored as plain UTF-8 text; never add `--lz4`, which packs an ELF
    binary (a JIT host image) as `MKPLZ401` and would leave the source unreadable.
 3. Warm-reboot the scope: `dho900-img ota reboot 192.0.2.20`. MakepadOS boots back into
@@ -295,10 +349,9 @@ again. If the scope does not come back at all, power-cycle it; three quick power
 to the stock firmware (section 1).
 
 **Persistence and reset.** Overlays live in the store, so they survive reboots. To undo one
-file, push its shipped version to the same key. `apps/commercial/dso` is in the commercial
-repository, checked out at `apps/commercial` with its own git history, so take the file from
-that checkout at the commit the release was built from, for example
-`git -C apps/commercial show HEAD:dso/src/app.rs > app.rs`, then `ota put` it. To reset
+file, push its shipped version to the same key. `apps/apps` has its own git history, so take the
+file from that checkout at the commit the release was built from, for example
+`git -C apps/apps show HEAD:dso/src/app.rs > app.rs`, then `ota put` it. To reset
 everything to the shipped `makepad-dso`, write the release's stick image again.
 
 ## 5. Customising the scope with an AI coding agent
@@ -314,7 +367,7 @@ How it runs
 - MakepadOS boots the scope from its own store and compiles makepad-dso on the device with the
   Relax JIT. The source is the git pack in the store (/src); a file stored at
   /overlay/src/<repository path> replaces that file.
-- The app's source is apps/commercial/dso in my Makepad checkout. The scope is at <scope IP>.
+- The app's source is apps/apps/dso (the public makepad/apps repository) in my Makepad checkout. The scope is at <scope IP>.
   The OTA key is in the environment variable MAKEPAD_OTA_KEY: never print it, write it to a
   file or put it in a commit.
 - The installed MakepadOS keeps the stock Rigol firmware: after 3 failed boots the scope starts
@@ -329,9 +382,9 @@ The loop for each change
    (ota start-jit only starts the JIT host when it is not running, as in Safe Mode; it refuses
    while makepad-dso runs.)
 4. Read the scope's console: dho900-img ota console <scope IP> — fix and push again if it failed.
-5. To undo a file, push its shipped version to the same key. apps/commercial/dso is its own git
+5. To undo a file, push its shipped version to the same key. apps/apps is its own git
    repository: take the file from the commit the release was built from in that checkout
-   (git -C apps/commercial show <commit>:dso/<path> > file), then step 2. To drop every
+   (git -C apps/apps show <commit>:dso/<path> > file), then step 2. To drop every
    overlay, write the release's stick image again.
 
 Safety rules

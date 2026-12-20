@@ -1,0 +1,22 @@
+# MakepadOS source-driver manifest. The driver manager loads this crate only when the hardware
+# matches, compiles it ahead of time and caches the result.
+
+[driver]
+name = "apple_agx"
+crate = "makepad-os-driver-apple-agx"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+entry = "src/lib.rs"
+# Pure safe Rust: hardware MMIO/DMA/UAT memory is supplied by the kernel through safe traits.
+allow_unsafe = false
+load_stage = "boot"
+
+[match]
+# Match only the GPU node itself; `iop,ascwrap-v6` is shared by display coprocessors (`dispext*`).
+dtb_compatible = ["gpu,t8132", "apple,agx-t8132"]
+
+[capabilities]
+mmio = "dtb"
+irq = true
+dma = "coherent"
+display = true

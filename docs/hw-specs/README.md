@@ -2,17 +2,26 @@
 
 This directory holds **Stage-A factual hardware interface and provenance cards** produced under [Engineering Provenance and Clean-Room Interoperability Policy](../legal/PROVENANCE-AND-CLEAN-ROOM.md).
 
-Each card documents **only unprotectable hardware and interoperability facts** (register offsets, bitfields, boot handoff contracts, wire protocols, timing constraints, and safety invariants) alongside explicit firmware non-redistribution boundaries. Detailed per-subsystem MMIO tables and machine-readable catalogs live in [`os/makepad_os/docs/hw/`](../../os/makepad_os/docs/hw/README.md).
+Each card documents **only unprotectable hardware and interoperability facts** (register offsets, bitfields, boot handoff contracts, wire protocols, timing constraints, and safety invariants) alongside explicit firmware non-redistribution boundaries. Detailed per-subsystem MMIO tables and machine-readable catalogs live in [`os/docs/hw/`](../../os/docs/hw/README.md).
 
 ## Target Index
 
 | Target | Architecture / Silicon | Card | Detailed Catalog |
 | --- | --- | --- | --- |
-| Rigol DHO800 / DHO900 | Rockchip RK3399 (ARM64) + Mali-T860 + Xilinx XC7Z015 | [rigol-dho900.md](rigol-dho900.md) | [os/makepad_os/docs/hw/dho900/](../../os/makepad_os/docs/hw/dho900/README.md) |
-| Apple Silicon M4 | Apple `t8132` (ARM64, 16 KiB pages, SPTM/1TR boot) | [apple-m4-t8132.md](apple-m4-t8132.md) | [os/makepad_os/docs/hw/apple/](../../os/makepad_os/docs/hw/apple/README.md) |
-| x86-64 / NVIDIA (planned) | x86-64 UEFI + NVIDIA GPU (`os/makepad_os/nv/`, `nv_sass/`) | *Upcoming* | — |
-| AMD GPUs & Embedded APUs | RDNA / GCN / DCN | *See detailed catalog* | [os/makepad_os/docs/hw/amd/](../../os/makepad_os/docs/hw/amd/README.md) |
-| Intel GPUs & Core / Arc | Gen12 / Xe-LP / Xe-HPG / Xe2 | *See detailed catalog* | [os/makepad_os/docs/hw/intel/](../../os/makepad_os/docs/hw/intel/README.md) |
+| Rigol DHO800 / DHO900 | Rockchip RK3399 (ARM64) + Mali-T860 + Xilinx XC7Z015 | [rigol-dho900.md](rigol-dho900.md) | [os/docs/hw/dho900/](../../os/docs/hw/dho900/README.md) |
+| Apple Silicon M4 | Apple `t8132` (ARM64, 16 KiB pages, SPTM/1TR boot) | [apple-m4-t8132.md](apple-m4-t8132.md) | [os/docs/hw/apple/](../../os/docs/hw/apple/README.md) |
+| Apple Silicon M4 PCIe Wi-Fi | Broadcom `BCM4388C2` WLAN function 0 on `t8132` (Sakhalin) | [apple-m4-bcm4388-wifi.md](apple-m4-bcm4388-wifi.md) | [M4 PCIe and Bluetooth companion](apple-m4-bcm4388-bt.md) |
+| Apple Silicon M4 CPU DVFS | Apple `t8132` `ECPU0` / `PCPU0` ACC/APSC cluster DVFS & P-state tables | [apple-m4-cpu-dvfs.md](apple-m4-cpu-dvfs.md) | [os/docs/hw/apple/](../../os/docs/hw/apple/README.md) |
+| Apple Silicon M4 GPU | Apple `t8132` AGX `G16G` (`AGX3B` ISA, `HAL 200`, UAT + RTKit v12) | [apple-m4-agx-g16g.md](apple-m4-agx-g16g.md) | [os/docs/hw/apple/](../../os/docs/hw/apple/README.md) |
+| Apple Silicon M4 ANE | Apple `t8132` Neural Engine `H16G` (triple-TRAD `dart-ane`, PMP `ANE0`, TQ/TD, 1×1-conv SRAM model) | [apple-m4-ane.md](apple-m4-ane.md) | [os/docs/hw/apple/](../../os/docs/hw/apple/README.md) |
+| Apple Silicon M4 EL2 / SPTM | Apple `t8132` EL2 Stage-2 MMU, GXF/SPRR, in-EL2 SPTM/TXM ABI & macOS safety invariants | [apple-m4-el2-gxf-sptm.md](apple-m4-el2-gxf-sptm.md) | [os/docs/hw/apple/](../../os/docs/hw/apple/README.md) |
+| Raspberry Pi 5 SoC & Boot | Broadcom `BCM2712` (4× Cortex-A76, 40-bit PA, GIC-400/MIP, Mailbox, SDHCI, `brcmstb` PCIe, `tryboot` & `PM_WDOG`) | [rpi5-bcm2712-soc.md](rpi5-bcm2712-soc.md) | [RP1 I/O companion](rpi5-rp1-io.md) |
+| Raspberry Pi 5 RP1 Southbridge | Raspberry Pi `RP1` (`0x1DE4:0x0001`, MSI-X, Cadence GEM 1GbE + BCM54213PE, dual xHCI USB 3.0) | [rpi5-rp1-io.md](rpi5-rp1-io.md) | [BCM2712 SoC companion](rpi5-bcm2712-soc.md) |
+| Raspberry Pi 5 GPU | Broadcom VideoCore VII `V3D 7.1` (12 QPUs, 4 KiB MMU, SMS reset, CLE BCL/RCL, 8 RTs, UIF tiling) | [rpi5-v3d-71-gpu.md](rpi5-v3d-71-gpu.md) | [V3D 7.1 QPU ISA companion](rpi5-v3d-71-qpu-isa.md) |
+| Raspberry Pi 5 QPU Shader ISA | Broadcom `V3D 7.1` 64-bit QPU ISA (unified 64-entry RF, dual-issue ALU, signals, VPM/TMU/TLB, shader ABIs) | [rpi5-v3d-71-qpu-isa.md](rpi5-v3d-71-qpu-isa.md) | [V3D 7.1 GPU companion](rpi5-v3d-71-gpu.md) |
+| x86-64 / NVIDIA (planned) | x86-64 UEFI + NVIDIA GPU (`os/platforms/x86_64/nv/`, `nv_sass/`) | *Upcoming* | — |
+| AMD GPUs & Embedded APUs | RDNA / GCN / DCN | *See detailed catalog* | [os/docs/hw/amd/](../../os/docs/hw/amd/README.md) |
+| Intel GPUs & Core / Arc | Gen12 / Xe-LP / Xe-HPG / Xe2 | *See detailed catalog* | [os/docs/hw/intel/](../../os/docs/hw/intel/README.md) |
 
 ---
 

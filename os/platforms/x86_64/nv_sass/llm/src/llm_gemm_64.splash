@@ -1,0 +1,85 @@
+// C[token, row] = X[token, K] * transpose(W[row, K]). Four warps each
+// produce a 32x32 quadrant. GemmLaunchSpec routes partial tiles to llm_gemm.
+let Tile64 = {
+    workgroup_size: 128
+    rows: shader.uniform(u32)
+    tokens: shader.uniform(u32)
+    k: shader.uniform(u32)
+    dst_stride: shader.uniform(u32)
+    accumulate: shader.uniform(u32)
+    w: shader.buffer(vec4u)
+    x: shader.buffer(vec4u)
+    dst: shader.buffer_rw(f32)
+    wt: shader.workgroup(vec4u, 256)
+    xt: shader.workgroup(vec4u, 256)
+    C: shader.coopmat(f32, 32, 32, shader.matrix_accumulator)
+
+    // Two lanes copy a 32-byte row. Swap its halves every four rows,
+    // matching the swizzle32 matrix loads, independently in each stage.
+    stage: fn(slot, wi, xi) {
+        let t = local_id().x
+        let at = slot * 128u + (t ^ ((t >> 3u) & 1u))
+        async_copy_16(self.wt[at], self.w[wi], 16u)
+        async_copy_16(self.xt[at], self.x[xi], 16u)
+        async_commit()
+    }
+
+    main: fn() {
+        let tid = local_id().x
+        let wm = (tid >> 6u) * 32u
+        let wn = ((tid >> 5u) & 1u) * 32u
+        let row0 = group_id().x * 64u
+        let pitch = u64(self.k >> 3u)
+        let w0 = u64(row0 + (tid >> 1u)) * pitch + u64(tid & 1u)
+        var tile_y = group_id().y
+        while tile_y < self.tokens / 64u && row0 < self.rows {
+            let token0 = tile_y * 64u
+            let x0 = u64(token0 + (tid >> 1u)) * pitch + u64(tid & 1u)
+            self.stage(0u, w0, x0)
+            var c = coopmat_fill(self.C, 0)
+            var tile_k = 0u
+            while tile_k < self.k / 16u {
+                let slot = tile_k & 1u
+                async_wait(0u)
+                barrier()
+                let next = tile_k + 1u
+                if next < self.k / 16u {
+                    let delta = u64(next * 2u)
+                    self.stage(slot ^ 1u, w0 + delta, x0 + delta)
+                }
+                let a = coopmat_load(self.A, self.xt[slot * 128u + wm * 2u], 2u, shader.row_major_swizzle32)
+                let b = coopmat_load(self.B, self.wt[slot * 128u + wn * 2u], 2u, shader.column_major_swizzle32)
+                c = coopmat_mul_add(a, b, c)
+                // All warps have consumed this stage before it can be reused.
+                barrier()
+                tile_k = next
+            }
+            let out = u64(token0 + wm) * u64(self.dst_stride) + u64(row0 + wn)
+            if self.accumulate == 0u {
+                coopmat_store(c, self.dst[out], self.dst_stride, shader.row_major)
+            } else {
+                // Add each residual after the complete dot product, as in llm_gemm.
+                for atom in 0..8 {
+                    let i = u32(atom) * 4u
+                    let top = out + u64(coopmat_row_of(self.C, i)) * u64(self.dst_stride) + u64(coopmat_col_of(self.C, i))
+                    let bottom = top + u64(8) * u64(self.dst_stride)
+                    self.dst[top] += coopmat_get(c, i)
+                    self.dst[top + u64(1)] += coopmat_get(c, i + 1u)
+                    self.dst[bottom] += coopmat_get(c, i + 2u)
+                    self.dst[bottom + u64(1)] += coopmat_get(c, i + 3u)
+                }
+            }
+            tile_y += group_count().y
+        }
+    }
+}
+{
+    llm_gemm_f16_64: Tile64{
+        A: shader.coopmat(f16, 32, 16, shader.matrix_a)
+        B: shader.coopmat(f16, 16, 32, shader.matrix_b)
+    }
+    llm_gemm_bf16_64: Tile64{
+        A: shader.coopmat(bf16, 32, 16, shader.matrix_a)
+        B: shader.coopmat(bf16, 16, 32, shader.matrix_b)
+    }
+}

@@ -1,8 +1,9 @@
 //! The installer's state and behaviour behind the `InstallerShell` layout
 //! (`panels.rs`): Dry Run or live, the one-screen flow (Setup → Installing
-//! → Done), the USB-C Console and Uninstall sub-views, and the two workers.
-//! The other targets (Rigol DHO800/DHO900, x86-64 / NVIDIA) are `rigol`
-//! (`rigol_view.rs`), called from start, drain, actions and render.
+//! → Done), the USB-C Console, Uninstall and Startup OS sub-views
+//! (`startup_view.rs`), and the two workers.
+//! The other devices (USB sticks, x86-64 PCs, Pi 5, Rigol DHO800/DHO900) are
+//! `rigol` (`rigol_view.rs`), called from start, drain, actions and render.
 //!
 //! Per frame nothing runs. Per event the two workers' channels are drained
 //! with `try_recv` (at most `EVENT_BUDGET` each) and the widgets are written
@@ -13,10 +14,10 @@
 //! lines, Copy Log takes all of them.
 
 use crate::apfs_bar::ApfsBarView;
+use crate::rigol_view::FolderPick;
 use crate::usb_worker::{sim_scratch, UsbCmd, UsbEvent, UsbWorker};
 use crate::worker::{
-    dedicated_store_gib, short_error_summary, wipe_string, DedicatedInstall, InstallerCmd, InstallerEvent, InstallerWorker,
-    Secret,
+    dedicated_store_gib, short_error_summary, DedicatedInstall, InstallerCmd, InstallerEvent, InstallerWorker,
 };
 use makepad_os_apple_installer::{
     build_install_plan_with_ipsw_confirmation, check_volume_name, format_1tr_qr_payload,
@@ -24,6 +25,7 @@ use makepad_os_apple_installer::{
     InstallRequest, InstallerError, LocalPolicyReadiness, ResizeLimits, ResolvedTarget, Stage1PingInfo, StubMode,
     UninstallRequest, UsbPortInfo, VerifiedPayload, DEFAULT_STUB_CONTAINER_GIB, GO_SCRIPT, SHORT_1TR,
 };
+use makepad_widgets::makepad_platform::file_dialogs::{FileDialog, FileDialogAction};
 use makepad_widgets::*;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -38,7 +40,7 @@ pub(crate) const MIN_SPACE_GIB: u64 = 16;
 pub(crate) const DEFAULT_SPACE_GIB: u64 = 64;
 /// The name a new MakepadOS boot stub gets.
 const NEW_VOLUME: &str = makepad_os_apple_installer::DEFAULT_STUB_NAME;
-/// Change…'s boot stub choices, in its drop-down's order.
+/// Advanced's boot setup choices, in its drop-down's order.
 pub(crate) const STUB_CHOICES: [StubMode; 4] =
     [StubMode::DedicatedStubLocal, StubMode::ExistingStub, StubMode::LocalHostClone, StubMode::GuidedRecovery];
 
@@ -50,6 +52,7 @@ pub enum Screen {
     Done,
     Console,
     Uninstall,
+    Startup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,7 +84,6 @@ pub(crate) fn mode_min_gib(mode: StubMode) -> u64 {
 pub(crate) struct Removal {
     pub name: String,
     pub device: String,
-    pub id: String,
     pub stub_container: Option<String>,
     pub volume: Option<ResolvedTarget>,
 }
@@ -115,7 +117,6 @@ pub struct AppView {
     pub(crate) blessed_stub: Option<ExistingBlessedStub>,
     pub(crate) limits_error: String,
     pub(crate) admin_user: String,
-    pub(crate) password_entered: bool,
     pub(crate) show_details: bool,
     pub(crate) volume_name: String,
     pub(crate) data_store_gib: u64,
@@ -124,6 +125,7 @@ pub struct AppView {
     pub(crate) install_busy: bool,
     pub(crate) cancelling: bool,
     pub(crate) uninstall_busy: bool,
+    pub(crate) sync_busy: bool,
     pub(crate) phase: String,
     pub(crate) phase_detail: String,
     pub(crate) percent: u8,
@@ -144,10 +146,14 @@ pub struct AppView {
     pub(crate) hotload_text: String,
     pub(crate) rollback_index: usize,
     pub(crate) rollback_text: String,
+    pub(crate) rb_details: bool,
     pub(crate) copied: Option<(Timer, CopyButton)>,
     pub(crate) disk_poll: Timer,
     pub(crate) disk_refreshing: bool,
     pub(crate) rigol: crate::rigol_view::RigolView,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) vm: crate::vm_view::VmView,
+    pub(crate) startup: crate::startup_view::StartupState,
 }
 
 impl AppView {
@@ -172,6 +178,8 @@ impl AppView {
             Err(e) => self.status = format!("Could not start the USB-C worker: {e}"),
         }
         self.rigol.start(self.sim_locked);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.vm.start(cx, ui) { self.rigol.select_target(crate::target::InstallerTarget::VmImage); }
         self.scan();
         self.disk_poll = cx.start_interval(2.0);
         self.render(cx, ui);
@@ -180,17 +188,33 @@ impl AppView {
     /// An install, uninstall or kernel hotload is in flight: closing now
     /// could leave a half-written target.
     pub fn is_busy(&self) -> bool {
-        self.install_busy || self.uninstall_busy || self.hotload_busy || self.rigol.is_busy()
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.vm.busy() { return true; }
+        self.install_busy
+            || self.uninstall_busy
+            || self.sync_busy
+            || self.hotload_busy
+            || self.startup.busy
+            || self.rigol.is_busy()
     }
 
     pub fn close_blocked(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.vm.busy() {
+            self.vm.close_blocked(cx, ui);
+            return;
+        }
         let why = "A job is still running: cancel it or wait for it to finish before closing.";
-        if self.rigol.target != crate::target::InstallerTarget::AppleSilicon {
+        if self.rigol.busy == Some(crate::rigol_worker::RigolJob::RaspberryPi5) {
+            self.rigol.status = "Please wait for the Pi 5 job to finish before closing.".into();
+        } else if self.rigol.target != crate::target::InstallerTarget::AppleSilicon {
             self.rigol.status = why.into();
         } else if self.screen == Screen::Console {
             self.console_text(&format!("[companion] {why}\n"));
         } else if self.screen == Screen::Uninstall {
             self.rollback_text = why.into();
+        } else if self.screen == Screen::Startup {
+            self.startup.status = why.into();
         } else {
             self.status = why.into();
         }
@@ -201,7 +225,7 @@ impl AppView {
         let _ = std::fs::remove_dir_all(sim_scratch(""));
     }
 
-    fn send(&mut self, cmd: InstallerCmd) {
+    pub(crate) fn send(&mut self, cmd: InstallerCmd) {
         self.pending.push_back(cmd);
         self.flush_pending();
     }
@@ -261,7 +285,7 @@ impl AppView {
         self.console_dirty = true;
     }
 
-    /// The dedicated 4 GiB boot stub unless Change… picks another way.
+    /// The dedicated 4 GiB boot stub unless Advanced picks another way.
     pub(crate) fn mode(&self) -> StubMode {
         STUB_CHOICES[self.stub_choice.min(STUB_CHOICES.len() - 1)]
     }
@@ -306,7 +330,7 @@ impl AppView {
             .iter()
             .flat_map(|c| &c.volumes)
             .find(|v| v.name.eq_ignore_ascii_case(&self.volume_name) || v.name.eq_ignore_ascii_case(&data))
-            .map(|_| format!("{} is already on this Mac: remove it under Uninstall first.", self.volume_name))
+            .map(|_| format!("{} is already on this Mac: uninstall it first.", self.volume_name))
     }
 
     pub(crate) fn outcome(&self) -> BootOutcome {
@@ -361,28 +385,23 @@ impl AppView {
             return Some("Looking at this Mac…".into());
         }
         if self.payloads.raw.is_none() {
-            return Some(if self.discovered { "Pick the folder with makepad-stage1.bin." } else { "Looking for stage-1…" }.into());
+            return Some(if self.discovered { "Installer files needed." } else { "Looking for the installer files…" }.into());
         }
         if let Err(e) = check_volume_name(&self.volume_name) {
             return Some(e.to_string());
         }
-        if self.updating_stub() { return None; }
+        if self.updating_stub() {
+            return None;
+        }
         if self.is_dedicated() {
             if self.limits.is_none() {
-                return Some(if self.limits_error.is_empty() {
-                    "Measuring how far Macintosh HD can shrink…".into()
-                } else {
-                    format!("Cannot read the resize limits: {}", self.limits_error)
-                });
+                return Some(if self.limits_error.is_empty() { "Checking free space…" } else { "Could not check free space." }.into());
             }
             if let Some(why) = self.name_in_use() {
                 return Some(why);
             }
             if !self.space_fits(self.data_store_gib) {
-                return Some(format!("Not enough free space: macOS keeps at least {MACOS_HEADROOM_GIB} GiB free."));
-            }
-            if !self.simulated && !self.password_entered {
-                return Some("Enter your Mac password to install.".into());
+                return Some(format!("Not enough free space: macOS keeps {MACOS_HEADROOM_GIB} GiB."));
             }
         }
         None
@@ -442,6 +461,7 @@ impl AppView {
                 self.select_blessed_stub(cx, ui);
                 self.existing_stub = existing_stub;
                 self.fit_store();
+                self.refresh_startup();
             }
             InstallerEvent::DiskRefreshed { host, limits, existing_stub, blessed_stub } => {
                 self.disk_refreshing = false;
@@ -464,6 +484,7 @@ impl AppView {
                 self.select_blessed_stub(cx, ui);
                 self.existing_stub = existing_stub;
                 self.fit_store();
+                self.refresh_startup();
             }
             InstallerEvent::HostScanned(Err(e)) => {
                 self.host = None;
@@ -476,8 +497,11 @@ impl AppView {
                 self.payloads = found;
                 self.discovered = true;
             }
-            InstallerEvent::PayloadVerified(_, Err(e)) => self.status = format!("Payload rejected: {e}"),
-            InstallerEvent::PayloadVerified(_, Ok(p)) => self.status = format!("Verified {}", p.path.display()),
+            InstallerEvent::PayloadVerified(_, Err(e)) => {
+                self.log(format!("Payload rejected: {e}"));
+                self.status = "These installer files cannot be used.".into();
+            }
+            InstallerEvent::PayloadVerified(_, Ok(p)) => self.log(format!("Verified {}", p.path.display())),
             InstallerEvent::Progress(p) => {
                 self.phase = p.phase;
                 self.phase_detail = if p.detail == self.phase { String::new() } else { p.detail };
@@ -519,6 +543,15 @@ impl AppView {
                         s
                     }
                     Err(e) => format!("Removal refused: {e}"),
+                };
+            }
+            InstallerEvent::StartupSet { result, host } => self.startup_done(result, host),
+            InstallerEvent::OwnerDeclined => self.owner_declined(),
+            InstallerEvent::HostAssetsSynced(result) => {
+                self.sync_busy = false;
+                self.status = match result {
+                    Ok(summary) => summary,
+                    Err(e) => short_error_summary(&e, &e.to_string()),
                 };
             }
         }
@@ -584,6 +617,8 @@ impl AppView {
     // ---- UI actions ---------------------------------------------------
 
     pub fn handle_event(&mut self, cx: &mut Cx, ui: &WidgetRef, event: &Event) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.vm.event(cx, ui, event, self.rigol.target == crate::target::InstallerTarget::VmImage);
         if let Some((timer, _)) = &self.copied {
             if timer.is_event(event).is_some() {
                 self.copied = None;
@@ -591,7 +626,7 @@ impl AppView {
             }
         }
         if self.disk_poll.is_event(event).is_some()
-            && self.screen == Screen::Setup
+            && matches!(self.screen, Screen::Setup | Screen::Startup)
             && !self.is_busy()
             && !self.simulated
             && !self.disk_refreshing
@@ -619,11 +654,39 @@ impl AppView {
             self.back = self.screen;
             self.screen = Screen::Console;
         }
-        if ui.button(cx, ids!(uninstall_link)).clicked(actions) {
+        if ui.button(cx, ids!(uninstall_link)).clicked(actions) || ui.button(cx, ids!(adv_uninstall)).clicked(actions) {
             self.back = self.screen;
             self.screen = Screen::Uninstall;
         }
-        if ui.button(cx, ids!(console_back)).clicked(actions) || ui.button(cx, ids!(uninstall_back)).clicked(actions) {
+        // The installed card's Reboot opens Startup OS on MakepadOS: the restart is confirmed there.
+        let reboot = ui.button(cx, ids!(reboot_makepados)).clicked(actions) || ui.button(cx, ids!(reboot_quiet)).clicked(actions);
+        if reboot && self.startup.disks.as_ref().is_some_and(|d| d.makepados_ready) {
+            self.startup.os = makepad_os_apple_installer::StartupOs::MakepadOs;
+            self.startup.picked = true;
+        }
+        if reboot || ui.button(cx, ids!(startup_link)).clicked(actions) {
+            self.back = self.screen;
+            self.screen = Screen::Startup;
+        }
+        for action in actions {
+            match action.downcast_ref::<FileDialogAction>() {
+                Some(FileDialogAction::FolderSelected(dir)) => match self.rigol.folder_pick.take() {
+                    Some(FolderPick::ApplePayload) => {
+                        ui.text_input(cx, ids!(payload_dir)).set_text(cx, &dir.to_string_lossy());
+                        self.status.clear();
+                        self.discover(vec![dir.clone()]);
+                    }
+                    Some(pick) => self.rigol.folder_chosen(cx, ui, pick, dir),
+                    None => {}
+                },
+                Some(FileDialogAction::FolderCancelled) => self.rigol.folder_pick = None,
+                _ => {}
+            }
+        }
+        if ui.button(cx, ids!(console_back)).clicked(actions)
+            || ui.button(cx, ids!(uninstall_back)).clicked(actions)
+            || ui.button(cx, ids!(startup_back)).clicked(actions)
+        {
             self.screen = self.back;
         }
         self.setup_actions(cx, ui, actions);
@@ -631,7 +694,12 @@ impl AppView {
         self.done_actions(cx, ui, actions);
         self.usb_actions(cx, ui, actions);
         self.rollback_actions(cx, ui, actions);
+        self.startup_actions(cx, ui, actions);
         self.rigol.handle_actions(cx, ui, actions);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.rigol.target == crate::target::InstallerTarget::VmImage {
+            self.vm.actions(cx, ui, actions);
+        }
         self.render(cx, ui);
     }
 
@@ -663,21 +731,29 @@ impl AppView {
             self.select_blessed_stub(cx, ui);
             self.fit_store();
         }
-        if let Some(mut text) = ui.text_input(cx, ids!(admin_password)).changed(actions) {
-            self.password_entered = !text.is_empty();
-            wipe_string(&mut text);
-        }
         if ui.button(cx, ids!(auto_find)).clicked(actions) {
             let dir = ui.text_input(cx, ids!(payload_dir)).text();
             let extra = if dir.trim().is_empty() { vec![] } else { vec![PathBuf::from(dir.trim())] };
             self.discover(extra);
         }
-        if ui.button(cx, ids!(primary)).clicked(actions) {
-            self.run_install(cx, ui);
+        if ui.button(cx, ids!(choose_folder)).clicked(actions) && !self.is_busy() {
+            self.rigol.folder_pick = Some(FolderPick::ApplePayload);
+            cx.open_select_folder_dialog(FileDialog::new().set_title("Choose the MakepadOS installer files".to_string()));
+        }
+        let update = ui.button(cx, ids!(update)).clicked(actions) || ui.button(cx, ids!(update_primary)).clicked(actions);
+        if update || ui.button(cx, ids!(primary)).clicked(actions) {
+            self.run_install();
+        }
+        if ui.button(cx, ids!(sync_keys)).clicked(actions) && !self.is_busy() && self.updating_stub() {
+            if let (Some(host), Some(stub)) = (self.host.clone(), self.blessed_stub.clone()) {
+                self.sync_busy = true;
+                self.status = "Copying Bluetooth firmware, macOS pairings, and DeskLink fleet keys…".into();
+                self.send(InstallerCmd::SyncHostAssets { host: Box::new(host), stub });
+            }
         }
     }
 
-    /// Change… chose an existing stub: the one with its Preboot policy.
+    /// Advanced chose an existing stub: the one with its Preboot policy.
     fn pick_existing(&mut self, cx: &mut Cx, ui: &WidgetRef) {
         let ready = self.host.as_ref().and_then(|h| {
             h.candidates.iter().find(|t| matches!(t.preboot, LocalPolicyReadiness::Ready { .. }))
@@ -688,9 +764,24 @@ impl AppView {
         }
     }
 
-    fn clear_password(&mut self, cx: &mut Cx, ui: &WidgetRef) {
-        ui.text_input(cx, ids!(admin_password)).set_text(cx, "");
-        self.password_entered = false;
+    /// The password dialog was cancelled: the job ended before it changed anything.
+    fn owner_declined(&mut self) {
+        const WHY: &str = "Cancelled: nothing was changed.";
+        if std::mem::take(&mut self.install_busy) {
+            self.cancelling = false;
+            self.phase_detail.clear();
+            self.status = WHY.into();
+            self.log(WHY.into());
+            if self.screen == Screen::Installing {
+                self.screen = Screen::Setup;
+            }
+        }
+        if std::mem::take(&mut self.uninstall_busy) {
+            self.rollback_text = WHY.into();
+        }
+        if std::mem::take(&mut self.startup.busy) {
+            self.startup.status = WHY.into();
+        }
     }
 
     fn progress_actions(&mut self, cx: &mut Cx, ui: &WidgetRef, actions: &Actions) {
@@ -702,7 +793,7 @@ impl AppView {
                 if !self.cancelling {
                     self.cancelling = true;
                     self.phase = "Cancelling…".into();
-                    self.phase_detail = "Stopping diskutil cleanly and letting macOS release APFS…".into();
+                    self.phase_detail = "Stopping safely…".into();
                     if let Some(w) = &self.installer {
                         w.cancel();
                         self.log("Cancel requested".into());
@@ -729,13 +820,13 @@ impl AppView {
         self.log(format!("{}Staging MakepadOS on {what}", if simulated { "Dry run: " } else { "" }));
     }
 
-    fn run_install(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+    fn run_install(&mut self) {
         if let Some(why) = self.blocker() {
             self.status = why;
             return;
         }
         if self.is_dedicated() {
-            return self.run_dedicated_install(cx, ui);
+            return self.run_dedicated_install();
         }
         let (Some(host), Some(raw)) = (&self.host, self.payloads.raw.clone()) else { return };
         let req = InstallRequest {
@@ -756,24 +847,21 @@ impl AppView {
         }
     }
 
-    fn run_dedicated_install(&mut self, cx: &mut Cx, ui: &WidgetRef) {
+    fn run_dedicated_install(&mut self) {
         if self.updating_stub() {
             let (Some(host), Some(stub), Some(raw)) = (self.host.clone(), self.blessed_stub.clone(), self.payloads.raw.clone()) else { return };
             let req = DedicatedStage1UpdateRequest { stub_name: self.volume_name.clone(), raw,
-                macho: self.payloads.macho.clone(), kernel: self.payloads.kernel.clone() };
-            self.clear_password(cx, ui);
+                macho: self.payloads.macho.clone(), kernel: self.payloads.kernel.clone(), store: self.payloads.store.clone(), refresh_firmware: self.firmware_stale() };
             self.start_progress(host.simulated, &stub.stub_name);
             self.send(InstallerCmd::RunDedicatedStage1Update { host: Box::new(host), stub, req });
             return;
         }
         let (Some(host), Some(limits), Some(raw)) = (&self.host, &self.limits, self.payloads.raw.clone()) else { return };
-        let password = if host.simulated { Secret::default() } else { Secret::take(&mut ui.text_input(cx, ids!(admin_password)).text()) };
         let job = DedicatedInstall {
             host: host.clone(), limits: limits.clone(), stub_name: self.volume_name.clone(),
             store_gib: dedicated_store_gib(self.data_store_gib), admin_user: self.admin_user.clone(),
-            raw, macho: self.payloads.macho.clone(), kernel: self.payloads.kernel.clone(), password,
+            raw, macho: self.payloads.macho.clone(), kernel: self.payloads.kernel.clone(), store: self.payloads.store.clone(),
         };
-        self.clear_password(cx, ui);
         let what = format!("a {DEFAULT_STUB_CONTAINER_GIB} GiB boot stub {} + {} GiB Store", job.stub_name, job.store_gib);
         self.start_progress(job.host.simulated, &what);
         self.send(InstallerCmd::RunDedicatedInstall(Box::new(job)));
@@ -861,7 +949,7 @@ impl AppView {
                     self.hotload_text = "Checking EL2 / MMU off…".into();
                     self.send_usb(UsbCmd::Hotload { image, dtb: None });
                 }
-                None => self.hotload_text = "No makepad-m4-kernel.Image found: pick its folder under Change… on the Setup screen.".into(),
+                None => self.hotload_text = "No kernel image found: pick its folder under Advanced on the first screen.".into(),
             }
         }
     }
@@ -869,6 +957,9 @@ impl AppView {
     fn rollback_actions(&mut self, cx: &mut Cx, ui: &WidgetRef, actions: &Actions) {
         if let Some(i) = ui.drop_down(cx, ids!(rb_target)).changed(actions) {
             self.rollback_index = i;
+        }
+        if ui.button(cx, ids!(rb_details)).clicked(actions) {
+            self.rb_details = !self.rb_details;
         }
         if ui.button(cx, ids!(copy_diskutil)).clicked(actions) {
             if let Some(cmd) = self.rollback_command() {
@@ -879,7 +970,7 @@ impl AppView {
             let (Some(host), Some(r)) = (&self.host, self.rollback_target()) else { return };
             let confirmed = ui.text_input(cx, ids!(rb_confirm)).text();
             if confirmed != r.name || !ui.check_box(cx, ids!(rb_check)).active(cx) {
-                self.rollback_text = "Type the exact volume name and tick the box to remove it.".into();
+                self.rollback_text = format!("Type {} and tick the box to confirm.", r.name);
                 return;
             }
             let simulated = host.simulated;

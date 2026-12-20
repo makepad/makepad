@@ -1,0 +1,23 @@
+[package]
+name = "makepad-os-fs-exfat"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "fs_exfat"
+
+[features]
+# Optional host/loader glue. Keep the standalone filesystem driver independent.
+mkpos-img = ["dep:makepad-os-core", "dep:makepad-os-fs-mpfs"]
+
+[dependencies]
+makepad-os-core = { path = "../../../core", features = ["alloc"], optional = true }
+makepad-os-fs-mpfs = { path = "../fs_mpfs", optional = true }
+makepad-os-fs-common = { path = "../fs_common" }
+
+[dev-dependencies]
+makepad-os-core = { path = "../../../core", features = ["alloc"] }
+makepad-os-fs-mpfs = { path = "../fs_mpfs" }
+makepad-os-fs-fat = { path = "../fs_fat" }

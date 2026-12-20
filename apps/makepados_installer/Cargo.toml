@@ -1,8 +1,10 @@
 # MakepadOS Installer: the native desktop installer for every MakepadOS target.
 # Apple Silicon Macs: all disk, staging and USB logic lives in
-# os/makepad_os/apple_installer. Rigol DHO800/DHO900: signed .mkp-dho900
-# packages are verified in-process (os/makepad_os/tools/dho900_img/pkg) and
-# installed through the dho900-img tool. This crate is the UI and its workers.
+# os/platforms/apple/installer. Rigol DHO800/DHO900: signed .mkp-dho900
+# packages are verified in-process (os/tools/dho900_img/pkg) and
+# installed through the dho900-img tool. x86-64 PCs (AMD, Intel and NVIDIA
+# GPUs): bootable USB sticks and an in-place dual boot beside Windows or Linux.
+# This crate is the UI and its workers.
 
 [package]
 name = "makepad-app-makepados-installer"
@@ -11,7 +13,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
 default-run = "makepad-app-makepados-installer"
-description = "Native MakepadOS installer: Apple Silicon Macs, Rigol DHO800/DHO900 oscilloscopes, x86-64 / NVIDIA PCs"
+description = "Native MakepadOS installer for Apple Silicon Macs, Rigol DHO800/DHO900, x86-64 PCs and Raspberry Pi 5"
 
 [package.metadata.makepad]
 platforms = ["desktop"]
@@ -38,11 +40,20 @@ tweaker = ["dep:makepad-widgets-tweaker", "makepad-widgets/data", "makepad-widge
 [dependencies]
 makepad-widgets = { path = "../../widgets", default-features = false }
 makepad-widgets-tweaker = { path = "../../widgets/families/tweaker", optional = true }
-makepad-os-core = { path = "../../os/makepad_os/core" }
-makepad-os-apple-installer = { path = "../../os/makepad_os/apple_installer" }
+makepad-os-apple-core = { path = "../../os/platforms/apple/core" }
+makepad-os-core = { path = "../../os/core", features = ["alloc"] }
+makepad-os-apple-installer = { path = "../../os/platforms/apple/installer" }
 makepad-qr = { path = "../../libs/qr" }
-makepad-os-dho900-pkg = { path = "../../os/makepad_os/tools/dho900_img/pkg" }
+makepad-os-dho900-pkg = { path = "../../os/tools/dho900_img/pkg" }
+makepad-rpi5-img = { path = "../../os/tools/rpi5_img" }
 
 [lints.rust]
 # app_main! selects its MakepadOS entry with cfg(makepad_os).
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(makepad_os)"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+makepad-os-kvm = { path = "../../os/kvm_run" }
+makepad-os-fs-exfat = { path = "../../os/drivers/fs/fs_exfat", features = ["mkpos-img"] }
+makepad-os-fs-mpfs = { path = "../../os/drivers/fs/fs_mpfs" }
+makepad-shared-bytes = { path = "../../libs/shared_bytes" }
+makepad-git-oid = { path = "../../libs/git_oid" }

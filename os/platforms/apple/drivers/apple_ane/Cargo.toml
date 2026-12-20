@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "makepad-os-driver-apple-ane"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Checked Apple Neural Engine topology and mock H16G driver"
+publish = false
+
+[lib]
+name = "apple_ane"
+path = "src/lib.rs"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+makepad-os-apple-core = { path = "../../core" }
+makepad-os-driver-apple-dart = { path = "../apple_dart" }

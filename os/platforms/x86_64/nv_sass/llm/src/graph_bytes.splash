@@ -1,0 +1,19 @@
+{
+    copy_bytes: {
+        src: shader.buffer(u8)
+        dst: shader.buffer_rw(u8)
+        n: shader.uniform(u32)
+        main: fn() {
+            let i = global_id().x
+            if i < self.n { self.dst[i] = self.src[i] }
+        }
+    }
+    zero_bytes: {
+        dst: shader.buffer_rw(u8)
+        n: shader.uniform(u32)
+        main: fn() {
+            let i = global_id().x
+            if i < self.n { self.dst[i] = u8(0) }
+        }
+    }
+}

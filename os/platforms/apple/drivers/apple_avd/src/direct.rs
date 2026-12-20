@@ -1,0 +1,1383 @@
+//! Clean-room Direct-AP `AVD v4` (`t8132`) hardware initialization, `CMDBUF[ch]` submission,
+//! `SID 0` buffer layout sizing, and H.264 (`AVP0`, `ch = 4`) picture/slice command builder.
+//!
+//! Written strictly against `docs/hw-specs/apple-m4-avd-decode.md` (§1–§5):
+//! - Holds Cortex-M3 permanently in reset (`+0x10a_8008 = 0xe`), requiring zero M3 firmware,
+//!   zero Thumb-2 shim, zero `APIODMA 5.0`, and only `dart-avd` `SID 0`.
+//! - Outputs uncompressed pitch-linear NV12 directly from `SWR` (`OUTPUT_FMT = 0x0030_003a`).
+#![forbid(unsafe_code)]
+
+use crate::regs::AvdError;
+use alloc::vec::Vec;
+use makepad_os_apple_core::apple_silicon::PAGE_SIZE_16K;
+use makepad_os_core::drv::{Clock, Mmio};
+
+/// Expected `AVD_VERSION` (`+0x110_0000`) and `AVD_CAPS` (`+0x110_0004`) on `t8132` (`§2.2`).
+pub const AVD_VERSION_OFF: u32 = 0x0110_0000;
+pub const AVD_CAPS_OFF: u32 = 0x0110_0004;
+pub const AVD_VERSION_V4_T8132: u32 = 0x0004_0010;
+pub const AVD_CAPS_T8132: u32 = 0x000f_3144;
+
+/// Hardware parser channel / bank slot indices (`§4.1`, stride `0x38` = 14 slots; slot `12` is unused `OVP3`).
+pub const AVD_CH_HVP0: u32 = 0;
+pub const AVD_CH_AVP0: u32 = 4;
+pub const AVD_CH_LVP0: u32 = 8;
+pub const AVD_CH_OVP0: u32 = 9;
+pub const AVD_CH_MCTL: u32 = 13;
+
+/// Key Direct-AP fabric, wrapper, M3-halt, and `VDEC` register offsets (`§3–§4`).
+pub const AVD_FAB_CG_ENA: u32 = 0x0000_0100;
+pub const AVD_FAB_ACTIVE_GATE: u32 = 0x0000_0104;
+pub const AVD_FAB_LINK_ACTIVE: u32 = 0x0000_0108;
+pub const AVD_FAB_LLT_TLIMIT: u32 = 0x0000_0748;
+pub const AVD_FAB_LLT_INFLIGHT: u32 = 0x0000_074c;
+pub const AVD_FAB_BULK_TLIMIT: u32 = 0x0000_0848;
+pub const AVD_FAB_BULK_INFLIGHT: u32 = 0x0000_084c;
+pub const AVD_PIODMA_CTRL_OFF: u32 = 0x0107_0000;
+pub const AVD_M3_CPU_CTRL_OFF: u32 = 0x010a_8008;
+pub const AVD_M3_CTRL_10_OFF: u32 = 0x010a_8010;
+pub const AVD_M3_IRQ_MASK_OFF: u32 = 0x010a_8048;
+pub const AVD_M3_RST_CLR_OFF: u32 = 0x010a_8098;
+pub const AVD_MCTL_CONFIG_MODE: u32 = 0x0110_0008;
+pub const AVD_MCTL_IRQ_EN: u32 = 0x0110_0190;
+pub const AVD_VDEC_MCC_DSID: u32 = 0x0110_01cc;
+pub const AVD_MCTL_STATUS: u32 = 0x0110_03b8;
+pub const AVD_CTULAST: u32 = 0x0110_03bc;
+pub const AVD_MCTL_INIT_3CC: u32 = 0x0110_03cc;
+pub const AVD_DMAVPTOP_CLKGATINGEN: u32 = 0x0110_c000;
+pub const AVD_DMAVPTOP_CLKGATINGEN2: u32 = 0x0110_c02c;
+pub const AVD_DMA_STATUS_CLR: u32 = 0x0110_c030;
+pub const AVD_DMABE0_CLKGATINGEN: u32 = 0x0110_e000;
+pub const AVD_DMABE1_CLKGATINGEN: u32 = 0x0110_e800;
+pub const AVD_WRAP_CORE_EN: u32 = 0x0140_0000;
+pub const AVD_WRAP_IDLE: u32 = 0x0140_0014;
+pub const AVD_WRAP_CLKGATE: u32 = 0x0140_0018;
+pub const AVD_WRAP_ADSKPS_CG: u32 = 0x0140_004c;
+
+/// `MCTL_STATUS` (`+0x110_03b8`) bits: `0x0` is healthy idle; bit `0` (`0x1`) is `MCTL_BUSY`.
+pub const AVD_MCTL_BUSY_BIT: u32 = 0x1;
+pub const AVD_MCTL_HEALTHY_IDLE: u32 = 0x0;
+/// `MCTL` (`ch = 12`, `+0x110_0040`) back-end picture kick opcode base (`§4.3`).
+pub const AVD_MCTL_KICK_FIRST_SLICE: u32 = 0x2b00_020f;
+/// `INT_STATUS[ch]` completion and error bits (`§4.3`).
+pub const AVD_INT_ERR_MASK: u32 = 0x3;
+pub const AVD_INT_DONE_BIT: u32 = 0x4;
+/// Fixed VP->BE instruction FIFO ring size for single-pipe decode (`§4.2`).
+pub const AVD_VP_FIFO_BYTES: usize = 0x0010_0000;
+/// Maximum supported Direct-AP H.264 dimensions (`§5.1`).
+pub const AVD_MAX_WIDTH: u32 = 4096;
+pub const AVD_MAX_HEIGHT: u32 = 4096;
+/// Static `VDEC` DMA cache/QoS hint constants (`§5.4`).
+pub const DMA_HINT_READ_0: u32 = 0x0414_0014;
+pub const DMA_HINT_READ_1: u32 = 0x0014_0014;
+pub const DMA_HINT_QOS: u32 = 0x0007_0007;
+
+/// Per-channel `VDEC` command FIFO and interrupt register offsets (`§4.1`).
+#[inline]
+pub const fn cmdbuf_data(ch: u32) -> u32 {
+    0x0110_000c + ch * 4
+}
+#[inline]
+pub const fn cmdbuf_cap(ch: u32) -> u32 {
+    0x0110_0044 + ch * 4
+}
+#[inline]
+pub const fn cmdbuf_used(ch: u32) -> u32 {
+    0x0110_007c + ch * 4
+}
+#[inline]
+pub const fn cmdbuf_ctrl(ch: u32) -> u32 {
+    0x0110_00b4 + ch * 4
+}
+#[inline]
+pub const fn int_enable(ch: u32) -> u32 {
+    0x0110_015c + ch * 4
+}
+#[inline]
+pub const fn int_status(ch: u32) -> u32 {
+    0x0110_0194 + ch * 4
+}
+
+/// Per-slot VP->BE instruction FIFO register offsets (`slot = 0..15`, `§4.2`).
+#[inline]
+pub const fn fifo_base_lo(slot: u32) -> u32 {
+    0x0110_01d0 + slot * 4
+}
+#[inline]
+pub const fn fifo_base_hi(slot: u32) -> u32 {
+    0x0110_020c + slot * 4
+}
+#[inline]
+pub const fn fifo_size(slot: u32) -> u32 {
+    0x0110_0248 + slot * 4
+}
+#[inline]
+pub const fn fifo_wp(slot: u32) -> u32 {
+    0x0110_0284 + slot * 4
+}
+#[inline]
+pub const fn fifo_rp(slot: u32) -> u32 {
+    0x0110_02c0 + slot * 4
+}
+#[inline]
+pub const fn fifo_flag(slot: u32) -> u32 {
+    0x0110_037c + slot * 4
+}
+
+/// Phase B `AVDAXI2AF` fabric flow-control credits (`§3.2`).
+const FABRIC_CREDITS: [(u32, u32); 15] = [
+    (0x000, 0x8000_001a),
+    (0x004, 0x800b_000c),
+    (0x008, 0x800b_000c),
+    (0x00c, 0x800b_000c),
+    (0x010, 0x8000_0003),
+    (0x014, 0x8000_0003),
+    (0x018, 0x8000_0011),
+    (0x01c, 0x8000_001e),
+    (0x020, 0x8010_000c),
+    (0x024, 0x8016_0006),
+    (0x028, 0x8008_0002),
+    (0x02c, 0x8008_0002),
+    (0x030, 0x8000_0013),
+    (0x034, 0x8000_000f),
+    (0x038, 0x8000_000f),
+];
+
+/// Individual Bank 0 VP DMA clients (`0x110_c680..=0x110_c8c0`, `§3.3`).
+const VP_DMA_SINGLES: [(u32, u32, u32, u32); 10] = [
+    (0x0110_c680, 0x8002_07ff, 0x0138_0018, 0x21),
+    (0x0110_c6c0, 0x8002_07ff, 0x0010_000a, 0x22),
+    (0x0110_c700, 0x8002_07ff, 0x0150_000e, 0x23),
+    (0x0110_c740, 0x8002_07ff, 0x001a_000a, 0x24),
+    (0x0110_c780, 0x8002_07ff, 0x015e_000a, 0x25),
+    (0x0110_c7c0, 0x8002_07ff, 0x0024_000c, 0x26),
+    (0x0110_c800, 0x8002_07ff, 0x0168_0012, 0x27),
+    (0x0110_c840, 0x8002_07ff, 0x0030_000a, 0x28),
+    (0x0110_c880, 0x8002_07ff, 0x017a_000a, 0x29),
+    (0x0110_c8c0, 0x8001_07ff, 0x01de_0018, 0x5e),
+];
+
+/// Grouped Bank 0 VP DMA clients: `(base, count, cfg, sram_start, sram_step, ext_base)` (`§3.3`).
+const VP_DMA_GROUPS: [(u32, u32, u32, u32, u32, u32); 19] = [
+    (0x0110_c080, 4, 0x8002_07ff, 0x000, 0x28, 0x01),
+    (0x0110_c180, 4, 0x8001_07ff, 0x0be, 0x28, 0x56),
+    (0x0110_c280, 4, 0x8002_07ff, 0x0a0, 0x20, 0x0d),
+    (0x0110_c380, 4, 0x8002_07ff, 0x000, 0x04, 0x11),
+    (0x0110_c480, 4, 0x8002_07ff, 0x120, 0x06, 0x15),
+    (0x0110_c580, 4, 0x8001_07ff, 0x15e, 0x20, 0x5a),
+    (0x0110_c900, 3, 0x8002_07ff, 0x184, 0x16, 0x2a),
+    (0x0110_ca00, 3, 0x8002_07ff, 0x03a, 0x0a, 0x2e),
+    (0x0110_cb00, 3, 0x8002_07ff, 0x1c6, 0x14, 0x32),
+    (0x0110_cc00, 3, 0x8002_07ff, 0x058, 0x04, 0x36),
+    (0x0110_cd00, 3, 0x8002_07ff, 0x202, 0x08, 0x3a),
+    (0x0110_ce00, 3, 0x8002_07ff, 0x064, 0x08, 0x3e),
+    (0x0110_cf00, 3, 0x8002_07ff, 0x21a, 0x0e, 0x42),
+    (0x0110_d000, 3, 0x8002_07ff, 0x244, 0x0e, 0x46),
+    (0x0110_d100, 3, 0x8002_07ff, 0x26e, 0x0e, 0x4a),
+    (0x0110_d200, 3, 0x8002_07ff, 0x07c, 0x16, 0x4e),
+    (0x0110_d300, 3, 0x8002_07ff, 0x298, 0x66, 0x52),
+    (0x0110_d400, 3, 0x8001_07ff, 0x1f6, 0x16, 0x5f),
+    (0x0110_d500, 4, 0x8001_13ff, 0x3ca, 0xf2, 0x63),
+];
+
+/// Standard Bank 1 back-end pixel & MV DMA clients (`§3.3`).
+const BE_DMA_STANDARD: [(u32, u32, u32, u32); 30] = [
+    (0x0110_e080, 0x8002_07ff, 0x0000_001c, 0x69),
+    (0x0110_e0c0, 0x8002_07ff, 0x0000_002e, 0x6a),
+    (0x0110_e100, 0x8002_07ff, 0x001c_0054, 0x71),
+    (0x0110_e140, 0x8002_07ff, 0x002e_009e, 0x72),
+    (0x0110_e180, 0x8002_07ff, 0x0070_0016, 0x6f),
+    (0x0110_e1c0, 0x8002_07ff, 0x00cc_0022, 0x70),
+    (0x0110_e200, 0x8002_07ff, 0x0086_0032, 0x75),
+    (0x0110_e240, 0x8002_07ff, 0x00ee_0032, 0x76),
+    (0x0110_e280, 0x8002_07ff, 0x00b8_000c, 0x73),
+    (0x0110_e2c0, 0x8002_07ff, 0x0120_000c, 0x74),
+    (0x0110_e300, 0x8002_07ff, 0x00c4_0046, 0x77),
+    (0x0110_e340, 0x8002_07ff, 0x012c_0046, 0x78),
+    (0x0110_e380, 0x8002_07ff, 0x010a_001a, 0x79),
+    (0x0110_e3c0, 0x8002_07ff, 0x0172_0032, 0x7a),
+    (0x0110_e400, 0x8002_07ff, 0x0124_002a, 0x7d),
+    (0x0110_e440, 0x8002_07ff, 0x01a4_002a, 0x7e),
+    (0x0110_e480, 0x8002_07ff, 0x014e_000a, 0x7b),
+    (0x0110_e4c0, 0x8002_07ff, 0x01ce_000a, 0x7c),
+    (0x0110_e500, 0x8002_7fff, 0x0168_00d0, 0x85),
+    (0x0110_e540, 0x8002_07ff, 0x015c_000c, 0x83),
+    (0x0110_e580, 0x8002_07ff, 0x01d8_000c, 0x84),
+    (0x0110_e5c0, 0x8002_07ff, 0x0238_0012, 0x7f),
+    (0x0110_e600, 0x8002_07ff, 0x01e4_0020, 0x80),
+    (0x0110_e640, 0x8002_07ff, 0x024a_006c, 0x81),
+    (0x0110_e680, 0x8002_07ff, 0x0204_0060, 0x82),
+    (0x0110_e740, 0x8002_07ff, 0x0158_0004, 0x67),
+    (0x0110_e880, 0x8002_07ff, 0x0000_0016, 0x6b),
+    (0x0110_e8c0, 0x8002_07ff, 0x0000_0022, 0x6c),
+    (0x0110_e900, 0x8002_07ff, 0x0016_0022, 0x6d),
+    (0x0110_e940, 0x8002_07ff, 0x0022_003a, 0x6e),
+];
+
+/// Phase D `AVDAXI2AF` link / arbiter / transaction-limit writes (`§3.4`).
+const FABRIC_ARBITER_INIT: [(u32, u32); 25] = [
+    (AVD_WRAP_CLKGATE, 0x0000_0001),
+    (AVD_WRAP_ADSKPS_CG, 0x0000_0001),
+    (AVD_FAB_CG_ENA, 0x0000_00ff),
+    (AVD_FAB_ACTIVE_GATE, 0x0001_0001),
+    (AVD_FAB_LINK_ACTIVE, 0x0004_1331),
+    (0x0000_0304, 0x0202_0000),
+    (0x0000_0314, 0xc000_0140),
+    (0x0000_031c, 0xc000_05a0),
+    (0x0000_0330, 0x0000_ffff),
+    (0x0000_0334, 0x0000_ffff),
+    (0x0000_0408, 0x0010_0031),
+    (AVD_FAB_LLT_TLIMIT, 0x0030_0000),
+    (AVD_FAB_BULK_TLIMIT, 0x0100_0040),
+    (0x0000_0a00, 0x7fff_ffff),
+    (0x0000_0a04, 0x0000_0101),
+    (0x0000_0cf8, 1),
+    (0x0000_0df8, 1),
+    (0x0000_0ef8, 1),
+    (0x0000_0ff8, 1),
+    (0x0000_10f8, 1),
+    (0x0000_0cfc, 1),
+    (0x0000_0dfc, 1),
+    (0x0000_0efc, 1),
+    (0x0000_0ffc, 1),
+    (0x0000_10fc, 1),
+];
+
+/// Executes the complete codec-independent Direct-AP `AVD v4` static initialization (Phases A–E,
+/// `§3.1–§3.5`) with Cortex-M3 held permanently in reset. Returns `(avd_version, avd_caps, mctl_status)`.
+pub fn direct_init_avd_v4(mmio: &impl Mmio) -> Result<(u32, u32, u32), AvdError> {
+    // Phase A — Wake fabric and un-idle wrapper BEFORE touching any `VDEC` (`+0x110_xxxx`) register;
+    // keep Cortex-M3 permanently held in reset (`+0x10a_8008 = 0xe`) and APIODMA disabled.
+    mmio.w32(AVD_FAB_ACTIVE_GATE, 0x0001_0001);
+    mmio.w32(AVD_FAB_LINK_ACTIVE, 0x0004_1337);
+    mmio.w32(AVD_WRAP_CLKGATE, 0x0000_0001);
+    mmio.w32(AVD_WRAP_ADSKPS_CG, 0x0000_0001);
+    mmio.w32(AVD_WRAP_IDLE, 0x0000_0000);
+    mmio.w32(AVD_WRAP_CORE_EN, 0x0000_0003);
+    mmio.w32(AVD_PIODMA_CTRL_OFF, 0x0000_0000);
+    mmio.w32(AVD_M3_CPU_CTRL_OFF, 0x0000_000e);
+    mmio.w32(AVD_M3_RST_CLR_OFF, 0x0000_0001);
+    mmio.w32(AVD_M3_CTRL_10_OFF, 0x0000_0000);
+    mmio.w32(AVD_M3_IRQ_MASK_OFF, 0x0000_0000);
+
+    let version = mmio.r32(AVD_VERSION_OFF);
+    let caps = mmio.r32(AVD_CAPS_OFF);
+    mmio.w32(AVD_VDEC_MCC_DSID, 0x0000_0014);
+
+    // Phase B — `AVDAXI2AF` fabric flow-control credits (`+0x000..+0x038`).
+    for &(off, val) in &FABRIC_CREDITS {
+        mmio.w32(off, val);
+    }
+
+    // Phase C — `VDEC` sub-block `CONFIG_MODE` init (21 blocks) & internal DMA SRAM partition table.
+    mmio.w32(AVD_MCTL_CONFIG_MODE, 0x8000_0000);
+    for i in 0..12u32 {
+        mmio.w32(0x0110_1000 + i * 0x100, 0x8000_0000);
+    }
+    for i in 0..8u32 {
+        mmio.w32(0x0110_4000 + i * 0x100, 0x8000_0000);
+    }
+    mmio.w32(AVD_DMAVPTOP_CLKGATINGEN, 0x1);
+    mmio.w32(AVD_DMABE0_CLKGATINGEN, 0x1);
+    mmio.w32(AVD_DMABE1_CLKGATINGEN, 0x1);
+
+    // Bank 0 — Front-end VP DMA clients.
+    for &(base, count, cfg, sram_start, sram_step, ext_base) in &VP_DMA_GROUPS {
+        for i in 0..count {
+            let b = base + i * 0x40;
+            let bfr = ((sram_start + i * sram_step) << 16) | sram_step;
+            mmio.w32(b, cfg);
+            mmio.w32(b + 0x04, bfr);
+            mmio.w32(b + 0x10, ext_base + i);
+        }
+    }
+    for &(b, cfg, bfr, ext) in &VP_DMA_SINGLES {
+        mmio.w32(b, cfg);
+        mmio.w32(b + 0x04, bfr);
+        mmio.w32(b + 0x10, ext);
+    }
+
+    // Bank 1 — Back-end pixel & MV DMA clients.
+    for &(b, cfg, bfr, ext) in &BE_DMA_STANDARD {
+        mmio.w32(b, cfg);
+        mmio.w32(b + 0x04, bfr);
+        mmio.w32(b + 0x10, ext);
+    }
+    // Special compressed pixel clients `0x110_e6c0` and `0x110_e700`.
+    mmio.w32(0x0110_e6c0, 0x8023_4272);
+    mmio.w32(0x0110_e6c8, 0x02ce_009e);
+    mmio.w32(0x0110_e6cc, 0x02b6_000c);
+    mmio.w32(0x0110_e6d0, 0xffff_ffff);
+    mmio.w32(0x0110_e6d4, 0xffff_ffff);
+    mmio.w32(0x0110_e6ec, 0x0000_8789);
+
+    mmio.w32(0x0110_e700, 0x8023_4272);
+    mmio.w32(0x0110_e708, 0x036c_009e);
+    mmio.w32(0x0110_e70c, 0x02c2_000c);
+    mmio.w32(0x0110_e710, 0xffff_ffff);
+    mmio.w32(0x0110_e714, 0xffff_ffff);
+    mmio.w32(0x0110_e72c, 0x0000_888a);
+
+    // `RDDMAZIP` (`0x110_e980`).
+    mmio.w32(0x0110_e980, 0x8055_0007);
+    mmio.w32(0x0110_e9a8, 0x8d8f_8c8e);
+
+    // Phase D — `AVDAXI2AF` link / arbiter / transaction limits (`+0x100..+0x10fc`).
+    for &(off, val) in &FABRIC_ARBITER_INIT {
+        mmio.w32(off, val);
+    }
+
+    // Phase E — Mandatory `VDEC` functional enable pass (replaces Cortex-M3 boot init, `§3.5`).
+    mmio.w32(AVD_WRAP_CORE_EN, 0x0000_0003);
+    mmio.w32(AVD_MCTL_CONFIG_MODE, 0x0000_0000);
+    mmio.w32(AVD_MCTL_IRQ_EN, 0x0000_0000);
+    mmio.w32(AVD_MCTL_INIT_3CC, 0x0000_0000);
+    for slot in 0..15u32 {
+        mmio.w32(fifo_flag(slot), 0x1);
+    }
+    for i in 0..12u32 {
+        mmio.w32(0x0110_1000 + i * 0x100, 0xc000_0000);
+    }
+    mmio.w32(AVD_MCTL_CONFIG_MODE, 0xc000_0000);
+    for i in 0..8u32 {
+        mmio.w32(0x0110_4000 + i * 0x100, 0xc000_0000);
+    }
+    mmio.w32(AVD_DMAVPTOP_CLKGATINGEN, 0x1);
+    mmio.w32(AVD_DMAVPTOP_CLKGATINGEN2, 0x1);
+    mmio.w32(AVD_DMABE0_CLKGATINGEN, 0x1);
+    mmio.w32(AVD_DMABE1_CLKGATINGEN, 0x1);
+
+    // Release all internal DMA clients (`RMW |= 0xc000_0000`, except `0x110_e980` `RDDMAZIP`).
+    for &(base, count, _, _, _, _) in &VP_DMA_GROUPS {
+        for i in 0..count {
+            let b = base + i * 0x40;
+            mmio.w32(b, mmio.r32(b) | 0xc000_0000);
+        }
+    }
+    for &(b, _, _, _) in &VP_DMA_SINGLES {
+        mmio.w32(b, mmio.r32(b) | 0xc000_0000);
+    }
+    for &(b, _, _, _) in &BE_DMA_STANDARD {
+        mmio.w32(b, mmio.r32(b) | 0xc000_0000);
+    }
+    mmio.w32(0x0110_e6c0, mmio.r32(0x0110_e6c0) | 0xc000_0000);
+    mmio.w32(0x0110_e700, mmio.r32(0x0110_e700) | 0xc000_0000);
+    mmio.w32(0x0110_e980, mmio.r32(0x0110_e980) | 0x8000_0003);
+
+    mmio.w32(AVD_MCTL_IRQ_EN, mmio.r32(AVD_MCTL_IRQ_EN) | 0x5);
+
+    let mctl_status = mmio.r32(AVD_MCTL_STATUS);
+    if version == 0 || version == u32::MAX {
+        return Err(AvdError::HardwareFault {
+            int_status: 0,
+            mctl_status,
+            ctulast: mmio.r32(AVD_CTULAST),
+        });
+    }
+    Ok((version, caps, mctl_status))
+}
+
+/// Hardware completion status from one Direct-AP `CMDBUF[ch]` picture submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvdDirectResult {
+    pub elapsed_ns: u64,
+    pub mctl_status: u32,
+    pub ctulast: u32,
+    pub int_status: u32,
+}
+
+/// Submits a flat sequence of 32-bit hardware command words to `CMDBUF_DATA[ch]` using FIFO-space
+/// polling and waits for picture completion (`INT_STATUS[ch]` bit 2, `§4.2–§4.3`).
+#[allow(clippy::too_many_arguments)]
+pub fn direct_submit_words(
+    mmio: &impl Mmio,
+    ch: u32,
+    fifo_slot: u32,
+    fifo_dva: u64,
+    fifo_bytes: u32,
+    words: &[u32],
+    clock: &impl Clock,
+    timeout_ns: u64,
+) -> Result<AvdDirectResult, AvdError> {
+    if ch >= 12 || fifo_slot >= 15 || fifo_dva == 0 || fifo_bytes == 0 || words.is_empty() {
+        return Err(AvdError::InvalidSurface);
+    }
+
+    // 1. Exit wrapper idle & clear DMA status latches.
+    mmio.w32(AVD_WRAP_IDLE, 0x0);
+    mmio.w32(AVD_DMA_STATUS_CLR, 0xffff_ffff);
+
+    // 2. Program VP->BE instruction FIFO slot & arm front-end (`ch`) + back-end (`MCTL`, `ch = 12`).
+    let fl_reg = fifo_flag(fifo_slot);
+    let fl_stale = mmio.r32(fl_reg);
+    if (fl_stale & 0x2) != 0 {
+        mmio.w32(fl_reg, 0x2);
+    }
+    mmio.w32(fifo_base_lo(fifo_slot), fifo_dva as u32);
+    mmio.w32(fifo_base_hi(fifo_slot), (fifo_dva >> 32) as u32);
+    mmio.w32(fifo_size(fifo_slot), fifo_bytes);
+    mmio.w32(fifo_rp(fifo_slot), 0);
+    mmio.w32(fifo_wp(fifo_slot), 0);
+
+    mmio.w32(cmdbuf_ctrl(ch), 0x0);
+    let stale = mmio.r32(int_status(ch));
+    if stale != 0 {
+        mmio.w32(int_status(ch), stale);
+    }
+    mmio.w32(int_enable(ch), (mmio.r32(int_enable(ch)) | 0x7) & !0x8);
+
+    // Note: NEVER write `CMDBUF_CTRL[13]` (`+0x110_00e8`) — preserve its hardware reset value (§4.3).
+    let mctl_st_reg = int_status(AVD_CH_MCTL);
+    let mctl_stale = mmio.r32(mctl_st_reg);
+    if mctl_stale != 0 {
+        mmio.w32(mctl_st_reg, mctl_stale);
+    }
+    mmio.w32(int_enable(AVD_CH_MCTL), (mmio.r32(int_enable(AVD_CH_MCTL)) | 0x5) & !0x8);
+
+    let start = clock.now_ns();
+
+    // 3. Stream words into front-end `CMDBUF_DATA[ch]` and kick `MCTL` (`ch = 12`) immediately
+    //    so back-end pixel reconstruction drains `FIFO[slot]` concurrently with entropy parsing.
+    let data_reg = cmdbuf_data(ch);
+    let cap_reg = cmdbuf_cap(ch);
+    let used_reg = cmdbuf_used(ch);
+    let mctl_data_reg = cmdbuf_data(AVD_CH_MCTL);
+    let mctl_cap_reg = cmdbuf_cap(AVD_CH_MCTL);
+    let mctl_used_reg = cmdbuf_used(AVD_CH_MCTL);
+    let mctl_kick = AVD_MCTL_KICK_FIRST_SLICE | ((fifo_slot & 0xf) << 4);
+    let mut mctl_kicked = false;
+
+    let mut idx = 0usize;
+    while idx < words.len() {
+        let free = loop {
+            let cap = mmio.r32(cap_reg);
+            let used = mmio.r32(used_reg);
+            let avail = cap.wrapping_sub(used);
+            if avail > 1 {
+                break (avail - 1) as usize;
+            }
+            if clock.now_ns().saturating_sub(start) >= timeout_ns {
+                return Err(AvdError::Timeout);
+            }
+            clock.wait(2_000);
+        };
+        let batch = free.min(words.len() - idx).min(32);
+        for &w in &words[idx..idx + batch] {
+            mmio.w32(data_reg, w);
+        }
+        idx += batch;
+        // Kick MCTL immediately after the first batch lands so back-end drains `FIFO[slot]`
+        // concurrently with front-end parsing even for multi-slice or >1 MiB token frames.
+        if !mctl_kicked {
+            loop {
+                if mmio.r32(mctl_cap_reg) != mmio.r32(mctl_used_reg) {
+                    break;
+                }
+                if clock.now_ns().saturating_sub(start) >= timeout_ns {
+                    return Err(AvdError::Timeout);
+                }
+                clock.wait(2_000);
+            }
+            mmio.w32(mctl_data_reg, mctl_kick);
+            mctl_kicked = true;
+        }
+    }
+
+    // 4. Poll until BOTH front-end `INT_STATUS[ch]` bit 2 AND back-end `INT_STATUS[12]` bit 2 fire.
+    let st_reg = int_status(ch);
+    let mut fe_status = 0u32;
+    let mut be_status = 0u32;
+    loop {
+        if (fe_status & AVD_INT_DONE_BIT) == 0 {
+            let st = mmio.r32(st_reg);
+            if (st & AVD_INT_ERR_MASK) != 0 {
+                mmio.w32(st_reg, st);
+                return Err(AvdError::HardwareFault {
+                    int_status: st,
+                    mctl_status: mmio.r32(AVD_MCTL_STATUS),
+                    ctulast: mmio.r32(AVD_CTULAST),
+                });
+            }
+            if (st & AVD_INT_DONE_BIT) != 0 {
+                fe_status = st;
+            }
+        }
+        if (be_status & AVD_INT_DONE_BIT) == 0 {
+            let mst = mmio.r32(mctl_st_reg);
+            if (mst & AVD_INT_ERR_MASK) != 0 {
+                mmio.w32(mctl_st_reg, mst);
+                return Err(AvdError::HardwareFault {
+                    int_status: mst | 0x8000_0000,
+                    mctl_status: mmio.r32(AVD_MCTL_STATUS),
+                    ctulast: mmio.r32(AVD_CTULAST),
+                });
+            }
+            if (mst & AVD_INT_DONE_BIT) != 0 {
+                be_status = mst;
+            }
+        }
+        if (fe_status & AVD_INT_DONE_BIT) != 0 && (be_status & AVD_INT_DONE_BIT) != 0 {
+            break;
+        }
+        if clock.now_ns().saturating_sub(start) >= timeout_ns {
+            return Err(AvdError::HardwareFault {
+                int_status: (mmio.r32(mctl_st_reg) << 16) | (mmio.r32(st_reg) & 0xffff),
+                mctl_status: mmio.r32(AVD_MCTL_STATUS),
+                ctulast: mmio.r32(AVD_CTULAST),
+            });
+        }
+        clock.wait(5_000);
+    }
+
+    let fl = mmio.r32(fl_reg);
+    if (fl & 0x2) != 0 {
+        mmio.w32(fl_reg, 0x2);
+    }
+    mmio.w32(st_reg, AVD_INT_DONE_BIT);
+    mmio.w32(mctl_st_reg, AVD_INT_DONE_BIT);
+    let ack_start = clock.now_ns();
+    while ((mmio.r32(st_reg) | mmio.r32(mctl_st_reg)) & AVD_INT_DONE_BIT) != 0 {
+        if clock.now_ns().saturating_sub(ack_start) >= 10_000_000 {
+            break;
+        }
+        clock.wait(1_000);
+    }
+
+    let elapsed_ns = clock.now_ns().saturating_sub(start);
+    let mctl_status = mmio.r32(AVD_MCTL_STATUS);
+    let ctulast = mmio.r32(AVD_CTULAST);
+    let done_status = fe_status | be_status;
+    if (done_status & AVD_INT_ERR_MASK) != 0 {
+        return Err(AvdError::HardwareFault {
+            int_status: done_status,
+            mctl_status,
+            ctulast,
+        });
+    }
+    Ok(AvdDirectResult {
+        elapsed_ns,
+        mctl_status,
+        ctulast,
+        int_status: done_status,
+    })
+}
+
+/// Drains in-flight AXI LLT/BULK transactions, enters wrapper idle, and puts the AVD fabric into
+/// clean sleep before reset or power-down (`§4.3.5`).
+pub fn direct_drain_and_idle(mmio: &impl Mmio, clock: &impl Clock) -> Result<(), AvdError> {
+    mmio.w32(AVD_FAB_LLT_TLIMIT, mmio.r32(AVD_FAB_LLT_TLIMIT) & 0xf800_f800);
+    mmio.w32(AVD_FAB_BULK_TLIMIT, mmio.r32(AVD_FAB_BULK_TLIMIT) & 0xf800_f800);
+
+    let start = clock.now_ns();
+    while (mmio.r32(AVD_FAB_LLT_INFLIGHT) & 0x07ff_07ff) != 0
+        || (mmio.r32(AVD_FAB_BULK_INFLIGHT) & 0x07ff_07ff) != 0
+    {
+        if clock.now_ns().saturating_sub(start) >= 100_000_000 {
+            return Err(AvdError::Timeout);
+        }
+        clock.wait(10_000);
+    }
+    mmio.w32(AVD_WRAP_IDLE, 0x1);
+    mmio.w32(AVD_FAB_ACTIVE_GATE, 0x0001_0000);
+    mmio.w32(AVD_FAB_LINK_ACTIVE, 0x0004_1330);
+    Ok(())
+}
+
+#[inline]
+const fn align_16k(bytes: usize) -> usize {
+    bytes.next_multiple_of(PAGE_SIZE_16K)
+}
+
+#[inline]
+const fn ceil_log2_u32(v: u32) -> u32 {
+    if v <= 1 {
+        0
+    } else {
+        32 - (v - 1).leading_zeros()
+    }
+}
+
+/// Exact `dart-avd` `SID 0` buffer layout for one H.264 decode resolution (`§5.1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvdH264BufferLayout {
+    pub width: u32,
+    pub height: u32,
+    pub mb_w: u32,
+    pub mb_h: u32,
+    pub aligned_w: u32,
+    pub aligned_h: u32,
+    pub dpb_slots: usize,
+    pub vp_fifo_bytes: usize,
+    pub scratch_pipe0_bytes: usize,
+    pub scratch_a_bytes: usize,
+    pub scratch_b_bytes: usize,
+    pub scratch_c_bytes: usize,
+    pub scratch_d_bytes: usize,
+    pub coloc_a_bytes: usize,
+    pub coloc_b_bytes: usize,
+    pub dpb_y_hdr_bytes: usize,
+    pub dpb_y_data_bytes: usize,
+    pub dpb_uv_hdr_bytes: usize,
+    pub dpb_uv_data_bytes: usize,
+    pub dpb_slot_total_bytes: usize,
+    pub out_y_stride: u32,
+    pub out_uv_stride: u32,
+    pub out_y_bytes: usize,
+    pub out_uv_bytes: usize,
+    pub bitstream_bytes: usize,
+}
+
+impl AvdH264BufferLayout {
+    /// Computes exact 16 KiB-aligned `SID 0` working, DPB, scratch, and pitch-linear NV12 buffer
+    /// sizes for an arbitrary H.264 stream up to `4096x4096` (`§5.1`).
+    pub fn compute(width: u32, height: u32, dpb_slots: usize) -> Result<Self, AvdError> {
+        if width == 0
+            || height == 0
+            || width > AVD_MAX_WIDTH
+            || height > AVD_MAX_HEIGHT
+            || !(2..=17).contains(&dpb_slots)
+        {
+            return Err(AvdError::InvalidSurface);
+        }
+        let mb_w = width.div_ceil(16);
+        let mb_h = height.div_ceil(16);
+        let aligned_w = mb_w * 16;
+        let aligned_h = mb_h * 16;
+
+        let tx = aligned_w.div_ceil(32);
+        let ty = aligned_h.div_ceil(32);
+        let tile_shift = ceil_log2_u32(tx) + ceil_log2_u32(ty);
+        let aw32 = aligned_w.next_multiple_of(32) as usize;
+        let ah32 = aligned_h.next_multiple_of(32) as usize;
+
+        let dpb_y_data_bytes = align_16k(aw32 * ah32);
+        let dpb_y_hdr_bytes = align_16k((32usize << tile_shift).next_multiple_of(128));
+        let dpb_uv_data_bytes = align_16k(aw32 * (ah32 / 2));
+        let dpb_uv_hdr_bytes = align_16k((8usize << tile_shift).next_multiple_of(128));
+        let dpb_slot_total_bytes =
+            dpb_y_hdr_bytes + dpb_y_data_bytes + dpb_uv_hdr_bytes + dpb_uv_data_bytes;
+
+        let out_y_stride = aligned_w.next_multiple_of(64);
+        let out_uv_stride = out_y_stride;
+        let out_y_bytes = align_16k((out_y_stride as usize) * (aligned_h as usize));
+        let out_uv_bytes = align_16k((out_uv_stride as usize) * ((aligned_h / 2) as usize));
+
+        let bitstream_bytes = if aligned_w >= 2560 || aligned_h >= 1440 {
+            4 << 20
+        } else if aligned_w >= 1280 || aligned_h >= 720 {
+            1 << 20
+        } else {
+            256 << 10
+        };
+
+        Ok(Self {
+            width,
+            height,
+            mb_w,
+            mb_h,
+            aligned_w,
+            aligned_h,
+            dpb_slots,
+            vp_fifo_bytes: AVD_VP_FIFO_BYTES,
+            scratch_pipe0_bytes: align_16k((mb_w as usize) * 20),
+            scratch_a_bytes: PAGE_SIZE_16K,
+            scratch_b_bytes: align_16k((mb_w as usize) * 36),
+            scratch_c_bytes: align_16k((mb_w as usize) * 32),
+            scratch_d_bytes: align_16k((mb_w as usize) * 128),
+            coloc_a_bytes: align_16k((mb_w as usize) * 64),
+            coloc_b_bytes: align_16k((mb_w as usize) * (mb_h as usize) * 76),
+            dpb_y_hdr_bytes,
+            dpb_y_data_bytes,
+            dpb_uv_hdr_bytes,
+            dpb_uv_data_bytes,
+            dpb_slot_total_bytes,
+            out_y_stride,
+            out_uv_stride,
+            out_y_bytes,
+            out_uv_bytes,
+            bitstream_bytes,
+        })
+    }
+
+    pub fn total_sid0_bytes(&self) -> usize {
+        self.vp_fifo_bytes
+            + self.scratch_pipe0_bytes
+            + self.scratch_a_bytes
+            + self.scratch_b_bytes
+            + self.scratch_c_bytes
+            + self.scratch_d_bytes
+            + self.coloc_a_bytes
+            + self.coloc_b_bytes
+            + self.dpb_slot_total_bytes * self.dpb_slots
+            + self.out_y_bytes
+            + self.out_uv_bytes
+            + self.bitstream_bytes
+    }
+}
+
+/// Compressed DPB recon slot sub-plane `SID 0` DVAs (`§5.1`, `§5.6`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AvdDpbSlotDvas {
+    pub y_hdr: u64,
+    pub y_data: u64,
+    pub uv_hdr: u64,
+    pub uv_data: u64,
+}
+
+impl AvdDpbSlotDvas {
+    /// Carves the four compressed sub-planes from one contiguous `dpb_slot_total_bytes` span.
+    pub const fn from_contiguous(base: u64, layout: &AvdH264BufferLayout) -> Self {
+        let y_hdr = base;
+        let y_data = y_hdr + layout.dpb_y_hdr_bytes as u64;
+        let uv_hdr = y_data + layout.dpb_y_data_bytes as u64;
+        let uv_data = uv_hdr + layout.dpb_uv_hdr_bytes as u64;
+        Self { y_hdr, y_data, uv_hdr, uv_data }
+    }
+}
+
+/// Reference DPB entry passed in Stage 6 (`§5.5`, `§5.6`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvdH264RefEntry {
+    pub dvas: AvdDpbSlotDvas,
+    pub poc_diff: i32,
+    pub is_long_term: bool,
+}
+
+/// Optional custom H.264 4x4 and 8x8 scaling matrices (`§5.5`, Stage 8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvdH264ScalingLists {
+    /// Bitmask of present 4x4 lists (`bits [5:0]`).
+    pub mask_4x4: u8,
+    /// Bitmask of present 8x8 lists (`bits [5:0]`).
+    pub mask_8x8: u8,
+    pub lists_4x4: [[u8; 16]; 6],
+    pub lists_8x8: [[u8; 64]; 6],
+}
+
+impl Default for AvdH264ScalingLists {
+    fn default() -> Self {
+        Self {
+            mask_4x4: 0,
+            mask_8x8: 0,
+            lists_4x4: [[0; 16]; 6],
+            lists_8x8: [[0; 64]; 6],
+        }
+    }
+}
+
+impl AvdH264ScalingLists {
+    pub const fn scaling_flags_word(&self) -> u32 {
+        let m4 = (self.mask_4x4 & 0x3f) as u32;
+        let m8 = (self.mask_8x8 & 0x3f) as u32;
+        if m4 == 0 && m8 == 0 {
+            0
+        } else {
+            0x0100_0000 | m4 | (m8 << 6)
+        }
+    }
+}
+
+/// One explicit weighted-prediction entry (`§5.5` `WTPRED_PAIR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvdH264WeightEntry {
+    /// `0` = L0, `1` = L1.
+    pub list: u8,
+    /// `0` = Y, `1` = Cb, `2` = Cr.
+    pub comp: u8,
+    /// Reference list index `0..16`.
+    pub ref_idx: u8,
+    pub weight: i16,
+    pub offset: i16,
+}
+
+/// Hardware slice type encoding for `SLICE_CMD` (`§5.5`): `2 = I`, `1 = P`, `0 = B`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AvdH264SliceType {
+    B = 0,
+    P = 1,
+    I = 2,
+}
+
+/// One H.264 VCL slice submission (`§5.5–§5.6`, States 9–12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvdH264SliceParams {
+    pub slice_type: AvdH264SliceType,
+    /// Slice VCL payload `SID 0` IOVA (after NAL header + stripped slice header).
+    pub bs_dva: u64,
+    /// Remaining byte length of the raw NAL starting at `bs_dva`.
+    pub bs_len: u32,
+    /// 3-bit CAVLC bit offset (`0` for CABAC, `0..7` for CAVLC, `§5.3`).
+    pub cavlc_bit_offset: u8,
+    pub first_mb_in_slice: u32,
+    /// Final slice QP (`26 + pic_init_qp_minus26 + slice_qp_delta`).
+    pub slice_qp: i32,
+    pub dbf_idc: u8,
+    pub alpha_c0_div2: i8,
+    pub beta_div2: i8,
+    pub cabac_init_idc: u8,
+    pub coloc_en: bool,
+    pub temporal_direct: bool,
+    pub b_l1_0_lt: bool,
+    /// Indices into `AvdH264PicParams::refs` (`0..refs.len()`) for L0.
+    pub ref_list_l0: Vec<u8>,
+    /// Indices into `AvdH264PicParams::refs` (`0..refs.len()`) for L1 (B-slices only).
+    pub ref_list_l1: Vec<u8>,
+    /// `0` = off, `1` = explicit weights, `2` = implicit B bipred (`§5.5`).
+    pub wp_mode: u8,
+    pub luma_log2_weight_denom: u8,
+    pub chroma_log2_weight_denom: u8,
+    pub weights: Vec<AvdH264WeightEntry>,
+}
+
+/// Complete H.264 picture descriptor for `build_h264_cmdbuf` (`§5.5–§5.7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvdH264PicParams {
+    pub fifo_slot: u8,
+    pub mb_w: u32,
+    pub mb_h: u32,
+    pub is_idr: bool,
+    pub chroma_format_idc: u8,
+    pub separate_colour_plane: bool,
+    pub bit_depth_luma_m8: u8,
+    pub bit_depth_chroma_m8: u8,
+    pub transform_8x8_mode_flag: bool,
+    pub direct_8x8_inference_flag: bool,
+    pub entropy_coding_mode_flag: bool,
+    pub constrained_intra_pred_flag: bool,
+    pub qpprime_y_zero_transform_bypass: bool,
+    pub chroma_qp_index_offset: i8,
+    pub second_chroma_qp_index_offset: i8,
+    pub scratch_pipe0: u64,
+    pub scratch_a: u64,
+    pub scratch_b: u64,
+    pub scratch_c: u64,
+    pub scratch_d: u64,
+    pub coloc_a: u64,
+    pub coloc_b: u64,
+    pub cur_dpb: AvdDpbSlotDvas,
+    pub out_y: u64,
+    pub out_y_stride: u32,
+    pub out_uv: u64,
+    pub out_uv_stride: u32,
+    /// Active reference DPB entries (empty for IDR/intra-only pictures -> Stage 4, 52 words).
+    pub refs: Vec<AvdH264RefEntry>,
+    pub scaling: AvdH264ScalingLists,
+    pub slices: Vec<AvdH264SliceParams>,
+}
+
+#[inline]
+fn push_dva(out: &mut Vec<u32>, dva: u64) {
+    out.push(dva as u32);
+    out.push((dva >> 32) as u32);
+}
+
+#[inline]
+fn push_dpb_dvas(out: &mut Vec<u32>, d: AvdDpbSlotDvas) {
+    push_dva(out, d.y_hdr);
+    push_dva(out, d.y_data);
+    push_dva(out, d.uv_hdr);
+    push_dva(out, d.uv_data);
+}
+
+/// Serializes one complete H.264 picture (all slices) into `CMDBUF[4]` hardware words (`§5.5–§5.7`).
+pub fn build_h264_cmdbuf(pic: &AvdH264PicParams, out: &mut Vec<u32>) -> Result<(), AvdError> {
+    out.clear();
+    if pic.mb_w == 0 || pic.mb_h == 0 || pic.slices.is_empty() || pic.refs.len() > 16 {
+        return Err(AvdError::InvalidSurface);
+    }
+    let aligned_w = pic.mb_w * 16;
+    let aligned_h = pic.mb_h * 16;
+    let is_intra_only = pic.is_idr || pic.refs.is_empty();
+    let slot_bits = u32::from(pic.fifo_slot & 0xf) << 4;
+
+    // Stage 1 — Frame Start (`START_PIC`, `first_slice = 1`).
+    out.push(0x2b00_0200 | slot_bits);
+
+    // Stage 2 — Picture Header (13 words).
+    // Note: bit 19 = SWR pitch-linear NV12 output enable, bit 13 = intra-only (Stage 4 vs Stage 5/6),
+    // bit 12 = 1 in both IDR (`0x2db8_32e0`) and P/B (`0x2db8_12e0`) live golden vectors (§5.7).
+    let pic_cfg = 0x2db0_0000
+        | (1 << 19)
+        | (u32::from(is_intra_only) << 13)
+        | (1 << 12)
+        | 0x2e0;
+    let pic_dim_px = ((aligned_h - 1) << 16) | (aligned_w - 1);
+    let pic_dim_8x8 = ((pic.mb_h * 2 - 1) << 16) | (pic.mb_w * 2 - 1);
+    let sps_cfg = (u32::from(pic.chroma_format_idc & 3) << 24)
+        | (u32::from(pic.separate_colour_plane) << 23)
+        | (u32::from(pic.bit_depth_luma_m8 & 0xf) << 19)
+        | (u32::from(pic.bit_depth_chroma_m8 & 0xf) << 15)
+        | 0x2800
+        | (u32::from(pic.transform_8x8_mode_flag) << 7)
+        | u32::from(pic.direct_8x8_inference_flag);
+    let sps_pps_flags = (u32::from(!pic.is_idr) << 21)
+        | (u32::from(pic.entropy_coding_mode_flag) << 20)
+        | (u32::from(pic.constrained_intra_pred_flag) << 19)
+        | (u32::from(pic.qpprime_y_zero_transform_bypass) << 18);
+    let chroma_qp_off = (((pic.chroma_qp_index_offset as i32) as u32 & 0x1f) << 5)
+        | ((pic.second_chroma_qp_index_offset as i32) as u32 & 0x1f);
+
+    out.push(pic_cfg);
+    out.push(0x0100_0000); // PIC_CFG2
+    out.push(pic_dim_px);
+    out.push(0x0000_0000); // PIC_CROP_OFF
+    out.push(pic_dim_8x8);
+    out.push(sps_cfg);
+    out.push(sps_pps_flags);
+    out.push(chroma_qp_off);
+    out.push(0x0030_003a); // OUTPUT_FMT (pitch-linear 8-bit NV12 via SWR)
+    out.push(DMA_HINT_READ_0);
+    out.push(DMA_HINT_READ_1);
+    push_dva(out, pic.scratch_pipe0);
+
+    // Stage 4 (IDR / Intra-Only) or Stage 5 + Stage 6 (P/B).
+    out.push(DMA_HINT_READ_0);
+    out.push(DMA_HINT_READ_0);
+    push_dva(out, pic.scratch_a);
+    push_dva(out, pic.scratch_b);
+    push_dva(out, pic.scratch_c);
+    push_dva(out, pic.scratch_d);
+    out.push(DMA_HINT_QOS);
+    push_dpb_dvas(out, pic.cur_dpb);
+    push_dva(out, pic.out_y);
+    out.push(pic.out_y_stride);
+    push_dva(out, pic.out_uv);
+    out.push(pic.out_uv_stride);
+    out.push(0x0000_0000); // TILE_OFFSET
+    out.push(pic_dim_px);  // OUTPUT_DIM_PX
+
+    let scaling_word = pic.scaling.scaling_flags_word();
+    if is_intra_only {
+        out.push(scaling_word);
+    } else {
+        out.push(DMA_HINT_READ_0); // DMA_HINT[4]
+        push_dva(out, pic.coloc_a);
+        push_dva(out, pic.coloc_b);
+        for _ in 0..4 {
+            out.push(DMA_HINT_QOS); // DMA_HINT[6..9]
+        }
+        // Stage 6 — Reference DPB slots.
+        let num_refs_m1 = ((pic.refs.len() - 1) as u32) & 0xf;
+        for r in &pic.refs {
+            let clamped = r.poc_diff.clamp(-32768, 32767) as u32;
+            let meta = (num_refs_m1 << 28)
+                | (1 << 24)
+                | (u32::from(r.is_long_term) << 17)
+                | (clamped & 0x1_ffff);
+            out.push(meta);
+            push_dpb_dvas(out, r.dvas);
+        }
+        out.push(scaling_word);
+    }
+
+    // Stage 8 — Optional custom scaling lists (`SCALING_FLAGS[11:0] != 0`).
+    if (scaling_word & 0xfff) != 0 {
+        for i in 0..6 {
+            if (pic.scaling.mask_4x4 & (1 << i)) != 0 {
+                for chunk in pic.scaling.lists_4x4[i].chunks_exact(4) {
+                    out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+        }
+        for i in 0..6 {
+            if (pic.scaling.mask_8x8 & (1 << i)) != 0 {
+                for chunk in pic.scaling.lists_8x8[i].chunks_exact(4) {
+                    out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+        }
+    }
+
+    // Stage 9 + Stage 10/11/12 — Per-slice bitstream, QP/DBF, ref lists, weighted pred, commit.
+    let slice_count = pic.slices.len();
+    for (slice_idx, s) in pic.slices.iter().enumerate() {
+        if slice_idx > 0 {
+            out.push(0x2b00_0000 | slot_bits);
+        }
+        let bit_off = if pic.entropy_coding_mode_flag {
+            0u32
+        } else {
+            u32::from(s.cavlc_bit_offset & 7)
+        };
+        let bs_hi = 0x2d80_0000 | (bit_off << 15) | (((s.bs_dva >> 32) as u32) & 0x3ff);
+        let mb_y = (s.first_mb_in_slice / pic.mb_w) & 0xfff;
+        let mb_x = (s.first_mb_in_slice % pic.mb_w) & 0xfff;
+        let mb_pos = 0x2c00_0000 | (mb_y << 12) | mb_x;
+        let slice_qp = 0x2d90_0000 | (((s.slice_qp.clamp(0, 51) as u32) & 0x7f) << 10);
+        let slice_dbf = 0x2da0_0000
+            | (u32::from(s.dbf_idc == 0) << 17)
+            | (u32::from(s.dbf_idc != 1) << 16)
+            | (((s.beta_div2 as i32 as u32) & 0xf) << 12)
+            | (((s.alpha_c0_div2 as i32 as u32) & 0xf) << 8);
+
+        out.push(bs_hi);
+        out.push(s.bs_dva as u32);
+        out.push(s.bs_len);
+        out.push(mb_pos);
+        out.push(slice_qp);
+        out.push(slice_dbf);
+
+        let mut num_l0_m1 = 0u32;
+        let mut num_l1_m1 = 0u32;
+        if !is_intra_only && s.slice_type != AvdH264SliceType::I {
+            if s.ref_list_l0.is_empty() || s.ref_list_l0.len() > 16 {
+                return Err(AvdError::InvalidDpbSlot);
+            }
+            num_l0_m1 = (s.ref_list_l0.len() - 1) as u32;
+            for (i, &dpb_ref) in s.ref_list_l0.iter().enumerate() {
+                out.push(0x2dc0_0000 | (((i as u32) & 0xf) << 4) | u32::from(dpb_ref & 0xf));
+            }
+            if s.slice_type == AvdH264SliceType::B {
+                if s.ref_list_l1.is_empty() || s.ref_list_l1.len() > 16 {
+                    return Err(AvdError::InvalidDpbSlot);
+                }
+                num_l1_m1 = (s.ref_list_l1.len() - 1) as u32;
+                for (j, &dpb_ref) in s.ref_list_l1.iter().enumerate() {
+                    out.push(0x2dc0_0100 | (((j as u32) & 0xf) << 4) | u32::from(dpb_ref & 0xf));
+                }
+            }
+            let wp_low = if s.slice_type == AvdH264SliceType::B && s.wp_mode == 2 {
+                0x2d
+            } else {
+                (u32::from(s.luma_log2_weight_denom & 7) << 3)
+                    | u32::from(s.chroma_log2_weight_denom & 7)
+            };
+            out.push(0x2dd0_0000 | (u32::from(s.wp_mode & 3) << 6) | wp_low);
+            if s.wp_mode == 1 {
+                for w in &s.weights {
+                    let comp_base: u32 = match (w.list, w.comp) {
+                        (0, 0) => 0x4000,
+                        (0, 1) => 0x8000,
+                        (0, 2) => 0xc000,
+                        (1, 0) => 0x6000,
+                        (1, 1) => 0xa000,
+                        (1, 2) => 0xe000,
+                        _ => continue,
+                    };
+                    let w0 = 0x2de0_0000
+                        | comp_base
+                        | (u32::from(w.ref_idx & 0xf) << 9)
+                        | ((w.weight as i32 as u32) & 0x1ff);
+                    let w1 = 0x2df0_0000 | ((w.offset as i32 as u32) & 0xffff);
+                    out.push(w0);
+                    out.push(w1);
+                }
+            }
+        }
+
+        if slice_idx == 0 {
+            out.push(0x2a00_0000);
+            out.push(((pic.mb_h - 1) << 12) | (pic.mb_w - 1));
+        }
+
+        let slice_cmd = 0x2d00_0000
+            | (u32::from(s.coloc_en) << 18)
+            | (u32::from(s.slice_type as u8 & 3) << 16)
+            | (u32::from(s.temporal_direct) << 15)
+            | ((num_l0_m1 & 0xf) << 11)
+            | ((num_l1_m1 & 0xf) << 7)
+            | (u32::from(s.cabac_init_idc & 3) << 5)
+            | (u32::from(s.b_l1_0_lt) << 4);
+        out.push(slice_cmd);
+
+        if slice_idx + 1 == slice_count {
+            out.push(0x2b00_0400); // END_OF_PIC
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+    use alloc::vec;
+    use core::cell::{Cell, RefCell};
+
+    struct SimClock(Cell<u64>);
+    impl Clock for SimClock {
+        fn now_ns(&self) -> u64 {
+            self.0.get()
+        }
+        fn wait(&self, ns: u64) {
+            self.0.set(self.0.get() + ns);
+        }
+    }
+
+    struct SimVdecMmio {
+        regs: RefCell<BTreeMap<u32, u32>>,
+        fifo_words: RefCell<Vec<u32>>,
+    }
+
+    impl SimVdecMmio {
+        fn new() -> Self {
+            let mut m = BTreeMap::new();
+            m.insert(AVD_VERSION_OFF, AVD_VERSION_V4_T8132);
+            m.insert(AVD_CAPS_OFF, AVD_CAPS_T8132);
+            m.insert(AVD_MCTL_STATUS, AVD_MCTL_HEALTHY_IDLE);
+            m.insert(cmdbuf_cap(AVD_CH_AVP0), 128);
+            m.insert(cmdbuf_used(AVD_CH_AVP0), 0);
+            m.insert(cmdbuf_cap(AVD_CH_MCTL), 128);
+            m.insert(cmdbuf_used(AVD_CH_MCTL), 0);
+            Self {
+                regs: RefCell::new(m),
+                fifo_words: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Mmio for SimVdecMmio {
+        fn r8(&self, off: u32) -> u8 { self.r32(off) as u8 }
+        fn r16(&self, off: u32) -> u16 { self.r32(off) as u16 }
+        fn r32(&self, off: u32) -> u32 {
+            *self.regs.borrow().get(&off).unwrap_or(&0)
+        }
+        fn r64(&self, _off: u32) -> u64 { 0 }
+        fn w8(&self, _off: u32, _v: u8) {}
+        fn w16(&self, _off: u32, _v: u16) {}
+        fn w32(&self, off: u32, v: u32) {
+            let mut r = self.regs.borrow_mut();
+            if off == cmdbuf_data(AVD_CH_AVP0) {
+                self.fifo_words.borrow_mut().push(v);
+                if v == 0x2b00_0400 {
+                    r.insert(int_status(AVD_CH_AVP0), AVD_INT_DONE_BIT);
+                }
+            } else if off == cmdbuf_data(AVD_CH_MCTL) {
+                r.insert(off, v);
+                if v == AVD_MCTL_KICK_FIRST_SLICE {
+                    r.insert(int_status(AVD_CH_MCTL), AVD_INT_DONE_BIT);
+                    r.insert(fifo_flag(0), 0x2);
+                }
+            } else if off == int_status(AVD_CH_AVP0)
+                || off == int_status(AVD_CH_MCTL)
+                || off == fifo_flag(0)
+            {
+                let cur = *r.get(&off).unwrap_or(&0);
+                r.insert(off, cur & !v);
+            } else {
+                r.insert(off, v);
+            }
+        }
+        fn w64(&self, _off: u32, _v: u64) {}
+    }
+
+    #[test]
+    fn direct_init_holds_m3_in_reset_and_enables_all_vdec_blocks_and_dma_clients() {
+        // Verify exact bank-slot-13 MCTL register offsets (`§4.1`, avoiding slot-12 unused OVP3).
+        assert_eq!(cmdbuf_data(AVD_CH_MCTL), 0x0110_0040);
+        assert_eq!(cmdbuf_cap(AVD_CH_MCTL), 0x0110_0078);
+        assert_eq!(cmdbuf_used(AVD_CH_MCTL), 0x0110_00b0);
+        assert_eq!(int_enable(AVD_CH_MCTL), 0x0110_0190);
+        assert_eq!(int_status(AVD_CH_MCTL), 0x0110_01c8);
+        assert_eq!(fifo_wp(0), 0x0110_0284);
+        assert_eq!(fifo_rp(0), 0x0110_02c0);
+
+        let mmio = SimVdecMmio::new();
+        let (ver, caps, st) = direct_init_avd_v4(&mmio).unwrap();
+        assert_eq!(ver, AVD_VERSION_V4_T8132);
+        assert_eq!(caps, AVD_CAPS_T8132);
+        assert_eq!(st & AVD_MCTL_BUSY_BIT, 0);
+
+        // Cortex-M3 MUST stay permanently held in reset (`0xe`) and wrapper un-idled (`0`).
+        assert_eq!(mmio.r32(AVD_M3_CPU_CTRL_OFF), 0xe);
+        assert_eq!(mmio.r32(AVD_WRAP_IDLE), 0x0);
+        assert_eq!(mmio.r32(AVD_WRAP_CORE_EN), 0x3);
+        assert_eq!(mmio.r32(AVD_MCTL_CONFIG_MODE), 0xc000_0000);
+        for i in 0..12u32 {
+            assert_eq!(mmio.r32(0x0110_1000 + i * 0x100), 0xc000_0000);
+        }
+        for i in 0..8u32 {
+            assert_eq!(mmio.r32(0x0110_4000 + i * 0x100), 0xc000_0000);
+        }
+        // Back-end pixel DMA channels (`e6c0`, `e700`) get bit 30; `e980` (`RDDMAZIP`) gets `0x8000_0003`.
+        assert_eq!(mmio.r32(0x0110_e6c0), 0xc023_4272);
+        assert_eq!(mmio.r32(0x0110_e700), 0xc023_4272);
+        assert_eq!(mmio.r32(0x0110_e980), 0x8055_0007);
+        assert_eq!(mmio.r32(0x0110_c080), 0xc002_07ff);
+        assert_eq!(mmio.r32(0x0110_d5c0), 0xc001_13ff);
+        assert_eq!(mmio.r32(0x0110_e940), 0xc002_07ff);
+        assert_eq!(mmio.r32(AVD_MCTL_IRQ_EN), 0x5);
+    }
+
+    #[test]
+    fn h264_buffer_layout_matches_spec_table_from_640x360_to_4k() {
+        let l360 = AvdH264BufferLayout::compute(640, 360, 4).unwrap();
+        assert_eq!((l360.mb_w, l360.mb_h, l360.aligned_w, l360.aligned_h), (40, 23, 640, 368));
+        assert_eq!(l360.dpb_y_data_bytes, 0x3_c000);
+        assert_eq!(l360.dpb_y_hdr_bytes, 0x4000);
+        assert_eq!(l360.dpb_uv_data_bytes, 0x2_0000);
+        assert_eq!(l360.dpb_uv_hdr_bytes, 0x4000);
+        assert_eq!(l360.coloc_b_bytes, 80 << 10);
+        assert_eq!(l360.out_y_stride, 640);
+
+        let l1080 = AvdH264BufferLayout::compute(1920, 1080, 4).unwrap();
+        assert_eq!((l1080.mb_w, l1080.mb_h, l1080.aligned_w, l1080.aligned_h), (120, 68, 1920, 1088));
+        assert_eq!(l1080.dpb_y_data_bytes, 0x20_0000);
+        assert_eq!(l1080.dpb_y_hdr_bytes, 0x2_0000);
+        assert_eq!(l1080.dpb_uv_data_bytes, 0x10_0000);
+        assert_eq!(l1080.dpb_uv_hdr_bytes, 0x8000);
+        assert_eq!(l1080.dpb_slot_total_bytes, 0x32_8000);
+        assert_eq!(l1080.coloc_b_bytes, 608 << 10);
+        assert_eq!(l1080.out_y_stride, 1920);
+
+        let l4k = AvdH264BufferLayout::compute(3840, 2160, 4).unwrap();
+        assert_eq!((l4k.mb_w, l4k.mb_h, l4k.aligned_w, l4k.aligned_h), (240, 135, 3840, 2160));
+        assert_eq!(l4k.dpb_y_data_bytes, 0x7f_8000);
+        assert_eq!(l4k.dpb_y_hdr_bytes, 0x8_0000);
+        assert_eq!(l4k.dpb_uv_data_bytes, 0x3f_c000);
+        assert_eq!(l4k.dpb_uv_hdr_bytes, 0x2_0000);
+        assert_eq!(l4k.dpb_slot_total_bytes, 0xc9_4000);
+        assert_eq!(l4k.coloc_b_bytes, 0x25_c000);
+        assert_eq!(l4k.out_y_stride, 3840);
+    }
+
+    #[test]
+    fn h264_cmdbuf_matches_live_640x360_72_word_p_frame_and_52_word_idr_golden_vectors() {
+        let cur_dpb = AvdDpbSlotDvas {
+            y_hdr: 0x100_0200_0000,
+            y_data: 0x100_0200_4000,
+            uv_hdr: 0x100_0204_0000,
+            uv_data: 0x100_0204_4000,
+        };
+        let ref0_dpb = AvdDpbSlotDvas {
+            y_hdr: 0x100_0300_0000,
+            y_data: 0x100_0300_4000,
+            uv_hdr: 0x100_0304_0000,
+            uv_data: 0x100_0304_4000,
+        };
+
+        // 1. Live-verified 72-word 640x360 P-frame golden vector (§5.7).
+        let p_pic = AvdH264PicParams {
+            fifo_slot: 0,
+            mb_w: 40,
+            mb_h: 23,
+            is_idr: false,
+            chroma_format_idc: 1,
+            separate_colour_plane: false,
+            bit_depth_luma_m8: 0,
+            bit_depth_chroma_m8: 0,
+            transform_8x8_mode_flag: true,
+            direct_8x8_inference_flag: true,
+            entropy_coding_mode_flag: true,
+            constrained_intra_pred_flag: false,
+            qpprime_y_zero_transform_bypass: false,
+            chroma_qp_index_offset: 0,
+            second_chroma_qp_index_offset: 0,
+            scratch_pipe0: 0x100_0129_0000,
+            scratch_a: 0x100_012a_0000,
+            scratch_b: 0x100_012b_0000,
+            scratch_c: 0x100_012c_0000,
+            scratch_d: 0x100_012d_0000,
+            coloc_a: 0x100_012e_0000,
+            coloc_b: 0x100_012f_0000,
+            cur_dpb,
+            out_y: 0x100_0108_c200,
+            out_y_stride: 640,
+            out_uv: 0x100_010c_5a00,
+            out_uv_stride: 640,
+            refs: vec![AvdH264RefEntry {
+                dvas: ref0_dpb,
+                poc_diff: 1,
+                is_long_term: false,
+            }],
+            scaling: AvdH264ScalingLists::default(),
+            slices: vec![AvdH264SliceParams {
+                slice_type: AvdH264SliceType::P,
+                bs_dva: 0x100_010e_8008,
+                bs_len: 0x1b,
+                cavlc_bit_offset: 0,
+                first_mb_in_slice: 0,
+                slice_qp: 26,
+                dbf_idc: 0,
+                alpha_c0_div2: 0,
+                beta_div2: 0,
+                cabac_init_idc: 0,
+                coloc_en: false,
+                temporal_direct: false,
+                b_l1_0_lt: false,
+                ref_list_l0: vec![0],
+                ref_list_l1: Vec::new(),
+                wp_mode: 0,
+                luma_log2_weight_denom: 0,
+                chroma_log2_weight_denom: 0,
+                weights: Vec::new(),
+            }],
+        };
+
+        let mut words = Vec::new();
+        build_h264_cmdbuf(&p_pic, &mut words).unwrap();
+        let expected_p: [u32; 72] = [
+            0x2b00_0200,
+            0x2db8_12e0, 0x0100_0000, 0x016f_027f, 0x0000_0000,
+            0x002d_004f, 0x0100_2881, 0x0030_0000, 0x0000_0000,
+            0x0030_003a, 0x0414_0014, 0x0014_0014,
+            0x0129_0000, 0x0000_0100,
+            0x0414_0014, 0x0414_0014,
+            0x012a_0000, 0x0000_0100, 0x012b_0000, 0x0000_0100,
+            0x012c_0000, 0x0000_0100, 0x012d_0000, 0x0000_0100,
+            0x0007_0007,
+            0x0200_0000, 0x0000_0100, 0x0200_4000, 0x0000_0100,
+            0x0204_0000, 0x0000_0100, 0x0204_4000, 0x0000_0100,
+            0x0108_c200, 0x0000_0100, 0x0000_0280,
+            0x010c_5a00, 0x0000_0100, 0x0000_0280,
+            0x0000_0000, 0x016f_027f,
+            0x0414_0014,
+            0x012e_0000, 0x0000_0100, 0x012f_0000, 0x0000_0100,
+            0x0007_0007, 0x0007_0007, 0x0007_0007, 0x0007_0007,
+            0x0100_0001,
+            0x0300_0000, 0x0000_0100, 0x0300_4000, 0x0000_0100,
+            0x0304_0000, 0x0000_0100, 0x0304_4000, 0x0000_0100,
+            0x0000_0000,
+            0x2d80_0100, 0x010e_8008, 0x0000_001b, 0x2c00_0000,
+            0x2d90_6800, 0x2da3_0000, 0x2dc0_0000, 0x2dd0_0000,
+            0x2a00_0000, 0x0001_6027, 0x2d01_0000, 0x2b00_0400,
+        ];
+        assert_eq!(words.len(), 72);
+        assert_eq!(words.as_slice(), &expected_p);
+
+        // 2. Live-verified 52-word 640x360 IDR golden vector (§5.7).
+        let mut idr_pic = p_pic;
+        idr_pic.is_idr = true;
+        idr_pic.refs.clear();
+        idr_pic.slices[0].slice_type = AvdH264SliceType::I;
+        idr_pic.slices[0].ref_list_l0.clear();
+        build_h264_cmdbuf(&idr_pic, &mut words).unwrap();
+        assert_eq!(words.len(), 52);
+        assert_eq!(words[0], 0x2b00_0200);
+        assert_eq!(words[1], 0x2db8_32e0);
+        assert_eq!(words[7], 0x0010_0000);
+        assert_eq!(words[41], 0x0000_0000); // SCALING_FLAGS
+        assert_eq!(words[42], 0x2d80_0100);
+        assert_eq!(words[46], 0x2d90_6800);
+        assert_eq!(words[47], 0x2da3_0000);
+        assert_eq!(words[48], 0x2a00_0000);
+        assert_eq!(words[49], 0x0001_6027);
+        assert_eq!(words[50], 0x2d02_0000);
+        assert_eq!(words[51], 0x2b00_0400);
+
+        // 3. Submit through Direct-AP FIFO poll & clean AXI drain.
+        let mmio = SimVdecMmio::new();
+        let clk = SimClock(Cell::new(0));
+        let res = direct_submit_words(
+            &mmio,
+            AVD_CH_AVP0,
+            0,
+            0x100_0010_0000,
+            AVD_VP_FIFO_BYTES as u32,
+            &words,
+            &clk,
+            500_000_000,
+        )
+        .unwrap();
+        assert_eq!(res.int_status, AVD_INT_DONE_BIT);
+        assert_eq!(mmio.fifo_words.borrow().as_slice(), words.as_slice());
+        assert_eq!(mmio.r32(cmdbuf_data(AVD_CH_MCTL)), AVD_MCTL_KICK_FIRST_SLICE);
+        assert_eq!(mmio.r32(int_status(AVD_CH_AVP0)), 0);
+        assert_eq!(mmio.r32(int_status(AVD_CH_MCTL)), 0);
+        assert_eq!(mmio.r32(fifo_flag(0)), 0);
+        direct_drain_and_idle(&mmio, &clk).unwrap();
+        assert_eq!(mmio.r32(AVD_WRAP_IDLE), 1);
+    }
+}
