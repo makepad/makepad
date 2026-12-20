@@ -779,7 +779,7 @@ fn parse(kind: &str, lane: Option<&str>, args: &[&str]) -> Result<Opts, String> 
         req.rev = Some(pin_lane_rev(Path::new(dir), spec, &req.lane, Some(&master_paired), Some(&master_beside))?);
     }
     if req.class.is_empty() && !cmd.is_empty() { req.class = super::run_class(&req.lane, kind, &cmd); }
-    req.exec_profile = super::argv::ExecProfile::of(&cmd);
+    req.command_profile(&cmd);
     // its cargo's `--target`s: only a box holding their std takes it ([`super::argv::rust_targets`])
     req.targets = super::argv::rust_targets(&cmd);
     // a run that changes the box's toolchain has the box to itself ([`super::argv::changes_toolchain`])
@@ -1715,6 +1715,54 @@ fn snap(root: &Path, rev: &str, uncommitted: bool, commits_only: bool, also: &[S
     Ok(snap)
 }
 
+pub(super) fn start_git_ship(id: &str, node: &str, root: &str, rev: &str, src: Src) -> std::sync::Arc<std::sync::OnceLock<Result<(), String>>> {
+    let result = std::sync::Arc::new(std::sync::OnceLock::new());
+    let done = result.clone();
+    let (id, node, root, rev) = (id.to_string(), node.to_string(), PathBuf::from(root), rev.to_string());
+    let worker = std::thread::Builder::new().name("devhub-git-ship".into()).spawn(move || {
+        let sent = std::panic::catch_unwind(|| ship_git(&node, &id, &root, &rev, src)).unwrap_or_else(|_| Err("git ship panicked".into()));
+        let _ = done.set(sent);
+        #[cfg(feature = "checkout")]
+        if let Some(master) = crate::orch::leases() { master.pump(); }
+    });
+    if let Err(e) = worker { let _ = result.set(Err(e.to_string())); }
+    result
+}
+
+/// The master is the client for the pinned trees, including for jobs and live
+/// sessions with an empty edit set. Ship before handing the lease to its owner.
+fn ship_git(node: &str, id: &str, root: &Path, rev: &str, src: Src) -> Result<(), String> {
+    use makepad_git::ObjectId;
+    let pin = super::Pin::of_rev(rev).ok_or("git source needs a pinned revision")?;
+    let c = master()?;
+    for (repo, sha, _) in pin.repos() {
+        let tip = ObjectId::from_hex(sha).map_err(|e| e.to_string())?;
+        let mut reader = None;
+        super::ship::send_git_tree(tip, |oid| {
+            if reader.is_none() {
+                let dir = if repo == "makepad" { root.to_path_buf() } else {
+                    crate::nested::checkout(root, repo).ok_or_else(|| format!("no checkout of {repo}"))?
+                };
+                reader = Some(crate::gitread::paths(&dir).and_then(|p| crate::gitread::handle(&p.common_dir))
+                    .ok_or_else(|| format!("cannot read git objects at {}", dir.display()))?);
+            }
+            reader.as_ref().unwrap().lock().unwrap_or_else(|e| e.into_inner()).read_object(oid).map_err(|e| format!("{oid}: {e}"))
+        }, |oids| {
+            let names = oids.iter().map(ObjectId::to_hex).collect::<Vec<_>>().join(",");
+            let answer = node_one(&c, node, "git-have", &format!("git-have {id} {repo} {names}"))?;
+            let missing = answer.get("missing").and_then(Value::as_arr).ok_or("git-have: no missing list")?;
+            missing.iter().map(|v| ObjectId::from_hex(v.as_str().unwrap_or("")).map_err(|e| e.to_string())).collect()
+        }, |pack| super::ship::put_pack(&c, node, id, repo, pack)).map_err(|e| format!("{repo}@{sha}: {e}"))?;
+    }
+    // A clean tree holder can run directly after grant. Overlay holders always
+    // submit an explicit, complete ship-done (including the empty manifest).
+    if src == Src::Tree {
+        let body = makepad_network::digest::base64_encode(br#"{"shipped":[],"deleted":[]}"#);
+        node_one(&c, node, "ship-done", &format!("ship-done {id} {body}"))?;
+    }
+    Ok(())
+}
+
 /// Ships a run's [`snap`] and its paths' base blobs into the lease's source layer; its line names
 /// each repository's branch and commit of the pinned `rev`.
 fn ship(c: &Client, root: &Path, held: &Held, rev: &str, commits_only: bool, snap: &Snap) -> Result<(), String> {
@@ -1904,7 +1952,7 @@ fn run_worktree_into(o: &mut Opts, uncommitted: bool, test: Option<&str>, out: &
             return (2, false);
         }
     }
-    o.req.exec_profile = super::argv::ExecProfile::of(&o.cmd);
+    o.req.command_profile(&o.cmd);
     // a JIT `makepad test` of a package whose tests read the checkout itself (cargo on it, its
     // history: `test-tree`) takes the lane's tree, as `devhub test` gives it (`test`: it did): an
     // overlay's tree is one only the JIT process reads
@@ -2351,8 +2399,11 @@ fn live_targets(root: &Path, pkg: &str, flags: &[String]) -> Result<LiveTargets,
 #[cfg(feature = "checkout")]
 fn bucket_said(pkg: &str, select: &[&str]) -> Option<(String, bool)> {
     let home = crate::proto::home();
-    let target = select.iter().position(|w| *w == "--test").and_then(|i| select.get(i + 1)).map(|t| format!("test {pkg} --test {t}"));
-    let (unit, (failed, started, secs)) = target.into_iter().chain([format!("test {pkg}")]).find_map(|u| crate::bucket::tests_last(&home, &u).map(|l| (u, l)))?;
+    let unit = match select.windows(2).find(|w| w[0] == "--test") {
+        Some(w) => format!("test {pkg} --test {}", w[1]),
+        None => format!("test {pkg}"),
+    };
+    let (failed, started, secs) = crate::bucket::tests_last(&home, &unit)?;
     let ago = super::sched::dur(crate::proto::wall_ms().saturating_sub(started));
     let took = secs.map_or(String::new(), |s| format!(" in {}", super::sched::dur(s * 1000)));
     Some((format!("the tests bucket runs `{unit}` under the JIT (`makepad test {}`): {} {ago} ago{took}", &unit[5..], if failed { "red" } else { "passed" }), failed))

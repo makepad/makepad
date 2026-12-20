@@ -38,6 +38,7 @@ pub mod panel;
 pub mod patch;
 pub mod prof;
 pub mod replay;
+pub mod runner;
 pub mod sched;
 pub mod ship;
 #[cfg(feature = "checkout")]
@@ -565,6 +566,12 @@ pub struct Caps {
     pub node: String,
     pub arch: String,
     pub os: String,
+    /// Guest platforms this node can start, and the resources of its build VM.
+    pub vm: Vec<String>,
+    pub vm_cores: u32,
+    pub vm_ram_gb: f64,
+    /// Empty unless this node provides a Vulkan implementation.
+    pub vulkan: String,
     pub cpu: String,
     /// the `-C target-cpu` every program it runs may be built for ([`caps::cpu_target`]): what a
     /// build `--for` it takes in place of `native` (empty: an older hub)
@@ -799,6 +806,11 @@ impl HubMeasure {
 /// of the one protocol number a facility used to raise. A new facility is a new
 /// name here; none is ever renamed or reused.
 pub const FEATURES: &[&str] = &[
+    "domain-runs", // the resident JIT can start isolated domains
+    "domain-apps-only", // this host has no domain-local check or test driver
+    "vm-linux", // Linux guest runs
+    "vm-snapshot", // disposable guest snapshots
+    "vm-vulkan", // Vulkan in a guest
     "ship-done", // a tree lease's shipped sources
     "overlay", // overlay sources and base blobs
     "native-trees", // per-lane native trees
@@ -865,16 +877,20 @@ impl Caps {
                 format!("{{\"name\":{},\"vram_gb\":{v:.1}{busy}}}", json_str(n))
             })
             .collect();
+        let vm = self.vm.iter().map(|v| json_str(v)).collect::<Vec<_>>().join(",");
         let exec_limits = self.exec_limits.map_or("null".into(), |l| l.to_json());
         let temps = self.temps.iter().map(Temp::to_json).collect::<Vec<_>>().join(",");
         let hot = self.hot.iter().map(HotTemp::to_json).collect::<Vec<_>>().join(",");
         let slots: Vec<String> = self.slots.iter().map(|(k, n)| format!("\"{}\":{n}", k.as_str())).collect();
         format!(
-            "{{\"exec_limits\":{exec_limits},\"temps\":[{temps}],\"hot\":[{hot}],\"rustc\":{},\"node\":{},\"arch\":{},\"os\":{},\"cpu\":{},\"cpu_target\":{},\"cores\":{},\"cpus_shared\":{},\"cpus_timed\":{},\"cpu_pct\":{},\"cpu_wait\":{},\"load1\":{:.2},\"ram_gb\":{:.1},\"ram_avail_gb\":{:.1},\"ram_resident_gb\":{:.1},\"disk_free_gb\":{:.1},\"disk_total_gb\":{:.1},\"gpus\":[{}],\"shared_gpu\":{},\"display\":{},\"battery\":{},\"role\":\"{}\",\"spec\":{},\"slots\":{{{}}},\"disk_floor_gb\":{:.0},\"disk_warn_gb\":{:.0},\"timed\":{},\"timed_spare\":{},\"apply\":{},\"desk_link\":{},\"dev_req\":{},\"tree\":{},\"deploy\":{},\"applying\":{},\"stalls\":[{}],\"sick\":{},\"clocksource\":{},\"cef_dist\":{},\"mem_pressure\":{},\"mem_stall\":{:.1},\"trouble\":{},\"wm_wire\":{},\"wm_dark\":{},\"wm_drain\":{},\"stale\":{},\"stale_since_ms\":{},\"hub_rev\":{},\"hub_rss_mb\":{},\"hub_heap_mb\":{},\"features\":[{}]{}{},\"services\":{{{}}},\"services_stale\":[{}],\"input_idle_ms\":{},\"watched\":{},\"hand_held\":{}}}",
+            "{{\"exec_limits\":{exec_limits},\"temps\":[{temps}],\"hot\":[{hot}],\"rustc\":{},\"node\":{},\"arch\":{},\"os\":{},\"vm\":[{vm}],\"vm_cores\":{},\"vm_ram_gb\":{},\"vulkan\":{},\"cpu\":{},\"cpu_target\":{},\"cores\":{},\"cpus_shared\":{},\"cpus_timed\":{},\"cpu_pct\":{},\"cpu_wait\":{},\"load1\":{:.2},\"ram_gb\":{:.1},\"ram_avail_gb\":{:.1},\"ram_resident_gb\":{:.1},\"disk_free_gb\":{:.1},\"disk_total_gb\":{:.1},\"gpus\":[{}],\"shared_gpu\":{},\"display\":{},\"battery\":{},\"role\":\"{}\",\"spec\":{},\"slots\":{{{}}},\"disk_floor_gb\":{:.0},\"disk_warn_gb\":{:.0},\"timed\":{},\"timed_spare\":{},\"apply\":{},\"desk_link\":{},\"dev_req\":{},\"tree\":{},\"deploy\":{},\"applying\":{},\"stalls\":[{}],\"sick\":{},\"clocksource\":{},\"cef_dist\":{},\"mem_pressure\":{},\"mem_stall\":{:.1},\"trouble\":{},\"wm_wire\":{},\"wm_dark\":{},\"wm_drain\":{},\"stale\":{},\"stale_since_ms\":{},\"hub_rev\":{},\"hub_rss_mb\":{},\"hub_heap_mb\":{},\"features\":[{}]{}{},\"services\":{{{}}},\"services_stale\":[{}],\"input_idle_ms\":{},\"watched\":{},\"hand_held\":{}}}",
             json_str(&self.rustc),
             json_str(&self.node),
             json_str(&self.arch),
             json_str(&self.os),
+            self.vm_cores,
+            self.vm_ram_gb,
+            json_str(&self.vulkan),
             json_str(&self.cpu),
             json_str(&self.cpu_target),
             self.cores,
@@ -949,6 +965,10 @@ impl Caps {
             node: s("node"),
             arch: s("arch"),
             os: s("os"),
+            vm: v.get("vm").and_then(|v| v.as_arr()).unwrap_or(&[]).iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            vm_cores: f("vm_cores") as u32,
+            vm_ram_gb: f("vm_ram_gb"),
+            vulkan: s("vulkan"),
             cpu: s("cpu"),
             cpu_target: s("cpu_target"),
             cores: f("cores") as u32,
@@ -1435,6 +1455,10 @@ mod tests {
             audio_out: Some(false),
             prewarming: true,
             rustc: "1.97.1".into(),
+            vm: vec!["linux-x64".into()],
+            vm_cores: 4,
+            vm_ram_gb: 5.25,
+            vulkan: "venus".into(),
             rust_targets: vec!["aarch64-apple-darwin".into(), "x86_64-pc-windows-msvc".into()],
             hub_rev: "b".repeat(40),
             hub_rss_mb: 3_840,
@@ -1462,6 +1486,8 @@ mod tests {
         };
         assert_eq!(Caps::parse(&c.to_json()), Some(c.clone()));
         let old = Caps::parse(r#"{"node":"box-a"}"#).unwrap();
+        assert!(old.vm.is_empty() && old.vulkan.is_empty());
+        assert_eq!((old.vm_cores, old.vm_ram_gb), (0, 0.0));
         assert_eq!(old.outside_cores, 0.0);
         assert!(old.temps.is_empty() && old.hot.is_empty(), "an older hub reports no temperatures or alerts");
         let wire = c.to_json();

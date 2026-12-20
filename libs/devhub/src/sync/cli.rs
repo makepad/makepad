@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 pub const HELP: &str = "  sync words (the master; nodes by hub name, `all` = every node):
   sync status [node...]                         each node's synced checkout, store refs, last apply
+  autosync holds    active deployment holds and the reason for each
   autosync status   what the master's auto-sync last did per node (~/.makepad/devhub/autosync.state)
   sync now          a landing happened: auto-sync reaches every node now (the user's WM node first),
                     not at its next tick; the landing scripts' hook. Returns at once
@@ -531,7 +532,7 @@ fn push_one(
 
 /// Makes sure `node` holds every push's commit; reports what moved. `Ok(true)`: a device's store
 /// took the files and its JIT patched already (no apply step follows).
-fn push_to(c: &Client, node: &str, pushes: &[Push], bundles: &Bundles, out: &mut dyn FnMut(&str, &str)) -> Result<bool, String> {
+fn push_to(c: &Client, node: &str, pushes: &[Push], bundles: &Bundles, refused: Option<&Refusals>, out: &mut dyn FnMut(&str, &str)) -> Result<bool, String> {
     let status = ask(c, node, "sync", "status")?.into_iter().next().ok_or("no status")?;
     if is_err(&status) {
         return Err(status);
@@ -541,6 +542,9 @@ fn push_to(c: &Client, node: &str, pushes: &[Push], bundles: &Bundles, out: &mut
             push_files(c, node, &status, p, out)?;
         }
         return Ok(true);
+    }
+    if let Some(why) = refused.and_then(|r| r.check(node, pushes, &status)) {
+        return Err(why);
     }
     prune_stale(c, node, &status, pushes, out);
     for p in pushes {
@@ -704,7 +708,7 @@ pub fn ensure_rev(control: &Client, node: &str, repo: &str, dir: &Path, branch: 
     }
     let p = Push { repo: repo.to_string(), dir: dir.to_path_buf(), branch: branch.to_string(), sha: sha.to_string() };
     let bundles = Bundles::default();
-    let r = push_to(control, node, std::slice::from_ref(&p), &bundles, &mut |n, l| println!("{n} {l}"));
+    let r = push_to(control, node, std::slice::from_ref(&p), &bundles, None, &mut |n, l| println!("{n} {l}"));
     bundles.remove_all();
     r.map(|_| p.sha)
 }
@@ -713,27 +717,102 @@ fn flag<'a>(args: &'a [&'a str], name: &str) -> Option<&'a str> {
     args.iter().position(|a| *a == name).and_then(|i| args.get(i + 1).copied())
 }
 
-/// Pushes and applies without a session. An empty node names a run-wide progress line.
-/// Worker output reaches `out` on the calling thread, so the CLI still shows live progress.
-/// `extra`: more order words for the node (` landed=<ms>`: the landing this push follows).
-/// The node refused a move as no fast-forward, and what it synced sits on a retired chain of this
-/// repo (`refs/heads/work-old-*`, kept when `devhub promote` re-points work): the repo to name in
-/// the order sent again. A rewind to anything else stays refused.
-fn retired_refusal(repo: &Path, line: &str) -> Option<&'static str> {
-    let rest = line.split("apply refused: ").nth(1)?;
-    if !rest.contains("is not a fast-forward") {
-        return None;
-    }
-    let mut w = rest.split_whitespace();
-    let name = w.next()?;
-    let from = w.next()?;
-    if name != "makepad" || !from.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    (crate::gitread::Pass::default().retired_holds(repo, from) == Some(true)).then_some("makepad")
+/// A negative answer from the worker applies only to these two commits of this
+/// repository. An unrelated landing changes the rest of the deployment pin.
+#[derive(Clone, Debug, PartialEq)]
+struct RefusedMove {
+    repo: String,
+    from: String,
+    to: String,
 }
 
-/// What a building apply does about its box's deployment-build room ([`push_and_apply`]'s `room_for`).
+fn synced_base(status: &str, name: &str, shown: Option<&str>) -> Option<String> {
+    let status = makepad_strict_json::parse(status.as_bytes()).ok()?;
+    let store = status.get("repos")?.get(name)?;
+    let checkout = store.get("checkout").and_then(|v| v.as_str());
+    let refs = store.get("refs")?.as_arr()?;
+    let mut synced = refs.iter().filter(|r| r.get("ref").and_then(|v| v.as_str()) == Some(super::git::SYNCED_REF));
+    let base = match synced.next() {
+        Some(r) => r.get("sha")?.as_str()?,
+        None => checkout?,
+    };
+    if synced.next().is_some() || !valid_sha(base) { return None; }
+    if let Some(shown) = shown {
+        if shown != base && shown != &base[..10] { return None; }
+        // A refusal abbreviates its commits. Never infer one from an ambiguous prefix.
+        let mut known = refs.iter().filter_map(|r| r.get("sha")?.as_str()).chain(checkout);
+        if known.any(|sha| sha != base && valid_sha(sha) && sha.starts_with(shown)) { return None; }
+    }
+    Some(base.to_string())
+}
+
+impl RefusedMove {
+    fn read<'a>(line: &str, target: impl FnOnce(&str) -> Option<&'a str>, status: impl FnOnce() -> Option<String>) -> Option<Self> {
+        let response = makepad_strict_json::parse(line.as_bytes()).ok()?;
+        let error = response.get("err")?.as_str()?;
+        let pair = error.strip_prefix("sync: apply refused: ")?.strip_suffix(" is not a fast-forward")?;
+        let (repo, pair) = pair.split_once(' ')?;
+        let (from, to) = pair.split_once(" -> ")?;
+        let full = target(repo)?;
+        if !valid_sha(full) || (to != full && to != &full[..10]) || !matches!(from.len(), 10 | 40) || !from.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let from = synced_base(&status()?, repo, Some(from))?;
+        Some(Self { repo: repo.into(), from, to: full.into() })
+    }
+
+    fn reason(&self) -> String {
+        format!("deployment refused for {} {} -> {} (not a fast-forward). Check sync status and reconcile the histories. Lease work remains available", self.repo, &self.from[..10], &self.to[..10])
+    }
+}
+
+/// One refusal per worker. Only automatic builds consult it. A manual push
+/// always reaches the authoritative check, as do the leases' own bundles.
+#[derive(Default)]
+pub(super) struct Refusals(Mutex<BTreeMap<String, RefusedMove>>);
+
+impl Refusals {
+    fn remember(&self, node: &str, refused: RefusedMove) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(node.into(), refused);
+    }
+
+    fn check(&self, node: &str, pushes: &[Push], status: &str) -> Option<String> {
+        let refused = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(node).cloned()?;
+        // Use the live store reply already fetched for this push, never a
+        // possibly stale scheduler snapshot. Parse it outside the lock.
+        if let Some(p) = pushes.iter().find(|p| p.repo == refused.repo && p.sha == refused.to) {
+            if synced_base(status, &p.repo, None).as_ref() == Some(&refused.from)
+                && !(p.repo == "makepad" && crate::gitread::Pass::default().retired_holds(&p.dir, &refused.from) == Some(true))
+            {
+                return Some(refused.reason());
+            }
+        }
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.get(node) == Some(&refused) { entries.remove(node); }
+        None
+    }
+
+    pub(super) fn contains(&self, node: &str) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).contains_key(node)
+    }
+
+    pub(super) fn holds(&self, behind: &[String], todo: &[String], deploys: &BTreeMap<String, String>, holding: &mut BTreeMap<String, String>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|n, r| {
+            if !behind.contains(n) || !deploys.contains_key(n) { return false; }
+            // A timed pin or an unproven tip takes precedence for this round only.
+            if todo.contains(n) { holding.insert(n.clone(), r.reason()); }
+            true
+        });
+    }
+}
+
+/// Only a verified retired chain in the main repository may be repointed.
+fn retired_refusal(repo: &Path, line: &str, target: &str, status: impl FnOnce() -> Option<String>) -> Option<&'static str> {
+    let r = RefusedMove::read(line, |name| (name == "makepad").then_some(target), status)?;
+    (crate::gitread::Pass::default().retired_holds(repo, &r.from) == Some(true)).then_some("makepad")
+}
+
+/// What a building apply does about its box's deployment-build room.
 pub(super) enum RoomNow {
     /// it builds under this room, released once its node answers
     Built(crate::orch::roll::DeployRoom),
@@ -750,11 +829,16 @@ pub(super) enum RoomNow {
 /// How a building apply gets its box's room: (node, its wait lines' sink).
 pub(super) type RoomFor<'a> = dyn Fn(&str, &mut dyn FnMut(&str)) -> Result<RoomNow, String> + Sync + 'a;
 
+pub(super) struct AutoBuild<'a> {
+    pub room: &'a RoomFor<'a>,
+    pub refused: &'a Refusals,
+}
+
 /// `follow`: the repositories to move, each with its branch (makepad first, [`super::followed`]);
 /// `at`: the commits to move to (a timed ask's pin, [`crate::lease::Pin::key`]) in place of the
-/// branches' tips; the branches name them on the node. `room_for`: how a building apply gets its
+/// branches' tips; the branches name them on the node. `auto`: how a building apply gets its
 /// box's room (None: it waits in line for it, [`crate::orch::roll::deploy_build_room`]).
-pub(super) fn push_and_apply(c: &Client, repo: &Path, follow: &[(String, String)], at: Option<&str>, nodes: &[String], build: &str, restart: &str, prewarm: bool, extra: &str, room_for: Option<&RoomFor>, out: &mut dyn FnMut(&str, &str)) -> i32 {
+pub(super) fn push_and_apply(c: &Client, repo: &Path, follow: &[(String, String)], at: Option<&str>, nodes: &[String], build: &str, restart: &str, prewarm: bool, extra: &str, auto: Option<&AutoBuild>, out: &mut dyn FnMut(&str, &str)) -> i32 {
     let mut pushes = Vec::new();
     let pinned = at.map(|a| crate::lease::Pin::parse(a).ok_or_else(|| format!("`{a}` is no pin (`<makepad sha>[,<name>=<sha>]...`)")));
     for (name, branch) in follow {
@@ -790,7 +874,7 @@ pub(super) fn push_and_apply(c: &Client, repo: &Path, follow: &[(String, String)
         let hs: Vec<_> = nodes.iter().map(|n| {
             let (pushes, bundles) = (&pushes, &bundles);
             let tx = tx.clone();
-            (n, s.spawn(move || push_to(c, n, pushes, bundles, &mut |n, l| { let _ = tx.send((n.to_string(), l.to_string())); })))
+            (n, s.spawn(move || push_to(c, n, pushes, bundles, auto.map(|a| a.refused), &mut |n, l| { let _ = tx.send((n.to_string(), l.to_string())); })))
         }).collect();
         drop(tx);
         for (n, l) in rx {
@@ -815,16 +899,17 @@ pub(super) fn push_and_apply(c: &Client, repo: &Path, follow: &[(String, String)
     // box's deployment-build room until its node answers: the prebuild is charged and queues like
     // any build ([`crate::orch::roll::deploy_build_room`]), on the jobs of its grant
     let words = |build: &str| format!("apply{revs} build={build} restart={restart}{}{extra}", if prewarm { " prewarm=on" } else { "" });
+    let makepad_target = pushes.iter().find(|p| p.repo == "makepad").map(|p| p.sha.as_str());
     let answers = std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
         let hs: Vec<_> = ready.into_iter().map(|n| {
-            let (words, tx) = (&words, tx.clone());
-            (n, s.spawn(move || {
+            let (words, tx, pushes) = (&words, tx.clone(), &pushes);
+            (n, s.spawn(move || -> Result<Vec<String>, String> {
                 let mut waits = |l: &str| { let _ = tx.send((String::new(), format!("{n}: {l}"))); };
                 let room = match build {
-                    "on" => match room_for {
-                        Some(f) => f(n, &mut waits)?,
-                        None => crate::orch::roll::deploy_build_room(repo, n, &mut waits)?.map_or(RoomNow::Waits, RoomNow::Built),
+                    "on" => match auto {
+                        Some(a) => (a.room)(n, &mut waits)?,
+                        None => crate::orch::roll::deploy_build_room(repo, n, &mut waits, &|| false)?.map_or(RoomNow::Waits, RoomNow::Built),
                     },
                     _ => RoomNow::Tree,
                 };
@@ -841,9 +926,20 @@ pub(super) fn push_and_apply(c: &Client, repo: &Path, follow: &[(String, String)
                 let _ = ask(c, n, "disk", &format!("series-keep {}", if keep.is_empty() { "-".to_string() } else { keep.join(",") }));
                 let order = sign::sign(&words)?;
                 let answer = ask(c, n, "sync", &format!("apply {order}"))?;
-                let Some(repoint) = answer.iter().find_map(|l| retired_refusal(repo, l)) else { return Ok(answer) };
-                let order = sign::sign(&format!("{words} repoint={repoint}"))?;
-                ask(c, n, "sync", &format!("apply {order}"))
+                let repoint = makepad_target.and_then(|target| answer.iter().find_map(|l| {
+                    retired_refusal(repo, l, target, || ask(c, n, "sync", "status").ok()?.into_iter().next())
+                }));
+                let answer = if let Some(repoint) = repoint {
+                    let order = sign::sign(&format!("{words} repoint={repoint}"))?;
+                    ask(c, n, "sync", &format!("apply {order}"))?
+                } else { answer };
+                if let Some(a) = auto {
+                    let target = |name: &str| pushes.iter().find(|p| p.repo == name).map(|p| p.sha.as_str());
+                    if let Some(r) = answer.iter().find_map(|l| RefusedMove::read(l, target, || ask(c, n, "sync", "status").ok()?.into_iter().next())) {
+                        a.refused.remember(n, r);
+                    }
+                }
+                Ok(answer)
             }))
         }).collect();
         drop(tx);
@@ -951,7 +1047,7 @@ fn sync_push(c: &Client, args: &[&str]) -> i32 {
         let hs: Vec<_> = nodes.iter().map(|n| {
             let (pushes, bundles, n2) = (pushes.clone(), bundles.clone(), n.clone());
             let c = c.clone();
-            (n.clone(), s.spawn(move || push_to(&c, &n2, &pushes, &bundles, &mut |n, l| out(n, l))))
+            (n.clone(), s.spawn(move || push_to(&c, &n2, &pushes, &bundles, None, &mut |n, l| out(n, l))))
         }).collect();
         hs.into_iter().map(|(n, h)| (n, h.join().unwrap_or_else(|_| Err("panicked".into())))).collect()
     });
@@ -1132,6 +1228,7 @@ pub fn main(args: &[&str]) -> Option<i32> {
         }
     };
     Some(match (verb, &args[1..]) {
+        ("autosync", ["holds"]) => out("master", ask_local(&c, "autosync", "holds")),
         ("sync", ["status", rest @ ..]) => {
             let ns = if rest.is_empty() { nodes(&c, "all") } else { Ok(rest.iter().map(|s| s.to_string()).collect()) };
             match ns {
@@ -1318,10 +1415,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn unchanged_refusals_do_not_request_another_automatic_build() {
+        let (from, to) = ("a".repeat(40), "b".repeat(40));
+        let status = |base: &str| format!(r#"{{"repos":{{"tools":{{"checkout":"{base}","refs":[]}}}}}}"#);
+        let line = format!(r#"{{"err":"sync: apply refused: tools {} -> {} is not a fast-forward"}}"#, &from[..10], &to[..10]);
+        let read = |s: &str| super::RefusedMove::read(s, |r| (r == "tools").then_some(to.as_str()), || Some(status(&from)));
+        for other in [r#"{"err":"waits: timed work"}"#, r#"{"err":"an apply is running on this node"}"#, "no status", &line.replace("tools", "other")] {
+            assert!(read(other).is_none());
+        }
+        let push = |repo: &str, sha: &str| super::Push { repo: repo.into(), sha: sha.into(), branch: "main".into(), dir: Default::default() };
+        let mut tips = [push("makepad", &"c".repeat(40)), push("tools", &to)];
+        let refused = super::Refusals::default();
+        assert_eq!(refused.check("worker", &tips, &status(&from)), None);
+        refused.remember("worker", read(&line).unwrap());
+        for tip in ['d', 'e'] {
+            tips[0].sha = tip.to_string().repeat(40);
+            assert!(refused.check("worker", &tips, &status(&from)).unwrap().contains("tools"));
+            assert_eq!(refused.check("other", &tips, &status(&from)), None);
+        }
+        let mut holds = std::collections::BTreeMap::new();
+        let deployed = std::collections::BTreeMap::from([("worker".to_string(), from.clone())]);
+        let behind = ["worker".into()];
+        refused.holds(&behind, &[], &deployed, &mut holds);
+        assert!(holds.is_empty(), "a pin takes precedence");
+        assert!(refused.contains("worker"), "a pin does not repair the refused history");
+        let room = crate::orch::roll::deploy_build_room(std::path::Path::new("."), "worker",
+            &mut |_| panic!("no reservation for a refused tree"), &|| refused.contains("worker"));
+        assert!(room.unwrap().is_none());
+        refused.holds(&behind, &behind, &deployed, &mut holds);
+        assert!(holds["worker"].contains("Lease work remains available"));
+        let moved = format!("{}{}", &from[..10], "f".repeat(30));
+        assert_eq!(refused.check("worker", &tips, &status(&moved)), None, "repair, even with a shared prefix");
+        refused.remember("worker", read(&line).unwrap());
+        tips[1].sha = format!("{}{}", &to[..10], "f".repeat(30));
+        assert_eq!(refused.check("worker", &tips, &status(&from)), None, "new target");
+        tips[1].sha = to.clone();
+        refused.remember("worker", read(&line).unwrap());
+        refused.holds(&[], &[], &deployed, &mut holds);
+        assert!(!refused.contains("worker"), "caught up or no longer followed");
+        refused.remember("worker", read(&line).unwrap());
+        refused.holds(&behind, &behind, &Default::default(), &mut holds);
+        assert_eq!(refused.check("worker", &tips, &status(&from)), None, "reconnected");
+    }
+
     /// The bases a node reports are checked in-process: which ones this repo has, and whether one
     /// holds the pushed commit; asking again (the next node, the next push) reads nothing.
     #[test]
-    fn node_bases_are_checked_without_git() {
+    fn node_bases_and_retired_refusals_are_checked_without_git() {
         let d = std::env::temp_dir().join(format!("devhub-sync-bases-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -1336,6 +1477,7 @@ mod tests {
         g(&["checkout", "-q", "-b", "side", &one]);
         g(&["commit", "-q", "--allow-empty", "-m", "s"]);
         let side = g(&["rev-parse", "HEAD"]);
+        g(&["branch", "work-old-test", &side]);
         let missing = "ab".repeat(20);
         let p = super::Push { repo: "makepad".into(), dir: d.clone(), branch: "work".into(), sha: two.clone() };
         let before = crate::git_exec::on_this_thread();
@@ -1344,6 +1486,25 @@ mod tests {
             assert_eq!(super::bases_for(&p, &[side.clone(), one.clone(), missing.clone()]).unwrap(), (vec![side.clone(), one.clone()], false));
             assert_eq!(super::bases_for(&p, std::slice::from_ref(&two)).unwrap(), (vec![two.clone()], true));
         }
+        let refused = |from: &str, to: &str| format!(r#"{{"err":"sync: apply refused: makepad {from} -> {to} is not a fast-forward"}}"#);
+        let status = |checkout: &str, synced: Option<&str>| {
+            let refs = synced.map(|s| format!(r#"{{"ref":"refs/devhub/synced","sha":"{s}"}}"#)).unwrap_or_default();
+            format!(r#"{{"repos":{{"makepad":{{"checkout":"{checkout}","refs":[{refs}]}}}}}}"#)
+        };
+        let retry = |line: &str, checkout: &str, synced: Option<&str>| {
+            super::retired_refusal(&d, line, &three, || Some(status(checkout, synced)))
+        };
+        let retired = refused(&side[..10], &three[..10]);
+        assert_eq!(retry(&retired, &two, Some(&side)), Some("makepad"), "the node checks its synced base before its checkout");
+        assert_eq!(retry(&retired, &side, None), Some("makepad"), "no synced ref: the initial checkout");
+        assert_eq!(retry(&refused(&one, &three), &one, None), Some("makepad"), "full ids and a retired ancestor");
+        assert_eq!(retry(&retired, &side, Some(&two)), None, "the synced base changed");
+        assert_eq!(retry(&refused(&two[..10], &three[..10]), &two, None), None, "a genuine non-retired refusal");
+        let collision = format!("{}{}", &side[..10], "f".repeat(30));
+        assert_eq!(retry(&retired, &collision, Some(&side)), None, "two bases share the displayed id");
+        assert_eq!(retry(&refused(&side[..10], &two[..10]), &side, None), None, "a different target");
+        assert_eq!(retry(&retired.replace("makepad", "commercial"), &side, None), None, "a different repository");
+        assert_eq!(super::retired_refusal(&d, &retired, &three, || None), None, "unavailable node status");
         assert_eq!(crate::git_exec::on_this_thread(), before, "a node's bases spawned git");
         let _ = std::fs::remove_dir_all(&d);
     }

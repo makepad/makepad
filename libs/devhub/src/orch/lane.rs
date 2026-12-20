@@ -2327,36 +2327,41 @@ struct Offer {
     row: String,
 }
 
-/// What retiring the offered lanes would do (`offers`: the master's `lane offers` answer; `nodes`:
-/// each node's `lane-dirs` answer, its lanes' dir bytes): read here, in the CLI's process, 4 lanes
-/// at a time: which retire and the disk they free (the Mac's worktrees, the nodes' dirs), and which
-/// refuse, by reason. Retires nothing.
-pub fn check_offers(offers: &makepad_strict_json::Value, nodes: &[(String, Result<makepad_strict_json::Value, String>)]) -> String {
+/// The CLI reads each worktree once. A quick check skips disk accounting
+/// entirely. The full report overlaps those walks with the node inventories.
+pub(super) fn check_offers(offers: &makepad_strict_json::Value, sizes: bool, nodes: impl FnOnce() -> Vec<(String, Result<makepad_strict_json::Value, String>)>) -> String {
     let list = offers.get("lanes").and_then(|l| l.as_arr()).unwrap_or(&[]);
     let s = |v: &makepad_strict_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let todo: Vec<(String, String, String, String)> = list.iter().map(|v| (s(v, "name"), s(v, "path"), s(v, "refused_class"), s(v, "refused"))).collect();
+    let todo: Vec<_> = list.iter().map(|v| (s(v, "name"), s(v, "path"))).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    // (index, the refusal's class: empty when it retires, the worktree's bytes)
-    let done: Mutex<Vec<(usize, String, u64)>> = Mutex::new(Vec::new());
+    let done = Mutex::new(Vec::new());
     std::thread::scope(|sc| {
         for _ in 0..4 {
             sc.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some((_, path, class, _)) = todo.get(i) else { break };
-                let path = Path::new(path);
-                // its slots first, as `lane retire` checks them ([`super::slot::check_clean`]): two
-                // lanes counted as retiring cleanly were refused for their slots' changes (11-25)
-                let class = super::slot::offer_refusal(&list[i]).map(|_| SLOT_REFUSAL.to_string())
-                    .or_else(|| dirty_refusal(path).map(|(c, _)| c.to_string())).unwrap_or_else(|| class.clone());
-                done.lock().unwrap().push((i, class, tree_bytes(path)));
+                let Some((_, path)) = todo.get(i) else { break };
+                let offer = &list[i];
+                let refusal = s(offer, "refused_class");
+                let class = if !refusal.is_empty() {
+                    refusal
+                } else if !s(offer, "held").is_empty() {
+                    "branch held".to_string()
+                } else if super::slot::offer_refusal(offer).is_some() {
+                    SLOT_REFUSAL.to_string()
+                } else {
+                    dirty_refusal(Path::new(path)).map(|(c, _)| c.to_string()).unwrap_or_default()
+                };
+                let bytes = if sizes { tree_bytes(Path::new(path)) } else { 0 };
+                done.lock().unwrap().push((i, class, bytes));
             });
         }
     });
     let mut done = done.into_inner().unwrap();
     done.sort_by_key(|d| d.0);
+    let nodes = if sizes && !todo.is_empty() { nodes() } else { Vec::new() };
     let mut node_bytes: HashMap<String, u64> = HashMap::new();
     let mut unread = Vec::new();
-    for (node, r) in nodes {
+    for (node, r) in &nodes {
         match r.as_ref().map(|v| v.get("lanes")) {
             Ok(Some(makepad_strict_json::Value::Obj(pairs))) => for (lane, b) in pairs { *node_bytes.entry(lane.clone()).or_default() += b.as_u64().unwrap_or(0); },
             Ok(_) => unread.push(format!("{node} (no lane sizes: an older hub)")),
@@ -2372,6 +2377,13 @@ pub fn check_offers(offers: &makepad_strict_json::Value, nodes: &[(String, Resul
         e.2 += node_bytes.get(&todo[*i].0).copied().unwrap_or(0);
     }
     let mut out = format!("{} lane(s) offered for retirement (nothing retired)\n", todo.len());
+    if !sizes {
+        for (class, (names, ..)) in &by {
+            let what = if class.is_empty() { "clean candidates" } else { class };
+            out.push_str(&format!("{what} ({})  {}\n", names.len(), names.join(", ")));
+        }
+        return out;
+    }
     out.push_str(&format!("{:<34} {:>6} {:>10} {:>10}\n", "", "lanes", "Mac", "nodes"));
     for (class, (names, mac, node)) in &by {
         let what = if class.is_empty() { "retire cleanly" } else { class };
@@ -3382,7 +3394,9 @@ mod tests {
         let lane = |name: &str, class: &str| format!("{{\"name\":\"{name}\",\"path\":{},\"branch\":\"rc-x\",\"cbranch\":\"\",\"held\":\"\",\"refused_class\":\"{class}\",\"refused\":\"{class}\"}}", json_str(&base.join(name).to_string_lossy()));
         let offers = makepad_strict_json::parse(format!("{{\"lanes\":[{},{},{}]}}", lane("clean", ""), lane("untracked", ""), lane("leased", "a lease of the lane is open")).as_bytes()).unwrap();
         let nodes = vec![("box-a".to_string(), Ok(makepad_strict_json::parse(br#"{"lanes":{"clean":1073741824,"other":5}}"#).unwrap())), ("box-b".to_string(), Err("link lost".to_string()))];
-        let out = check_offers(&offers, &nodes);
+        let quick = check_offers(&offers, false, || panic!("a quick check reads no node sizes"));
+        assert!(quick.contains("clean candidates (1)  clean") && quick.contains("uncommitted or untracked files (1)  untracked") && !quick.contains("GB"), "{quick}");
+        let out = check_offers(&offers, true, || nodes);
         assert!(out.starts_with("3 lane(s) offered for retirement (nothing retired)\n"), "{out}");
         let clean = out.lines().find(|l| l.starts_with("retire cleanly")).unwrap_or_default();
         assert!(clean.split_whitespace().nth(2) == Some("1") && clean.ends_with("1.0 GB"), "{out}");
@@ -3398,7 +3412,9 @@ mod tests {
         let slot = format!("{{\"lane\":\"slotted\",\"n\":2,\"path\":{},\"base\":{{\"makepad\":\"{head}\",\"commercial\":\"\"}},\"job\":\"\",\"made_ms\":1}}", json_str(&slots.join("2").to_string_lossy()));
         let row = format!("{},\"slots_dir\":{},\"slots\":[{slot}]}}", lane("slotted", "").strip_suffix('}').unwrap(), json_str(&slots.to_string_lossy()));
         let with = makepad_strict_json::parse(format!("{{\"lanes\":[{row}]}}").as_bytes()).unwrap();
-        let out = check_offers(&with, &[]);
+        let quick = check_offers(&with, false, Vec::new);
+        assert!(quick.contains(&format!("{SLOT_REFUSAL} (1)  slotted")), "{quick}");
+        let out = check_offers(&with, true, Vec::new);
         assert!(!out.contains("retire cleanly") && out.contains(&format!("{SLOT_REFUSAL}: slotted\n")), "{out}");
         let offer = &with.get("lanes").unwrap().as_arr().unwrap()[0];
         let refused = clean_offer_refusal(offer).unwrap_or_default();
@@ -3406,11 +3422,13 @@ mod tests {
         assert!(!refused.contains("from job") && !refused.contains("none recorded"), "an unlabeled slot omits the job clause: {refused}");
         assert!(refused.contains("devhub lane slot take slotted 2") && refused.contains("devhub lane slot drop slotted 2"), "both commands name the slot: {refused}");
         g(&slots.join("2"), &["checkout", "-q", "--", "a.txt"]);
-        assert!(check_offers(&with, &[]).lines().any(|l| l.starts_with("retire cleanly")), "a clean slot keeps it from nothing");
+        assert!(check_offers(&with, true, Vec::new).lines().any(|l| l.starts_with("retire cleanly")), "a clean slot keeps it from nothing");
         let list = offers.get("lanes").unwrap().as_arr().unwrap();
         assert_eq!(clean_offer_refusal(&list[0]), None, "a fresh clean branch changes nothing");
         assert!(clean_offer_refusal(&list[1]).unwrap().contains("notes.txt"), "untracked work keeps the lane");
         assert_eq!(clean_offer_refusal(&list[2]).as_deref(), Some("a lease of the lane is open"));
+        let hold = makepad_strict_json::parse(br#"{"lanes":[{"held":"timed work","name":"reserved"}]}"#).unwrap();
+        assert!(check_offers(&hold, false, Vec::new).contains("branch held (1)  reserved"));
         let held = makepad_strict_json::parse(br#"{"held":"timed work"}"#).unwrap();
         assert_eq!(clean_offer_refusal(&held).as_deref(), Some("its branch is held: timed work"));
 

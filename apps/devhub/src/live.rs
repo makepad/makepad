@@ -109,8 +109,6 @@ pub enum Watch {
     None,
     /// every JIT of this machine (a node's view)
     Local(Arc<Local>),
-    /// one JIT anywhere (the master's selection): (machine, pid, app, is this machine)
-    One(String, u32, String, bool),
 }
 
 pub struct Sampler {
@@ -134,35 +132,14 @@ fn trim<T>(q: &mut VecDeque<T>, at: impl Fn(&T) -> f64, now: f64) {
     }
 }
 
-/// How one JIT is asked.
-enum Link {
-    Direct(Client),
-    /// through the master's router: `machine:pid`
-    Routed(String),
-}
-
-impl Link {
-    fn ask(&self, line: &str) -> Result<Vec<String>, String> {
-        match self {
-            Link::Direct(c) => c.cmd(line).map(|l| l.flatten().filter(|l| !l.starts_with("{\"measured\"")).collect()).map_err(|e| e.to_string()),
-            Link::Routed(target) => {
-                let c = Client::new(LinkTarget::Unix(makepad_devhub::proto::control_socket()), "devhub-live");
-                let mut out = Vec::new();
-                makepad_remote::hub::ask(&c, target, "cmd", "", line, &mut |l| {
-                    if !l.starts_with("{\"measured\"") {
-                        out.push(l.to_string());
-                    }
-                    true
-                })?;
-                Ok(out)
-            }
-        }
-    }
+/// One JIT asked `line` on its own socket: its answer lines (its timing line left out).
+fn ask(c: &Client, line: &str) -> Result<Vec<String>, String> {
+    c.cmd(line).map(|l| l.flatten().filter(|l| !l.starts_with("{\"measured\"")).collect()).map_err(|e| e.to_string())
 }
 
 struct Run {
     t0: Instant,
-    links: HashMap<u32, Link>,
+    links: HashMap<u32, Client>,
     meter: CpuMeter,
     last_proc: f64,
     last_gpu: f64,
@@ -209,11 +186,8 @@ impl Sampler {
     }
 
     pub fn set_watch(&self, watch: Watch) {
-        let same = matches!((&*self.watch.lock().unwrap(), &watch), (Watch::One(m, p, ..), Watch::One(m2, p2, ..)) if m == m2 && p == p2);
-        if !same {
-            *self.watch.lock().unwrap() = watch;
-            self.board.lock().unwrap().jits.clear();
-        }
+        *self.watch.lock().unwrap() = watch;
+        self.board.lock().unwrap().jits.clear();
     }
 }
 
@@ -225,7 +199,7 @@ impl Run {
     fn tick(&mut self, watch: &Watch, board: &Mutex<Board>) {
         let now = self.now();
         // which JITs: a local machine's list is reread every second
-        let wanted: Option<Vec<(u32, String, u64, Link)>> = match watch {
+        let wanted: Option<Vec<(u32, String, u64, Client)>> = match watch {
             Watch::None => Some(Vec::new()),
             Watch::Local(local) if now - self.last_list >= LIST_S => {
                 self.last_list = now;
@@ -237,26 +211,12 @@ impl Run {
                         .map(|j| {
                             let c = Client::new(LinkTarget::Unix(j.socket.clone().into()), "devhub-live");
                             c.set_timeout(Some(Duration::from_millis(500)));
-                            (j.pid, j.app.clone(), j.started_ms, Link::Direct(c))
+                            (j.pid, j.app.clone(), j.started_ms, c)
                         })
                         .collect(),
                 )
             }
-            Watch::One(machine, pid, app, local) if !self.links.contains_key(pid) => {
-                let link = if *local {
-                    match Client::connect(&pid.to_string()) {
-                        Ok(c) => {
-                            c.set_timeout(Some(Duration::from_millis(500)));
-                            Link::Direct(c)
-                        }
-                        Err(_) => Link::Routed(format!("{machine}:{pid}")),
-                    }
-                } else {
-                    Link::Routed(format!("{machine}:{pid}"))
-                };
-                Some(vec![(*pid, app.clone(), 0, link)])
-            }
-            _ => None,
+            Watch::Local(_) => None,
         };
         if let Some(wanted) = wanted {
             let mut b = board.lock().unwrap();
@@ -268,7 +228,7 @@ impl Run {
                 }
                 self.links.entry(pid).or_insert(link);
             }
-            b.local_machine = matches!(watch, Watch::Local(_)) || matches!(watch, Watch::One(.., true));
+            b.local_machine = matches!(watch, Watch::Local(_));
         }
         // the JITs' counters and frames (outside the board lock: an answer can take a while)
         let asks: Vec<(u32, Option<u64>)> = board.lock().unwrap().jits.iter().map(|j| (j.pid, j.cursor)).collect();
@@ -278,7 +238,7 @@ impl Run {
                 Some(c) => format!("live after={c}"),
                 None => "live".to_string(),
             };
-            let answer = link.ask(&line);
+            let answer = ask(link, &line);
             let at = self.now();
             let mut b = board.lock().unwrap();
             let Some(j) = b.jits.iter_mut().find(|j| j.pid == pid) else { continue };
@@ -297,7 +257,7 @@ impl Run {
                         });
                     }
                 },
-                // a routed link is made per ask; a direct one reconnects by itself
+                // (the link reconnects by itself)
                 Err(e) => j.err = Some(e),
             }
         }

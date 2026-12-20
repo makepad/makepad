@@ -620,15 +620,18 @@ fn prepare_merge(dir: &Path, base: &str, sha: &str) -> Result<Merge, Vec<String>
     args.extend([base, sha]);
     let (ok, out) = git(dir, &args);
     let mut lines = out.lines();
-    let tree = lines.next().unwrap_or("").to_string();
+    let mut tree = lines.next().unwrap_or("").to_string();
     let conflicts: Vec<String> = lines.filter(|l| !l.is_empty()).map(str::to_string).collect();
-    if tree.len() != 40 || !ok {
+    if tree.len() != 40 || (!ok && conflicts.is_empty()) {
         return Err(if conflicts.is_empty() { vec![format!("merge-tree failed ({base:.10} + {sha:.10})")] } else { conflicts });
+    }
+    let (Some(b), Some(s)) = (crate::gitread::rev(dir, base), crate::gitread::rev(dir, sha)) else { return Err(vec![format!("merge-tree: cannot read {base:.10} or {sha:.10}")]) };
+    if !ok {
+        tree = crate::item_merge::resolve_tree_conflicts(dir, &b, &s, retired.as_deref(), &tree, &conflicts)?;
     }
     // a textual merge keeps both sides' additions of one key: valid git, and a manifest cargo
     // then refuses in every build of the workspace (a dependency declared twice in a commercial
     // crate, 11-15). Checked before any ref moves, as the merge bot checks its merges.
-    let (Some(b), Some(s)) = (crate::gitread::rev(dir, base), crate::gitread::rev(dir, sha)) else { return Err(vec![format!("merge-tree: cannot read {base:.10} or {sha:.10}")]) };
     let broken = crate::gitread::broken_manifests(dir, &b, &s, &tree).map_err(|e| vec![format!("the merged manifests: {e}")])?;
     if !broken.is_empty() { return Err(broken); }
     Ok(Merge { base: base.into(), sha: sha.into(), tree, retired: retired.is_some(), unchanged })
@@ -2248,6 +2251,140 @@ mod tests {
         assert_eq!(git(&d, &["rev-parse", &format!("{m}^1")]).1, w);
         assert!(is_ancestor(&d, &rev(&d, "x").unwrap(), &m));
         assert_eq!(merge_onto(&d, &w, &rev(&d, "y").unwrap(), "m"), Err(vec!["a".to_string()]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn structural_merge_changes_only_git_conflicts() {
+        let d = std::env::temp_dir().join(format!("devhub-land-items-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| {
+            let (ok, out) = git(&d, args);
+            assert!(ok, "git {args:?}: {out}");
+            out
+        };
+        g(&["init", "-q", "-b", "work"]);
+        g(&["config", "user.email", "t@example.com"]);
+        g(&["config", "user.name", "t"]);
+        let files = [
+            ("src/end.rs", ["fn old() {}\n", "fn old() {}\nfn a() {}\n", "fn old() {}\nfn b() {}\n",
+                "fn old() {}\nfn a() {}\n\nfn b() {}\n"]),
+            ("src/adjacent.rs", ["fn a() {}\nfn b() {}\n\nfn keep( )  {}\n", "fn a() { f(); }\nfn b() {}\n\nfn keep( )  {}\n",
+                "fn a() {}\nfn b() { g(); }\n\nfn keep( )  {}\n", "fn a() { f(); }\nfn b() { g(); }\n\nfn keep( )  {}\n"]),
+            ("src/methods.rs", ["impl Foo {\n}\n", "impl Foo {\n    fn a() {}\n}\n", "impl Foo {\n    fn b() {}\n}\n",
+                "impl Foo {\n    fn a() {}\n\n    fn b() {}\n}\n"]),
+            ("src/imports.rs", ["use a;\n", "use a;\nuse b;\nuse x;\n", "use a;\nuse b;\nuse y;\n",
+                "use a;\nuse b;\nuse x;\nuse y;\n"]),
+            ("src/nested.rs", [
+                "#[cfg(test)]\nmod tests {\n    /* /* { */ */ fn a<'a>() {}\n    fn b() {}\n}\n",
+                "#[cfg(test)]\nmod tests {\n    /* /* { */ */ fn a<'a>() { let _ = r#\"fn fake() {\"#; }\n    fn b() {}\n}\n",
+                "#[cfg(test)]\nmod tests {\n    /* /* { */ */ fn a<'a>() {}\n    fn b() { run(); }\n}\n",
+                "#[cfg(test)]\nmod tests {\n    /* /* { */ */ fn a<'a>() { let _ = r#\"fn fake() {\"#; }\n    fn b() { run(); }\n}\n"]),
+            ("src/added.rs", ["", "fn a() {}\n", "fn b() {}\n", "fn a() {}\n\nfn b() {}\n"]),
+            ("Cargo.toml", ["[workspace]\nmembers = [\n]\n[workspace.dependencies]\n",
+                "[workspace]\nmembers = [\n    \"a\",\n]\n[workspace.dependencies]\na = '1'\n",
+                "[workspace]\nmembers = [\n    \"b\",\n]\n[workspace.dependencies]\nb = '2'\n",
+                "[workspace]\nmembers = [\n    \"a\",\n    \"b\",\n]\n[workspace.dependencies]\na = '1'\nb = '2'\n"]),
+            ("libs/app_registry/apps.json", ["[\n]\n", "[\n  {\"id\":\"a\"}\n]\n", "[\n  {\"id\":\"b\"}\n]\n",
+                "[\n  {\n    \"id\": \"a\"\n  },\n  {\n    \"id\": \"b\"\n  }\n]\n"]),
+        ];
+        let snapshot = |side: usize| {
+            for (path, versions) in &files {
+                if versions[side].is_empty() { continue; }
+                let file = d.join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, versions[side]).unwrap();
+            }
+            // These names straddle src/ in Git tree order. Each branch edits one.
+            std::fs::write(d.join("src.rs"), if side == 1 { "left" } else { "old" }).unwrap();
+            std::fs::write(d.join("src0"), if side == 2 { "right" } else { "old" }).unwrap();
+            g(&["add", "."]);
+            g(&["update-index", "--chmod=+x", "src/end.rs"]);
+            g(&["commit", "-qm", "snapshot"]);
+            rev(&d, "HEAD").unwrap()
+        };
+        let base = snapshot(0);
+        let ours = snapshot(1);
+        g(&["checkout", "-q", "-f", "-b", "lane", &base]);
+        let theirs = snapshot(2);
+        let (ok, raw) = git(&d, &["merge-tree", "--write-tree", "--name-only", "--no-messages", &ours, &theirs]);
+        assert!(!ok);
+        let mut lines = raw.lines();
+        let tree = lines.next().unwrap();
+        let conflicts = lines.map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(conflicts.len(), files.len(), "{raw}");
+        for (path, _) in &files { assert!(conflicts.iter().any(|p| p == path), "{path}: {raw}"); }
+        let prepared = prepare_merge(&d, "work", "lane").unwrap();
+        let spawned = crate::git_exec::on_this_thread();
+        let explicit = crate::item_merge::resolve_tree_conflicts(&d, &ours, &theirs, Some(&base), tree, &conflicts).unwrap();
+        assert_eq!(crate::git_exec::on_this_thread(), spawned);
+        assert_eq!(explicit, prepared.tree);
+        let m = merge_onto(&d, &ours, &theirs, "merge").unwrap();
+        assert_eq!(crate::gitread::commit_parts(&d, &m).unwrap(), (explicit, vec![ours.clone(), theirs.clone()]));
+        let paths: Vec<_> = files.iter().map(|(p, _)| *p).collect();
+        let ids = crate::gitread::entries_at(&d, &m, &paths).unwrap();
+        for ((path, versions), id) in files.iter().zip(ids) {
+            let bytes = crate::gitread::blob(&d, &id).unwrap();
+            assert_eq!(String::from_utf8(bytes).unwrap(), versions[3], "{path}");
+        }
+        assert!(g(&["ls-tree", &m, "src/end.rs"]).starts_with("100755 blob"));
+        assert_eq!(g(&["show", &format!("{m}:src.rs")]), "left");
+        assert_eq!(g(&["show", &format!("{m}:src0")]), "right");
+        assert!(strays(&d, &m, &ours, &theirs).unwrap().is_empty());
+        assert!(merges_checked(&d, "work", &m, "lane").unwrap().is_empty());
+        assert_eq!(rev(&d, "HEAD").unwrap(), theirs);
+        g(&["fsck", "--full", &m]);
+        let reverse = g(&["commit-tree", tree, "-p", &theirs, "-p", &ours, "-m", "other merge"]);
+        let why = crate::item_merge::resolve_tree_conflicts(&d, &m, &reverse, None, tree, &conflicts).unwrap_err();
+        assert!(why.iter().all(|l| l.contains("no unique merge base")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn structural_conflicts_name_only_unresolved_paths() {
+        let d = std::env::temp_dir().join(format!("devhub-land-reject-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| assert!(git(&d, args).0, "git {args:?}");
+        g(&["init", "-q", "-b", "work"]);
+        g(&["config", "user.email", "t@example.com"]);
+        g(&["config", "user.name", "t"]);
+        let snapshot = |side: usize| {
+            for (name, versions) in [
+                ("ok.rs", ["fn x() {}", "fn x() {}\nfn a() {}", "fn x() {}\nfn b() {}"]),
+                ("same.rs", ["fn f() {}", "fn f() { a(); }", "fn f() { b(); }"]),
+                ("layout.rs", ["#[repr(C)] struct C;", "#[repr(C)] struct C(u8);", "#[repr(C)] struct C(u16);"]),
+                ("deleted.rs", ["fn f() {}\nfn g() {}", "fn g() {}", "fn f() { b(); }\nfn g() {}"]),
+                ("Cargo.toml", ["[dependencies]\n", "[dependencies]\na = '1'\n", "[dependencies]\na = '2'\n"]),
+                ("binary.rs", ["a\0", "b\0", "c\0"]),
+                ("mode.rs", ["fn old() {}", "fn a() {}", "fn b() {}"]),
+            ] {
+                std::fs::write(d.join(name), versions[side]).unwrap();
+            }
+            if side != 2 { std::fs::write(d.join("gone.rs"), ["fn x() {}", "fn x() { run(); }"][side]).unwrap(); }
+            else { std::fs::remove_file(d.join("gone.rs")).unwrap(); }
+            std::fs::write(d.join("encoding.rs"), [0xff, side as u8 + b'a']).unwrap();
+            g(&["add", "."]);
+            if side == 1 { g(&["update-index", "--chmod=+x", "mode.rs"]); }
+            g(&["commit", "-qm", "snapshot"]);
+            rev(&d, "HEAD").unwrap()
+        };
+        let base = snapshot(0);
+        let ours = snapshot(1);
+        g(&["checkout", "-q", "-f", "-b", "lane", &base]);
+        let theirs = snapshot(2);
+        let why = merge_onto(&d, &ours, &theirs, "merge").unwrap_err();
+        assert_eq!(why, [
+            "Cargo.toml (key conflict: [dependencies] a)",
+            "binary.rs (binary blob)",
+            "deleted.rs (item conflict: fn f)",
+            "encoding.rs (non-UTF-8 blob)",
+            "gone.rs (missing or deleted on one side)",
+            "layout.rs (item conflict: struct C)",
+            "mode.rs (file type or mode conflict)",
+            "same.rs (item conflict: fn f)",
+        ]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

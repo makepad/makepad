@@ -5,7 +5,7 @@
 
 use crate::live::{Frame, WINDOW_S};
 use makepad_shell_kit::ui::{rect, HAlign, ShellDraw};
-use makepad_shell_kit::{alpha, ShellTokens};
+use makepad_shell_kit::{alpha, ShellTokens, StatusColors};
 use makepad_widgets::*;
 
 use makepad_shell_kit::graph::{self as shell_graph, DrawShellTrace, Span};
@@ -24,9 +24,8 @@ pub struct Palette {
     pub tier: Vec4f,
     pub cpu: Vec4f,
     pub frame: Vec4f,
-    pub warn: Vec4f,
-    pub err: Vec4f,
-    pub ok: Vec4f,
+    pub status: StatusColors,
+    pub status_text: StatusColors,
 }
 
 fn mix(a: Vec4f, b: Vec4f, t: f32) -> Vec4f {
@@ -37,19 +36,20 @@ impl Palette {
     pub fn new(tok: &ShellTokens) -> Palette {
         let fg = alpha(tok.popups.text, 1.0);
         let bg = alpha(tok.popups.background, 1.0);
+        let dark = tok.is_dark > 0.5;
+        let status = tok.status_colors();
         Palette {
             fg,
-            secondary: mix(bg, fg, 0.78),
-            tertiary: mix(bg, fg, 0.56),
-            well: alpha(fg, 0.05),
-            rule: alpha(fg, 0.10),
+            secondary: mix(bg, fg, 0.84),
+            tertiary: mix(bg, fg, 0.74),
+            well: if dark { alpha(fg, 0.03) } else { Vec4f::from_u32(0xffffff80) },
+            rule: alpha(fg, 0.16),
             accent: alpha(tok.bar.active, 1.0),
-            tier: Vec4f { x: 0.74, y: 0.56, z: 1.0, w: 1.0 },
-            cpu: Vec4f { x: 0.40, y: 0.78, z: 0.98, w: 1.0 },
-            frame: Vec4f { x: 0.45, y: 0.85, z: 0.55, w: 1.0 },
-            warn: Vec4f { x: 1.0, y: 0.76, z: 0.34, w: 1.0 },
-            err: Vec4f { x: 1.0, y: 0.45, z: 0.40, w: 1.0 },
-            ok: Vec4f { x: 0.45, y: 0.85, z: 0.5, w: 1.0 },
+            tier: Vec4f::from_u32(if dark { 0xbd8fffff } else { 0x7340b1ff }),
+            cpu: status.req,
+            frame: status.ok,
+            status,
+            status_text: tok.status_text(),
         }
     }
 }
@@ -66,13 +66,13 @@ fn x_of(plot: Rect, at: f64, now: f64) -> f64 {
 pub fn well(d: &mut ShellDraw, cx: &mut Cx2d, tok: &ShellTokens, p: &Palette, r: Rect, label: &str, value: &str, value_color: Vec4f, legend: &[(Vec4f, &str)], note: Option<(&str, Vec4f)>) -> Rect {
     d.bordered(cx, r, p.well, p.rule, p.rule, 0.0, 1.0);
     let head = rect(r.pos.x + 8.0, r.pos.y + 5.0, r.size.x - 16.0, 16.0);
-    let vw = d.measure(cx, true, tok.font.body_small, value);
+    let vw = d.mono_measure(cx, true, tok.font.body_small, value);
     d.label_elided(cx, rect(head.pos.x, head.pos.y, (head.size.x - vw - 6.0).max(0.0), head.size.y), false, tok.font.caption, p.secondary, HAlign::Left, label);
-    d.label(cx, head, true, tok.font.body_small, value_color, HAlign::Right, value);
+    d.mono_label(cx, head, true, tok.font.body_small, value_color, HAlign::Right, value);
     let foot = rect(r.pos.x + 8.0, r.pos.y + r.size.y - 16.0, r.size.x - 16.0, 13.0);
     let small = tok.font.caption * 0.9;
     // the note keeps its width; the legend is elided into what is left
-    let nw = note.map_or(0.0, |(t, _)| d.measure(cx, false, small, t) + 8.0);
+    let nw = note.map_or(0.0, |(t, _)| d.mono_measure(cx, false, small, t) + 8.0);
     let end = foot.pos.x + foot.size.x - nw;
     let mut x = foot.pos.x;
     for (c, t) in legend {
@@ -85,7 +85,7 @@ pub fn well(d: &mut ShellDraw, cx: &mut Cx2d, tok: &ShellTokens, p: &Palette, r:
         x += 9.0 + tw + 10.0;
     }
     if let Some((t, c)) = note {
-        d.label(cx, foot, false, small, c, HAlign::Right, t);
+        d.mono_label(cx, foot, false, small, c, HAlign::Right, t);
     }
     rect(r.pos.x + 1.0, r.pos.y + 24.0, r.size.x - 2.0, r.size.y - 24.0 - 19.0)
 }
@@ -146,7 +146,7 @@ pub fn frame_bars(d: &mut ShellDraw, cx: &mut Cx2d, tok: &ShellTokens, p: &Palet
             continue;
         }
         let x = plot.pos.x + i as f64;
-        let color = if *iv > budget * 3.0 { p.err } else if *iv > budget * 1.5 { p.warn } else { p.frame };
+        let color = if *iv > budget * 3.0 { p.status.err } else if *iv > budget * 1.5 { p.status.warn } else { p.frame };
         let yi = y_of(*iv);
         d.solid(cx, rect(x, yi, 1.0, bottom - yi), alpha(color, 0.30));
         let yw = y_of(*work);
@@ -159,10 +159,48 @@ pub fn frame_bars(d: &mut ShellDraw, cx: &mut Cx2d, tok: &ShellTokens, p: &Palet
         d.solid(cx, rect(x, gy, 3.0f64.min(plot.pos.x + plot.size.x - x), 1.0), alpha(p.fg, 0.30));
         x += 6.0;
     }
-    d.label(cx, rect(plot.pos.x + 3.0, gy - 11.0, 40.0, 10.0), false, tok.font.caption * 0.85, p.tertiary, HAlign::Left, &format!("{:.1}", budget));
+    d.mono_label(cx, rect(plot.pos.x + 3.0, gy - 11.0, 40.0, 10.0), false, tok.font.caption * 0.85, p.tertiary, HAlign::Left, &format!("{:.1}", budget));
 }
 
 /// A quiet note in the middle of a plot (nothing recorded yet).
 pub fn note(d: &mut ShellDraw, cx: &mut Cx2d, tok: &ShellTokens, p: &Palette, plot: Rect, s: &str) {
     d.label_elided(cx, plot, false, tok.font.caption, p.tertiary, HAlign::Center, s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_widgets::theme_tokens::{over, reads_on, LEGIBLE, READABLE};
+
+    #[test]
+    fn status_markers_and_labels_read_on_cards_and_graphs() {
+        for (dark, background, opacity, foreground) in [
+            (false, 0xf5f5f7ff, 0.92, 0x1d1d1fff),
+            (true, 0x1e1e22ff, 0.90, 0xf5f5f7ff),
+            (false, 0xf3f3f3ff, 0.94, 0x1a1a1aff),
+            (true, 0x202020ff, 0.94, 0xffffffff),
+            (false, 0xd4d0c8ff, 1.0, 0x000000ff),
+            (true, 0x1a1b26ff, 1.0, 0xa9b1d6ff),
+        ] {
+            let mut tok = ShellTokens::default();
+            tok.is_dark = if dark { 1.0 } else { 0.0 };
+            tok.popups.background = Vec4f::from_u32(background);
+            tok.popups.background_alpha = opacity;
+            tok.popups.text = Vec4f::from_u32(foreground);
+            let p = Palette::new(&tok);
+            let ink = p.status_text;
+            // The least favourable wallpaper under each translucent popup.
+            let card = over(if dark { 0xffffffff } else { 0x000000ff }, tok.popups.bg().to_u32());
+            for ground in [card, over(card, p.well.to_u32())] {
+                for marker in [p.status.ok, p.status.warn, p.status.err, p.status.req] {
+                    let ratio = reads_on(ground, marker.to_u32());
+                    assert!(ratio >= LEGIBLE, "{marker:?} on {ground:08x} reads at {ratio:.2}");
+                }
+                for text in [ink.ok, ink.warn, ink.err, ink.req, p.secondary, p.tertiary] {
+                    let ratio = reads_on(ground, text.to_u32());
+                    assert!(ratio >= READABLE, "{text:?} on {ground:08x} reads at {ratio:.2}");
+                }
+            }
+        }
+    }
 }

@@ -1,14 +1,12 @@
 //! The task-manager view: a machine's header (name, LAN address, CPU / RAM / GPU as live graphs,
 //! its dev switch and leases) and a card per running JIT (state, uptime, fps, memory, its
 //! builds so far, and live graphs of its compiles per second by tier, its frame times against
-//! the display's budget and its CPU). The node's tray dropdown is this view; the master's panel
-//! draws the same card for the selected JIT ([`jit_card`]).
+//! the display's budget and its CPU). The node's tray dropdown is this view.
 
 use crate::graph::{self, Palette};
 use makepad_shell_kit::graph::DrawShellTrace;
 use crate::live::{Board, JitLive, MachineLive, WINDOW_S};
-use crate::view::dur;
-use makepad_shell_kit::ui::{contains, rect, DrawShellFill, HAlign, Ico, ShellDraw};
+use makepad_shell_kit::ui::{contains, inset, rect, DrawShellFill, HAlign, Ico, ShellDraw};
 use makepad_shell_kit::{alpha, CtrlState, ShellTokens};
 use makepad_widgets::*;
 use std::sync::{Arc, Mutex};
@@ -97,28 +95,41 @@ fn grid(x: f64, y: f64, w: f64, n: usize, cols: usize) -> (Vec<Rect>, f64) {
     (rects, y + rows as f64 * (WELL_H + GAP) - GAP)
 }
 
+/// `s` seconds as the view says them: `42s`, `3m07s`, `2h05m`, `1d04h`.
+fn dur(s: u64) -> String {
+    if s >= 86400 {
+        format!("{}d{:02}h", s / 86400, (s / 3600) % 24)
+    } else if s >= 3600 {
+        format!("{}h{:02}m", s / 3600, (s / 60) % 60)
+    } else if s >= 60 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{s}s")
+    }
+}
+
 /// The board's time now, a little behind the sampler so the newest sample is already in.
-pub fn view_now(board: &Board) -> f64 {
+fn view_now(board: &Board) -> f64 {
     board.t0.map_or(board.now, |t| t.elapsed().as_secs_f64() - 0.06)
 }
 
-/// One JIT's card in `r` (its width; the height it takes is returned). `cpu_text` stands in for
-/// the CPU graph where the OS numbers are another machine's (the master's routed view).
+/// One JIT's card in `r` (its width; the height it takes is returned).
 #[allow(clippy::too_many_arguments)]
-pub fn jit_card(d: &mut ShellDraw, g: &mut DrawShellTrace, cx: &mut Cx2d, tok: &ShellTokens, p: &Palette, r: Rect, j: &JitLive, now: f64, cpu_text: Option<&str>) -> f64 {
+fn jit_card(d: &mut ShellDraw, g: &mut DrawShellTrace, cx: &mut Cx2d, tok: &ShellTokens, p: &Palette, r: Rect, j: &JitLive, now: f64) -> f64 {
     let x = r.pos.x;
     let w = r.size.x;
     let mut y = r.pos.y;
     // name, pid, state
     let busy = j.busy(now);
-    let dot = if j.err.is_some() { p.warn } else if busy { p.accent } else { p.ok };
+    let dot = if j.err.is_some() { p.status.warn } else if busy { p.status.req } else { p.status.ok };
     d.solid(cx, rect(x, y + 7.0, 7.0, 7.0), dot);
     let name = j.app.trim_start_matches("makepad-app-");
     let nw = d.measure(cx, true, tok.font.body, name).min(w * 0.6);
     d.label_elided(cx, rect(x + 14.0, y, nw, 20.0), true, tok.font.body, p.fg, HAlign::Left, name);
-    d.label(cx, rect(x + 14.0 + nw + 8.0, y, 80.0, 20.0), false, tok.font.caption, p.tertiary, HAlign::Left, &format!("#{}", j.pid));
+    d.mono_label(cx, rect(x + 14.0 + nw + 8.0, y, 80.0, 20.0), false, tok.font.caption, p.tertiary, HAlign::Left, &format!("#{}", j.pid));
     let state = if j.err.is_some() { "no live data".to_string() } else { format!("{}{}", if busy { "busy" } else { "idle" }, if j.warm() { " \u{b7} warm" } else { " \u{b7} cold" }) };
-    d.label(cx, rect(x, y, w, 20.0), true, tok.font.caption, if busy { p.accent } else { p.secondary }, HAlign::Right, &state.to_uppercase());
+    let ink = if j.err.is_some() { p.status_text.warn } else if busy { p.status_text.req } else { p.secondary };
+    d.label(cx, rect(x, y, w, 20.0), true, tok.font.caption, ink, HAlign::Right, &state.to_uppercase());
     y += 22.0;
     // the facts line, wrapped
     let mut facts = Vec::new();
@@ -151,7 +162,7 @@ pub fn jit_card(d: &mut ShellDraw, g: &mut DrawShellTrace, cx: &mut Cx2d, tok: &
     if let Some(e) = &j.err {
         let lines = d.wrap(cx, false, tok.font.caption, e, w - 14.0, 2);
         for l in &lines {
-            d.label(cx, rect(x + 14.0, y, w - 14.0, 16.0), false, tok.font.caption, p.warn, HAlign::Left, l);
+            d.label(cx, rect(x + 14.0, y, w - 14.0, 16.0), false, tok.font.caption, p.status_text.warn, HAlign::Left, l);
             y += 16.0;
         }
         return y - r.pos.y;
@@ -178,10 +189,10 @@ pub fn jit_card(d: &mut ShellDraw, g: &mut DrawShellTrace, cx: &mut Cx2d, tok: &
         ("\u{2014}".to_string(), p.secondary)
     } else {
         let avg = recent.iter().sum::<f32>() / recent.len() as f32;
-        (format!("{avg:.1} ms"), if avg > budget * 1.5 { p.warn } else { p.fg })
+        (format!("{avg:.1} ms"), if avg > budget * 1.5 { p.status_text.warn } else { p.fg })
     };
     let worst_note = format!("worst {worst:.0} ms");
-    let note = (worst > budget * 1.5).then_some((worst_note.as_str(), if worst > budget * 3.0 { p.err } else { p.warn }));
+    let note = (worst > budget * 1.5).then_some((worst_note.as_str(), if worst > budget * 3.0 { p.status_text.err } else { p.status_text.warn }));
     let plot = graph::well(d, cx, tok, p, wells[1], "Frame time", &value, vc, &[(alpha(p.frame, 0.35), "interval"), (p.frame, "work")], note);
     cx.push_clip_rect(plot);
     if j.frames.is_empty() {
@@ -191,15 +202,14 @@ pub fn jit_card(d: &mut ShellDraw, g: &mut DrawShellTrace, cx: &mut Cx2d, tok: &
     }
     cx.pop_clip_rect();
     // CPU
-    let cpu_now = j.cpu_now.map(|c| format!("{c:.0}%"));
-    let value = cpu_now.as_deref().or(cpu_text).unwrap_or("\u{2014}").to_string();
+    let value = j.cpu_now.map_or("\u{2014}".to_string(), |c| format!("{c:.0}%"));
     let cpu_peak = j.cpu.iter().map(|c| c.1).fold(0.0f32, f32::max);
     let scale = ((cpu_peak / 100.0).ceil() * 100.0).max(100.0);
     let scale_note = format!("top {scale:.0}%");
     let plot = graph::well(d, cx, tok, p, wells[2], "CPU", &value, p.fg, &[(p.cpu, "1 core = 100%")], Some((&scale_note, p.tertiary)));
     cx.push_clip_rect(plot);
     if j.cpu.is_empty() {
-        graph::note(d, cx, tok, p, plot, if cpu_text.is_some() { "sampled on its machine" } else { "measuring\u{2026}" });
+        graph::note(d, cx, tok, p, plot, "measuring\u{2026}");
     } else {
         graph::trace(g, cx, plot, &mut j.cpu.iter().copied(), now, scale, 1.5, p.cpu, 0.26);
     }
@@ -302,6 +312,7 @@ impl DevhubTasks {
         self.d.card(cx, window, &tok.popups);
         self.view_h = window.size.y;
         let edge = tok.popups.border_width;
+        cx.push_clip_rect(inset(window, edge));
         let x = window.pos.x + PAD + edge;
         let w = window.size.x - 2.0 * (PAD + edge);
         let top = window.pos.y + PAD + edge - self.scroll;
@@ -329,7 +340,7 @@ impl DevhubTasks {
         let pill = rect(x + w - dw, y + 4.0, dw, 18.0);
         self.dev_pill = pill;
         let dstate = if contains(pill, self.mouse) { CtrlState::Hover } else { CtrlState::Normal };
-        self.d.button(cx, pill, &tok, dstate, None, dev, tok.font.caption, if head.dev { p.ok } else { p.secondary }, true);
+        self.d.button(cx, pill, &tok, dstate, None, dev, tok.font.caption, if head.dev { p.status_text.ok } else { p.secondary }, true);
         y += 48.0 + extra;
         y = self.machine_wells(cx, &p, x, y, w, now, &board.machine) + 10.0;
         if !head.leases.is_empty() {
@@ -356,7 +367,7 @@ impl DevhubTasks {
                 self.d.separator(cx, rect(x, y, w, 1.0), p.fg, 0.06);
                 y += 12.0;
             }
-            y += jit_card(&mut self.d, &mut self.g, cx, &tok, &p, rect(x, y, w, 0.0), j, now, None) + 14.0;
+            y += jit_card(&mut self.d, &mut self.g, cx, &tok, &p, rect(x, y, w, 0.0), j, now) + 14.0;
         }
         // the footer: what is sampled, and Quit
         self.d.separator(cx, rect(x, y, w, 1.0), p.fg, 0.10);
@@ -396,6 +407,7 @@ impl DevhubTasks {
         self.d.label_elided(cx, rect(x, y, w - bw - 8.0, 24.0), false, tok.font.caption, p.tertiary, HAlign::Left, "live while open \u{b7} 20 Hz \u{b7} sampling stops when closed");
         y += 24.0;
         self.content_h = y + PAD + edge + self.scroll - window.pos.y;
+        cx.pop_clip_rect();
     }
 }
 

@@ -630,14 +630,22 @@ pub struct Script {
     pub target: Option<String>,
 }
 
-/// The apps (`apps/<x>/Cargo.toml` with a binary) and the scripts: every `ci.splash` outside
+/// The apps (a binary under `apps/<x>` or `apps/apps/<x>`) and the scripts: every `ci.splash` outside
 /// hidden, `target` and `local` folders and outside skipped apps, then the default script for each
 /// app without one.
 pub fn discover(tree: &Tree) -> (Vec<Krate>, Vec<Script>) {
     let hidden = |p: &str| p.split('/').any(|s| s.starts_with('.') || s == "target" || s == "local" || s.starts_with("target-"));
     let mut apps = Vec::new();
     let mut skipped_dirs: Vec<String> = Vec::new();
-    for m in tree.files.iter().filter(|f| f.starts_with("apps/") && f.ends_with("/Cargo.toml") && f.matches('/').count() == 2) {
+    // Only the members package's direct app folders, never a separate workspace
+    // beside them (for example the DSO boot image) or a nested tool like Code's CLI.
+    let open: BTreeSet<_> = path_deps(tree, "apps/apps").into_iter().collect();
+    for m in tree.files.iter().filter(|f| f.starts_with("apps/") && f.ends_with("/Cargo.toml")) {
+        let dir = dir_of(m);
+        let depth = dir.matches('/').count();
+        if depth != 1 && !(depth == 2 && open.contains(dir)) {
+            continue;
+        }
         let Some(k) = krate(tree, m) else { continue };
         if skipped(&k.package, &k.dir) {
             skipped_dirs.push(k.dir.clone());
@@ -6848,6 +6856,34 @@ shared = { workspace = true }
         assert_eq!(dirs, [".", "apps/calc", "apps/hub", "apps/tool"]);
         assert_eq!(scripts[3].target.as_deref(), Some("makepad-app-tool:makepad-app-tool:."));
         assert_eq!(members(&t).iter().map(|k| k.package.as_str()).collect::<Vec<_>>(), ["makepad-app-calc", "makepad-app-hub", "makepad-app-mail", "makepad-app-tool", "makepad-platform", "makepad-ci-leg", "makepad-widgets"]);
+    }
+
+    #[test]
+    fn open_apps_get_the_same_defaults_and_skips_as_core_apps() {
+        let t = Tree::mem(vec![
+            ("apps/apps/Cargo.toml", r#"[package]
+name = "open-members"
+[target.'cfg(any())'.dependencies]
+makepad-app-tool = { path = "tool", optional = true }
+makepad-app-mail = { path = "mail" }
+tool-cli = { path = "tool/cli" }
+"#),
+            ("apps/apps/image_os/Cargo.toml", "[workspace]\n[package]\nname = \"image-os\"\n"),
+            ("apps/apps/image_os/src/main.rs", ""),
+            ("apps/apps/tool/cli/Cargo.toml", "[package]\nname = \"tool-cli\"\n"),
+            ("apps/apps/tool/cli/src/main.rs", ""),
+            ("apps/apps/tool/Cargo.toml", "[package]\nname = \"makepad-app-tool\"\n"),
+            ("apps/apps/tool/src/main.rs", ""),
+            ("apps/apps/mail/Cargo.toml", "[package]\nname = \"makepad-app-mail\"\n"),
+            ("apps/apps/mail/src/main.rs", ""),
+            ("apps/apps/mail/ci.splash", "nil\n"),
+            (DEFAULT_SCRIPT, "nil\n"),
+        ]);
+        let (apps, scripts) = discover(&t);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].dir, "apps/apps/tool");
+        assert_eq!(scripts[0].target.as_deref(), Some("makepad-app-tool:makepad-app-tool:."));
     }
 
     #[test]

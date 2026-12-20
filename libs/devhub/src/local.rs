@@ -8,6 +8,7 @@
 //! it never ran its exit cleanup (a crash, with the tail of its session log as detail); the file
 //! removed means it exited.
 
+use crate::embed::{EmbeddedApp, EmbeddedInspectHost};
 use crate::explorer::AiHub;
 use crate::procinfo::{self, CpuMeter};
 use crate::proto::{self, hub_record, Record, Sev};
@@ -55,7 +56,13 @@ pub struct Jit {
     pub test_run: bool,
     /// the mark of the lease it runs in (its discovery file's `lease`)
     pub lease: Option<String>,
-    client: Client,
+    endpoint: JitEndpoint,
+}
+
+#[derive(Clone)]
+enum JitEndpoint {
+    Remote(Client),
+    Domain(EmbeddedApp),
 }
 
 /// What a JIT is up to, from its own answers (`jit`, `code`, `panics`, `session`), asked only
@@ -96,6 +103,7 @@ pub struct Local {
     pub machine: String,
     /// observe this process too: devhub embedded in a JIT host (a phone, a headset), where the
     /// programs run in the hub's own process
+    embedded: Option<Arc<dyn EmbeddedInspectHost>>,
     include_self: bool,
     hitch_ms: f64,
     /// When this hub started: which JITs' first records nobody has seen.
@@ -131,23 +139,30 @@ fn registry_file(pid: u32) -> PathBuf {
 impl Local {
     /// Starts following this machine's JITs; every record goes to `publish`.
     pub fn start(machine: &str, hitch_ms: f64, include_self: bool, publish: Publish) -> Arc<Local> {
-        let local = Arc::new(Local {
+        let local = Self::new(machine, hitch_ms, include_self, publish, crate::embed::inspect_host().cloned());
+        let l = local.clone();
+        let _ = std::thread::Builder::new().name("devhub-scan".into()).spawn(move || l.scan_loop());
+        if local.embedded.is_none() {
+            let l = local.clone();
+            let _ = std::thread::Builder::new().name("devhub-ai-probe".into()).spawn(move || l.ai_probe_loop());
+        }
+        local
+    }
+
+    fn new(machine: &str, hitch_ms: f64, include_self: bool, publish: Publish, embedded: Option<Arc<dyn EmbeddedInspectHost>>) -> Arc<Local> {
+        Arc::new(Local {
             machine: machine.to_string(),
             include_self,
             hitch_ms,
             started_ms: proto::wall_ms(),
             publish,
             state: Mutex::new(State { jits: BTreeMap::new(), jit_state: BTreeMap::new(), recent: BTreeMap::new(), cpu: CpuMeter::default(), crashed: Default::default(), kept: BTreeMap::new() }),
-            ai_hub: Mutex::new(ai_hub_endpoint().map(|_| AiHub { why: "health probe pending".into(), ..AiHub::default() }.to_json())),
+            ai_hub: Mutex::new(if embedded.is_some() { None } else { ai_hub_endpoint().map(|_| AiHub { why: "health probe pending".into(), ..AiHub::default() }.to_json()) }),
+            embedded,
             stop: AtomicBool::new(false),
             hot_ready: AtomicBool::new(false),
             scan_tasks: Mutex::new(Vec::new()),
-        });
-        let l = local.clone();
-        let _ = std::thread::Builder::new().name("devhub-scan".into()).spawn(move || l.scan_loop());
-        let l = local.clone();
-        let _ = std::thread::Builder::new().name("devhub-ai-probe".into()).spawn(move || l.ai_probe_loop());
-        local
+        })
     }
 
     pub fn ready(&self) { self.hot_ready.store(true, Ordering::Release); }
@@ -199,6 +214,15 @@ impl Local {
     }
 
     pub fn jits(&self) -> Vec<Jit> {
+        if let Some(host) = &self.embedded {
+            let now = proto::wall_ms();
+            return host.list_apps().into_iter().map(|app| Jit {
+                pid: app.id, app: app.app.clone(), socket: format!("domain://{}", app.id),
+                started_ms: now.saturating_sub(app.uptime_ms), run: Some(app.app.clone()),
+                session_log: None, observe: false, test_run: false, lease: app.lease.clone(),
+                endpoint: JitEndpoint::Domain(app),
+            }).collect();
+        }
         self.state.lock().unwrap().jits.values().cloned().collect()
     }
 
@@ -244,6 +268,15 @@ impl Local {
     }
 
     fn scan_loop(self: Arc<Self>) {
+        // The domain table is live. Read it on demand, leaving just the node's
+        // periodic work (e.g. bringing up its listener) on this thread.
+        if self.embedded.is_some() {
+            while !self.stop.load(Ordering::Acquire) {
+                run_scan_tasks(&self.scan_tasks);
+                std::thread::sleep(SCAN);
+            }
+            return;
+        }
         let me = std::process::id();
         let mut tick = 0u64;
         let mut hot_replayed = false;
@@ -305,7 +338,7 @@ impl Local {
                     observe: app.serves("observe"),
                     test_run: app.fields.iter().any(|f| f.0 == "test_run" && f.1 == "true"),
                     lease: app.text("lease"),
-                    client,
+                    endpoint: JitEndpoint::Remote(client),
                 };
                 st.jits.insert(app.pid, jit.clone());
                 drop(st);
@@ -322,6 +355,7 @@ impl Local {
 
     /// One JIT's life: its events while it runs, then how it ended.
     fn follow(self: Arc<Self>, jit: Jit) {
+        let JitEndpoint::Remote(client) = &jit.endpoint else { return };
         if jit.observe {
             // A JIT that started under this hub: the scan finds it up to `SCAN` late, after its first
             // records (a compile error parks 0.3 s in), and no hub has seen those: its feed starts at
@@ -329,7 +363,7 @@ impl Local {
             let born_here = jit.started_ms >= self.started_ms;
             // requests posted before an older JIT's feed: the JIT keeps them
             if !born_here {
-                if let Ok(lines) = jit.client.cmd("engine-requests after=0") {
+                if let Ok(lines) = client.cmd("engine-requests after=0") {
                     for l in lines.flatten() {
                         let Some(body) = l.strip_prefix('{').filter(|_| l.contains("\"summary\"")) else { continue };
                         let ev = format!("{{\"event\":\"engine_request\",{body}");
@@ -339,7 +373,7 @@ impl Local {
                     }
                 }
             }
-            let mut feed = if born_here { jit.client.feed_from("observe", 0) } else { jit.client.feed("observe") };
+            let mut feed = if born_here { client.feed_from("observe", 0) } else { client.feed("observe") };
             let mut log_off = 0u64;
             let mut log_look = Instant::now();
             // the panic it parked on in a lease's run, until its `panics` no longer lists it
@@ -357,7 +391,7 @@ impl Local {
                     if park_look.elapsed() >= Duration::from_secs(5) {
                         park_look = Instant::now();
                         let held = format!("\"id\":{}", json_str(id));
-                        if let Ok(lines) = jit.client.cmd("panics") {
+                        if let Ok(lines) = client.cmd("panics") {
                             if !lines.flatten().any(|l| l.contains(&held)) {
                                 crate::lease::exec::app_unparked(mark, jit.pid);
                                 parked = None;
@@ -378,7 +412,7 @@ impl Local {
                                         // nobody attends its lease: it ends as an unattended run's
                                         // would, and the lease's command goes on (exec.rs `app_panicked`)
                                         let how = crate::lease::exec::unattended_release(&r.detail);
-                                        let answer = jit.client.cmd(&format!("resume {id} {how}")).map(|lines| lines.flatten().find(|l| l.starts_with("{\"err\":")));
+                                        let answer = client.cmd(&format!("resume {id} {how}")).map(|lines| lines.flatten().find(|l| l.starts_with("{\"err\":")));
                                         let said = match answer {
                                             Ok(Some(e)) => format!("{id} parked in a run of a lease nobody attends: its release ({how}) was refused: {e}; the master ends the lease once it is quiet"),
                                             Ok(None) => format!("{id} parked in a run of a lease nobody attends (a `makepad run` its command started, not `--unattended`): released ({how}), as an unattended run is"),
@@ -463,9 +497,9 @@ impl Local {
         let jits = self.jits();
         let ai_hub = self.ai_hub.lock().unwrap().clone().map_or(String::new(), |json| format!(",\"ai_hub\":{json}"));
         out.push(format!(
-            "{{\"machine\":{},\"os\":\"{}\",\"cpus\":{},\"load1\":{:.2},\"mem_total_mb\":{},\"mem_avail_mb\":{},\"uptime_s\":{},\"jits\":{}{}{ai_hub}}}",
+            "{{\"machine\":{},\"os\":{},\"cpus\":{},\"load1\":{:.2},\"mem_total_mb\":{},\"mem_avail_mb\":{},\"uptime_s\":{},\"jits\":{}{}{ai_hub}}}",
             json_str(&self.machine),
-            m.os,
+            json_str(&m.os),
             m.cpus,
             m.load1,
             m.mem_total_mb,
@@ -475,14 +509,24 @@ impl Local {
             m.battery.map_or(String::new(), |(level, charging)| format!(",\"battery\":{level},\"charging\":{charging}"))
         ));
         // every JIT's detail at once (each `jit` answer samples 250 ms)
-        let details: Vec<Detail> = std::thread::scope(|sc| {
-            let hs: Vec<_> = jits.iter().map(|j| sc.spawn(move || if j.run.is_some() { self.detail(j) } else { Detail::default() })).collect();
-            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-        });
+        let details: Vec<Detail> = if self.embedded.is_some() {
+            jits.iter().map(|j| self.detail(j)).collect()
+        } else {
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = jits.iter().map(|j| sc.spawn(move || if j.run.is_some() { self.detail(j) } else { Detail::default() })).collect();
+                hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            })
+        };
         let now = proto::wall_ms();
         for (j, d) in jits.iter().zip(details) {
-            let p = procinfo::proc(j.pid).unwrap_or_default();
-            let pct = self.state.lock().unwrap().cpu.rate(j.pid);
+            let (p, pct, up, replaced, extra) = match &j.endpoint {
+                JitEndpoint::Domain(a) => (
+                    procinfo::Proc { rss_bytes: a.resident_bytes, threads: a.threads, ..Default::default() },
+                    None, a.uptime_ms, false, format!(",\"windows\":{},\"socket\":{}", a.windows, json_str(&j.socket)),
+                ),
+                JitEndpoint::Remote(_) => (procinfo::proc(j.pid).unwrap_or_default(), self.state.lock().unwrap().cpu.rate(j.pid),
+                    now.saturating_sub(j.started_ms), exe_replaced(j.pid), String::new()),
+            };
             let recent: Vec<String> = self
                 .state
                 .lock()
@@ -493,12 +537,12 @@ impl Local {
                 .unwrap_or_default();
             let opt = |v: Option<f64>| v.map_or("null".to_string(), |x| format!("{x:.1}"));
             out.push(format!(
-                "{{\"pid\":{},\"app\":{},\"lease\":{},\"up_s\":{},\"cpu_pct\":{},\"rss_mb\":{},\"threads\":{},\"jit\":{},\"observe\":{},\"run\":{},\"state\":{},\"session\":{},\"fps\":{},\"warm\":{},\"code_mb\":{},\"panics\":{},\"restart_pending\":{},\"restart_first\":{},\"exe_replaced\":{},\"recent\":[{}]}}",
+                "{{\"pid\":{},\"app\":{},\"lease\":{},\"up_s\":{},\"cpu_pct\":{},\"rss_mb\":{},\"threads\":{},\"jit\":{},\"observe\":{},\"run\":{},\"state\":{},\"session\":{},\"fps\":{},\"warm\":{},\"code_mb\":{},\"panics\":{},\"restart_pending\":{},\"restart_first\":{},\"exe_replaced\":{},\"recent\":[{}]{extra}}}",
                 j.pid,
                 json_str(&j.app),
                 // the lease that started it ("": none, a person's app or the node's own: `devhub inspect` leaves it alone)
                 json_str(j.lease.as_deref().unwrap_or("")),
-                now.saturating_sub(j.started_ms) / 1000,
+                up / 1000,
                 pct.map_or("null".to_string(), |p| format!("{p:.1}")),
                 p.rss_bytes >> 20,
                 p.threads,
@@ -513,7 +557,7 @@ impl Local {
                 d.panics,
                 d.restart_pending,
                 json_str(&d.restart_first),
-                exe_replaced(j.pid),
+                replaced,
                 recent.join(",")
             ));
         }
@@ -524,12 +568,16 @@ impl Local {
 
     /// A JIT's detail, cached for a few seconds: a JIT is asked only when someone looks.
     fn detail(&self, j: &Jit) -> Detail {
+        let client = match &j.endpoint {
+            JitEndpoint::Domain(a) => return Detail { state: a.state.clone(), ..Default::default() },
+            JitEndpoint::Remote(c) => c,
+        };
         if let Some((at, d)) = self.state.lock().unwrap().jit_state.get(&j.pid) {
             if at.elapsed() < STATE_TTL {
                 return d.clone();
             }
         }
-        let ask = |cmd: &str| -> Vec<String> { j.client.cmd(cmd).map(|l| l.flatten().filter(|l| !l.starts_with("{\"measured\"")).collect()).unwrap_or_default() };
+        let ask = |cmd: &str| -> Vec<String> { client.cmd(cmd).map(|l| l.flatten().filter(|l| !l.starts_with("{\"measured\"")).collect()).unwrap_or_default() };
         let mut d = Detail::default();
         let jit = ask("jit");
         d.state = jit.first().map(|l| proto::clean(l, 400)).unwrap_or_default();
@@ -556,15 +604,110 @@ impl Local {
             return Err("not a request id".into());
         }
         let pid: u32 = id.rsplitn(3, '.').nth(1).and_then(|p| p.parse().ok()).ok_or_else(|| format!("{id}: not <machine>.<pid>.<seq>"))?;
-        let jit = self.state.lock().unwrap().jits.get(&pid).cloned().ok_or_else(|| format!("no JIT with pid {pid} on {}", self.machine))?;
         let message: String = message.chars().filter(|c| *c != '\0').take(2048).collect();
         let line = format!("{{\"cmd\":\"engine-reply\",\"id\":{},\"status\":{},\"message\":{}}}", json_str(id), json_str(status), json_str(&message));
-        let first = jit.client.cmd(&line).map_err(|e| format!("pid {pid} did not answer: {e}"))?.next().transpose().map_err(|e| format!("pid {pid} did not answer: {e}"))?.unwrap_or_default();
+        let first = if let Some(host) = &self.embedded {
+            host.call(pid, "cmd", &line)?.into_iter().next().unwrap_or_default()
+        } else {
+            let jit = self.state.lock().unwrap().jits.get(&pid).cloned().ok_or_else(|| format!("no JIT with pid {pid} on {}", self.machine))?;
+            let JitEndpoint::Remote(client) = jit.endpoint else { return Err("domain host unavailable".into()) };
+            client.cmd(&line).map_err(|e| format!("pid {pid} did not answer: {e}"))?.next().transpose().map_err(|e| format!("pid {pid} did not answer: {e}"))?.unwrap_or_default()
+        };
         if first.starts_with("{\"err\":") {
             return Err(proto::clean(&first, 400));
         }
         Ok(first)
     }
+}
+
+fn domain_id(host: &dyn EmbeddedInspectHost, who: &str) -> Result<u32, String> {
+    let id = match who.strip_prefix("domain://") {
+        Some(id) => Some(id.parse::<u32>().map_err(|_| "invalid domain id")?),
+        None => who.parse().ok(),
+    };
+    let mut apps = host.list_apps().into_iter().filter(|a| id.map_or(a.app == who, |i| a.id == i));
+    let app = apps.next().ok_or_else(|| format!("no active domain {who}"))?;
+    if apps.next().is_some() { return Err(format!("multiple domains named {who}, specify the id")); }
+    Ok(app.id)
+}
+
+fn domain_frame(host: &dyn EmbeddedInspectHost, id: u32, args: &str) -> Result<Vec<u8>, String> {
+    let req = makepad_remote::Req::parse(&format!("frames {args}"));
+    if req.get("codec").unwrap_or("png") != "png" || !(req.num("once", 0) == 1 || req.num("n", 0) == 1) {
+        return Err("domain capture supports a single PNG".into());
+    }
+    let window = req.get("window").map(str::parse).transpose().map_err(|_| "invalid window")?;
+    let scale: f64 = req.get("scale").unwrap_or("1").parse().map_err(|_| "invalid scale")?;
+    if !(scale > 0.0 && scale <= 1.0) { return Err("scale must be in (0, 1]".into()); }
+    let f = host.grab(id, window, scale)?;
+    let header = format!(r#"{{"seq":1,"window":{},"w":{},"h":{},"t_ns":{},"codec":"png"}}"#, f.window, f.width, f.height, proto::wall_ms().saturating_mul(1_000_000));
+    Ok(makepad_remote::frames::encode_record(&header, &f.png))
+}
+
+/// Replace the desktop relay services before the node accepts a connection. Pin an open
+/// channel to one domain id, even if a different domain later takes the same name.
+pub(crate) fn register_embedded(ep: &makepad_remote::Endpoint, machine: &str, host: Arc<dyn EmbeddedInspectHost>) {
+    use makepad_remote::{conn::{CLOSE_NORMAL, CLOSE_REFUSED}, lines};
+    let h = host.clone();
+    ep.register("list", 1, lines::service("list", Arc::new(move |_, out| {
+        let now = proto::wall_ms();
+        for a in h.list_apps() {
+            out.push(format!(r#"{{"pid":{},"app":{},"socket":"domain://{}","started_ms":{},"caps":["cmd/1","frames/1","app/1","jit/1"]}}"#,
+                a.id, json_str(&a.app), a.id, now.saturating_sub(a.uptime_ms)));
+        }
+    })));
+    ep.register("session", 1, Arc::new(|_, _| Err((CLOSE_REFUSED, "use a domain lease".into()))));
+    let h = host.clone();
+    ep.register("procview", 1, lines::service("procview", Arc::new(move |line, out| {
+        let who = line.strip_prefix("procview ").unwrap_or("").trim();
+        match domain_id(&*h, who).and_then(|id| h.call(id, "cmd", "why-hung")) {
+            Ok(lines) => out.extend(lines),
+            Err(e) => out.push(format!(r#"{{"err":{}}}"#, json_str(&e))),
+        }
+    })));
+    let h = host.clone();
+    let name = json_str(machine);
+    ep.register("top", 1, lines::service("top", Arc::new(move |_, out| {
+        let Some(hw) = crate::embed::hardware() else { return };
+        out.push(format!(r#"{{"machine":{name},"cpu_pct":{:.1},"cores":{},"load1":{:.2},"mem_total_mb":{},"mem_avail_mb":{},"disk_free_gb":{:.1},"disk_total_gb":{:.1}}}"#,
+            100.0 * hw.load1 / hw.cores.max(1) as f64, hw.cores, hw.load1, (hw.ram_gb * 1024.0) as u64,
+            (hw.ram_avail_gb * 1024.0) as u64, hw.disk_free_gb, hw.disk_total_gb));
+        if let Some(pct) = hw.gpu_busy_pct {
+            out.push(format!(r#"{{"gpu":0,"name":{},"util_pct":{pct:.1}}}"#, json_str(&hw.shared_gpu)));
+        }
+        for a in h.list_apps() {
+            out.push(format!(r#"{{"pid":{},"name":{},"rss_mb":{}}}"#, a.id, json_str(&a.app), a.resident_bytes >> 20));
+        }
+    })));
+    ep.register("fwd", 1, Arc::new(move |conn, open| {
+        let mut words = open.args.splitn(3, ' ');
+        let who = words.next().unwrap_or("");
+        let service = words.next().unwrap_or("");
+        let args = words.next().unwrap_or("").to_string();
+        let host = host.clone();
+        let id = domain_id(&*host, who).map_err(|e| (CLOSE_REFUSED, e))?;
+        match service {
+            "cmd" => lines::service("cmd", Arc::new(move |line, out| {
+                match host.call(id, "cmd", line) {
+                    Ok(lines) => out.extend(lines),
+                    Err(e) => out.push(format!(r#"{{"err":{}}}"#, json_str(&e))),
+                }
+            }))(conn, open),
+            "frames" => {
+                let hooks = conn.hooks();
+                std::thread::Builder::new().name("devhub-grab".into()).spawn(move || {
+                    (hooks.enter)();
+                    let ch = open.channel;
+                    match domain_frame(&*host, id, &args) {
+                        Ok(data) => { let _ = ch.send(data); ch.close(CLOSE_NORMAL, ""); }
+                        Err(e) => ch.close(CLOSE_REFUSED, &e),
+                    }
+                    (hooks.exit)();
+                }).map(|_| ()).map_err(|e| (CLOSE_REFUSED, e.to_string()))
+            }
+            _ => Err((CLOSE_REFUSED, format!("unsupported domain service {service}"))),
+        }
+    }));
 }
 
 struct AiHubEndpoint {
@@ -900,6 +1043,59 @@ fn log_tail(path: &str) -> String {
 mod tests {
     use super::{ai_hub_config, run_scan_tasks, ScanTask};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn native_domains_are_live_targets_without_desktop_discovery() {
+        use crate::embed::{EmbeddedApp, EmbeddedFrame, EmbeddedInspectHost};
+        struct Host(Mutex<Vec<EmbeddedApp>>);
+        impl EmbeddedInspectHost for Host {
+            fn list_apps(&self) -> Vec<EmbeddedApp> { self.0.lock().unwrap().clone() }
+            fn call(&self, id: u32, service: &str, line: &str) -> Result<Vec<String>, String> {
+                if !self.list_apps().iter().any(|a| a.id == id) { return Err("gone".into()); }
+                Ok(vec![format!("{id} {service} {line}")])
+            }
+            fn grab(&self, id: u32, window: Option<u32>, scale: f64) -> Result<EmbeddedFrame, String> {
+                assert_eq!((id, window, scale), (7, Some(2), 0.5));
+                Ok(EmbeddedFrame { window: 2, width: 3, height: 4, png: vec![0,255] })
+            }
+        }
+        let host = Arc::new(Host(Mutex::new(vec![
+            EmbeddedApp { app: "shell".into(), ..Default::default() },
+            EmbeddedApp { id: 7, app: "editor".into(), lease: Some("L".into()), uptime_ms: 5042, state: "running".into(),
+                threads: 2, resident_bytes: 3 << 20, windows: 1 },
+        ])));
+        let local = super::Local::new("test", 0.0, true, Arc::new(|_| {}), Some(host.clone()));
+        crate::embed::with_hardware(crate::embed::Hardware { os: "makepados".into(), ..Default::default() }, || {
+            let mut rows = Vec::new();
+            local.ps(&mut rows);
+            assert_eq!(rows.len(), 3);
+            assert!(rows[0].contains(r#""os":"makepados""#));
+            assert!(rows[1].contains("domain://0"));
+            for field in [r#""lease":"L""#, r#""up_s":5"#, r#""threads":2"#, r#""rss_mb":3"#, r#""windows":1"#, r#""state":"running""#] {
+                assert!(rows[2].contains(field), "{}", rows[2]);
+            }
+            assert_eq!(crate::cli::whose_of_ps(&rows).len(), 2);
+        });
+        let resolve = |who| super::domain_id(&*host, who);
+        assert_eq!(resolve("shell"), Ok(0));
+        assert_eq!(resolve("domain://7"), Ok(7));
+        assert!(resolve("domain://shell").is_err());
+        assert_eq!(resolve("editor"), Ok(7));
+        assert!(local.reply("test.7.1", crate::proto::STATUSES[0], "answer").unwrap().starts_with("7 cmd "));
+        let frame = super::domain_frame(&*host, 7, "once=1 window=2 scale=0.5 codec=png").unwrap();
+        let record = makepad_remote::frames::decode_record(&frame).unwrap();
+        assert_eq!(record.num("w"), Some(3.0));
+        assert_eq!(record.bytes, [0,255]);
+        for args in ["once=1 scale=NaN", "n=2", "once=1 codec=raw", "once=1 window=x"] {
+            assert!(super::domain_frame(&*host, 7, args).is_err());
+        }
+        host.0.lock().unwrap().push(EmbeddedApp { id: 8, app: "editor".into(), ..Default::default() });
+        assert!(resolve("editor").is_err());
+        host.0.lock().unwrap().remove(1);
+        assert!(resolve("7").is_err());
+        assert_eq!(local.reply("test.7.1", crate::proto::STATUSES[0], "answer").unwrap_err(), "gone");
+        assert_eq!(local.jits()[1].socket, "domain://8");
+    }
 
     /// A scan task that asks for another runs on, and the new one runs from the next tick: the
     /// tick ran its tasks under the lock `on_scan` takes, so such a task hung the scan (11-07).

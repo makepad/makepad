@@ -35,6 +35,9 @@
 
 use super::caps::{self, LeaseConf};
 use super::disk::{self, Guard, Live, Roots};
+#[cfg(feature = "checkout")]
+use super::runner::process;
+use super::runner::{runner, source_sink, start_grant, ProcessRunner, RunId, RunLane, RunPoll, RunSpec, Runner};
 use super::{Kind, Src};
 use crate::local::Publish;
 use crate::os;
@@ -61,7 +64,7 @@ fn with_load(answer: String, load: impl FnOnce() -> Option<(f64, f64)>) -> Strin
     }
 }
 
-pub const WORDS: &[&str] = &["overlay-selftest", "overlay-status", "overlay-why", "lease-start", "lease-run", "lease-weight", "lease-log", "lease-failed", "lease-end", "lease-beat", "lease-jits", "lease-yield", "lease-tell", "lease-kill", "lease-why", "lease-pid", "lease-box", "ship-have", "ship-put", "ship-link", "ship-done", "input-have", "input-put", "input-home", "lease-owns", "hub-restart", "service-restart", "service-health", "get-ls", "get-read", "policy", "lease-conf", "toolchain-probe", "caps", "disk", "lane-dirs", "heap", "recover-get", "recover-del", "jit-read", "jit-put", "jit-keep", "jit-unkeep"];
+pub const WORDS: &[&str] = &["overlay-selftest", "overlay-status", "overlay-why", "lease-start", "lease-run", "lease-weight", "lease-log", "lease-failed", "lease-end", "lease-beat", "lease-jits", "lease-yield", "lease-tell", "lease-kill", "lease-why", "lease-pid", "lease-box", "git-have", "git-pack-put", "ship-have", "ship-put", "ship-link", "ship-done", "input-have", "input-put", "input-home", "lease-owns", "hub-restart", "service-restart", "service-health", "get-ls", "get-read", "policy", "lease-conf", "toolchain-probe", "caps", "disk", "lane-dirs", "heap", "recover-get", "recover-del", "jit-read", "jit-put", "jit-keep", "jit-unkeep"];
 
 /// The cargo variable of this host's `target.<triple>.rustflags`: its value comes after the
 /// workspace config's flags for the host target (its `-C target-cpu=native`); empty: a host whose
@@ -206,6 +209,7 @@ const UNWRITTEN_SETTLE_MB: u64 = 64;
 /// What the box has written but not yet put on its disk, MB: `/proc/meminfo`'s `Dirty` and
 /// `Writeback`. None off Linux, or unread.
 fn unwritten_mb() -> Option<u64> {
+    if crate::embed::has_hardware_source() { return None; }
     #[cfg(target_os = "linux")]
     return std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| meminfo_unwritten_mb(&m));
     #[cfg(not(target_os = "linux"))]
@@ -289,6 +293,7 @@ pub struct Launched {
 }
 
 struct Run {
+    lane: RunLane,
     request: String,
     started_ms: u64,
     /// Worker runs may belong to a JIT phase, but still consume lease resources.
@@ -784,6 +789,9 @@ impl LoaderLook {
 }
 
 struct Lease {
+    run_lane: RunLane,
+    vm_gpu: bool,
+    transfer: Option<Arc<Mutex<super::ship::EmbeddedShip>>>,
     id: String,
     /// when it started here (wall ms; 0 for one a hub took back from a ledger that did not say):
     /// a stray tmp dir written since the oldest one began may be its ([`super::disk::Live`])
@@ -1019,6 +1027,11 @@ impl Lease {
         #[cfg(not(feature = "checkout"))]
         let resolution = "";
         let warms = self.warms.as_deref().map_or(String::new(), |lane| format!(",\"warms\":{}", json_str(lane)));
+        let warms = match self.run_lane {
+            RunLane::Process => warms,
+            RunLane::Vm if self.vm_gpu => format!("{warms},\"run_lane\":\"vm\",\"vm_gpu\":true"),
+            lane => format!("{warms},\"run_lane\":\"{}\"", lane.as_str()),
+        };
         format!("{{{resolution}\"id\":{},\"started_ms\":{},\"lane\":{}{warms},\"kind\":\"{}\",\"src\":\"{}\",\"loader\":{},\"cost\":{{\"cores\":{},\"ram_gb\":{},\"ram_max_gb\":{},\"weighed_gb\":{},\"peak_gb\":{},\"jit_jobs\":{},\"threads\":{},\"pool_cores\":{},\"call_cores\":{}}},\"memory_end\":{},\"live\":{},\"priority\":\"{}\",\"idle\":{},\"rest\":{},\"grant_cores\":{},\"peak_ram_bytes\":{},\"store_cpu_s\":{},\"held_bytes\":{},\"first_run\":{},\"rustc\":{},\"toolchain_own\":{},\"shipped\":{},\"phases\":{},\"pin\":{},\"overlay\":[{}],\"source\":\"{source}\",\"fresh_put\":[{}],\"fresh_gone\":[{}],\"inputs\":[{}],\"groups\":[{}],\"runs\":[{}],{}", json_str(&self.id), self.started_ms, json_str(&self.lane), self.kind.as_str(), self.src.as_str(), self.loader.as_deref().map_or("null".into(), json_str), self.cost.cores, self.cost.ram_gb, self.ram_max_gb.map_or("null".into(), |g| g.to_string()), self.weighed_gb, self.peak_gb.map_or("null".into(), |g| g.to_string()), self.jit_jobs.map_or("null".into(), |j| j.to_string()), self.threads.map_or("null".into(), |j| j.to_string()), self.pool_cores.map_or("null".into(), |n| n.to_string()), self.call_cores.map_or("null".into(), |n| n.to_string()), self.memory_end.as_deref().map_or("null".into(), json_str), self.live, self.priority.as_str(), self.idle, self.rest, self.grant_cores.map_or("null".into(), |n| n.to_string()), self.peak_ram_bytes.map_or("null".into(), |n| n.to_string()), self.store_cpu_s, self.held_bytes.map_or("null".into(), |n| n.to_string()), json_str(&self.first_run), json_str(&self.rustc), self.toolchain_own, self.shipped, self.phases.json(), self.pin.as_deref().map_or("null".into(), json_str), self.overlay.iter().map(|p| json_str(p)).collect::<Vec<_>>().join(","), self.fresh_put.iter().map(|p| json_str(p)).collect::<Vec<_>>().join(","), self.fresh_gone.iter().map(|p| json_str(p)).collect::<Vec<_>>().join(","), self.inputs.iter().map(|h| json_str(h)).collect::<Vec<_>>().join(","), self.groups.iter().map(|(g, s)| format!("[{g},{s}]")).collect::<Vec<_>>().join(","), runs.join(","), &a[1..])
     }
 
@@ -1033,14 +1046,21 @@ impl Lease {
                 env.push((k.to_string(), x.as_str()?.to_string()));
             }
         }
+        let run_lane = match v.get("run_lane") {
+            Some(lane) => RunLane::parse(lane.as_str()?)?,
+            None => RunLane::Process,
+        };
         let runs = v.get("runs").and_then(|x| x.as_arr()).map_or_else(Vec::new, |a| {
             a.iter()
-                .filter_map(|r| Some(Arc::new(Run { request: s(r, "request_id").unwrap_or_default(), started_ms: n(r, "started_ms"), spawned_ms: n(r, "spawned_ms").max(n(r, "started_ms")), ended_ms: AtomicU64::new(0), n: n(r, "n") as u32, pid: n(r, "pid") as u32, start: n(r, "start"), unit: s(r, "unit"), log: s(r, "log")?.into(), exit: Mutex::new(None), ours: false, detachable: r.get("detachable").and_then(|v| v.as_bool()).unwrap_or(false), hold: os::Hold::none(), exit_file: PathBuf::new(), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: r.get("native_build").and_then(NativeBuild::parse), build: OnceLock::new(), killed_why: OnceLock::new() })))
+                .filter_map(|r| Some(Arc::new(Run { lane: run_lane, request: s(r, "request_id").unwrap_or_default(), started_ms: n(r, "started_ms"), spawned_ms: n(r, "spawned_ms").max(n(r, "started_ms")), ended_ms: AtomicU64::new(0), n: n(r, "n") as u32, pid: n(r, "pid") as u32, start: r.get("start").and_then(|v| v.as_u64()).unwrap_or_default(), unit: s(r, "unit"), log: s(r, "log")?.into(), exit: Mutex::new(None), ours: false, detachable: r.get("detachable").and_then(|v| v.as_bool()).unwrap_or(false), hold: os::Hold::none(), exit_file: PathBuf::new(), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: r.get("native_build").and_then(NativeBuild::parse), build: OnceLock::new(), killed_why: OnceLock::new() })))
                 .collect()
         });
         let kind = Kind::parse(&s(&v, "kind")?)?;
         let cost = lease_cost(&v, kind);
         Some(Lease {
+            run_lane,
+            vm_gpu: run_lane == RunLane::Vm && v.get("vm_gpu").and_then(|x| x.as_bool()) == Some(true),
+            transfer: None,
             id: s(&v, "id")?,
             started_ms: n(&v, "started_ms"),
             #[cfg(feature = "checkout")]
@@ -1931,6 +1951,23 @@ exec "$@"
 }
 
 impl Run {
+    fn id(&self) -> RunId { RunId { id: self.pid, start: self.start } }
+
+    fn with_runner<T>(&self, f: impl FnOnce(&dyn Runner, RunId) -> T) -> Option<T> {
+        if self.lane == RunLane::Process {
+            let backend = ProcessRunner::leased(&self.hold, self.unit.as_deref(), &self.exit_file, self.detachable);
+            Some(f(&backend, self.id()))
+        } else {
+            Some(f(runner(self.lane)?.as_ref(), self.id()))
+        }
+    }
+
+    fn activity(&self) -> Option<os::Activity> { self.with_runner(|r, id| r.activity(id))? }
+
+    fn alive(&self) -> bool { self.with_runner(|r, id| r.alive(id)).unwrap_or(false) }
+
+    fn kill(&self) { self.with_runner(|r, id| r.end(id, true)); }
+
     /// The pid of what its wrapper started, once the wrapper wrote it.
     fn app_pid(&self) -> Option<u32> {
         read_whole(&self.exit_file.with_extension("usage.pid")).and_then(|s| s.trim().parse().ok())
@@ -1952,6 +1989,7 @@ impl Run {
     }
 
     fn sample(&self) {
+        if self.lane != RunLane::Process { return; }
         let (peak, cpu) = os::scope_usage(self.pid, self.start, self.unit.as_deref(), &self.exit_file.with_extension("usage"));
         let mut sample = Usage { peak, cpu };
         if let Ok(s) = std::fs::read_to_string(self.exit_file.with_extension("usage")) {
@@ -1968,7 +2006,7 @@ impl Run {
         if known > 0 || self.ours || self.exit_file.as_os_str().is_empty() { return known; }
         let end = read_whole(&self.exit_file.with_extension("time")).and_then(|s| s.trim().parse().ok()).unwrap_or_else(|| {
             // Adopted processes have no waiter. Their first observed exit is the end sample.
-            let alive = if self.detachable { os::same(self.pid, self.start) } else { os::group_alive(self.pid, self.start, &self.hold) };
+            let alive = if self.lane == RunLane::Process && self.detachable { os::same(self.pid, self.start) } else { self.alive() };
             if self.recorded_exit().is_some() || !alive { crate::proto::wall_ms() } else { 0 }
         });
         if end > 0 { self.ended_ms.store(end, Ordering::Release); }
@@ -2008,22 +2046,23 @@ impl Run {
     /// wrapper's recorded exit, else a gone live run's -2 (it had no wrapper) or a gone group's
     /// -1; then it lets go of the dev cache it held.
     fn adopted_exit(&self) {
-        if self.ours || self.exit.lock().unwrap().is_some() { return; }
+        if self.exit.lock().unwrap().is_some() || (self.ours && self.lane == RunLane::Process) { return; }
         if let Some(code) = self.recorded_exit() {
             *self.exit.lock().unwrap() = Some(code);
-        } else if self.detachable {
-            if self.start != 0 && os::same(self.pid, self.start) { return; }
-            self.finished(-2);
         } else {
-            if self.pid != 0 && os::group_alive(self.pid, self.start, &self.hold) { return; }
-            *self.exit.lock().unwrap() = Some(-1);
+            if self.lane != RunLane::Process && !self.ours && self.alive() { return; }
+            match self.with_runner(|r, id| r.poll(id)).unwrap_or(RunPoll::Exited(-1)) {
+                RunPoll::Running => return,
+                RunPoll::Exited(code) if self.lane == RunLane::Process && !self.detachable => *self.exit.lock().unwrap() = Some(code),
+                RunPoll::Exited(code) => self.finished(code),
+            }
         }
         drop(self.cache.lock().unwrap().take());
     }
 
     /// Still running: no exit known, and (not ours) its group alive.
     fn live(&self) -> bool {
-        self.exit.lock().unwrap().is_none() && (self.ours || (self.pid != 0 && self.recorded_exit().is_none() && os::group_alive(self.pid, self.start, &self.hold)))
+        self.exit.lock().unwrap().is_none() && (self.ours || (self.pid != 0 && self.recorded_exit().is_none() && self.alive()))
     }
 }
 
@@ -2153,7 +2192,7 @@ fn box_look(x: &Exec) {
         let timed: Vec<String> = leases.values().filter(|l| l.kind == Kind::Timed).map(|l| l.id.clone()).collect();
         let groups: std::collections::HashMap<u32, String> = leases.values().flat_map(|l| {
             let tag = if l.kind == Kind::Timed { String::new() } else { format!("{} {}", l.id, l.lane) };
-            l.runs.iter().map(|r| r.pid).filter(|p| *p != 0).map(move |p| (p, tag.clone()))
+            l.runs.iter().filter(|r| r.lane == RunLane::Process).map(|r| r.pid).filter(|p| *p != 0).map(move |p| (p, tag.clone()))
         }).collect();
         (timed, groups)
     };
@@ -2264,6 +2303,10 @@ fn held_now(runs: &[Arc<Run>]) -> Option<u64> {
     let (mut held, mut groups, mut live) = (0u64, Vec::new(), false);
     for r in runs.iter().filter(|r| r.pid != 0 && r.ended() == 0) {
         live = true;
+        if r.lane != RunLane::Process {
+            held = held.saturating_add(r.with_runner(|backend, id| backend.memory_bytes(id))??);
+            continue;
+        }
         match os::scope_now(r.pid, r.start, r.unit.as_deref(), &r.exit_file.with_extension("usage")) {
             Some(bytes) => held += bytes,
             None => groups.push((r.pid, r.start)),
@@ -2285,7 +2328,7 @@ fn activity_now(runs: &[Arc<Run>]) -> Option<os::Activity> {
     let (mut sum, mut live) = (os::Activity::default(), false);
     for r in runs.iter().filter(|r| r.pid != 0 && r.ended() == 0) {
         live = true;
-        let a = os::activity(r.pid, r.start, r.unit.as_deref(), &r.exit_file.with_extension("usage"), &r.hold)?;
+        let a = r.activity()?;
         r.usage.lock().unwrap().update(None, Some(a.cpu_us as f64 / 1_000_000.0));
         sum = sum + a;
     }
@@ -2441,7 +2484,7 @@ fn sample_runs(runs: &[Arc<Run>]) -> Option<u64> {
     let mut events = Vec::new();
     let mut groups = Vec::new();
     let now = crate::proto::wall_ms();
-    for r in runs.iter().filter(|r| r.pid != 0) {
+    for r in runs.iter().filter(|r| r.lane == RunLane::Process && r.pid != 0) {
         r.sample();
         if let Some(peak) = r.usage.lock().unwrap().peak {
             let end = r.ended();
@@ -2450,7 +2493,7 @@ fn sample_runs(runs: &[Arc<Run>]) -> Option<u64> {
             events.push((end.max(r.spawned_ms + 1), -(peak as i128)));
         } else { groups.push((r.pid, r.start)); }
     }
-    let mut rss = os::groups_rss(&groups);
+    let mut rss = if groups.is_empty() { None } else { os::groups_rss(&groups) };
     events.sort_unstable();
     let mut used = 0i128;
     for (_, delta) in events {
@@ -2637,7 +2680,7 @@ impl Exec {
     pub fn new(machine: &str, conf: LeaseConf, state: PathBuf, opts: Opts, publish: Publish) -> Arc<Exec> {
         use crate::node::start_step;
         let guard = start_step("its disk guard", || Guard::new(machine, Roots::of(&conf.work), conf.disk_floor_gb, conf.role.users(), publish.clone()));
-        let scopes = opts.scopes.unwrap_or_else(user_bus);
+        let scopes = !crate::embed::has_hardware_source() && opts.scopes.unwrap_or_else(user_bus);
         let units = unit_tag(&state);
         if scopes { os::reset_failed_units(&format!("devhub-jit-{units}-*")); }
         let x = Arc::new_cyclic(|_this| Exec { #[cfg(feature = "checkout")] this: _this.clone(), machine: machine.to_string(), publish, dev: AtomicBool::new(true), dev_req: Default::default(), conf: std::sync::RwLock::new(conf), state, opts, scopes, units, leases: crate::held::Held::new("leases", BTreeMap::new()),
@@ -2663,15 +2706,26 @@ impl Exec {
                 if p.extension().is_some_and(|e| e == START_MARK) { let _ = std::fs::remove_file(&p); continue; }
                 if p.extension().is_some_and(|e| e == "json") {
                     if let Some(mut l) = std::fs::read_to_string(&p).ok().and_then(|t| Lease::from_ledger(&t)) {
+                        if l.run_lane != RunLane::Process {
+                            if let Some(backend) = runner(l.run_lane) {
+                                if let Err(e) = start_grant(backend.as_ref(), &l.id, l.vm_gpu) { x.emit("lease", Sev::Err, e); }
+                            }
+                            if let Some(sink) = source_sink() {
+                                match sink.lease_start(&l.id) {
+                                    Ok(()) => l.transfer = Some(Arc::default()),
+                                    Err(e) => x.emit("lease", Sev::Err, e),
+                                }
+                            }
+                        }
                         for r in &mut l.runs {
                             if let Some(run) = Arc::get_mut(r) {
                                 run.exit_file = exit_file(&x.state, &l.id, run.n);
-                                run.hold = os::Hold::taken_back(&run.exit_file);
+                                if run.lane == RunLane::Process { run.hold = os::Hold::taken_back(&run.exit_file); }
                             }
                             r.adopted_exit();
                             // a JIT run taken back holds the dev cache as it did under its first hub
                             #[cfg(feature = "checkout")]
-                            if l.src == Src::Overlay && r.live() {
+                            if l.run_lane == RunLane::Process && l.src == Src::Overlay && r.live() {
                                 let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(x.conf().work.join("dev/cache.lock"));
                                 if let Ok(f) = lock.and_then(|f| f.try_lock_shared().is_ok().then_some(f).ok_or_else(|| std::io::Error::other("held"))) {
                                     *r.cache.lock().unwrap() = Some(f);
@@ -2680,7 +2734,7 @@ impl Exec {
                         }
                         back.push(l.id.clone());
                         #[cfg(feature = "checkout")]
-                        if let Some(pin) = l.pin.as_deref().filter(|_| l.src == Src::Tree).and_then(super::Pin::parse) {
+                        if let Some(pin) = l.pin.as_deref().filter(|_| l.run_lane == RunLane::Process && l.src == Src::Tree).and_then(super::Pin::parse) {
                             if x.opts.tree.is_some() {
                                 super::tree::hold(&l.id, &pin, &l.work, super::sched::tests_shard(&l.lane, l.kind));
                             }
@@ -2740,11 +2794,11 @@ impl Exec {
             let w = Arc::downgrade(&x);
             let _ = std::thread::Builder::new().name("devhub-mem".into()).spawn(move || memory_loop(w));
         }
-        {
+        if !crate::embed::has_hardware_source() {
             let w = Arc::downgrade(&x);
             let _ = std::thread::Builder::new().name("devhub-timed-box".into()).spawn(move || timed_box_loop(w));
         }
-        if x.opts.tree.is_some() {
+        if x.opts.tree.is_some() && !crate::embed::has_hardware_source() {
             let w = Arc::downgrade(&x);
             let _ = std::thread::Builder::new().name("devhub-toolchain".into()).spawn(move || toolchain_loop(w));
         }
@@ -2828,6 +2882,7 @@ impl Exec {
     /// `toolchain-probe` (`devhub node <n> probe`): the toolchain probe now, not at its next turn
     /// ([`toolchain_loop`]); what it found.
     fn toolchain_probe(&self) -> String {
+        if crate::embed::has_hardware_source() { return err("no native toolchain on this domain host"); }
         if self.timed_live() {
             return err("waits: a timed lease runs here: the probe (a compile and a link) runs after it");
         }
@@ -2866,17 +2921,17 @@ impl Exec {
             self.emit("lease", Sev::Warn, format!("lease: {} lease.conf set {} by {}", self.machine, what.join(" "), by.as_deref().unwrap_or("a caller without DEVHUB_AGENT")));
         }
         let apply = if crate::sync::store::source_store().is_some() { "store" } else { "checkout" };
-        let mut c = self.measure(apply);
-        self.note_temps(&mut c);
-        c.ram_resident_gb = self.resident_gb();
-        c.tree = self.tree_key();
-        c.deploy = self.deploy_key();
-        c.to_json()
+        self.measure(apply).to_json()
     }
 
     /// [`caps::measure`] of the box, with the CPU and display the hub sees ([`BoxLook::cpu`], [`BoxLook::display`]).
     fn measure(&self, apply: &str) -> super::Caps {
         let mut c = caps::measure(&self.machine, &self.conf(), apply);
+        self.note_temps(&mut c);
+        c.tree = self.tree_key();
+        if crate::embed::has_hardware_source() { return c; }
+        c.ram_resident_gb = self.resident_gb();
+        c.deploy = self.deploy_key();
         if let Some((pct, wait)) = self.looked_cpu() {
             (c.cpu_pct, c.cpu_wait) = (Some(pct), Some(wait));
         }
@@ -2947,7 +3002,7 @@ impl Exec {
             let mut units = BTreeMap::new();
             for (id, r) in runs {
                 let key = (id.clone(), r.n);
-                let cores = os::activity(r.pid, r.start, r.unit.as_deref(), &r.exit_file.with_extension("usage"), &r.hold).and_then(|a| {
+                let cores = r.activity().and_then(|a| {
                     let now = Instant::now();
                     next.insert(key.clone(), (now, a.cpu_us));
                     let (then, cpu) = last.get(&key)?;
@@ -3035,7 +3090,7 @@ impl Exec {
     /// ends). A box prebuild charged a core built its dev JIT on all 16 at 7 cores, read as the
     /// hub's cargo outside every lease, and its class measured 0.04 CPU seconds in 69 s (11-11).
     fn lease_groups(&self) -> std::collections::HashMap<u32, String> {
-        let runs: Vec<(u32, String)> = self.leases.lock().unwrap().values().flat_map(|l| l.runs.iter().map(|r| r.pid).filter(|p| *p != 0).map(|p| (p, l.id.clone()))).collect();
+        let runs: Vec<(u32, String)> = self.leases.lock().unwrap().values().flat_map(|l| l.runs.iter().filter(|r| r.lane == RunLane::Process).map(|r| r.pid).filter(|p| *p != 0).map(|p| (p, l.id.clone()))).collect();
         runs.into_iter().chain(self.store_groups()).collect()
     }
 
@@ -3071,6 +3126,13 @@ impl Exec {
 
     /// The work tree's pin (`caps.tree`; empty: no tree, or unknown).
     fn tree_key(&self) -> String {
+        if let Some(store) = crate::sync::store::source_store() {
+            if let Some(rev) = store.rev("makepad") {
+                let mut pin = super::Pin::at(&rev);
+                if let Some(sha) = store.rev("commercial") { pin = pin.with("commercial", &sha); }
+                return pin.key();
+            }
+        }
         #[cfg(feature = "checkout")]
         if let Some(root) = &self.opts.tree {
             return super::tree::current(root).map_or(String::new(), |p| p.key());
@@ -3176,13 +3238,16 @@ impl Exec {
         l.held_bytes = Some(l.held_bytes.unwrap_or(0).max(held));
         l.held_now_bytes = Some(held);
         l.memory_end = Some(why.clone());
-        for r in &l.runs {
-            if r.pid != 0 && os::group_alive(r.pid, r.start, &r.hold) {
-                os::signal_group(r.pid, true, &r.hold);
+        let runs = l.runs.clone();
+        self.save(l);
+        drop(current);
+        // Ending a domain may wait for its workers. Other leases keep running.
+        for r in &runs {
+            if r.pid != 0 && r.alive() {
+                r.kill();
             }
         }
         self.emit("lease", Sev::Err, why);
-        self.save(l);
     }
 
     /// What is in use now (for the disk guard).
@@ -3253,7 +3318,7 @@ impl Exec {
             "hub-restart" => vec![self.hub_restart(rest)],
             "service-restart" => vec![self.service_restart(rest)],
             "service-health" => vec![self.service_health(rest)],
-            "ship-have" | "ship-put" | "ship-link" => vec![self.ship(word, rest)],
+            "git-have" | "git-pack-put" | "ship-have" | "ship-put" | "ship-link" => vec![self.ship(word, rest)],
             "input-have" | "input-put" | "input-home" => vec![self.input(word, rest)],
             "jit-read" | "jit-put" => vec![self.jit_copy(word, rest)],
             "jit-keep" | "jit-unkeep" => vec![self.jit_keep(word, rest)],
@@ -3271,8 +3336,16 @@ impl Exec {
             "caps" => {
                 let apply = if crate::sync::store::source_store().is_some() { "store" } else { "checkout" };
                 let mut c = self.measure(apply);
-                self.note_temps(&mut c);
-                c.ram_resident_gb = self.resident_gb();
+                c.desk_link = crate::embed::desk_link_state();
+                c.dev_req = match self.dev_req.load(Ordering::Acquire) { 1 => Some(true), 2 => Some(false), _ => None };
+                c.stalls = crate::held::stalls();
+                c.trouble = std::mem::take(&mut *self.trouble.lock().unwrap());
+                if crate::embed::has_hardware_source() {
+                    if let Some(host) = crate::embed::inspect_host() {
+                        c.busy_leases = host.busy_leases();
+                    }
+                    return vec![c.to_json()];
+                }
                 let split = self.cpu_split();
                 c.outside_cores = split.outside_cores;
                 (c.busy_leases, c.busy_outside, c.lease_builds) = (split.leases, split.outside, split.builds);
@@ -3282,19 +3355,13 @@ impl Exec {
                 c.mac_gpu = crate::top::gpu_since(&GPU_LAST).map(|rates| {
                     let rows = crate::top::named();
                     let groups: BTreeSet<u32> = self.leases.lock().unwrap().values()
-                        .flat_map(|l| l.runs.iter().map(|r| r.pid).filter(|p| *p != 0)).collect();
+                        .flat_map(|l| l.runs.iter().filter(|r| r.lane == RunLane::Process).map(|r| r.pid).filter(|p| *p != 0)).collect();
                     let (pct, mut on) = crate::top::gpu_split(&rates, &rows, std::process::id(), &|pgid| groups.contains(&pgid).then(String::new));
                     on.truncate(3);
                     (pct, on)
                 });
-                c.desk_link = crate::embed::desk_link_state();
-                c.dev_req = match self.dev_req.load(Ordering::Acquire) { 1 => Some(true), 2 => Some(false), _ => None };
-                c.tree = self.tree_key();
-                c.deploy = self.deploy_key();
                 #[cfg(feature = "checkout")]
                 { c.applying = crate::sync::serve::applying(); }
-                c.stalls = crate::held::stalls();
-                c.trouble = std::mem::take(&mut *self.trouble.lock().unwrap());
                 {
                     let user = self.user.lock().unwrap();
                     (c.input_idle_ms, c.watched) = (user.idle_ms(crate::proto::wall_ms()), user.watched());
@@ -3336,7 +3403,7 @@ impl Exec {
                 lines
             }
             // its own word: an older hub's `disk` takes any other words for a reclaim
-            "lane-dirs" => vec![self.lane_sizes()],
+            "lane-dirs" => vec![self.lane_sizes(rest)],
             "recover-get" => vec![self.recover_get(rest)],
             "recover-del" => vec![self.recover_del(rest)],
             _ => vec![err(format!("unknown service {word}"))],
@@ -3422,13 +3489,44 @@ impl Exec {
         };
         let tree_lane = warms.as_deref().unwrap_or(&lane);
         let Some(kind) = Kind::parse(&s("kind")) else { return err(format!("lease-start: kind {}", s("kind"))) };
+        // "lane" has always named a worktree. The master carries the execution lane in
+        // needs so existing worktree names, including "domain", remain valid on desktops.
+        let run_lane = match v.get("needs").and_then(|n| n.get("lane")) {
+            Some(value) => match value.as_str().and_then(RunLane::parse) {
+                Some(lane) => lane,
+                None => return err("lease-start: unknown execution lane"),
+            },
+            None if v.get("needs").is_none() => RunLane::parse(&lane).unwrap_or_default(),
+            None => RunLane::Process,
+        };
+        if run_lane == RunLane::Process && crate::embed::has_hardware_source() {
+            return err("lease-start: this host requires a domain or VM grant");
+        }
+        if run_lane != RunLane::Process && kind == Kind::Timed { return err("lease-start: timed runs require native hardware"); }
+        let Some(backend) = runner(run_lane) else { return err(format!("lease-start: no {} runner", run_lane.as_str())) };
+        let vm_gpu = run_lane == RunLane::Vm && super::sched::vm_gpu_need(kind, ["gpu", "vulkan"].into_iter().filter_map(|k| {
+            let need = v.get("needs")?.get(k)?;
+            let value = need.as_str().or_else(|| {
+                (need.as_bool() == Some(true) || super::num(need) == Some(1.0)).then_some("1")
+            })?;
+            Some((k, value))
+        }));
         let src = match s("src").as_str() { "" | "tree" => Src::Tree, "overlay" => Src::Overlay, _ => return err("lease-start: src is tree or overlay") };
         let rev = v.get("rev").filter(|r| r.get("makepad").is_some());
-        let pinned = match rev.map(rev_pin).transpose() {
-            Ok(p) => p,
-            Err(e) => return err(format!("lease-start {id}: {e}")),
+        let git_pin = v.get("needs").and_then(|n| n.get("git-pin"));
+        let pinned = if let Some(pin) = git_pin {
+            if rev.is_some() || run_lane == RunLane::Process || source_sink().is_none() {
+                return err("lease-start: git-pin requires a git-blobs grant");
+            }
+            let Some(pin) = pin.as_str().and_then(super::Pin::of_rev) else { return err("lease-start: invalid git-pin") };
+            Some(pin)
+        } else {
+            match rev.map(rev_pin).transpose() {
+                Ok(p) => p,
+                Err(e) => return err(format!("lease-start {id}: {e}")),
+            }
         };
-        let overlay = if src == Src::Overlay {
+        let overlay = if src == Src::Overlay && run_lane == RunLane::Process {
             let Some(pin) = pinned.as_ref() else { return err("overlay: makepad rev layer: pinned commit required") };
             let key = pin.key();
             Some((overlay_lane(kind, &lane, &key), key, pin))
@@ -3519,7 +3617,7 @@ impl Exec {
             }
         }
         #[cfg(target_os = "linux")]
-        let wm_env = if v.get("needs").and_then(|n| n.get("gui")).is_some_and(|g| {
+        let wm_env = if run_lane != RunLane::Process { Vec::new() } else if v.get("needs").and_then(|n| n.get("gui")).is_some_and(|g| {
             g.as_str().is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "yes" | "on" | "true")) || super::num(g) == Some(1.0)
         }) {
             if matches!(self.looked_display(), Some(None)) {
@@ -3548,7 +3646,7 @@ impl Exec {
             Vec::new()
         };
         // The lease keeps its fresh toolchain reading for the comparison at its end.
-        let rustc = caps::probe_rustc().map(|r| format!("{} {}", r.release, r.commit)).unwrap_or_default();
+        let rustc = if run_lane == RunLane::Process { caps::probe_rustc().map(|r| format!("{} {}", r.release, r.commit)).unwrap_or_default() } else { String::new() };
         let conf = self.conf();
         let w = &conf.work;
         // the lanes `devhub lane keep` keeps, before this start can take a native tree for room
@@ -3566,7 +3664,10 @@ impl Exec {
                 }
             }
         }
-        let (work, target, pin, what) = if let Some((lane, key, pin)) = overlay {
+        let (work, target, pin, what) = if run_lane != RunLane::Process {
+            // Never let lease ships write through to the resident workspace.
+            (tmp.join("src"), tmp.join("target"), pinned.as_ref().map(super::Pin::key), run_lane.as_str().into())
+        } else if let Some((lane, key, pin)) = overlay {
             #[cfg(feature = "checkout")]
             let prepared = super::relaxgit::prepare(w, &lane, &id, pin);
             #[cfg(not(feature = "checkout"))]
@@ -3656,7 +3757,31 @@ impl Exec {
         // whatever the box's setting (`~/.makepad/remote`), unless the run asks otherwise
         if !env.iter().any(|(k, _)| k == "MAKEPAD_REMOTE") { env.push(("MAKEPAD_REMOTE".into(), "1".into())); }
         let loader = v.get("loader").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+        let mut transfer = None;
+        if run_lane != RunLane::Process {
+            if let Err(e) = start_grant(backend.as_ref(), &id, vm_gpu) { return err(format!("lease-start {id}: {e}")); }
+            if let Some(sink) = source_sink() {
+                if let Err(e) = sink.lease_start(&id) {
+                    backend.lease_end(&id);
+                    return err(format!("lease-start {id}: {e}"));
+                }
+                transfer = Some(Arc::default());
+            } else if let Some(pin) = &pinned {
+                // Older runners consume only the revision already held in the source store.
+                let matches = crate::sync::store::source_store().is_some_and(|store| {
+                    store.rev("makepad").as_ref() == Some(&pin.makepad)
+                        && pin.nested.iter().all(|(name, sha)| store.rev(name).as_ref() == Some(sha))
+                });
+                if !matches {
+                    backend.lease_end(&id);
+                    return err(format!("{} {}", super::NO_COMMIT, pin.short()));
+                }
+            }
+        }
         let l = Lease {
+            run_lane,
+            vm_gpu,
+            transfer,
             started_ms: crate::proto::wall_ms(),
             #[cfg(feature = "checkout")]
             identity: Arc::default(),
@@ -3878,6 +4003,7 @@ impl Exec {
             self.save(l);
             return format!("{{\"run\":{},\"n\":{}}}", r.pid, r.n);
         }
+        if let Some(why) = &l.memory_end { return err(why); }
         let asked = (id.to_string(), request_id.clone());
         if !request_id.is_empty() && self.looking.lock().unwrap().contains(&asked) {
             return "{\"pending\":\"its JIT is looked up: the run starts after\"}".into();
@@ -3899,6 +4025,30 @@ impl Exec {
         while let Some(w) = prefix.next() {
             if w == "-u" { unset.extend(prefix.next().cloned()); }
             else if let Some((k, v)) = w.split_once('=') { run_env.push((k.to_string(), v.to_string())); }
+        }
+        if l.run_lane != RunLane::Process {
+            if offline { return err("lease-run: this runner cannot enforce offline network namespaces"); }
+            if l.loader.is_some() { return err("lease-run: this runner cannot load a process JIT"); }
+            if l.transfer.is_some() && l.pin.is_some() && !l.shipped { return err("ship-done must seal the lease source before a run"); }
+            let argv = match l.run_lane {
+                RunLane::Domain => super::loaders::cargo_run_args(cmd).map_or_else(|| cmd.to_vec(), |args| {
+                    std::iter::once("makepad".into()).chain(args.iter().cloned()).collect()
+                }),
+                _ => cmd.to_vec(),
+            };
+            let n = l.next_run();
+            let log = l.tmp.join(format!("run-{n}.log"));
+            let mut env = l.env.clone();
+            env.retain(|(k, _)| !unset.contains(k) && !run_env.iter().any(|(name, _)| name == k));
+            env.extend(run_env);
+            env.retain(|(k, _)| !matches!(k.as_str(), "DEVHUB_SOURCE_ID" | "DEVHUB_TOLD"));
+            env.push(("DEVHUB_TOLD".into(), l.tmp.join(crate::lease::TOLD_FILE).to_string_lossy().into_owned()));
+            env.push(("DEVHUB_SOURCE_ID".into(), l.source.clone()));
+            let spec = RunSpec { lease: id.into(), run: n, argv, env, cwd: rel.to_path_buf(), log, lane: l.run_lane };
+            return match self.start_embedded(l, spec, &request_id, detachable) {
+                Ok(pid) => format!("{{\"run\":{pid},\"n\":{n}}}"),
+                Err(e) => err(format!("lease-run {id}: {e}")),
+            };
         }
         let argv = super::loaders::cargo_form(cmd.to_vec());
         if l.first_run.is_empty() { l.first_run = super::run_class(&l.lane, l.kind, &argv); }
@@ -4136,6 +4286,23 @@ impl Exec {
         Ok(Found { tree, loader, own, note })
     }
 
+    fn start_embedded(&self, l: &mut Lease, spec: RunSpec, request: &str, detachable: bool) -> Result<u32, String> {
+        let backend = runner(l.run_lane).ok_or("runner unavailable")?;
+        let started_ms = crate::proto::wall_ms();
+        let RunId { id: pid, start } = backend.start(&spec)?;
+        if l.first_run.is_empty() { l.first_run = super::run_class(&l.lane, l.kind, &spec.argv); }
+        let n = spec.run;
+        l.runs.push(Arc::new(Run {
+            lane: spec.lane, request: request.into(), started_ms, spawned_ms: crate::proto::wall_ms(),
+            ended_ms: AtomicU64::new(0), n, pid, start, unit: None, log: spec.log, exit: Mutex::new(None),
+            ours: true, detachable, hold: os::Hold::none(), exit_file: exit_file(&self.state, &l.id, n),
+            cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false),
+            stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new(),
+        }));
+        self.save(l);
+        Ok(pid)
+    }
+
     fn start_run(&self, l: &mut Lease, rel: &Path, command: RunCommand, found: Found, run_env: &[(String, String)], unset: &[String], request: &str) -> Result<(u32, u32), String> {
         let RunCommand { argv, detachable, offline, loader: overlay_loader, cache, notices } = command;
         // a toolchain the box lacks is not installed for it: that needs the user's approval
@@ -4255,13 +4422,13 @@ impl Exec {
         // before the spawn: the child may write before this thread runs again, and what it wrote
         // is matched to the run by time ([`Exec::virtual_root_written`])
         let started_ms = crate::proto::wall_ms();
-        let (mut child, hold) = match os::lease_spawn(&mut cmd, Some(&exit_file(&self.state, &id, n))) {
+        let (mut child, hold) = match runner(l.run_lane).ok_or("runner unavailable")?.spawn(&mut cmd, Some(&exit_file(&self.state, &id, n))) {
             Ok(c) => c,
             Err(e) if offline => return Err(format!("lease-run {id}: this box cannot enter a user and network namespace ({e}); an offline run never runs networked")),
             Err(e) => return Err(format!("lease-run {id}: {}: {e}", cmd.get_program().to_string_lossy())),
         };
         let pid = child.id();
-        let run = Arc::new(Run { request: request.to_string(), started_ms, spawned_ms: crate::proto::wall_ms(), ended_ms: AtomicU64::new(0), n, pid, start: os::proc_start(pid).unwrap_or(0), unit, log, exit: Mutex::new(None), ours: true, detachable, hold, exit_file: exit_file(&self.state, &id, n), cache: Mutex::new(cache), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native, build: OnceLock::new(), killed_why: OnceLock::new() });
+        let run = Arc::new(Run { lane: RunLane::Process, request: request.to_string(), started_ms, spawned_ms: crate::proto::wall_ms(), ended_ms: AtomicU64::new(0), n, pid, start: os::proc_start(pid).unwrap_or(0), unit, log, exit: Mutex::new(None), ours: true, detachable, hold, exit_file: exit_file(&self.state, &id, n), cache: Mutex::new(cache), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native, build: OnceLock::new(), killed_why: OnceLock::new() });
         l.runs.push(run.clone());
         // a live session's launch is its first call, from its run's spawn (nothing used yet)
         if l.live && !l.idle && l.meter.is_none() && l.runs.iter().filter(|r| r.pid != 0 && r.ended() == 0).count() == 1 {
@@ -4413,7 +4580,7 @@ impl Exec {
     fn failed_build_run(&self, l: &mut Lease, log: &Path, code: i32, request: &str) -> (u32, u32) {
         let n = l.next_run();
         let now = crate::proto::wall_ms();
-        let run = Arc::new(Run { request: request.to_string(), started_ms: now, spawned_ms: now, ended_ms: AtomicU64::new(0), n, pid: 0, start: 0, unit: None, log: log.to_path_buf(), exit: Mutex::new(None), ours: true, detachable: false, hold: os::Hold::none(), exit_file: exit_file(&self.state, &l.id, n), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
+        let run = Arc::new(Run { lane: RunLane::Process, request: request.to_string(), started_ms: now, spawned_ms: now, ended_ms: AtomicU64::new(0), n, pid: 0, start: 0, unit: None, log: log.to_path_buf(), exit: Mutex::new(None), ours: true, detachable: false, hold: os::Hold::none(), exit_file: exit_file(&self.state, &l.id, n), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
         run.finished(code);
         l.runs.push(run);
         (0, n)
@@ -4497,9 +4664,9 @@ impl Exec {
         cmd.env(caps::AUTO_INSTALL.0, caps::AUTO_INSTALL.1);
         if let Some(unit) = &unit { os::reset_failed_units(&format!("{unit}.scope")); }
         active()?;
-        let (child, hold) = os::lease_spawn(&mut cmd, Some(&tmp.join("cargo.exit"))).map_err(|e| format!("dev JIT build: {e}"))?;
+        let (child, hold) = process().spawn(&mut cmd, Some(&tmp.join("cargo.exit"))).map_err(|e| format!("dev JIT build: {e}"))?;
         let pid = child.id();
-        let run = Arc::new(Run { request: String::new(), started_ms: 0, spawned_ms: crate::proto::wall_ms(), ended_ms: AtomicU64::new(0), n: 0, pid, start: os::proc_start(pid).unwrap_or(0), unit, log: log.clone(), exit: Mutex::new(None), ours: true, detachable: false, hold, exit_file: tmp.join("cargo.exit"), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
+        let run = Arc::new(Run { lane: RunLane::Process, request: String::new(), started_ms: 0, spawned_ms: crate::proto::wall_ms(), ended_ms: AtomicU64::new(0), n: 0, pid, start: os::proc_start(pid).unwrap_or(0), unit, log: log.clone(), exit: Mutex::new(None), ours: true, detachable: false, hold, exit_file: tmp.join("cargo.exit"), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
         let mut process = WorkerRun { child, run, pid_file: Some(pid_file.clone()) };
         std::fs::write(&pid_file, format!("{pid} {} {lease}\n", process.run.start)).map_err(|e| format!("{}: {e}", pid_file.display()))?;
         self.store_builds.lock().unwrap().push((lease.to_string(), process.run.clone()));
@@ -4562,7 +4729,7 @@ impl Exec {
             if tracked.contains(&pid) { continue; }
             let id = e.file_name().to_string_lossy().into_owned();
             let unit = self.scopes.then(|| format!("devhub-jit-{}-{id}", self.units));
-            let run = |ours: bool| Arc::new(Run { request: String::new(), started_ms: 0, spawned_ms: 0, ended_ms: AtomicU64::new(0), n: 0, pid, start, unit: unit.clone(), log: e.path().join("cargo.log"), exit: Mutex::new(None), ours, detachable: false, hold: os::Hold::none(), exit_file: e.path().join("cargo.exit"), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
+            let run = |ours: bool| Arc::new(Run { lane: RunLane::Process, request: String::new(), started_ms: 0, spawned_ms: 0, ended_ms: AtomicU64::new(0), n: 0, pid, start, unit: unit.clone(), log: e.path().join("cargo.log"), exit: Mutex::new(None), ours, detachable: false, hold: os::Hold::none(), exit_file: e.path().join("cargo.exit"), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
             if !lease.is_empty() && held.contains(&lease) {
                 if !kept.contains(&pid) && os::same(pid, start) { self.store_builds.lock().unwrap().push((lease, run(false))); }
                 continue;
@@ -4608,9 +4775,9 @@ impl Exec {
             match v { Some(v) => { cmd.env(k, v); }, None => { cmd.env_remove(k); } }
         }
         cmd.env(caps::AUTO_INSTALL.0, caps::AUTO_INSTALL.1);
-        let (child, hold) = os::lease_spawn(&mut cmd, Some(&exit_file(&self.state, id, n))).map_err(|e| format!("lease worker process: {e}"))?;
+        let (child, hold) = runner(l.run_lane).ok_or("runner unavailable")?.spawn(&mut cmd, Some(&exit_file(&self.state, id, n))).map_err(|e| format!("lease worker process: {e}"))?;
         let pid = child.id();
-        let run = Arc::new(Run { request: String::new(), started_ms: 0, spawned_ms: crate::proto::wall_ms(), ended_ms: AtomicU64::new(0), n, pid, start: os::proc_start(pid).unwrap_or(0), unit, log: log.clone(), exit: Mutex::new(None), ours: true, detachable: false, hold, exit_file: exit_file(&self.state, id, n), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
+        let run = Arc::new(Run { lane: RunLane::Process, request: String::new(), started_ms: 0, spawned_ms: crate::proto::wall_ms(), ended_ms: AtomicU64::new(0), n, pid, start: os::proc_start(pid).unwrap_or(0), unit, log: log.clone(), exit: Mutex::new(None), ours: true, detachable: false, hold, exit_file: exit_file(&self.state, id, n), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
         l.runs.push(run.clone());
         self.save(l);
         drop(leases);
@@ -4643,6 +4810,7 @@ impl Exec {
         let out = std::fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
         let mut leases = self.leases.lock().unwrap();
         let l = leases.get_mut(id).ok_or_else(|| format!("no live lease {id} on {}", self.machine))?;
+        if l.run_lane != RunLane::Process { return Err("sync launches need a checkout, use lease-run on this host".into()); }
         if !l.kind.writes() {
             return Err(format!("{id} is an {} lease: launches need a write lease", l.kind.as_str()));
         }
@@ -4704,10 +4872,10 @@ impl Exec {
             waited.finished(code);
             ended(waited.app_pid().unwrap_or(0), code);
         }).map_err(|e| format!("launch under {id}: cannot start its waiter: {e}"))?;
-        let (child, hold) = os::lease_spawn(&mut run_cmd, Some(&exit)).map_err(|e| format!("launch under {id}: {}: {e}", full[0]))?;
+        let (child, hold) = runner(l.run_lane).ok_or("runner unavailable")?.spawn(&mut run_cmd, Some(&exit)).map_err(|e| format!("launch under {id}: {}: {e}", full[0]))?;
         let pid = child.id();
         let now = crate::proto::wall_ms();
-        let run = Arc::new(Run { request: String::new(), started_ms: now, spawned_ms: now, ended_ms: AtomicU64::new(0), n, pid, start: os::proc_start(pid).unwrap_or(0), unit, log: log.to_path_buf(), exit: Mutex::new(None), ours: true, detachable: false, hold, exit_file: exit, cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
+        let run = Arc::new(Run { lane: RunLane::Process, request: String::new(), started_ms: now, spawned_ms: now, ended_ms: AtomicU64::new(0), n, pid, start: os::proc_start(pid).unwrap_or(0), unit, log: log.to_path_buf(), exit: Mutex::new(None), ours: true, detachable: false, hold, exit_file: exit, cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
         l.runs.push(run.clone());
         self.save(l);
         drop(leases);
@@ -4739,6 +4907,7 @@ impl Exec {
     /// again through `cargo run` in the deployment tree: the new code, compiled already.
     /// `at`: the deployment commit the master judged; a newer apply waits for its next look.
     fn hub_restart(&self, rest: &str) -> String {
+        if crate::embed::has_hardware_source() { return err("this node restarts with its resident image"); }
         // `<deployment sha> [jobs=N]`: the build's jobs, the cores of its room (`hub-jobs`)
         let mut words = rest.split_whitespace();
         let at = words.next().unwrap_or("");
@@ -4910,7 +5079,7 @@ impl Exec {
             return Some(format!("its deployment moved {:.1} s ago under the apps that run from it, which take the move", ago.as_secs_f64()));
         }
         let groups: std::collections::HashMap<u32, String> = self.leases.lock().unwrap().values()
-            .flat_map(|l| l.runs.iter().map(|r| r.pid).filter(|p| *p != 0).map(|p| (p, l.id.clone())).collect::<Vec<_>>())
+            .flat_map(|l| l.runs.iter().filter(|r| r.lane == RunLane::Process).map(|r| r.pid).filter(|p| *p != 0).map(|p| (p, l.id.clone())).collect::<Vec<_>>())
             .collect();
         let (rows, me) = (look.procs)();
         let busy = crate::top::compilers_among(&rows, me, &|pgid| groups.get(&pgid).cloned());
@@ -5219,7 +5388,9 @@ impl Exec {
             samples.iter().map(|(id, _, _)| leases.get(id).map_or_else(Vec::new, |l| l.groups.clone())).collect()
         };
         let sets: Vec<_> = samples.iter().zip(known).map(|((_, runs, _), known)| (run_leaders(runs), known)).collect();
-        self.note_groups(samples.iter().map(|(id, _, _)| id.as_str()).zip(os::groups_beside(&sets)));
+        if sets.iter().any(|(leaders, known)| !leaders.is_empty() || !known.is_empty()) {
+            self.note_groups(samples.iter().map(|(id, _, _)| id.as_str()).zip(os::groups_beside(&sets)));
+        }
         let samples: BTreeMap<_, _> = samples.into_iter().map(|(id, runs, waits_on)| {
             let doing: Vec<_> = runs.iter().chain(&waits_on).cloned().collect();
             (id, (sample_runs(&runs), held_now(&runs), activity_now(&doing)))
@@ -5267,7 +5438,7 @@ impl Exec {
                     }
                     live.push(json_str(id));
                     // what it runs now (its newest live process) and its disk use, for the panel
-                    let running = l.runs.iter().rev().find(|r| r.pid != 0 && os::proc_start(r.pid) == Some(r.start)).and_then(|r| { let pid = r.work_pid(); crate::top::label(pid).map(|c| (pid, c)) });
+                    let running = l.runs.iter().rev().find(|r| r.lane == RunLane::Process && r.pid != 0 && os::proc_start(r.pid) == Some(r.start)).and_then(|r| { let pid = r.work_pid(); crate::top::label(pid).map(|c| (pid, c)) });
                     let mb = self.disk_of(id, l.dirs(&self.guard.roots.work), walk);
                     // what its runs wrote so far: a stall check spares a lease whose output grows
                     let out: u64 = l.runs.iter().filter_map(|r| std::fs::metadata(&r.log).ok()).map(|m| m.len()).sum();
@@ -5465,15 +5636,22 @@ impl Exec {
         let cut = l.runs.last().filter(|_| keep_tail).map_or("null".into(), |r| json_str(&got_to(r, usize::MAX)));
         note_stopping(&l.id, &lease_mark(&self.state, &l.id), job_pids(&l.runs));
         // the groups its runs' processes moved into, read while their parents can still be walked
-        let groups = os::groups_beside(&[(run_leaders(&l.runs), l.groups.clone())]).pop().unwrap_or_default();
+        let process = l.run_lane == RunLane::Process;
+        let groups = if process { os::groups_beside(&[(run_leaders(&l.runs), l.groups.clone())]).pop().unwrap_or_default() } else { Vec::new() };
         let (mut killed, mut leak) = stop_runs(&l.runs, &makepad_remote::discovery::registry_dir(), false);
-        let (strays, stray_leak) = stop_strays(&lease_mark(&self.state, &l.id), self.opts.grace);
+        if !process {
+            if let Some(backend) = runner(l.run_lane) { backend.lease_end(&l.id); }
+            if let (Some(staging), Some(sink)) = (&l.transfer, source_sink()) {
+                staging.lock().unwrap().close(sink, &l.id);
+            }
+        }
+        let (strays, stray_leak) = if process { stop_strays(&lease_mark(&self.state, &l.id), self.opts.grace) } else { Default::default() };
         if !strays.is_empty() {
             self.emit("lease", Sev::Warn, format!("lease: {} {} of {} on {}: stopped {} process(es) that had left its process groups: {strays:?}", l.id, l.kind.as_str(), l.lane, self.machine, strays.len()));
         }
         killed.extend(strays);
         leak.extend(stray_leak);
-        let (beside, beside_leak) = stop_groups(&groups, self.opts.grace);
+        let (beside, beside_leak) = if process { stop_groups(&groups, self.opts.grace) } else { Default::default() };
         if !beside.is_empty() {
             let named: Vec<String> = beside.iter().map(|(pid, name)| format!("{pid} {name}")).collect();
             self.emit("lease", Sev::Warn, format!("lease: {} {} of {} on {}: stopped {} process(es) that had left its runs' groups and its mark: {}", l.id, l.kind.as_str(), l.lane, self.machine, beside.len(), named.join(", ")));
@@ -5509,11 +5687,11 @@ impl Exec {
                 if let Err(e) = super::loaders::release(&t, &l.id) { self.emit("lease", Sev::Warn, format!("JIT binary release {}: {e}", l.id)); }
             }
         }
-        if leak.is_empty() && (l.src == Src::Overlay || l.tmp.join("overlay-selftest.json").is_file() || l.work == self.conf().work.join("native").join(l.tree_lane())) {
+        if process && leak.is_empty() && (l.src == Src::Overlay || l.tmp.join("overlay-selftest.json").is_file() || l.work == self.conf().work.join("native").join(l.tree_lane())) {
             #[cfg(feature = "checkout")]
             l.identity.release_jits.store(true, Ordering::Release);
             if let Err(e) = super::jitstore::Store::new(&self.conf().work).release(&l.id) { self.emit("lease", Sev::Warn, format!("JIT store release {}: {e}", l.id)); }
-        } else if leak.is_empty() && l.src == Src::Tree {
+        } else if process && leak.is_empty() && l.src == Src::Tree {
             // the store JITs a tree lease held: its --jit, or the box's dev JIT it took (start_run)
             if let Err(e) = super::jitstore::Store::new(&self.conf().work).release(&l.id) { self.emit("lease", Sev::Warn, format!("JIT store release {}: {e}", l.id)); }
         }
@@ -5521,7 +5699,7 @@ impl Exec {
         if l.tmp.join("overlay-selftest.json").is_file() && leak.is_empty() {
             if let Err(e) = super::overlay_selftest::cleanup(&self.conf().work, &l.id) { self.emit("lease", Sev::Warn, format!("selftest cleanup {}: {e}", l.id)); }
         }
-        let recovered = self.release_tree(&l);
+        let recovered = if process { self.release_tree(&l) } else { Vec::new() };
         if leak.is_empty() && session_lane(&l.lane) {
             self.session_ended(&l.lane);
         }
@@ -5593,11 +5771,11 @@ impl Exec {
         let noise = "";
         // what its JIT builds held at most, apart from its commands: what the next one is charged
         let jit_peak = l.runs.iter().filter(|r| r.n > BUILD_RUNS).filter_map(|r| r.usage.lock().unwrap().peak).max().map_or("null".to_string(), |b| format!("{:.3}", b as f64 / caps::GB));
-        let now = caps::probe_rustc();
-        if let Err(why) = &now {
+        let now = process.then(caps::probe_rustc);
+        if let Some(Err(why)) = &now {
             self.emit("lease", Sev::Warn, format!("{} of {} on {}: rustc did not answer at its end ({why}): its toolchain was not read; its verdict stands", l.id, l.lane, self.machine));
         }
-        let toolchain = toolchain_changed(&l.rustc, l.toolchain_own, now.as_ref().ok()).map_or("null".into(), |t| json_str(&t));
+        let toolchain = toolchain_changed(&l.rustc, l.toolchain_own, now.as_ref().and_then(|r| r.as_ref().ok())).map_or("null".into(), |t| json_str(&t));
         // what its directories grew on the box's disk: what the next of its kind there needs
         let disk_grew = self.disk_grew_gb(&l.id).map_or("null".into(), |g| format!("{g:.3}"));
         l.note_jit_build();
@@ -5793,8 +5971,10 @@ impl Exec {
     fn ship_done(&self, rest: &str) -> String {
         let (id, b64) = rest.split_once(' ').unwrap_or((rest, ""));
         let Some(v) = b64_decode(b64.trim()).and_then(|b| makepad_strict_json::parse(&b).ok()) else { return err("ship-done: not base64 JSON") };
-        let list = |k: &str| v.get(k).and_then(|x| x.as_arr()).map_or_else(Vec::new, |a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect::<Vec<_>>());
-        let (shipped, deleted) = (list("shipped"), list("deleted"));
+        let list = |k: &str| v.get(k)?.as_arr()?.iter().map(|p| p.as_str().map(str::to_string)).collect::<Option<Vec<_>>>();
+        let (Some(shipped), Some(deleted)) = (list("shipped"), list("deleted")) else {
+            return err("ship-done: expected shipped and deleted path lists");
+        };
         if let Some(bad) = shipped.iter().chain(&deleted).find(|p| !inside(p)) {
             return err(format!("ship-done: {bad} is not a path inside the tree"));
         }
@@ -5802,6 +5982,35 @@ impl Exec {
         let Some(l) = leases.get_mut(id) else { return err(format!("no lease {id} on {}", self.machine)) };
         if l.pin.is_none() {
             return err(format!("{id} holds no tree: ship-done is for a lease at a revision"));
+        }
+        if let Some(staging) = l.transfer.clone() {
+            let Some(pin) = l.pin.as_deref().and_then(super::Pin::parse) else { return err("ship-done: invalid pin") };
+            let Some(sink) = source_sink() else { return err("ship-done: missing source sink") };
+            let live = l.live || live_of(&v);
+            drop(leases);
+            // Tree verification and the live notification belong to this lease alone.
+            let mut stage = staging.lock().unwrap();
+            let source = match stage.commit(sink, id, &pin, &shipped, &deleted, live) {
+                Ok(source) => source,
+                Err(e) => return err(e),
+            };
+            let mut leases = self.leases.lock().unwrap();
+            let Some(l) = leases.get_mut(id).filter(|l| l.transfer.as_ref().is_some_and(|s| Arc::ptr_eq(s, &staging))) else { return err("ship-done: lease ended") };
+            l.source = source;
+            l.shipped = true;
+            l.overlay = shipped.into_iter().chain(deleted).collect();
+            self.save(l);
+            let source = json_str(&l.source);
+            return format!("{{\"overlay\":{},\"source\":{source},\"source_id\":{source}}}", l.overlay.len());
+        }
+        if l.run_lane != RunLane::Process {
+            if !shipped.is_empty() || !deleted.is_empty() {
+                return err("ship-done: a resident domain requires synced sources, push the revision first");
+            }
+            l.source = super::ship::source_in(&l.work, l.pin.as_deref().unwrap_or(""), &[], &[]);
+            l.shipped = true;
+            self.save(l);
+            return format!("{{\"overlay\":0,\"source\":{}}}", json_str(&l.source));
         }
         if l.src == Src::Overlay {
             #[cfg(feature = "checkout")]
@@ -5857,10 +6066,19 @@ impl Exec {
     fn ship(&self, word: &str, rest: &str) -> String {
         let (id, rest) = rest.split_once(' ').unwrap_or((rest, ""));
         self.ship_started(id);
-        let (work, overlay) = match self.leases.lock().unwrap().get(id) {
-            Some(l) => (if l.src == Src::Overlay { l.tmp.join("ship") } else { l.work.clone() }, l.src == Src::Overlay),
-            None => return err(format!("no lease {id} on {}", self.machine)),
-        };
+        let leases = self.leases.lock().unwrap();
+        let Some(l) = leases.get(id) else { return err(format!("no lease {id} on {}", self.machine)) };
+        if l.run_lane != RunLane::Process {
+            let Some(staging) = l.transfer.clone() else { return err("runner has no source sink") };
+            let Some(pin) = l.pin.as_deref().and_then(super::Pin::parse) else { return err("ship requires a pin") };
+            let Some(sink) = source_sink() else { return err("missing source sink") };
+            drop(leases);
+            return staging.lock().unwrap().receive(sink, id, &pin, word, rest).unwrap_or_else(err);
+        }
+        if matches!(word, "git-have" | "git-pack-put") { return err("git source transfer requires an embedded lease"); }
+        let overlay = l.src == Src::Overlay;
+        let work = if overlay { l.tmp.join("ship") } else { l.work.clone() };
+        drop(leases);
         if overlay && word == "ship-have" { if let Err(e) = super::ship::stage(&work, rest.trim()) { return err(e); } }
         let r = match word {
             "ship-have" => super::ship::have(&work, rest.trim()),
@@ -5921,7 +6139,7 @@ impl Exec {
             if let Err(e) = std::fs::write(&spec, format!("{{\"case\":{},\"n\":{n}}}", json_str(case))) { return err(e.to_string()); }
             // A pid of zero is the in-hub summary, not a process group. The actual JITs
             // and any Cargo build have their own registered runs and cancellation handling.
-            let summary = Arc::new(Run { request: String::new(), started_ms: crate::proto::wall_ms(), spawned_ms: crate::proto::wall_ms(), ended_ms: AtomicU64::new(0), n, pid: 0, start: 0, unit: None, log, exit: Mutex::new(None), ours: true, detachable: false, hold: os::Hold::none(), exit_file: exit_file(&self.state, id, n), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
+            let summary = Arc::new(Run { lane: RunLane::Process, request: String::new(), started_ms: crate::proto::wall_ms(), spawned_ms: crate::proto::wall_ms(), ended_ms: AtomicU64::new(0), n, pid: 0, start: 0, unit: None, log, exit: Mutex::new(None), ours: true, detachable: false, hold: os::Hold::none(), exit_file: exit_file(&self.state, id, n), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
             l.runs.push(summary.clone());
             l.first_run = "overlay-selftest".into();
             self.save(l);
@@ -6256,7 +6474,8 @@ impl Exec {
 
     /// `lane-dirs`: the bytes on disk of each lane's dirs here (the ones `disk clean <lane>`
     /// removes), as `{"lanes":{"<lane>":<bytes>}}`. Reads only.
-    fn lane_sizes(&self) -> String {
+    fn lane_sizes(&self, names: &str) -> String {
+        let selected: BTreeSet<_> = names.split_whitespace().collect();
         let w = self.conf().work;
         let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
         let dirs = [(w.join("dev/lane"), ""), (w.join("dev/overlay"), ""), (w.join("dev/lane-jit"), ""), (w.join("lane"), ""), (w.join("target"), "lane-"), (w.join("native"), ""), (w.join("native-target"), ""), (caps::home_dir().join("rc/pool"), "")];
@@ -6264,7 +6483,7 @@ impl Exec {
             for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let Some(lane) = name.strip_prefix(prefix).map(|l| l.strip_suffix(".last").unwrap_or(l)) else { continue };
-                if makepad_devhub_conf::valid_name(lane) {
+                if (selected.is_empty() || selected.contains(lane)) && makepad_devhub_conf::valid_name(lane) {
                     *sizes.entry(lane.to_string()).or_default() += super::disk::dir_size(&e.path()).0;
                 }
             }
@@ -6502,11 +6721,13 @@ fn memory_loop(w: Weak<Exec>) {
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let Some(x) = w.upgrade() else { return };
-        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-            let (total, avail) = caps::parse_meminfo(&text);
-            let gb = (1u64 << 30) as f64;
-            x.look_over_memory((total * gb) as u64, (avail * gb) as u64);
-        }
+        let (total, avail) = if let Some(hw) = crate::embed::hardware() {
+            (hw.ram_gb, hw.ram_avail_gb)
+        } else if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            caps::parse_meminfo(&text)
+        } else { continue };
+        let gb = (1u64 << 30) as f64;
+        x.look_over_memory((total * gb) as u64, (avail * gb) as u64);
     }
 }
 
@@ -6548,7 +6769,7 @@ fn lease_over_memory(machine: &str, avail: u64, floor: u64, leases: &[MemTook]) 
 #[cfg(target_os = "linux")]
 fn held_where_line(runs: &[Arc<Run>]) -> String {
     let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
-    let parts: Vec<String> = runs.iter().filter(|r| r.pid != 0 && r.ended() == 0).map(|r| {
+    let parts: Vec<String> = runs.iter().filter(|r| r.lane == RunLane::Process && r.pid != 0 && r.ended() == 0).map(|r| {
         let (split, top) = os::held_where(r.pid, r.start, r.unit.as_deref(), &r.exit_file.with_extension("usage"), 3);
         let procs = top.iter().map(|(bytes, pid, cmd)| format!("{:.1} GB pid {pid} `{cmd}`", gb(*bytes))).collect::<Vec<_>>().join(", ");
         match split {
@@ -6572,7 +6793,7 @@ const PICTURE_REMOTE_WAIT: Duration = Duration::from_secs(1);
 /// memory, and its kill left nothing to tell what held it (L1613074, 11-23).
 #[cfg(target_os = "linux")]
 fn memory_picture(runs: &[Arc<Run>], wait: Option<Duration>) -> Option<(Arc<Run>, String)> {
-    let (run, (bytes, pid, cmd)) = runs.iter().filter(|r| r.pid != 0 && r.ended() == 0)
+    let (run, (bytes, pid, cmd)) = runs.iter().filter(|r| r.lane == RunLane::Process && r.pid != 0 && r.ended() == 0)
         .filter_map(|r| os::held_where(r.pid, r.start, r.unit.as_deref(), &r.exit_file.with_extension("usage"), 1).1.into_iter().next().map(|top| (r.clone(), top)))
         .max_by_key(|(_, (bytes, ..))| *bytes)?;
     let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
@@ -6663,7 +6884,7 @@ impl Stopping {
             return true;
         }
         let now = Instant::now();
-        let Some(done) = os::activity(r.pid, r.start, r.unit.as_deref(), &r.exit_file.with_extension("usage"), &r.hold) else { return true };
+        let Some(done) = r.activity() else { return true };
         match self.look {
             None => self.look = Some((now, done)),
             Some((since, from)) if now.saturating_duration_since(since) >= STOP_LOOK => {
@@ -6682,7 +6903,7 @@ impl Stopping {
 /// process tree, so each app in its job with a control endpoint (announced in `registry`, where
 /// its runs announce) is sent `quit`, the same exit as a TERM on Unix (its exit write runs).
 fn ask_exit(r: &Run, registry: &Path) -> Stopping {
-    let apps = if cfg!(windows) {
+    let apps = if r.lane == RunLane::Process && cfg!(windows) {
         makepad_remote::discovery::apps_in(registry)
             .into_iter()
             .filter(|a| os::in_group(a.pid, r.pid, &r.hold) && quit_app(a))
@@ -6691,7 +6912,7 @@ fn ask_exit(r: &Run, registry: &Path) -> Stopping {
     } else {
         Vec::new()
     };
-    Stopping { termed: os::term_group(r.pid, &r.hold), apps, look: None, killed: false }
+    Stopping { termed: r.with_runner(|backend, id| backend.request_stop(id)).unwrap_or(false), apps, look: None, killed: false }
 }
 
 /// `quit` over the app's control endpoint; whether it took it (its answer is no error).
@@ -6709,17 +6930,17 @@ fn quit_app(a: &makepad_remote::discovery::App) -> bool {
 /// Fab start there was cold, 6.5 s to main instead of 2.8, 11-04). `at_once`: no ask (a worker run
 /// the hub drops). Then their scopes stop. (stopped leaders, survivors)
 fn stop_runs(runs: &[Arc<Run>], registry: &Path, at_once: bool) -> (Vec<u32>, Vec<u32>) {
-    let alive: Vec<&Arc<Run>> = runs.iter().filter(|r| r.start != 0 && os::group_alive(r.pid, r.start, &r.hold)).collect();
+    let alive: Vec<&Arc<Run>> = runs.iter().filter(|r| r.start != 0 && r.alive()).collect();
     let mut stopping: Vec<Stopping> = alive.iter().map(|r| if at_once { Stopping { termed: false, apps: Vec::new(), look: None, killed: false } } else { ask_exit(r, registry) }).collect();
     loop {
         let mut left = false;
         for (r, s) in alive.iter().zip(stopping.iter_mut()) {
-            if s.killed || !os::group_alive(r.pid, r.start, &r.hold) {
+            if s.killed || !r.alive() {
                 continue;
             }
             if s.kill_now(r) {
                 r.sample();
-                os::signal_group(r.pid, true, &r.hold);
+                r.kill();
                 s.killed = true;
             } else {
                 left = true;
@@ -6735,10 +6956,10 @@ fn stop_runs(runs: &[Arc<Run>], registry: &Path, at_once: bool) -> (Vec<u32>, Ve
         let _ = makepad_remote::group::command(os::tool("systemctl")).args(["--user", "stop", &format!("{u}.scope")]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     }
     let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(2) && alive.iter().any(|r| os::group_alive(r.pid, r.start, &r.hold)) {
+    while t.elapsed() < Duration::from_secs(2) && alive.iter().any(|r| r.alive()) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let leak = alive.iter().filter(|r| os::group_alive(r.pid, r.start, &r.hold) || os::same(r.pid, r.start)).map(|r| r.pid).collect();
+    let leak = alive.iter().filter(|r| r.alive() || (r.lane == RunLane::Process && os::same(r.pid, r.start))).map(|r| r.pid).collect();
     (alive.iter().map(|r| r.pid).collect(), leak)
 }
 
@@ -6763,7 +6984,7 @@ fn stop_left(run: &Arc<Run>) {
 
 /// The group leaders of a lease's runs, with their starts ([`os::groups_beside`]).
 fn run_leaders(runs: &[Arc<Run>]) -> Vec<(u32, u64)> {
-    runs.iter().filter(|r| r.pid != 0).map(|r| (r.pid, r.start)).collect()
+    runs.iter().filter(|r| r.lane == RunLane::Process && r.pid != 0).map(|r| (r.pid, r.start)).collect()
 }
 
 /// Stops the processes of the groups a lease's runs moved into ([`Lease::groups`]): what neither
@@ -6843,6 +7064,14 @@ pub fn inspect_release(pid: u32, breaks: &[String], probes: &[String], paused: b
     let mut cmds = inspect_commands(breaks, probes, paused);
     if cmds.is_empty() {
         return Vec::new();
+    }
+    if let Some(host) = crate::embed::inspect_host() {
+        for cmd in &mut cmds {
+            if host.call(pid, "cmd", cmd).map_or(true, |lines| lines.is_empty() || lines.iter().any(|l| l.starts_with("{\"err\""))) {
+                cmd.push_str(" (failed)");
+            }
+        }
+        return cmds;
     }
     let Some(app) = makepad_remote::discovery::by_pid(pid) else {
         return if os::proc_start(pid).is_some() { vec![format!("pid {pid}: no JIT (failed)")] } else { Vec::new() };
@@ -6963,6 +7192,7 @@ impl Drop for StartMark {
 /// hub in the middle of a lease start, and the start's git worktree lock stayed behind (11-13).
 /// False: no hub runs in this process.
 pub fn drain_and_exit() -> bool {
+    if crate::embed::has_hardware_source() { return false; }
     let Some(x) = EXEC.get().cloned() else { return false };
     if x.restarting.swap(true, Ordering::AcqRel) { return true; }
     let _ = std::thread::Builder::new().name("devhub-hub-drain".into()).spawn(move || {
@@ -7175,8 +7405,9 @@ fn uses_wm(l: &Lease) -> bool {
 /// one that carries the lease's mark ([`lease_mark`]) wherever it runs: what a run started in a
 /// group or session of its own (a JIT-run test leads a group of its own) is the lease's too.
 fn lease_pids(x: &Exec, id: &str, runs: &[Arc<Run>]) -> Vec<u32> {
+    if crate::embed::has_hardware_source() { return Vec::new(); }
     let (mark, me) = (lease_mark(&x.state, id), std::process::id());
-    let mut pids: Vec<u32> = runs.iter().filter(|r| r.pid != 0).flat_map(|r| os::group_pids(r.pid, r.start, &r.hold))
+    let mut pids: Vec<u32> = runs.iter().filter(|r| r.lane == RunLane::Process && r.pid != 0).flat_map(|r| os::group_pids(r.pid, r.start, &r.hold))
         .chain(os::with_env(&format!("{LEASE_ENV}={mark}")))
         .chain(os::with_env(&format!("{LEASE_OUTER_ENV}={mark}")))
         .filter(|p| *p != me)
@@ -7208,7 +7439,11 @@ fn jits_among(pids: &[u32]) -> Vec<(u32, String)> {
 fn lease_jits_of(x: &Exec, id: &str) -> String {
     // no process walks under the lease table lock
     let Some(runs) = x.leases.lock().unwrap().get(id).map(|l| l.runs.clone()) else { return err(format!("no lease {id} on {}", x.machine)) };
-    let jits = jits_among(&lease_pids(x, id, &runs));
+    let jits = if let Some(host) = crate::embed::inspect_host() {
+        host.list_apps().into_iter().filter(|a| a.lease.as_deref() == Some(id)).map(|a| (a.id, a.app)).collect()
+    } else {
+        jits_among(&lease_pids(x, id, &runs))
+    };
     format!("{{\"pids\":[{}],\"jits\":[{}]}}", jits.iter().map(|(p, _)| p.to_string()).collect::<Vec<_>>().join(","), jits.iter().map(|(p, app)| format!("{{\"pid\":{p},\"app\":{}}}", json_str(app))).collect::<Vec<_>>().join(","))
 }
 
@@ -7227,7 +7462,12 @@ fn lease_yield(x: &Exec, rest: &str) -> String {
 /// ([`crate::lease::TOLD_FILE`]), whole: its run reads a line once it ends in a newline.
 fn lease_tell(x: &Exec, rest: &str) -> String {
     let (id, line) = rest.split_once(' ').unwrap_or((rest, ""));
-    let Some(tmp) = x.leases.lock().unwrap().get(id).map(|l| l.tmp.clone()) else { return err(format!("no lease {id} on {}", x.machine)) };
+    let Some((tmp, lane, runs)) = x.leases.lock().unwrap().get(id).map(|l| (l.tmp.clone(), l.run_lane, l.runs.clone())) else { return err(format!("no lease {id} on {}", x.machine)) };
+    if lane != RunLane::Process {
+        let Some(backend) = runner(lane) else { return err("runner unavailable") };
+        let Some(run) = runs.iter().rev().find(|r| r.alive()) else { return err("no running command to tell") };
+        return backend.tell(run.id(), line).map_or_else(err, |()| "{}".into());
+    }
     let file = tmp.join(crate::lease::TOLD_FILE);
     let told = std::fs::OpenOptions::new().create(true).append(true).open(&file).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()));
     match told {
@@ -7251,6 +7491,11 @@ fn lease_kill(x: &Exec, rest: &str) -> String {
     let (Some(id), Some(pid)) = (w.next(), w.next().and_then(|p| p.parse::<u32>().ok())) else { return err("lease-kill <id> <pid>") };
     // no process walks under the lease table lock
     let Some(runs) = x.leases.lock().unwrap().get(id).map(|l| l.runs.clone()) else { return err(format!("no lease {id} on {}", x.machine)) };
+    if let Some(r) = runs.iter().find(|r| r.lane != RunLane::Process && r.pid == pid) {
+        if !r.alive() { return format!("{{\"gone\":{pid}}}"); }
+        r.kill();
+        return format!("{{\"killed\":{pid}}}");
+    }
     if !lease_pids(x, id, &runs).contains(&pid) {
         // (a process this hub may not signal still exists: EPERM is no end)
         if !crate::procinfo::exists(pid) { return format!("{{\"gone\":{pid}}}"); }
@@ -7270,6 +7515,12 @@ fn lease_why(x: &Exec, id: &str) -> String {
     let Some(runs) = x.leases.lock().unwrap().get(id).map(|l| l.runs.clone()) else { return err(format!("no lease {id} on {}", x.machine)) };
     let pids = lease_pids(x, id, &runs);
     let mut got = runs.last().map_or("no run yet\n".to_string(), |r| got_to(r, WHY_LINES));
+    if let Some(host) = crate::embed::inspect_host() {
+        for app in host.list_apps().into_iter().filter(|a| a.lease.as_deref() == Some(id)) {
+            got.push_str(&format!("domain {} {} {}\n", app.id, app.app, app.state));
+        }
+        return format!("{{\"text\":{},\"stuck\":null,\"step\":null}}", json_str(&got));
+    }
     let jits = jits_among(&pids);
     if !jits.is_empty() {
         got.push_str(&format!("its JITs (`devhub inspect {}/<pid> why-hung`): {}\n", x.machine, jits.iter().map(|(p, app)| format!("{p} {app}")).collect::<Vec<_>>().join(", ")));
@@ -7308,7 +7559,13 @@ fn lease_pid(x: &Exec, rest: &str) -> String {
     let mut w = rest.split_whitespace();
     let (Some(id), Some(pid)) = (w.next(), w.next().and_then(|p| p.parse::<u32>().ok())) else { return err("lease-pid <id> <pid> [start]") };
     if !x.leases.lock().unwrap().contains_key(id) { return err(format!("no lease {id} on {}", x.machine)); }
-    let start = pid_runs(pid, w.next().and_then(|s| s.parse().ok()));
+    let expected = w.next().and_then(|s| s.parse().ok());
+    let start = if crate::embed::has_hardware_source() {
+        let run = x.leases.lock().unwrap().get(id).and_then(|l| l.runs.iter().find(|r| r.pid == pid && expected.is_none_or(|s| s == r.start)).cloned());
+        run.filter(|r| r.alive()).map(|r| r.start)
+    } else {
+        pid_runs(pid, expected)
+    };
     format!("{{\"alive\":{},\"start\":{}}}", start.is_some(), start.unwrap_or(0))
 }
 
@@ -7351,7 +7608,7 @@ impl Exec {
     fn app_lease_of(&self, pid: u32) -> (Option<String>, AppLease) {
         // no process walks under the lease table lock
         let leases: Vec<(String, bool, Vec<Arc<Run>>)> = self.leases.lock().unwrap().values().map(|l| (l.id.clone(), uses_wm(l), l.runs.clone())).collect();
-        if let Some((id, on_wm, _)) = leases.iter().find(|(_, _, runs)| runs.iter().any(|r| r.pid != 0 && os::in_group(pid, r.pid, &r.hold))) {
+        if let Some((id, on_wm, _)) = leases.iter().find(|(_, _, runs)| runs.iter().any(|r| r.lane == RunLane::Process && r.pid != 0 && os::in_group(pid, r.pid, &r.hold))) {
             return (Some(id.clone()), AppLease::Live { on_wm: *on_wm });
         }
         let Some(id) = marked(&self.state, pid) else { return (None, AppLease::Nobody) };
@@ -7614,11 +7871,15 @@ pub fn register(ep: &Endpoint, ctx: &crate::sync::NodeCtx) -> Arc<Exec> {
         *x.trouble.lock().unwrap() = take_trouble(&makepad_devhub_conf::trouble_path(Path::new(&conf)), &ctx.machine, crate::proto::wall_ms());
     }
     let _ = EXEC.set(x.clone());
-    watch_deadlocks(Arc::downgrade(&x));
+    if let Some(host) = crate::embed::inspect_host() {
+        crate::local::register_embedded(ep, &ctx.machine, host.clone());
+    }
+    if !crate::embed::has_hardware_source() { watch_deadlocks(Arc::downgrade(&x)); }
     // who watches the box's screen ([`super::user`]): our WM's answer every 2 s, a Mac's HID idle
     // time (a node with neither senses nothing)
     let w = Arc::downgrade(&x);
     let _ = std::thread::Builder::new().name("devhub-user".into()).spawn(move || loop {
+        if crate::embed::has_hardware_source() { return; }
         let Some(x) = w.upgrade() else { return };
         #[cfg(target_os = "macos")]
         let answer = super::user::hid_idle_ms().map(super::user::hid_answer).ok_or_else(|| "no HID idle time".to_string());
@@ -7771,7 +8032,7 @@ pub(crate) fn build_hub(root: &Path, jobs: Option<u32>, deploy: bool) -> Result<
 /// process held). Where the OS says neither (Windows), None.
 #[cfg(feature = "checkout")]
 fn measured_build(cmd: &mut std::process::Command, group: &AtomicU32) -> std::io::Result<(std::process::Output, Option<f64>, Option<u64>)> {
-    let (mut child, _hold) = os::lease_spawn(cmd, None)?;
+    let (mut child, _hold) = process().spawn(cmd, None)?;
     let pid = child.id();
     group.store(pid, Ordering::Release);
     let start = os::proc_start(pid).unwrap_or(0);
@@ -7853,6 +8114,7 @@ fn drop_aside() {
 /// start; a box without journald drops it).
 #[cfg(target_os = "linux")]
 fn journal(line: &str) {
+    if crate::embed::has_hardware_source() { return; }
     let Ok(socket) = std::os::unix::net::UnixDatagram::unbound() else { return };
     let message = format!("SYSLOG_IDENTIFIER=devhub-hub\nPRIORITY=6\nMESSAGE={}\n", line.replace('\n', " "));
     let _ = socket.send_to(message.as_bytes(), "/run/systemd/journal/socket");
@@ -7899,6 +8161,223 @@ mod tests {
             assert!(Instant::now() < end, "{waiter} waits for {holder} at the start gate");
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn domain_lease_recovers_its_runner_and_log_without_a_process() {
+        use super::super::runner::{lease_gpu, set_runner};
+        #[derive(Default)]
+        struct FakeRunner {
+            ended: AtomicBool,
+            adopted: AtomicBool,
+            gpu_starts: AtomicU32,
+        }
+        impl Runner for FakeRunner {
+            fn lanes(&self) -> &[RunLane] { &[RunLane::Domain, RunLane::Vm] }
+            fn lease_start(&self, id: &str) -> Result<(), String> {
+                assert_eq!(lease_gpu(), matches!(id, "gpu" | "venus" | "busy"), "{id}");
+                if id == "busy" { return Err("unavailable".into()); }
+                if lease_gpu() { self.gpu_starts.fetch_add(1, Ordering::SeqCst); }
+                Ok(())
+            }
+            fn start(&self, spec: &RunSpec) -> Result<RunId, String> {
+                assert_eq!(spec.argv, ["makepad", "check", "sample"]);
+                assert_eq!(spec.lane, RunLane::Domain);
+                assert!(spec.env.contains(&("DEVHUB_LEASE".into(), spec.lease.clone())));
+                if spec.lease == "L4" {
+                    assert_eq!(spec.repo_rel(), "apps/apps");
+                    assert_eq!(spec.source_id().len(), 16);
+                    let told = spec.env.iter().filter(|(k, _)| k == "DEVHUB_TOLD").map(|(_, v)| PathBuf::from(v)).collect::<Vec<_>>();
+                    assert_eq!(told, [spec.log.parent().unwrap().join(crate::lease::TOLD_FILE)]);
+                    assert!(spec.env.contains(&("MODE".into(), "demo".into())));
+                    assert!(!spec.env.iter().any(|(k, _)| k == "MAKEPAD_MUTE"));
+                } else { assert_eq!(spec.lease, "L1"); }
+                std::fs::write(&spec.log, "checked").unwrap();
+                Ok(RunId { id: 41 + spec.run, start: 17 })
+            }
+            fn poll(&self, run: RunId) -> RunPoll {
+                if run.id == 43 || self.ended.load(Ordering::Acquire) { RunPoll::Exited(7) } else { RunPoll::Running }
+            }
+            fn alive(&self, run: RunId) -> bool {
+                assert_eq!(run.start, 17);
+                self.adopted.store(true, Ordering::Release);
+                self.poll(run) == RunPoll::Running
+            }
+            fn activity(&self, _: RunId) -> Option<os::Activity> { Some(os::Activity { io_bytes: 7, ..Default::default() }) }
+            fn memory_bytes(&self, _: RunId) -> Option<u64> { Some(12 << 30) }
+            fn tell(&self, run: RunId, line: &str) -> Result<(), String> {
+                assert_eq!((run.id, line), (42, "reload"));
+                Ok(())
+            }
+            fn end(&self, run: RunId, _: bool) {
+                assert_eq!(run.id, 42);
+                self.ended.store(true, Ordering::Release);
+            }
+        }
+        let fake = Arc::new(FakeRunner::default());
+        set_runner(RunLane::Domain, fake.clone());
+        let (x, base, _) = test_exec("domain-run", Opts::default());
+        let vm = x.handle("lease-start", r#"{"id":"L2","lane":"topic","kind":"test","needs":{"lane":"vm"}}"#);
+        assert!(vm[0].contains("no vm runner"), "{vm:?}");
+        let answer = x.handle("lease-start", r#"{"id":"L1","lane":"domain","kind":"test"}"#);
+        assert!(answer[0].contains("\"ok\":1"), "{answer:?}");
+        let argv = makepad_network::digest::base64_encode(b"makepad\0check\0sample");
+        let run = format!("L1 . {argv}");
+        assert_eq!(x.handle("lease-run", &run), [r#"{"run":42,"n":1}"#]);
+        assert_eq!(x.handle("lease-log", "L1 1 0"), [r#"{"data":"Y2hlY2tlZA==","off":7,"exit":null}"#]);
+        assert_eq!(activity_now(&x.leases.lock().unwrap()["L1"].runs).unwrap().io_bytes, 7);
+        fake.adopted.store(false, Ordering::Release);
+        let x = x.restart(Opts::default());
+        assert!(fake.adopted.load(Ordering::Acquire));
+        assert_eq!(x.handle("lease-run", &run), [r#"{"run":43,"n":2}"#]);
+        assert!(x.handle("lease-log", "L1 2 7")[0].contains("\"exit\":7"));
+        assert!(x.handle("lease-end", "L1 released")[0].contains("\"ended\":\"L1\""));
+        assert!(fake.ended.load(Ordering::Acquire));
+        let grant = x.handle("lease-start", r#"{"id":"L3","lane":"topic","kind":"test","needs":{"lane":"domain"}}"#);
+        assert!(grant[0].contains("\"ok\":1"), "{grant:?}");
+        assert_eq!(x.leases.lock().unwrap()["L3"].run_lane, RunLane::Domain);
+        assert!(x.handle("lease-end", "L3 released")[0].contains("\"ended\":\"L3\""));
+        set_runner(RunLane::Vm, fake.clone());
+        for (id, need) in [("cpu", r#""gpu":"false""#), ("gpu", r#""gpu":"1""#),
+            ("venus", r#""vulkan":"venus""#), ("busy", r#""vulkan":"1""#)] {
+            let grant = x.start(&format!(r#"{{"id":"{id}","lane":"topic","kind":"test","needs":{{"lane":"vm",{need}}},"env":{{"GPU":"1"}}}}"#));
+            assert!(!lease_gpu());
+            if id == "busy" { assert!(grant.contains("unavailable"), "{grant}"); }
+            else { assert!(grant.contains("\"ok\":1"), "{grant}"); }
+        }
+        assert_eq!(fake.gpu_starts.load(Ordering::SeqCst), 2);
+        let x = x.restart(Opts::default());
+        assert_eq!(fake.gpu_starts.load(Ordering::SeqCst), 4);
+        for id in ["cpu", "gpu", "venus"] {
+            assert!(x.handle("lease-end", &format!("{id} released"))[0].contains("\"ended\""));
+        }
+        fake.ended.store(false, Ordering::Release);
+        embedded_source_round_trip(&x);
+        drop(x);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn embedded_source_round_trip(x: &Exec) {
+        use super::super::{runner::{set_source_sink, LeaseSourceSink}, ship, Pin};
+        use makepad_git::{Object, ObjectId, ObjectKind, oid::hash_object};
+        use makepad_network::digest::base64_encode as b64;
+        #[derive(Default)]
+        struct Sink {
+            active: AtomicBool,
+            objects: Mutex<BTreeSet<ObjectId>>,
+            edit: Mutex<Vec<u8>>,
+            commits: AtomicU32,
+        }
+        impl LeaseSourceSink for Sink {
+            fn lease_start(&self, id: &str) -> Result<(), String> {
+                assert_eq!(id, "L4");
+                assert!(!self.active.swap(true, Ordering::SeqCst));
+                Ok(())
+            }
+            fn git_have(&self, _: &str, repo: &str, ids: &[[u8; 20]]) -> Result<Vec<[u8; 20]>, String> {
+                assert_eq!(repo, "apps");
+                let held = self.objects.lock().unwrap();
+                Ok(ids.iter().copied().filter(|oid| !held.contains(&ObjectId::from_bytes(*oid))).collect())
+            }
+            fn git_put_pack(&self, _: &str, repo: &str, bytes: &[u8]) -> Result<(), String> {
+                assert_eq!(repo, "apps");
+                let pack = makepad_git::verify_and_index_thin_pack(bytes, |_| None).map_err(|e| e.to_string())?;
+                assert_eq!(pack.object_count, 3, "the held blob and parent history stay out");
+                self.objects.lock().unwrap().extend(pack.objects.into_iter().map(|(oid, _)| oid));
+                Ok(())
+            }
+            fn ship_blob(&self, _: &str, path: &str, off: u64, data: &[u8], total: u64, exec: bool) -> Result<(), String> {
+                assert_eq!((path, total, exec), ("apps/apps/lib.rs", 4, true));
+                let mut file = self.edit.lock().unwrap();
+                if off == 0 { file.clear(); }
+                assert_eq!(off, file.len() as u64);
+                file.extend_from_slice(data);
+                Ok(())
+            }
+            fn ship_commit(&self, _: &str, pin: &Pin, shipped: &[String], deleted: &[String], live: bool) -> Result<String, String> {
+                assert!(live);
+                assert!(self.objects.lock().unwrap().contains(&ObjectId::from_hex(&pin.nested["apps"]).unwrap()));
+                assert_eq!(shipped, ["apps/apps/lib.rs"]);
+                assert_eq!(deleted, ["gone.rs"]);
+                let edit = self.edit.lock().unwrap();
+                let n = self.commits.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(&edit[..], if n == 0 { b"edit" } else { b"save" });
+                Ok(ship::source_id(&pin.key(), &[(shipped[0].clone(), ship::blob_hash(&edit))], deleted))
+            }
+            fn lease_end(&self, _: &str) {
+                assert!(self.active.swap(false, Ordering::SeqCst));
+                self.edit.lock().unwrap().clear();
+            }
+        }
+
+        let sink = Arc::new(Sink::default());
+        set_source_sink(sink.clone());
+        let held = hash_object("blob", b"unchanged");
+        let blob = hash_object("blob", b"new");
+        sink.objects.lock().unwrap().insert(held);
+        let tree = [b"100644 a\0".as_slice(), held.as_bytes(), b"100644 b\0", blob.as_bytes()].concat();
+        let tree_oid = hash_object("tree", &tree);
+        let who = "Test <test@example.com> 0 +0000";
+        let commit = format!("tree {tree_oid}\nparent {}\nauthor {who}\ncommitter {who}\n\nsample\n", "a".repeat(40)).into_bytes();
+        let tip = hash_object("commit", &commit);
+        let rev = format!("work@{},commercial=main@{},apps=main@{tip}", "b".repeat(40), "c".repeat(40));
+        let grant = x.handle("lease-start", &format!(r#"{{"id":"L4","lane":"topic","kind":"test","src":"overlay","live":true,"needs":{{"lane":"domain","git-pin":"{rev}"}}}}"#));
+        assert!(grant[0].contains("\"ok\":1"), "{grant:?}");
+        assert!(x.handle("git-have", &format!("L4 other {tip}"))[0].contains("unrequested"));
+        let argv = b64(b"env\0-u\0MAKEPAD_MUTE\0MODE=demo\0DEVHUB_SOURCE_ID=fake\0DEVHUB_TOLD=fake\0cargo\0run\0--profile\0host\0-p\0makepad-run\0--bin\0makepad\0--\0check\0sample");
+        let run = format!("L4 apps/apps {argv}");
+        assert!(x.handle("lease-run", &run)[0].contains("ship-done"));
+        let objects = BTreeMap::from([
+            (tip, Object { kind: ObjectKind::Commit, data: commit }),
+            (tree_oid, Object { kind: ObjectKind::Tree, data: tree }),
+            (blob, Object { kind: ObjectKind::Blob, data: b"new".to_vec() }),
+        ]);
+        let have = |oids: &[ObjectId]| {
+            let names = oids.iter().map(ObjectId::to_hex).collect::<Vec<_>>().join(",");
+            let answer = x.handle("git-have", &format!("L4 apps {names}"));
+            let v = makepad_strict_json::parse(answer[0].as_bytes()).unwrap();
+            Ok(v.get("missing").unwrap().as_arr().unwrap().iter().map(|v| ObjectId::from_hex(v.as_str().unwrap()).unwrap()).collect::<Vec<_>>())
+        };
+        ship::send_git_tree(tip, |oid| Ok(objects[oid].clone()), have, |pack| {
+            let put = |off, bytes| x.handle("git-pack-put", &format!("L4 apps {off} {} {}", pack.len(), b64(bytes)));
+            assert!(put(1, &pack[1..])[0].contains("missing start"));
+            assert_eq!(put(0, &pack[..17]), ["{}"]);
+            assert!(put(16, &pack[17..])[0].contains("discontinuous"));
+            assert_eq!(put(17, &pack[17..]), ["{}"]);
+            Ok(())
+        }).unwrap();
+        assert_eq!(*sink.objects.lock().unwrap(), BTreeSet::from([tip, tree_oid, blob, held]));
+        ship::send_git_tree(tip, |_| panic!("already present"), have, |_| panic!("no pack needed")).unwrap();
+        let manifest = format!("L4 {}", b64(b"apps/apps/lib.rs\t4\t10\t1"));
+        assert_eq!(x.handle("ship-have", &manifest), [r#"{"need":[0]}"#]);
+        let put = |off, bytes| x.handle("ship-put", &format!("L4 {off} 4 10 1 {} {}", b64(b"apps/apps/lib.rs"), b64(bytes)));
+        assert_eq!(put(0, b"ed"), ["{}"]);
+        assert_eq!(put(2, b"it"), ["{}"]);
+        assert_eq!(x.handle("ship-have", &manifest), [r#"{"need":[]}"#]);
+        let bad = format!("L4 {}", b64(br#"{"shipped":[null],"deleted":[]}"#));
+        assert!(x.handle("ship-done", &bad)[0].contains("path lists"));
+        let bad = format!("L4 {}", b64(br#"{"shipped":["x"],"deleted":["x"]}"#));
+        assert!(x.handle("ship-done", &bad)[0].contains("conflicting"));
+        let done = format!("L4 {}", b64(br#"{"shipped":["apps/apps/lib.rs"],"deleted":["gone.rs"]}"#));
+        let first = x.handle("ship-done", &done);
+        assert!(first[0].contains("\"source_id\":"), "{first:?}");
+        assert_eq!(x.handle("lease-run", &run), [r#"{"run":42,"n":1}"#]);
+        assert_eq!(x.handle("lease-tell", "L4 reload"), ["{}"]);
+        assert_eq!(held_now(&x.leases.lock().unwrap()["L4"].runs), Some(12 << 30));
+        assert_eq!(put(0, b"save"), ["{}"]);
+        let next = x.handle("ship-done", &done);
+        assert!(next[0].contains("\"source_id\":") && first != next);
+        assert_eq!(sink.commits.load(Ordering::SeqCst), 2);
+        assert!(!x.leases.lock().unwrap()["L4"].work.join("apps/apps/lib.rs").exists());
+        #[cfg(target_os = "linux")]
+        {
+            x.look_over_memory(16 << 30, 0);
+            assert!(x.leases.lock().unwrap()["L4"].memory_end.is_some());
+            assert!(x.handle("lease-run", &run)[0].contains("ended on"));
+        }
+        assert!(x.handle("lease-end", "L4 released")[0].contains("\"ended\":\"L4\""));
+        assert!(!sink.active.load(Ordering::SeqCst) && sink.edit.lock().unwrap().is_empty());
+        assert!(x.handle("ship-done", &done)[0].contains("no lease"));
     }
 
     #[test]
@@ -8269,6 +8748,34 @@ mod tests {
         opts.box_look.get_or_insert_with(BoxLook::quiet);
         let x = Exec::new("t", conf, base.join("leases"), opts, publish);
         (TestHub(Some(x)), base)
+    }
+
+    #[test]
+    fn embedded_caps_and_conf_keep_the_booted_image_and_live_readings() {
+        let h = crate::embed::Hardware {
+            os: "makepados".into(), hub_rev: "a".repeat(40), deploy_rev: "b".repeat(40),
+            display: Some("800x600".into()), ram_resident_gb: 2.5, input_idle_ms: Some(19),
+            ..Default::default()
+        };
+        crate::embed::with_hardware(h, || {
+            let (hub, base, _) = test_exec("embedded-caps", Opts::default());
+            hub.dev_req.store(2, Ordering::Release);
+            *hub.trouble.lock().unwrap() = "recovered".into();
+            let read = |s: &str| {
+                let c = crate::lease::Caps::parse(s).unwrap();
+                assert_eq!((c.hub_rev.as_str(), c.deploy.as_str()), ("a".repeat(40).as_str(), "b".repeat(40).as_str()));
+                assert_eq!((c.ram_resident_gb, c.input_idle_ms), (2.5, Some(19)));
+                assert_eq!(c.display.as_deref(), Some("800x600"));
+                c
+            };
+            read(&hub.lease_conf(""));
+            let c = read(&hub.handle("caps", "caps")[0]);
+            assert_eq!(c.dev_req, Some(false));
+            assert_eq!(c.trouble, "recovered");
+            assert!(read(&hub.handle("caps", "caps")[0]).trouble.is_empty());
+            drop(hub);
+            let _ = std::fs::remove_dir_all(base);
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -8902,6 +9409,10 @@ mod tests {
                 std::fs::write(d.join("deep/file"), b"x").unwrap();
             }
         }
+        let sizes = x.handle("lane-dirs", "lane-dirs livework");
+        assert!(sizes[0].contains("\"livework\":") && !sizes[0].contains("live-w7"), "{sizes:?}");
+        let both = x.handle("lane-dirs", "lane-dirs livework live-w7");
+        assert!(both[0].contains("\"livework\":") && both[0].contains("\"live-w7\":"), "{both:?}");
         for (id, lane) in [("S1", "live-w7"), ("L1", "livework")] {
             assert!(!x.handle("lease-start", &start(id, lane))[0].starts_with("{\"err\""), "{id} starts");
         }
@@ -9404,7 +9915,7 @@ mod tests {
     #[test]
     fn a_store_build_is_its_leases_in_the_cpu_split() {
         let (x, base, _) = test_exec("storecpu", Opts::default());
-        let build = Arc::new(Run { request: String::new(), started_ms: 0, spawned_ms: 0, ended_ms: AtomicU64::new(0), n: 0, pid: 4_000_001, start: 0, unit: None, log: base.join("cargo.log"), exit: Mutex::new(None), ours: true, detachable: false, hold: os::Hold::none(), exit_file: base.join("cargo.exit"), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
+        let build = Arc::new(Run { lane: RunLane::Process, request: String::new(), started_ms: 0, spawned_ms: 0, ended_ms: AtomicU64::new(0), n: 0, pid: 4_000_001, start: 0, unit: None, log: base.join("cargo.log"), exit: Mutex::new(None), ours: true, detachable: false, hold: os::Hold::none(), exit_file: base.join("cargo.exit"), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
         x.store_builds.lock().unwrap().push(("S1".into(), build));
         assert_eq!(x.lease_groups().get(&4_000_001).map(String::as_str), Some("S1"));
         x.store_builds.lock().unwrap().clear();
@@ -10953,7 +11464,7 @@ mod tests {
         let (child, hold) = os::lease_spawn(&mut c, Some(&exit)).unwrap();
         let pid = child.id();
         let start = os::proc_start(pid).unwrap();
-        let run = Arc::new(Run { request: String::new(), started_ms: 0, spawned_ms: 0, ended_ms: AtomicU64::new(0), n: 1, pid, start, unit: None, log: base.join("run-1.log"), exit: Mutex::new(None), ours: true, detachable: false, hold, exit_file: exit, cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
+        let run = Arc::new(Run { lane: RunLane::Process, request: String::new(), started_ms: 0, spawned_ms: 0, ended_ms: AtomicU64::new(0), n: 1, pid, start, unit: None, log: base.join("run-1.log"), exit: Mutex::new(None), ours: true, detachable: false, hold, exit_file: exit, cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
         let t = Instant::now();
         while !file.with_extension("ready").exists() {
             assert!(t.elapsed() < Duration::from_secs(60), "the app did not start");
@@ -11703,7 +12214,7 @@ mod tests {
     fn a_rewritten_exit_is_never_read_empty() {
         let base = std::env::temp_dir().join(format!("devhub-exec-exit-rewrite-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
-        let run = Arc::new(Run { request: String::new(), started_ms: 0, spawned_ms: 0, ended_ms: AtomicU64::new(0), n: 1, pid: 0, start: 0, unit: None, log: base.join("run-1.log"), exit: Mutex::new(None), ours: true, detachable: false, hold: os::Hold::none(), exit_file: exit_file(&base, "L1", 1), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
+        let run = Arc::new(Run { lane: RunLane::Process, request: String::new(), started_ms: 0, spawned_ms: 0, ended_ms: AtomicU64::new(0), n: 1, pid: 0, start: 0, unit: None, log: base.join("run-1.log"), exit: Mutex::new(None), ours: true, detachable: false, hold: os::Hold::none(), exit_file: exit_file(&base, "L1", 1), cache: Mutex::new(None), usage: Mutex::new(Usage::default()), built_jit: AtomicBool::new(false), stopped: AtomicBool::new(false), native: None, build: OnceLock::new(), killed_why: OnceLock::new() });
         run.finished(7);
         let writer = { let run = run.clone(); std::thread::spawn(move || for _ in 0..2000 { run.finished(7) }) };
         let mut failed: BTreeMap<String, u32> = BTreeMap::new();

@@ -2,17 +2,17 @@
 
 [app.linux]
 capture = ""
-date = "2026-12-09"
-digest = "f326be92999cbeb60a9a966dfec15864e4de06c6d3e7bb9070cd2287a362a04f"
-main = "30e1552658b564ede4b7f479db8e06a26940a7e3"
-work = "9b367f48cd556f377aef412fbab781b85c9e331a"
+date = "2026-12-20"
+digest = "088ea6cc590665c041531f04e68cd4eb952bdaccbdc871814d5f7ec2aa64adf3"
+main = "4f1da0c406cf64472c9259bd030688a9b1cf9f9d"
+work = "2c434caaa5821bc81ec36cb82d918ce22223673b"
 
 [app.macos]
 capture = ""
-date = "2026-12-08"
-digest = "3c19d911c7cc56d05570fa808c490eaa87977166b402eb0fd326e50794dbd1fe"
-main = "af4dc241cd101e8ebbe1919efcbc90a11cb213b4"
-work = "a34c6fccb3f7f865a7f029bf57ae5d66aad77c49"
+date = "2026-12-18"
+digest = "21489b750ecbfdc4a3b9335f4bc4c50a6e763749d6a660806ba3efe712366289"
+main = "d7274ae751e2df5cb1c559e47f9f5847a5d4a9a3"
+work = "6503ef9aeff63a2ea0e45b8b6ca358246ce6f470"
 
 [app.windows]
 capture = ""

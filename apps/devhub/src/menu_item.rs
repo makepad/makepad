@@ -5,9 +5,9 @@
 //! exit" by pid and cancels every later image's connection, 11-17). Each image of the master takes
 //! the same helper on, hands it the glyph and the menu, and hears the items chosen in it.
 //!
-//! The helper also shows the devhub panel's window ([`crate::panel_window`]): devhub is one app
-//! with one item, and a process that never execs keeps the panel on screen through the master's
-//! self-updates. A self-update to other code starts the next helper beside this one
+//! The helper also shows the devhub panel, as the item's dropdown and in its window
+//! ([`crate::panel_window`]): devhub is one app with one item, and a process that never execs
+//! keeps the panel on screen through the master's self-updates. A self-update to other code starts the next helper beside this one
 //! ([`makepad_devhub::helper::Spec::ready`]): it opens the panel where this one shows it and says
 //! it is ready once its panel shows a fleet ([`Answer::Ready`]), and the master ends the old one.
 //! The new one shows the item once the old one let go of it (the item's lock): never two items, and
@@ -286,17 +286,19 @@ pub fn decode(line: &str, id: LiveId) -> Option<(TrayIcon, u64)> {
 mod tests {
     use super::*;
 
-    /// The glyph, the whole menu and the panel's last open ask cross the pipe to the helper as
-    /// they were; the helper's answers come back as they were said.
+    /// The glyph, whether its click is a dropdown's, the whole menu and the panel's last open ask
+    /// cross the pipe to the helper as they were; the helper's answers come back as they were said.
     #[test]
     fn the_menu_bar_item_crosses_to_its_helper_whole() {
         let id = LiveId(7);
-        let icon = TrayIcon { id, image: TrayImage { width: 2, height: 2, alpha: vec![0, 255, 16, 1] }, tooltip: String::new(), dropdown: false,
-            menu: vec![TrayMenuItem::Item { id: LiveId(u64::MAX - 3), label: "Dev on a \u{b7} \"in use\"\n".into(), enabled: false, checked: None },
-                TrayMenuItem::Line, TrayMenuItem::check(LiveId(9), "Pause landing", true)] };
-        let line = encode(&icon, 1_800_000_000_123);
-        assert!(!line.contains('\n'), "one line: {line}");
-        assert_eq!(decode(&line, id), Some((icon, 1_800_000_000_123)));
+        for dropdown in [true, false] {
+            let icon = TrayIcon { id, image: TrayImage { width: 2, height: 2, alpha: vec![0, 255, 16, 1] }, tooltip: String::new(), dropdown,
+                menu: vec![TrayMenuItem::Item { id: LiveId(u64::MAX - 3), label: "Dev on a \u{b7} \"in use\"\n".into(), enabled: false, checked: None },
+                    TrayMenuItem::Line, TrayMenuItem::item(LiveId(8), "Open in window"), TrayMenuItem::check(LiveId(9), "Pause landing", true)] };
+            let line = encode(&icon, 1_800_000_000_123);
+            assert!(!line.contains('\n'), "one line: {line}");
+            assert_eq!(decode(&line, id), Some((icon, 1_800_000_000_123)));
+        }
         assert_eq!(decode("{\"w\":2}", id), None, "a state with parts missing shows nothing");
         for a in [Answer::Item(LiveId(u64::MAX - 3)), Answer::Ready, Answer::Panel(true), Answer::Panel(false)] {
             assert_eq!(Answer::parse(&a.line()), Some(a));

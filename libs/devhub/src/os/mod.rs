@@ -2,6 +2,9 @@
 //! times, the home dir, file sizes, and (Windows) the machine's numbers. Unix and Windows give the
 //! same functions; the callers carry no OS cases.
 
+// MakepadOS uses Linux std. The embedded host selects its hardware backend at registration.
+pub(crate) mod makepados;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

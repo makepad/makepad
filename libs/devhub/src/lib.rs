@@ -55,6 +55,7 @@ pub mod top;
 pub mod serial;
 pub mod lease;
 pub mod land;
+pub mod item_merge;
 pub mod private_check;
 pub mod ci_merge;
 pub mod gitlock;

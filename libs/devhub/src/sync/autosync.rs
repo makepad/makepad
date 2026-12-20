@@ -24,7 +24,7 @@
 //! deployment moves to the newest tip the fast bucket proved ([`crate::bucket::proven_tip`]), never
 //! back, and holds what it has until then ([`held`]: said in its shows' rows). What reaches its
 //! running apps is the apply's as ever: patched live, and a change that needs a restart offered.
-use super::cli::{ask_local, branch_sha, fleet_nodes, push_and_apply, RoomNow};
+use super::cli::{ask_local, branch_sha, fleet_nodes, push_and_apply, AutoBuild, Refusals, RoomNow};
 use super::git::valid_sha;
 use crate::lease::sched::{deploy_to, DeployTo};
 use crate::lease::Pin;
@@ -38,16 +38,20 @@ use std::time::{Duration, Instant};
 /// How soon a node that answered `waits:` is asked again.
 const WAITS_RETRY_S: u64 = 5;
 
-/// The user's WM nodes that hold their deployment for a tip the fast bucket has not proven: why.
+/// Nodes awaiting a proven tip or reconciliation of a refused deployment.
 static HELD: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
-/// Why `node`'s deployment holds where it is (a user's WM node, for a tip not proven yet).
+/// Why the deployment stays where it is, independently of ordinary lease work.
 pub fn held(node: &str) -> Option<String> {
     HELD.lock().unwrap_or_else(|e| e.into_inner()).get(node).cloned()
 }
 
-/// The holds are these (one that moves, is at the tips, pinned or no longer followed holds for
-/// no proof).
+pub(super) fn holds() -> Vec<String> {
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_empty() { return vec!["no deployment holds".into()]; }
+    held.iter().map(|(node, why)| format!("{node} {why}")).collect()
+}
+
 fn set_held(held: BTreeMap<String, String>) {
     *HELD.lock().unwrap_or_else(|e| e.into_inner()) = held;
 }
@@ -69,9 +73,56 @@ fn wait_kick(interval: Duration) -> Option<u64> {
     k.take()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Applier {
+    Checkout,
+    Store,
+}
+
+/// Wait for caps before an automatic push. On MakepadOS the boot pack moves
+/// with the OS image and writing the shared source overlay blocks image refresh.
+/// Explicit store pushes still use the ordinary sync service.
+fn auto_appliers(status: &[String]) -> BTreeMap<String, Applier> {
+    status.iter().filter_map(|line| {
+        let v = makepad_strict_json::parse(line.as_bytes()).ok()?;
+        let caps = v.get("caps")?;
+        if matches!(caps.get("os")?.as_str()?, "" | "makepados") { return None; }
+        let store = caps.get("apply").and_then(|x| x.as_str()) == Some("store");
+        Some((v.get("node")?.as_str()?.to_string(), if store { Applier::Store } else { Applier::Checkout }))
+    }).collect()
+}
+
+/// A store acknowledges each repository separately. `push_files` prefixes its JSON
+/// with progress and reports an unchanged repository by its short revision alone.
+fn stored_result(lines: &[String], to: &Pin) -> Result<Pin, String> {
+    let mut pending: BTreeMap<_, _> = to.repos().into_iter().map(|(name, sha, _)| (name, sha)).collect();
+    for line in lines {
+        if let Some(prefix) = line.strip_suffix(": already there") {
+            let mut fields = prefix.split_whitespace();
+            if let (Some(name), Some(_), Some(short), None) = (fields.next(), fields.next(), fields.next(), fields.next()) {
+                if pending.get(name).is_some_and(|sha| valid_sha(sha) && sha.starts_with(short) && short.len() == 10) {
+                    pending.remove(name);
+                }
+            }
+            continue;
+        }
+        let json = if line.starts_with('{') { line.as_str() } else { line.split_once(" files -> store ").map_or("", |(_, s)| s) };
+        let Ok(v) = makepad_strict_json::parse(json.as_bytes()) else { continue };
+        if v.get("err").is_some_and(|e| !e.is_null() && e.as_str() != Some("")) {
+            return Err(line.clone());
+        }
+        let Some(sha) = v.get("stored") else { continue };
+        let repo = v.get("repo").and_then(|x| x.as_str()).unwrap_or_default();
+        if !sha.as_str().is_some_and(|s| valid_sha(s) && pending.remove(repo) == Some(s)) {
+            return Err(format!("unexpected store acknowledgement: {line}"));
+        }
+    }
+    if pending.is_empty() { Ok(to.clone()) } else { Err(format!("missing store acknowledgement for {}", pending.keys().copied().collect::<Vec<_>>().join(", "))) }
+}
+
 /// What one node's apply of an order to move to `to` answered: the commits it applied of each
 /// repository `to` names, or why not.
-fn apply_result(code: i32, lines: &[String], to: &Pin) -> Result<Pin, String> {
+fn apply_result(code: i32, lines: &[String], to: &Pin, applier: Applier) -> Result<Pin, String> {
     let mut success = None;
     let mut error = None;
     for line in lines {
@@ -93,6 +144,7 @@ fn apply_result(code: i32, lines: &[String], to: &Pin) -> Result<Pin, String> {
         }
     }
     match (code, error, success) {
+        (0, None, _) if applier == Applier::Store => stored_result(lines, to),
         (0, None, Some(revs)) => Ok(revs),
         (_, error, _) => Err(error.unwrap_or_else(|| format!("no successful apply (exit {code})"))),
     }
@@ -180,16 +232,24 @@ fn at_tips(deploy: &str, tips: &str) -> bool {
 fn nodes_to_apply(nodes: &[String], status: &[String], tips: &str) -> (Vec<String>, BTreeMap<String, bool>, BTreeMap<String, String>) {
     let mut deploys = BTreeMap::<String, String>::new();
     let mut idle = BTreeMap::<String, bool>::new();
+    let mut current = BTreeSet::new();
+    let pair = crate::state::Pair::of_pin_key(tips).map(|p| p.pin_key());
     for line in status {
         let Ok(v) = makepad_strict_json::parse(line.as_bytes()) else { continue };
         if let Some(n) = v.get("node").and_then(|x| x.as_str()) {
             idle.insert(n.to_string(), prewarm_suits(&v));
-            if let Some(t) = v.get("caps").and_then(|c| c.get("deploy")).and_then(|x| x.as_str()) {
+            // StoreSync moves the source tree of the paired repositories only.
+            let caps = v.get("caps");
+            let store = caps.and_then(|c| c.get("apply")).and_then(|x| x.as_str()) == Some("store");
+            if let Some(t) = caps.and_then(|c| c.get(if store { "tree" } else { "deploy" })).and_then(|x| x.as_str()) {
+                if at_tips(t, if store { pair.as_deref().unwrap_or(tips) } else { tips }) {
+                    current.insert(n.to_string());
+                }
                 deploys.insert(n.to_string(), t.to_string());
             }
         }
     }
-    let todo = nodes.iter().filter(|n| !deploys.get(*n).is_some_and(|d| at_tips(d, tips))).cloned().collect();
+    let todo = nodes.iter().filter(|n| !current.contains(*n)).cloned().collect();
     (todo, idle, deploys)
 }
 
@@ -355,6 +415,7 @@ enum Answer {
 
 /// What the rounds and the pins' moves share.
 struct Follow {
+    refused: Refusals,
     waits: Mutex<Waits>,
     applied: Mutex<Applied>,
     /// the boxes whose deployment-build room waits in line, each on its own thread that builds the
@@ -426,7 +487,11 @@ impl Follow {
                     // it failed or was unreachable: it waits for no timed run
                     self.waits().done(node);
                 }
-                report.say(node, format!("skip {}: {e}", to.key()));
+                if e.starts_with("{\"err\":\"deployment refused for ") {
+                    report.say(node, e);
+                } else {
+                    report.say(node, format!("skip {}: {e}", to.key()));
+                }
                 if waits { Answer::Waits } else { Answer::Failed }
             }
         }
@@ -514,7 +579,7 @@ fn room_now(follow: &Arc<Follow>, socket: &Path, repo: &Path, node: &str, waits:
                 follow2.rooms().insert(n.clone());
                 let _ = tx.send(First::Queued);
             }
-        });
+        }, &|| follow2.refused.contains(&n));
         let answered = first.lock().unwrap_or_else(|e| e.into_inner()).take();
         match (answered, room) {
             // answered at once: the round's apply takes it
@@ -558,7 +623,11 @@ fn build_in_room(follow: &Follow, socket: &Path, repo: &Path, node: &str, room: 
     };
     let mut apply = |to: &Pin| {
         let mut lines = Vec::new();
-        let code = push_and_apply(&c, repo, &follows, Some(&to.key()), &[node.to_string()], "on", "auto", false, "", Some(&held), &mut |n, l| if n == node { lines.push(l.to_string()) });
+        // A room may have waited through a change of host.
+        if !ask_local(&c, "nodes", "nodes").is_ok_and(|s| auto_appliers(&s).get(node) == Some(&Applier::Checkout)) {
+            return (1, vec![r#"{"err":"no deployment checkout for this build"}"#.into()]);
+        }
+        let code = push_and_apply(&c, repo, &follows, Some(&to.key()), &[node.to_string()], "on", "auto", false, "", Some(&AutoBuild { room: &held, refused: &follow.refused }), &mut |n, l| if n == node { lines.push(l.to_string()) });
         (code, lines)
     };
     let turn = RoomTurn { node, follows: &follows, newest: &|| follow.newest_order(node, || tips(repo, &follows)), deploy: &deploy, has: &|d: &str, a: &str| super::deploy_has(repo, d, a), retry: &|| std::thread::sleep(Duration::from_secs(WAITS_RETRY_S)) };
@@ -603,7 +672,7 @@ fn room_turn(follow: &Follow, report: &mut Report, turn: &RoomTurn, apply: &mut 
             Err(e) => break (Pin::default(), Err(e)),
         };
         if let Some((was, code, lines)) = refused.take().filter(|(was, _, _)| *was == to) {
-            break (to, apply_result(code, &lines, &was));
+            break (to, apply_result(code, &lines, &was, Applier::Checkout));
         }
         let (code, lines) = apply(&to);
         if let Some(busy) = lines.iter().find(|l| l.contains("an apply is running on this node")) {
@@ -618,7 +687,7 @@ fn room_turn(follow: &Follow, report: &mut Report, turn: &RoomTurn, apply: &mut 
             (turn.retry)();
             continue;
         }
-        let result = apply_result(code, &lines, &to);
+        let result = apply_result(code, &lines, &to, Applier::Checkout);
         break (to, result);
     };
     follow.answer(report, turn.node, &to, " (its room's build)", true, result);
@@ -644,11 +713,13 @@ fn follow_pins(control_socket: PathBuf, follow: Arc<Follow>, pin_of: PinOf) {
                 Some(nodes) => nodes,
                 None => fleet_nodes(c)?,
             };
-            let pinned: Vec<_> = nodes.iter().filter_map(|n| Some((n.clone(), pin_of(n)?))).collect();
+            let mut pinned: Vec<_> = nodes.iter().filter_map(|n| Some((n.clone(), pin_of(n)?))).collect();
             if pinned.is_empty() {
                 return Ok(());
             }
-            let status = ask_local(c, "nodes", "nodes").unwrap_or_default();
+            let status = ask_local(c, "nodes", "nodes")?;
+            let appliers = auto_appliers(&status);
+            pinned.retain(|(n, _)| appliers.contains_key(n));
             let (_, _, deploys) = nodes_to_apply(&nodes, &status, "");
             let repo = conf.repo;
             let order = repo.clone();
@@ -656,7 +727,7 @@ fn follow_pins(control_socket: PathBuf, follow: Arc<Follow>, pin_of: PinOf) {
             let apply: MoveTo = Arc::new(move |node: &str, to: &Pin| {
                 let mut lines = Vec::new();
                 let code = push_and_apply(c, &order, &super::followed(&order), Some(&to.key()), &[node.to_string()], "off", "auto", false, "", None, &mut |n, l| if n == node { lines.push(l.to_string()) });
-                apply_result(code, &lines, to)
+                apply_result(code, &lines, to, appliers[node])
             });
             pin_pass(s, &follow, &moves, pinned, &deploys, |d, a| super::deploy_has(&repo, d, a), Duration::from_secs(conf.interval_s), apply);
             Ok(())
@@ -679,7 +750,7 @@ fn read_conf(home: &Path) -> Result<AutoConf, String> {
 
 pub fn start(control_socket: PathBuf, say_waits: SayWaits, pin_of: PinOf) {
     let home = proto::home();
-    let follow = Arc::new(Follow { waits: Mutex::new(Waits { on: BTreeSet::new(), say: say_waits }), applied: Mutex::new(Applied::load(home.join("autosync.state"))), rooms: Mutex::default(), orders: Mutex::default() });
+    let follow = Arc::new(Follow { refused: Refusals::default(), waits: Mutex::new(Waits { on: BTreeSet::new(), say: say_waits }), applied: Mutex::new(Applied::load(home.join("autosync.state"))), rooms: Mutex::default(), orders: Mutex::default() });
     {
         let (socket, follow, pin_of) = (control_socket.clone(), follow.clone(), pin_of.clone());
         if let Err(e) = std::thread::Builder::new().name("devhub-autosync-pins".into()).spawn(move || follow_pins(socket, follow, pin_of)) {
@@ -709,29 +780,31 @@ pub fn start(control_socket: PathBuf, say_waits: SayWaits, pin_of: PinOf) {
                 }
                 let follows = super::followed(&conf.repo);
                 let tips = tips(&conf.repo, &follows)?;
-                let nodes = match conf.nodes {
+                let mut nodes = match conf.nodes {
                     Some(nodes) => nodes,
                     None => fleet_nodes(&c)?,
                 };
+                let status = ask_local(&c, "nodes", "nodes")?;
+                let appliers = auto_appliers(&status);
+                nodes.retain(|n| appliers.contains_key(n));
                 if nodes.is_empty() {
                     follow.waits().keep(&[]);
                     set_held(BTreeMap::new());
                     return Ok(());
                 }
-                let status = ask_local(&c, "nodes", "nodes").unwrap_or_default();
-                let (todo, idle, deploys) = nodes_to_apply(&nodes, &status, &tips.key());
+                let (behind, idle, deploys) = nodes_to_apply(&nodes, &status, &tips.key());
                 let users = user_wms(&status);
                 // a node a timed ask pinned moves to its pin ([`follow_pins`]), or holds it until
                 // the ask starts; the user's WM node moves to the newest proven tip, or holds
                 let mut pinned: Vec<String> = Vec::new();
-                let mut proven: BTreeMap<String, String> = BTreeMap::new();
+                let mut targets: BTreeMap<String, String> = BTreeMap::new();
                 let mut holding: BTreeMap<String, String> = BTreeMap::new();
-                let todo: Vec<String> = todo.into_iter().filter(|n| {
+                let todo: Vec<String> = behind.iter().filter(|&n| {
                     let deploy = deploys.get(n).map_or("", String::as_str);
                     match deploy_to(pin_of(n), deploy, |d, a| super::deploy_has(&conf.repo, d, a)) {
                         DeployTo::Tips if users.contains(n) => match proven_move(&home, &conf.repo, deploy, &follows) {
                             Ok(at) => {
-                                proven.insert(n.clone(), at);
+                                targets.insert(n.clone(), at);
                                 true
                             }
                             Err(why) => {
@@ -740,14 +813,18 @@ pub fn start(control_socket: PathBuf, say_waits: SayWaits, pin_of: PinOf) {
                                 false
                             }
                         },
-                        DeployTo::Tips => true,
+                        DeployTo::Tips => {
+                            if appliers[n] == Applier::Store { targets.insert(n.clone(), tips.pair().pin_key()); }
+                            true
+                        }
                         DeployTo::Pin(_) => {
                             pinned.push(n.clone());
                             false
                         }
                         DeployTo::Held { .. } => false,
                     }
-                }).collect();
+                }).cloned().collect();
+                follow.refused.holds(&behind, &todo, &deploys, &mut holding);
                 set_held(holding);
                 let deferred = {
                     let applied = follow.applied.lock().unwrap_or_else(|e| e.into_inner());
@@ -774,10 +851,10 @@ pub fn start(control_socket: PathBuf, say_waits: SayWaits, pin_of: PinOf) {
                     let next = (0..nodes.len()).map(|i| &nodes[(first + i) % nodes.len()]).find(|n| todo.contains(n));
                     next.map(|n| vec![n.clone()]).into_iter().collect()
                 };
-                // a user's WM node goes alone, to its proven tip
+                // A user's WM goes to its proven tip, a store to the pair it accepts.
                 let batches: Vec<(Vec<String>, Option<String>)> = batches.into_iter().flat_map(|batch| {
-                    let (own, rest): (Vec<String>, Vec<String>) = batch.into_iter().partition(|n| proven.contains_key(n));
-                    let own: Vec<(Vec<String>, Option<String>)> = own.into_iter().map(|n| { let at = proven.get(&n).cloned(); (vec![n], at) }).collect();
+                    let (own, rest): (Vec<String>, Vec<String>) = batch.into_iter().partition(|n| targets.contains_key(n));
+                    let own: Vec<(Vec<String>, Option<String>)> = own.into_iter().map(|n| { let at = targets.get(&n).cloned(); (vec![n], at) }).collect();
                     own.into_iter().chain((!rest.is_empty()).then_some((rest, None)))
                 }).collect();
                 // then the deployments whose prebuild a catch-up left to do, each where it is
@@ -804,14 +881,14 @@ pub fn start(control_socket: PathBuf, say_waits: SayWaits, pin_of: PinOf) {
                         if matches!(now, RoomNow::Tree) { treed.lock().unwrap_or_else(|e| e.into_inner()).insert(n.to_string()); }
                         Ok(now)
                     };
-                    let code = push_and_apply(&c, &conf.repo, &follows, at.as_deref(), &batch, "on", "auto", prewarm, &extra, Some(&room_for), &mut |n, l| lines.entry(n.to_string()).or_default().push(l.to_string()));
+                    let code = push_and_apply(&c, &conf.repo, &follows, at.as_deref(), &batch, "on", "auto", prewarm, &extra, Some(&AutoBuild { room: &room_for, refused: &follow.refused }), &mut |n, l| lines.entry(n.to_string()).or_default().push(l.to_string()));
                     let treed = treed.into_inner().unwrap_or_else(|e| e.into_inner());
                     for node in &batch {
                         let mine = lines.remove(node).unwrap_or_default();
                         // a batch's exit code is every node's: one node's is its own error lines
                         let code = if batch.len() == 1 { code } else { mine.iter().any(|l| l.starts_with("{\"err\":")) as i32 };
                         let after = landed.map_or(String::new(), |ms| format!(" ({} ms after the landing)", proto::wall_ms().saturating_sub(ms)));
-                        waiting |= follow.answer(&mut report, node, &to, &after, !treed.contains(node), apply_result(code, &mine, &to)) == Answer::Waits;
+                        waiting |= follow.answer(&mut report, node, &to, &after, !treed.contains(node), apply_result(code, &mine, &to, appliers[node])) == Answer::Waits;
                     }
                 }
                 Ok(())
@@ -903,6 +980,7 @@ mod tests {
         let said = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let s2 = said.clone();
         let follow = Follow {
+            refused: Refusals::default(),
             waits: Mutex::new(Waits { on: BTreeSet::new(), say: Box::new(move |n, why| s2.lock().unwrap().push((n.to_string(), why))) }),
             applied: Mutex::new(Applied { path: dir.join("autosync.state"), revs: BTreeMap::new(), deferred: BTreeSet::new(), dirty: false }),
             rooms: Mutex::default(),
@@ -990,6 +1068,7 @@ mod tests {
     fn a_rooms_turn_builds_the_newest_order_and_never_moves_a_box_back() {
         let dir = std::env::temp_dir().join(format!("devhub-autosync-room-{}", std::process::id()));
         let follow = Follow {
+            refused: Refusals::default(),
             waits: Mutex::new(Waits { on: BTreeSet::new(), say: Box::new(|_, _| {}) }),
             applied: Mutex::new(Applied { path: dir.join("autosync.state"), revs: BTreeMap::new(), deferred: BTreeSet::from(["node-a".to_string()]), dirty: false }),
             rooms: Mutex::default(),
@@ -1061,6 +1140,7 @@ mod tests {
             let mut initial = Applied { path: path.clone(), revs: revs.clone(), deferred: BTreeSet::new(), dirty: true };
             initial.save().unwrap();
             let follow = Follow {
+                refused: Refusals::default(),
                 waits: Mutex::new(Waits { on: BTreeSet::new(), say: Box::new(|_, _| {}) }),
                 applied: Mutex::new(initial),
                 rooms: Mutex::default(),
@@ -1129,10 +1209,52 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("autosync.state")).unwrap(), format!("node-a {a},commercial={c},repo-b={e} prebuild-deferred\n"));
         assert_eq!(Applied::load(dir.join("autosync.state")).deferred, BTreeSet::from(["node-a".to_string()]), "a master restart keeps the prebuild a catch-up left");
         let answer = |b: &str| vec![format!("{{\"applied\":{{\"makepad\":\"{a}\",\"commercial\":\"{c}\"{b},\"session\":\"\",\"ms\":5}}}}")];
-        assert_eq!(apply_result(0, &answer(&format!(",\"repo-b\":\"{e}\"")), &to), Ok(to.clone()));
-        assert!(apply_result(0, &answer(""), &to).is_err(), "a repository the order moved is missing from the answer");
-        assert_eq!(apply_result(0, &answer(""), &Pin::at(&a).with("commercial", &c)), Ok(Pin::at(&a).with("commercial", &c)), "the answer of an order of makepad and commercial");
+        assert_eq!(apply_result(0, &answer(&format!(",\"repo-b\":\"{e}\"")), &to, Applier::Checkout), Ok(to.clone()));
+        assert!(apply_result(0, &answer(""), &to, Applier::Checkout).is_err(), "a repository the order moved is missing from the answer");
+        assert_eq!(apply_result(0, &answer(""), &Pin::at(&a).with("commercial", &c), Applier::Checkout), Ok(Pin::at(&a).with("commercial", &c)), "the answer of an order of makepad and commercial");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_push_acknowledges_each_revision_and_preserves_errors() {
+        let (a, c) = ("a".repeat(40), "c".repeat(40));
+        let to = Pin::at(&a).with("commercial", &c);
+        let stored = |repo: &str, rev: &str| format!(r#"{{"stored":"{rev}","repo":"{repo}","files":2,"patch":"stored"}}"#);
+        let main = stored("makepad", &a);
+        let nested = format!("commercial main {}: 2 files -> store {}", &c[..10], stored("commercial", &c));
+        let there = format!("makepad work {}: already there", &a[..10]);
+        let unchanged = [there.clone(), format!("commercial main {}: already there", &c[..10])];
+        let result = |code, lines: &[String]| apply_result(code, lines, &to, Applier::Store);
+        assert_eq!(result(0, &[main.clone(), nested.clone()]), Ok(to.clone()));
+        assert_eq!(result(0, &[there, nested.clone()]), Ok(to.clone()));
+        assert_eq!(result(0, &unchanged), Ok(to.clone()));
+        assert!(apply_result(0, &unchanged, &to, Applier::Checkout).is_err(), "a checkout still needs an apply");
+        assert!(result(0, std::slice::from_ref(&main)).is_err(), "partial push");
+        assert!(result(0, &[main.clone(), stored("commercial", &a)]).is_err(), "wrong revision");
+        assert!(result(0, &[main.clone(), stored("commercial", "bad")]).is_err());
+        assert!(result(0, &[main.clone(), stored("other", &c)]).is_err());
+        assert!(result(0, &[main.clone(), nested.clone(), r#"{"err":"push failed"}"#.into()]).is_err());
+        assert!(result(1, &[main, nested]).is_err());
+    }
+
+    #[test]
+    fn autosync_leaves_os_images_alone_and_follows_a_store_by_its_tree() {
+        let pair = Pin::at(&"a".repeat(40)).with("commercial", &"c".repeat(40));
+        let tips = pair.clone().with("repo-b", &"d".repeat(40)).key();
+        let line = |node: &str, os: &str, apply: &str| {
+            let caps = crate::lease::Caps { os: os.into(), apply: apply.into(), tree: pair.key(), deploy: "b".repeat(40), ..Default::default() };
+            format!(r#"{{"node":"{node}","caps":{}}}"#, caps.to_json())
+        };
+        let status = [
+            line("image", "makepados", "store"), line("old", "makepados", ""),
+            line("mobile", "android", "store"), line("desk", "linux", "checkout"),
+            r#"{"node":"new","caps":null}"#.to_string(),
+        ];
+        let appliers = auto_appliers(&status);
+        assert_eq!(appliers.len(), 2);
+        assert!(appliers["desk"] == Applier::Checkout && appliers["mobile"] == Applier::Store);
+        let (todo, _, _) = nodes_to_apply(&appliers.into_keys().collect::<Vec<_>>(), &status, &tips);
+        assert_eq!(todo, vec!["desk"], "a stored pin needs no retry even when the image stays at its old revision");
     }
 
     #[test]

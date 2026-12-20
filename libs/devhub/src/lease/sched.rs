@@ -47,6 +47,7 @@
 //! ([`Sched::mac_refusal`]); a bench box takes the pool's overflow between timed series.
 //! A gpu lease that needs macOS is Metal work on the box to itself: it is a timed lease.
 
+use super::runner::RunLane;
 use super::{Caps, Cost, CostClass, Kind, Pin, Priority, Role, Src};
 use crate::proto::{hub_record, Record, Sev};
 use makepad_remote::json_str;
@@ -631,7 +632,7 @@ pub struct Req {
     /// takes none of them while another box can take it, nor once it lost two a box whose RAM
     /// budget is under its measured need ([`Sched::shuns`])
     pub lost_on: Vec<String>,
-    /// `arch os gpu ram disk cores display role` requirements
+    /// Placement requirements. A grant also records its runner under `lane` for lease-start.
     pub needs: Vec<(String, String)>,
     pub prio: i32,
     pub priority: Priority,
@@ -986,8 +987,21 @@ impl Req {
         cost
     }
 
-    pub fn run_options(&mut self, src: Src, cost: Option<CostClass>, est_min: Option<f64>, class: &str, argv: &[String]) {
+    fn native_options<'a>(words: impl Iterator<Item = &'a str>) -> bool {
+        words.take_while(|w| *w != "--").any(|w| matches!(w.split('=').next(), Some("--native" | "--cargo" | "--release" | "--doc" | "--rustc")))
+    }
+
+    /// The cost class drops most JIT flags. Preserve native selection from the
+    /// command itself, even under a custom class, before the lease goes on wire.
+    pub(super) fn command_profile(&mut self, argv: &[String]) {
         self.exec_profile = super::argv::ExecProfile::of(argv);
+        if !self.class.starts_with("native:") && super::loaders::cargo_run_args(argv)
+            .is_some_and(|args| Self::native_options(args.iter().map(String::as_str))) {
+            self.class = format!("native:{}", self.class);
+        }
+    }
+
+    pub fn run_options(&mut self, src: Src, cost: Option<CostClass>, est_min: Option<f64>, class: &str, argv: &[String]) {
         self.src = if self.kind == Kind::Ci { Src::Tree } else { src };
         self.cost = cost.unwrap_or(self.cost);
         self.cost_asked |= cost.is_some();
@@ -997,6 +1011,7 @@ impl Req {
             None => plain_test(super::loaders::command_of(argv).iter().map(String::as_str)),
         });
         self.class = if class.is_empty() { super::run_class(&self.lane, self.kind, argv) } else { class.to_string() };
+        self.command_profile(argv);
         // a run that changes its box's toolchain has the box to itself ([`super::argv::changes_toolchain`])
         self.whole |= super::argv::changes_toolchain(argv).is_some();
         self.targets = super::argv::rust_targets(argv);
@@ -1046,6 +1061,65 @@ impl Req {
         self.uses_tree() && super::native_lane(self.tree_lane(), self.kind, role)
     }
 
+    fn makepad_verb(&self) -> Option<&str> {
+        let mut words = self.class.split_whitespace();
+        let first = words.next()?;
+        let program = if Kind::parse(first).is_some() { words.next()? } else { first };
+        if program == "makepad" { words.next() } else { None }
+    }
+
+    /// Only known JIT commands run in the resident image. The class of an ordinary command
+    /// starts with its kind and program (`run_class`), while devhub tests and checks name the
+    /// package directly. A manual lease on MakepadOS can supply its command at lease-run.
+    fn run_lane(&self, c: &Caps) -> RunLane {
+        if !is_makepados(c) || !self.set_up_on_node() { return RunLane::Process; }
+        if self.needs.iter().any(|(k, v)| match k.as_str() {
+            "os" => v.eq_ignore_ascii_case("linux"),
+            "vm" | "vulkan" => !matches!(v.to_ascii_lowercase().as_str(), "0" | "no" | "off" | "false"),
+            _ => false,
+        }) || self.class.starts_with("native:") || !self.own_jit.is_empty() || self.loader.as_deref().is_some_and(|id| !id.is_empty()) {
+            return RunLane::Vm;
+        }
+        if Self::native_options(self.class.split_whitespace()) {
+            return RunLane::Vm;
+        }
+        let jit = matches!(self.makepad_verb(), Some("check" | "test" | "run"));
+        let manual = self.class.is_empty() && (self.kind == Kind::Gpu || self.node.is_some() || self.needs.iter().any(|(k, v)| k == "os" && v.eq_ignore_ascii_case("makepados")));
+        if jit || (self.live && !self.class.split_whitespace().any(|w| matches!(w, "cargo" | "rustc" | "sh" | "bash"))) || self.live_test_run() || self.test_run() || self.class.starts_with("check:") || manual {
+            RunLane::Domain
+        } else {
+            RunLane::Vm
+        }
+    }
+
+    fn check_platform(&self, c: &Caps) -> Result<(), &'static str> {
+        if !is_makepados(c) { return Ok(()); }
+        if self.kind == Kind::Timed { return Err("timed leases need a native timing host"); }
+        if self.hub_build() { return Err("an embedded hub does not build itself"); }
+        match self.run_lane(c) {
+            RunLane::Vm if !linux_vm(c) => Err("needs a Linux VM for this command on MakepadOS"),
+            RunLane::Vm if c.vulkan.is_empty() && vm_gpu_need(self.kind, self.needs.iter().map(|(k, v)| (k.as_str(), v.as_str()))) =>
+                Err("needs GPU support in the Linux VM"),
+            RunLane::Domain if !c.has("domain-runs") => Err("needs domain-runs on MakepadOS"),
+            RunLane::Domain if c.has("git-blobs") && c.has("overlay-edits") => Ok(()),
+            RunLane::Domain => {
+                if self.patched { return Err("a domain needs a synced revision without a patch"); }
+                if let Some(want) = self.rev.as_deref().and_then(Pin::of_rev) {
+                    if want.nested.keys().any(|name| name != crate::state::PAIRED) {
+                        return Err("the source store cannot apply that nested repository");
+                    }
+                    if Pin::parse(&c.tree).is_some_and(|have| !have.fits(&want)) { return Err("the source store holds a different revision"); }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn meets_needs(&self, c: &Caps) -> bool {
+        self.check_platform(c).is_ok() && self.needs.iter().all(|(k, v)| meets(c, k, v))
+    }
+
     /// The hub features this request's fields need: work waits only for facilities it uses.
     pub(crate) fn required(&self, role: Role) -> Vec<&'static str> {
         let mut features = vec![match self.src {
@@ -1076,6 +1150,16 @@ impl Req {
         if self.hub_build() || other.hub_build() {
             return self.kind == Kind::Timed || other.kind == Kind::Timed || (self.hub_build() && other.hub_build());
         }
+        // Git-backed leases share neither a writable checkout nor a lane overlay.
+        if is_makepados(c) && c.has("git-blobs") && self.set_up_on_node() && other.set_up_on_node() {
+            return self.kind.conflicts(Src::Overlay, other.kind, Src::Overlay)
+                || (self.whole && other.kind.writes()) || (other.whole && self.kind.writes());
+        }
+        // Older hosts share a single mounted revision.
+        if is_makepados(c) && self.set_up_on_node() && other.set_up_on_node() && self.rev != other.rev
+            && self.rev.as_deref().and_then(Pin::of_rev) != other.rev.as_deref().and_then(Pin::of_rev) {
+            return true;
+        }
         let native = self.uses_tree() && other.uses_tree() && (self.native(role) || other.native(role));
         // a lease in its lane's directory and one in a work tree share nothing ([`Self::in_lane_dir`])
         let apart = native || self.in_lane_dir() && other.uses_tree() || other.in_lane_dir() && self.uses_tree();
@@ -1094,7 +1178,7 @@ impl Req {
     /// shared work tree or its one unpinned writer, which every lane's leases wait for in turn.
     fn lane_lock(&self, other: &Req, c: &Caps) -> bool {
         let role = c.role();
-        self.native(role) && other.native(role) && self.tree_conflicts(other, c) || self.other_pin(other)
+        !c.has("git-blobs") && (self.native(role) && other.native(role) && self.tree_conflicts(other, c) || self.other_pin(other))
     }
 
     fn uses_tree(&self) -> bool {
@@ -1303,6 +1387,10 @@ impl Req {
         r.then_timed = v.get("then_timed").and_then(|v| v.as_str()).map(parse_needs);
         if let Some(makepad_strict_json::Value::Obj(pairs)) = v.get("needs") {
             for (k, x) in pairs {
+                if let ("gpu" | "vulkan", Some(value)) = (k.as_str(), x.as_bool()) {
+                    r.needs.push((k.clone(), value.to_string()));
+                    continue;
+                }
                 r.needs.push((k.clone(), x.as_str().map(str::to_string).or_else(|| super::num(x).map(|n| n.to_string())).unwrap_or_default()));
             }
         }
@@ -1566,6 +1654,8 @@ pub struct Lease {
     warned: bool,
     /// the node's `lease-start` answer (work, target, env)
     pub start: String,
+    /// Non-POSIX sources transfer after lease-start, while this lease is still Starting.
+    git_ship: Option<std::sync::Arc<std::sync::OnceLock<Result<(), String>>>>,
     /// what the node says it runs, its work dir and disk use (`lease-beat` info)
     pub info: String,
     /// the RAM its live runs hold now, as its node measures it (`lease-beat` info `held_mb`): a
@@ -1661,6 +1751,27 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// A checkout revision is transferred *before* lease-start by the master.
+    /// A git-blobs pin belongs to the lease, so travels in its start instead.
+    fn finish_git_start(&mut self) {
+        if let Some(i) = self.req.needs.iter().position(|(k, _)| k == "git-pin") {
+            self.req.rev = Some(self.req.needs.remove(i).1);
+        }
+        self.git_ship = None;
+    }
+
+    /// Forget the runner selected at a failed start. A different box can take the same ask.
+    fn requeue(&mut self, now: u64) -> String {
+        self.finish_git_start();
+        self.req.needs.retain(|(k, _)| k != "lane");
+        self.start.clear();
+        self.state = State::Queued;
+        self.queue_sample_ms = self.phases.0.last().map_or(now, |s| s.end.max(now));
+        self.granted_ms = None;
+        self.wait_ms = None;
+        self.node.take().unwrap_or_default()
+    }
+
     fn work_key(&self) -> WorkKey {
         self.req.work_key_with_class(&self.asked_class)
     }
@@ -3182,12 +3293,28 @@ fn hot_refuses(c: &Caps, l: &Lease) -> bool {
     c.role() == Role::Hot && !is_mac(c) && !l.req.hub_build() && !l.req.requires_macos() && l.cost_class != CostClass::Small && !(l.cost_class == CostClass::Medium && matches!(l.req.kind, Kind::Test | Kind::Screen))
 }
 
-/// Does the node meet one `--needs` requirement?
+fn is_makepados(c: &Caps) -> bool {
+    c.os.eq_ignore_ascii_case("makepados")
+}
+
+fn matches_arch(c: &Caps, arch: &str) -> bool {
+    fn canonical(a: &str) -> &str {
+        if a.eq_ignore_ascii_case("x64") { "x86_64" } else if a.eq_ignore_ascii_case("arm64") { "aarch64" } else { a }
+    }
+    canonical(&c.arch).eq_ignore_ascii_case(canonical(arch))
+}
+
+fn linux_vm(c: &Caps) -> bool {
+    c.vm.iter().any(|guest| guest.split_once('-').is_some_and(|(os, arch)| os.eq_ignore_ascii_case("linux") && matches_arch(c, arch)))
+}
+
 /// What a box has for a need's key, said beside a need it fails.
 fn has(c: &Caps, k: &str) -> Option<String> {
     match k {
         "arch" => Some(c.arch.clone()),
         "os" => Some(c.os.clone()),
+        "vm" => Some(if c.vm.is_empty() { "none".into() } else { c.vm.join("+") }),
+        "vulkan" => Some(if c.vulkan.is_empty() { "none".into() } else { c.vulkan.clone() }),
         "lan" => Some(if is_mac(c) { "no (macOS keeps devhub's children off the Local Network)" } else { "yes" }.into()),
         "role" => Some(c.role().as_str().to_string()),
         "cores" => Some(c.cores.to_string()),
@@ -3204,7 +3331,7 @@ fn holds_jit(c: &Caps, id: &str) -> bool {
 }
 
 /// Box `b`'s JITs run on box `a`: the same OS, arch and compiler (a JIT's key names its inputs
-/// and compiler, not its target).
+/// and compiler, not its target). A guest never changes the platform of the host's JIT store.
 fn same_platform(a: &Caps, b: &Caps) -> bool {
     fn compiler(c: &Caps) -> Option<&str> {
         c.jit_store.as_ref().map(|s| s.compiler.as_str()).filter(|s| !s.is_empty())
@@ -3225,11 +3352,18 @@ fn gpu_count(c: &Caps) -> usize {
 fn meets(c: &Caps, k: &str, v: &str) -> bool {
     let lv = v.to_ascii_lowercase();
     match k {
-        "arch" => {
-            let a = c.arch.to_ascii_lowercase();
-            a == lv || (lv == "x64" && a == "x86_64") || (lv == "arm64" && a == "aarch64") || (lv == "aarch64" && a == "arm64")
-        }
-        "os" => c.os.eq_ignore_ascii_case(v),
+        "arch" => matches_arch(c, v),
+        "os" => c.os.eq_ignore_ascii_case(v) || (lv == "linux" && is_makepados(c) && linux_vm(c)),
+        "vm" => match lv.as_str() {
+            "0" | "no" | "off" | "false" => c.vm.is_empty(),
+            "linux" | "1" | "yes" | "on" | "true" | "" => linux_vm(c),
+            _ => false,
+        },
+        "vulkan" => match lv.as_str() {
+            "0" | "no" | "off" | "false" => c.vulkan.is_empty(),
+            "1" | "yes" | "on" | "true" | "" => !c.vulkan.is_empty(),
+            _ => c.vulkan.eq_ignore_ascii_case(v),
+        },
         "lan" => matches!(lv.as_str(), "0" | "no" | "off" | "false") || !is_mac(c),
         "gpu" => match lv.as_str() {
             "yes" | "on" | "true" => gpu_count(c) > 0,
@@ -3268,6 +3402,13 @@ fn meets(c: &Caps, k: &str, v: &str) -> bool {
         },
         _ => false,
     }
+}
+
+/// Both a device name and a positive count select a GPU. The master's
+/// top-level `gpu` field controls native timing and is separate from VM needs.
+pub(super) fn vm_gpu_need<'a>(kind: Kind, mut needs: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    kind == Kind::Gpu || needs.any(|(k, v)| matches!(k, "gpu" | "vulkan")
+        && !matches!(v.to_ascii_lowercase().as_str(), "0" | "no" | "off" | "false"))
 }
 
 /// A need that any display meets: `gui`, or `display` with no name ([`meets`]).
@@ -3702,6 +3843,7 @@ impl Sched {
     /// class's 9m23s (L1864541, 11-26).
     fn tree_builds(&self, name: &str, l: &Lease) -> bool {
         let Some(rev) = l.req.rev.as_deref().filter(|_| l.req.src == Src::Tree && l.req.set_up_on_node()) else { return false };
+        if self.nodes.get(name).and_then(|n| n.caps.as_ref()).is_some_and(|c| l.req.run_lane(c) == RunLane::Domain) { return false; }
         let lane = l.req.tree_lane();
         if l.node_phases.0.iter().any(|s| s.phase == "jit" || s.phase == "run") || !self.jit_class(l.req.class(), l.req.kind.as_str()) {
             return false;
@@ -4354,7 +4496,9 @@ impl Sched {
     }
 
     fn has_loader(&self, name: &str, l: &Lease) -> bool {
-        l.req.set_up_on_node() && self.nodes[name].caps.as_ref().and_then(|c| c.jit_store.as_ref()).is_some_and(|s| s.ids.iter().any(|held| l.req.loader.as_ref() == Some(held) || l.req.jit_ids().contains(held)))
+        l.req.set_up_on_node() && self.nodes[name].caps.as_ref().is_some_and(|c| {
+            l.req.run_lane(c) == RunLane::Domain || c.jit_store.as_ref().is_some_and(|s| s.ids.iter().any(|held| l.req.loader.as_ref() == Some(held) || l.req.jit_ids().contains(held)))
+        })
     }
 
     /// The JIT build a lease waits for on this box first (its `--jit`'s copy there, [`Self::jit_source`]).
@@ -5227,6 +5371,7 @@ impl Sched {
             eta_box: None,
             warned: false,
             start: String::new(),
+            git_ship: None,
             info: String::new(),
             ram_held_gb: None,
             ram_peak_gb: None,
@@ -5386,6 +5531,7 @@ impl Sched {
 
     fn end_at_with(&mut self, i: usize, how: &str, sev: Sev, why: &str, holder_kept: bool, now: u64) {
         let mut l = self.leases.remove(i);
+        l.finish_git_start();
         self.local_holders.remove(&l.id);
         l.ended_stalled = self.stalled.contains_key(&l.id);
         self.start_refused.remove(&l.id);
@@ -5755,11 +5901,7 @@ impl Sched {
         let Some(l) = self.leases.iter_mut().find(|l| l.id == id && l.state == State::Starting) else { return };
         self.live_call_charge.remove(id);
         self.launch_quotas.remove(id);
-        let node = l.node.take().unwrap_or_default();
-        l.state = State::Queued;
-        l.queue_sample_ms = l.phases.0.last().map_or(self.clock, |s| s.end.max(self.clock));
-        l.granted_ms = None;
-        l.wait_ms = None;
+        let node = l.requeue(self.clock);
         l.reason = format!("{node} was unreachable; placed again");
         let l = l.clone();
         self.said_bounce(&l, &node, why);
@@ -5783,11 +5925,7 @@ impl Sched {
         let Some(l) = self.leases.iter_mut().find(|l| l.id == id && l.state == State::Starting) else { return };
         self.live_call_charge.remove(id);
         self.launch_quotas.remove(id);
-        let node = l.node.take().unwrap_or_default();
-        l.state = State::Queued;
-        l.queue_sample_ms = l.phases.0.last().map_or(self.clock, |s| s.end.max(self.clock));
-        l.granted_ms = None;
-        l.wait_ms = None;
+        let node = l.requeue(self.clock);
         l.reason = format!("{node}: {why}; placed again");
         l.bounced_on = Some(node.clone());
         let l = l.clone();
@@ -5853,8 +5991,14 @@ impl Sched {
         match self.leases.iter_mut().find(|l| l.id == id && l.state == State::Starting) {
             Some(l) => {
                 self.launch_quotas.remove(id);
-                l.state = State::Granted;
                 l.start = answer.to_string();
+                if let Some((_, rev)) = l.req.needs.iter().find(|(k, _)| k == "git-pin") {
+                    if l.git_ship.is_none() {
+                        l.git_ship = Some(super::client::start_git_ship(id, l.node.as_deref().unwrap_or(""), l.req.repo_dir.as_deref().unwrap_or("."), rev, l.req.src));
+                    }
+                } else {
+                    l.state = State::Granted;
+                }
                 true
             }
             None => false,
@@ -5870,6 +6014,8 @@ impl Sched {
             .filter(|l| matches!(l.state, State::Granted | State::Starting | State::Queued))
             .map(|l| {
                 let mut req = l.req.clone();
+                // Preserve the canonical pinned revision in restart snapshots too.
+                if let Some((_, pin)) = req.needs.iter().find(|(k, _)| k == "git-pin") { req.rev = Some(pin.clone()); }
                 req.priority = l.priority;
                 let mut output = String::new();
                 if l.state.live() {
@@ -6029,10 +6175,11 @@ impl Sched {
         }
         let id = v.get("id")?.as_str()?.to_string();
         let n: u64 = id.strip_prefix('L')?.parse().ok()?;
-        let req = Req::parse(&v.get("req")?.to_json()).ok()?;
+        let mut req = Req::parse(&v.get("req")?.to_json()).ok()?;
         let asked_class = v.get("asked_class").and_then(|v| v.as_str()).unwrap_or(&req.class).to_string();
         self.next = self.next.max(n + 1);
         let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("granted");
+        if state == "starting" && req.needs.iter().any(|(k, _)| k == "git-pin") { req.rev = None; }
         let enqueued_ms = v.get("enqueued_ms").and_then(|v| v.as_u64()).unwrap_or(now);
         let place_from = v.get("place_from").and_then(|v| v.as_str()).map(str::to_string);
         // a timed lease that ended within its series' window: back among the ended, nothing live
@@ -6141,6 +6288,7 @@ impl Sched {
             eta_box: None,
             warned: false,
             start: v.get("start").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            git_ship: None,
             info: String::new(),
             ram_held_gb: None,
             ram_peak_gb: None,
@@ -6351,12 +6499,8 @@ impl Sched {
         let Some(l) = self.leases.iter_mut().find(|l| l.id == id && l.state == State::Starting) else { return };
         self.live_call_charge.remove(id);
         self.launch_quotas.remove(id);
-        let node = l.node.take().unwrap_or_default();
+        let node = l.requeue(self.clock);
         let why = why.strip_prefix(&format!("{node} refused: ")).unwrap_or(why).to_string();
-        l.state = State::Queued;
-        l.queue_sample_ms = l.phases.0.last().map_or(self.clock, |s| s.end.max(self.clock));
-        l.granted_ms = None;
-        l.wait_ms = None;
         l.reason = format!("refused on {node}: {why}; placed again on another box");
         let l = l.clone();
         self.said_bounce(&l, &node, &why);
@@ -6531,6 +6675,7 @@ impl Sched {
             return Err(format!("refused on {name}: {why}").into());
         }
         if let Some(over) = l.req.exec_profile.as_ref().and_then(|p| c.exec_limits.and_then(|limits| p.over(limits))) { return Err(over.into()); }
+        l.req.check_platform(c)?;
         if l.req.hub_build() { return Self::holds(c, l, cost).map_err(Never::from); }
         let k = l.req.kind;
         // A Mac takes any work, within its RAM and its timed work ([`Self::mac_refusal`]). An
@@ -6892,7 +7037,8 @@ impl Sched {
     /// What a lease's run weighs on box `name`, its JIT build apart: its grant, what it runs on
     /// ([`Self::run_on`]).
     fn run_cost_on(&self, name: &str, l: &Lease) -> Cost {
-        let warm = self.warm_on(name, l);
+        // A domain has no Cargo target to populate: reserve the disk cost of a warm run.
+        let warm = self.warm_on(name, l) || self.nodes[name].caps.as_ref().is_some_and(|c| l.req.run_lane(c) == RunLane::Domain);
         let mut cost = l.req.allocation(warm);
         if !l.req.hub_build() {
             if let Some(gb) = self.measured_disk(name, l, warm) { cost.disk_gb = gb; }
@@ -7261,7 +7407,7 @@ impl Sched {
         if l.req.kind != Kind::Timed || l.req.node.as_deref() == Some(name) { return None; }
         if self.nodes[name].caps.as_ref().is_none_or(|c| c.role() == Role::Bench || !self.bench_meets(l)) { return None; }
         // a bench box out of rotation (its toolchain or git fails there) takes nothing: the spare runs it
-        let free: Vec<&str> = self.nodes.iter().filter(|(b, n)| n.up && n.caps.as_ref().is_some_and(|c| c.role() == Role::Bench && c.timed && c.sick.is_empty() && super::caps::slow_clock(&c.clocksource).is_none() && l.req.needs.iter().all(|(k, v)| meets(c, k, v)))
+        let free: Vec<&str> = self.nodes.iter().filter(|(b, n)| n.up && n.caps.as_ref().is_some_and(|c| c.role() == Role::Bench && c.timed && c.sick.is_empty() && super::caps::slow_clock(&c.clocksource).is_none() && l.req.meets_needs(c))
             && !self.leases.iter().any(|r| r.req.kind == Kind::Timed && r.state.live() && r.node.as_ref() == Some(*b))
             && holds.get(b.as_str()).is_none_or(|h| h.id == l.id || self.get(&h.id).is_none_or(|r| r.req.kind != Kind::Timed))).map(|(b, _)| b.as_str()).collect();
         (!free.is_empty()).then(|| Block::new(format!("a spare box for timed work: it waits while {} can take it", free.join(", "))))
@@ -7369,6 +7515,7 @@ impl Sched {
     fn timed_coming(&self, name: &str, l: &Lease) -> Option<Never> {
         if l.req.yields { return None; }
         let c = self.nodes.get(name)?.caps.as_ref()?;
+        if is_makepados(c) { return None; }
         let takes = self.run_ms(l);
         self.leases.iter().filter(|r| r.id != l.id && (r.state == State::Queued || r.state.live()) && !self.denying.contains(&r.id)).find_map(|r| {
             let needs = r.req.then_timed.as_ref().filter(|needs| needs.iter().all(|(k, v)| meets(c, k, v)))?;
@@ -7456,7 +7603,7 @@ impl Sched {
 
     /// Whether no box but a Mac meets `l`'s needs (`--needs`): work a Mac takes as work that names it.
     fn only_macs_meet(&self, l: &Lease) -> bool {
-        !self.nodes.values().any(|n| n.caps.as_ref().is_some_and(|c| !is_mac(c) && l.req.needs.iter().all(|(k, v)| meets(c, k, v))))
+        !self.nodes.values().any(|n| n.caps.as_ref().is_some_and(|c| !is_mac(c) && l.req.meets_needs(c)))
     }
 
     /// A queued timed request that waits for the box and drains it for `l`: it names the box, or
@@ -7475,6 +7622,7 @@ impl Sched {
     /// boxes taken by timed work, as the last placement left them): an ask a bench box runs
     /// moves no spare's deployment and keeps none of its prebuilds waiting.
     fn timed_could_take(&self, name: &str, c: &Caps, r: &Lease) -> bool {
+        if is_makepados(c) { return false; }
         match r.req.node.as_deref() {
             Some(n) => n == name,
             None => self.never(name, c, r, &self.cost_on(name, r)).is_ok() && (!c.timed_spare || c.role() == Role::Bench || self.held_before.get(name).is_some_and(|h| h.id == r.id)),
@@ -7660,7 +7808,7 @@ impl Sched {
     }
 
     fn bench_meets(&self, l: &Lease) -> bool {
-        self.nodes.values().any(|n| n.caps.as_ref().is_some_and(|c| c.role() == Role::Bench && l.req.needs.iter().all(|(k, v)| meets(c, k, v))))
+        self.nodes.values().any(|n| n.caps.as_ref().is_some_and(|c| c.role() == Role::Bench && l.req.meets_needs(c)))
     }
 
     /// The box's load a lease-end measured after its teardown ([`super::caps::load_now`]): its CPU
@@ -9499,7 +9647,7 @@ impl Sched {
         if !c.wm_drain.is_empty() && l.req.cut_by_wm_restart() {
             return Err(Block::new(format!("its WM restarts first, once what it waits on ends ({}): no screen or gui lease starts there until it has", c.wm_drain)));
         }
-        let missing: Vec<&str> = l.req.required(c.role()).into_iter().filter(|f| !c.has(f)).collect();
+        let missing: Vec<&str> = l.req.required(c.role()).into_iter().filter(|f| !c.has(f) && !(*f == "native-trees" && is_makepados(c))).collect();
         if !missing.is_empty() {
             let have = if c.features.is_empty() {
                 " (it reports no features: an older hub)".to_string()
@@ -9570,7 +9718,7 @@ impl Sched {
                 return Err(Self::held_by_running(l, r, c));
             }
         }
-        if l.req.native(c.role()) && !c.native.iter().any(|lane| lane == l.req.tree_lane()) {
+        if !is_makepados(c) && l.req.native(c.role()) && !c.native.iter().any(|lane| lane == l.req.tree_lane()) {
             let holders: Vec<_> = self.live_on_node(name, &l.id).filter(|r| running && !removed.contains(&r.id)).map(|r| (&r.id, &r.req))
                 .chain(self.restoring.iter().filter(|(id, (n, ..))| n == name && !removed.contains(id)).map(|(id, (_, req, ..))| (id, req)))
                 .filter(|(_, req)| req.native(c.role())).collect();
@@ -13294,6 +13442,17 @@ impl Sched {
     /// Expires silent holders, places what fits, recomputes positions and reasons; the actions
     /// for the master (grants, ends, reclaims, one event per change).
     pub fn tick(&mut self, now: u64) -> Vec<Action> {
+        // Source reads and link calls run off the queue lock. Only complete trees
+        // may pass to the holder, even when it ships no working-tree edits.
+        for i in (0..self.leases.len()).rev() {
+            let l = &mut self.leases[i];
+            let Some(result) = l.git_ship.as_ref().and_then(|s| s.get()).cloned() else { continue };
+            l.finish_git_start();
+            match result {
+                Ok(()) => l.state = State::Granted,
+                Err(why) => self.end_at(i, "denied", Sev::Err, &format!("git source transfer: {why}"), now),
+            }
+        }
         if self.queue_busy_ms == 0 || self.leases.iter().any(|l| l.state == State::Queued && !l.req.devhubs_own() && now.saturating_sub(l.asked_ms) >= QUEUE_BUSY_WAIT_MS) {
             self.queue_busy_ms = now;
         }
@@ -13484,6 +13643,17 @@ impl Sched {
                         let l = &mut self.leases[i];
                         l.state = State::Starting;
                         l.node = Some(node.clone());
+                        // The top-level lane is the worktree. The granted runner travels in the
+                        // lease-start needs map and survives a master's restart with the request.
+                        if let Some(c) = self.nodes[&node].caps.as_ref() {
+                            let lane = l.req.run_lane(c);
+                            if lane != RunLane::Process {
+                                l.req.needs.push(("lane".into(), lane.as_str().into()));
+                                if c.has("git-blobs") {
+                                    if let Some(rev) = l.req.rev.take() { l.req.needs.push(("git-pin".into(), rev)); }
+                                }
+                            }
+                        }
                         l.bounced_on = None;
                         l.native_warm = native_warm;
                         l.warm = Some(warm);
@@ -22934,6 +23104,168 @@ mod tests {
                 assert!(why.contains("needs lan=1, it has lan=no (macOS keeps devhub's children off the Local Network)"), "{needs} on {pin:?}: {why}");
             }
         }
+    }
+
+    #[test]
+    fn a_linux_guest_does_not_change_the_jit_platform() {
+        let linux = Caps { jit_store: jit_store(&["key"]), ..caps(16, 64.0, Role::Pool) };
+        let mut host = Caps { os: "makepados".into(), ..linux.clone() };
+        assert!(meets(&host, "os", "makepados") && !meets(&linux, "os", "makepados"));
+        assert!(meets(&linux, "os", "linux") && meets(&host, "vm", "0"));
+        for (vm, yes) in [("", false), ("linux-arm64", false), ("linux-x64", true), ("linux-x86_64", true)] {
+            host.vm = if vm.is_empty() { vec![] } else { vec![vm.into()] };
+            assert_eq!(meets(&host, "os", "linux"), yes, "{vm}");
+            assert_eq!(meets(&host, "vm", "linux"), yes, "{vm}");
+            assert!(same_platform(&host, &host) && !same_platform(&host, &linux));
+        }
+        assert_eq!(has(&host, "vm").as_deref(), Some("linux-x86_64"));
+        assert!(!meets(&host, "vm", "0"));
+        for mode in ["", "venus", "native"] {
+            host.vulkan = mode.into();
+            for v in ["1", "venus", "native"] {
+                assert_eq!(meets(&host, "vulkan", v), !mode.is_empty() && (v == "1" || v == mode), "{mode} {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn makepados_grants_select_the_runner_and_keep_the_worktree_lane() {
+        let host = Caps {
+            os: "makepados".into(), apply: "store".into(), native_trees: 0,
+            features: vec!["domain-runs".into(), "overlay-edits".into(), "ship-done".into()],
+            tree: "a".repeat(40), ..caps(16, 64.0, Role::Pool)
+        };
+        let mut check = req("topic", Kind::Test, None);
+        check.class = "test makepad check pkg".into();
+        check.rev = Some(format!("work@{}", host.tree));
+        check.hint = vec!["jit-key".into()];
+        let mut plain = sched(&[("host", host.clone())]);
+        for (class, needs) in [("native:test:pkg", ""), ("test makepad run pkg", "os=linux"), ("test:pkg", "lane=domain")] {
+            let ask = Req { class: class.into(), needs: parse_needs(needs), ..check.clone() };
+            assert!(plain.never_places(&ask).is_some(), "{class} {needs}");
+        }
+        let other = Req { rev: Some(format!("work@{}", "b".repeat(40))), ..check.clone() };
+        assert!(plain.never_places(&other).is_some());
+        assert!(plain.never_places(&Req { own_jit: vec!["changed".into()], ..check.clone() }).is_some());
+        assert!(plain.never_places(&Req { loader: Some("selected".into()), ..check.clone() }).is_some());
+        let mut blobs = host.clone();
+        blobs.features.extend(["git-blobs", "nested", "tell", "detach"].map(String::from));
+        let dirty = Req {
+            rev: Some(format!("work@{},commercial=main@{},apps=main@{}", "b".repeat(40), "c".repeat(40), "d".repeat(40))),
+            needs: parse_needs("os=makepados"), patched: true, src: Src::Overlay, ..check.clone()
+        };
+        assert!(dirty.check_platform(&host).is_err());
+        assert!(!dirty.conflicts_on(&Req { rev: check.rev.clone(), ..dirty.clone() }, &blobs));
+        for class in ["check:pkg", "test makepad check pkg", "test makepad test pkg --lib", "test makepad test pkg --test cases",
+            "test makepad test pkg --bin demo", "test makepad run sample", "live:test:pkg", "live:sample"] {
+            let ask = Req { class: class.into(), live: class.starts_with("live:"), ..dirty.clone() };
+            assert_eq!(ask.run_lane(&blobs), RunLane::Domain, "{class}");
+            assert!(ask.meets_needs(&blobs) && ask.required(Role::Pool).iter().all(|f| blobs.has(f)), "{class}");
+        }
+        for class in ["test cargo test --native", "test makepad test pkg --doc", "test makepad test pkg --native", "build rustc a", "test sh -c"] {
+            let ask = Req { class: class.into(), ..dirty.clone() };
+            assert_eq!(ask.run_lane(&blobs), RunLane::Vm, "{class}");
+            assert!(ask.check_platform(&blobs).is_err());
+            assert!(ask.check_platform(&Caps { vm: vec!["linux-x64".into()], ..blobs.clone() }).is_ok());
+        }
+        let id = plain.request(check.clone(), 0);
+        assert_eq!(grants(&plain.tick(0)), [id.clone()], "{:?}", state(&plain, &id));
+        assert_eq!(plain.build_ms("host", plain.get(&id).unwrap()), 0);
+        plain.unreachable(&id, "lost");
+        plain.set_caps("linux", caps(16, 64.0, Role::Pool), 1);
+        assert_eq!(grants(&plain.tick(1)), [id.clone()]);
+        assert!(plain.get(&id).unwrap().req.needs.is_empty(), "a process retry loses the domain selection");
+
+        let guest = Caps { vm: vec!["linux-x64".into()], shared_gpu: "GPU".into(), vulkan: "venus".into(), ..host };
+        let cpu = Caps { vulkan: String::new(), ..guest.clone() };
+        let mut gpu = Req { needs: parse_needs("os=linux,gpu=1"), ..check.clone() };
+        assert!(!gpu.meets_needs(&cpu));
+        gpu.needs = parse_needs("gpu=1");
+        assert_eq!(gpu.run_lane(&cpu), RunLane::Domain);
+        assert!(gpu.meets_needs(&cpu));
+        for (class, needs, lane) in [
+            ("test makepad check pkg", "os=makepados", "domain"),
+            ("live:test:pkg", "", "domain"),
+            ("test:pkg", "os=linux", "vm"),
+            ("test:pkg", "os=linux,gpu=1", "vm"),
+            ("test makepad run pkg", "vulkan=1", "vm"),
+            ("native:test:pkg", "", "vm"),
+            ("build cargo build", "vm=linux", "vm"),
+        ] {
+            let mut s = sched(&[("host", guest.clone())]);
+            let ask = Req { class: class.into(), needs: parse_needs(needs), src: Src::Overlay, ..check.clone() };
+            let timed = Req { kind: Kind::Timed, node: Some("host".into()), ..ask.clone() };
+            assert!(s.never_places(&timed).is_some(), "{class} {needs}");
+            let id = s.request(ask, 0);
+            assert_eq!(grants(&s.tick(0)), [id.clone()], "{class} {needs}: {:?}", state(&s, &id));
+            let l = s.get(&id).unwrap();
+            let line = super::super::master::lease_start_line(l, "null", 4.0, 6.0, None, None, None, None, None);
+            let v = makepad_strict_json::parse(line.strip_prefix("lease-start ").unwrap().as_bytes()).unwrap();
+            assert_eq!(v.get("lane").unwrap().as_str(), Some("topic"));
+            assert_eq!(v.get("needs").unwrap().get("lane").unwrap().as_str(), Some(lane), "{class} {needs}");
+        }
+    }
+
+    #[test]
+    fn makepados_routes_the_requested_mode_even_when_the_class_drops_it() {
+        let host = Caps { os: "makepados".into(), ..caps(16, 64.0, Role::Pool) };
+        let mut ask = req("topic", Kind::Test, None);
+        ask.rev = Some(format!("work@{}", "a".repeat(40)));
+        for (command, lane) in [
+            ("makepad test sample --doc", RunLane::Vm),
+            ("env MODE=x cargo run --profile host -p makepad-run --bin makepad -- test sample --native", RunLane::Vm),
+            ("makepad run sample --release", RunLane::Vm),
+            ("makepad run sample -- --native", RunLane::Domain),
+            ("makepad test sample --lib", RunLane::Domain),
+        ] {
+            let argv = command.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+            for class in ["", "test:sample"] {
+                ask.run_options(Src::Overlay, None, None, class, &argv);
+                assert_eq!(Req::parse(&ask.to_json()).unwrap().run_lane(&host), lane, "{command} class {class}");
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_sources_are_pinned_after_start_before_grant_and_survive_requeue() {
+        let host = Caps {
+            os: "makepados".into(), apply: "store".into(),
+            features: ["domain-runs", "overlay-edits", "git-blobs", "nested", "ship-done"].map(String::from).to_vec(),
+            ..caps(16, 64.0, Role::Pool)
+        };
+        let rev = format!("work@{},apps=main@{}", "b".repeat(40), "c".repeat(40));
+        let ask = Req { class: "test makepad check pkg".into(), rev: Some(rev.clone()), src: Src::Overlay, ..req("topic", Kind::Test, None) };
+        let mut s = sched(&[("host", host.clone())]);
+        let id = s.request(ask, 0);
+        assert_eq!(grants(&s.tick(0)), [id.clone()], "{:?}", state(&s, &id));
+        let request = &s.get(&id).unwrap().req;
+        assert!(request.rev.is_none(), "must not run the pre-lease checkout applier");
+        assert!(request.needs.contains(&("git-pin".into(), rev.clone())));
+        let mut restored = sched(&[("host", host)]);
+        for line in s.live_lines() { restored.restore(&line, 1); }
+        assert_eq!(restored.get(&id).unwrap().req.needs, request.needs);
+        assert!(restored.get(&id).unwrap().req.rev.is_none());
+        let stale = std::sync::Arc::new(std::sync::OnceLock::new());
+        s.leases.iter_mut().find(|l| l.id == id).unwrap().git_ship = Some(stale.clone());
+        assert!(s.started(&id, "{}"));
+        s.unreachable(&id, "retry");
+        s.set_caps("linux", caps(16, 64.0, Role::Pool), 1);
+        stale.set(Ok(())).unwrap();
+        assert_eq!(grants(&s.tick(2)), [id.clone()]);
+        let retry = s.get(&id).unwrap();
+        assert_eq!(retry.req.rev.as_ref(), Some(&rev));
+        assert!(retry.req.needs.is_empty() && retry.start.is_empty());
+        assert_eq!(retry.state, State::Starting, "the previous worker cannot grant a retry");
+        // A delayed worker, with no network in this test.
+        let result = std::sync::Arc::new(std::sync::OnceLock::new());
+        restored.leases.iter_mut().find(|l| l.id == id).unwrap().git_ship = Some(result.clone());
+        assert!(restored.started(&id, "{}"));
+        restored.tick(2);
+        assert_eq!(restored.get(&id).unwrap().state, State::Starting);
+        result.set(Ok(())).unwrap();
+        restored.tick(3);
+        assert_eq!(restored.get(&id).unwrap().state, State::Granted);
+        assert_eq!(restored.get(&id).unwrap().req.rev.as_ref(), Some(&rev));
     }
 
     /// `gpu=1` asks for a GPU: read as part of a name, it denied most and passed any with a 1 in it.

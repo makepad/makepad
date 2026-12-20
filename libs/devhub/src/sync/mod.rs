@@ -154,11 +154,12 @@ pub fn register_control(ep: &Endpoint, _hub: &makepad_remote::hub::Hub) {
         makepad_remote::lines::service(
             "autosync",
             std::sync::Arc::new(|line, out| match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+                ["holds"] => out.extend(autosync::holds()),
                 ["now", ms] if ms.parse::<u64>().is_ok() => {
                     autosync::kick(ms.parse().unwrap_or(0));
                     out.push(format!("{{\"kicked\":true,\"landed_ms\":{ms}}}"));
                 }
-                _ => out.push(format!("{{\"err\":{}}}", makepad_remote::json_str("autosync now <landed wall ms>"))),
+                _ => out.push(format!("{{\"err\":{}}}", makepad_remote::json_str("autosync holds | now <landed wall ms>"))),
             }),
         ),
     );
@@ -166,8 +167,7 @@ pub fn register_control(ep: &Endpoint, _hub: &makepad_remote::hub::Hub) {
     let _ = ep;
 }
 
-/// Why the auto-sync holds `node`'s deployment where it is: a user's WM node, for a tip the fast
-/// bucket has not proven (None: it follows the tips, or moves).
+/// A deployment can await proof of the next tip or reconciliation of a refused history.
 pub fn deploy_held(node: &str) -> Option<String> {
     #[cfg(feature = "checkout")]
     return autosync::held(node);

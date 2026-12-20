@@ -3915,20 +3915,47 @@ fn stop_on(home: &Path, json: &str, ops: &StopOps<'_>) -> Result<String, String>
 }
 
 /// Bucket `name`'s rows, newest first.
+fn bucket_rows<'a>(home: &Path, name: &'a str) -> impl Iterator<Item = Value> + 'a {
+    ledger(home, 2_000).into_iter().filter_map(|l| makepad_strict_json::parse(l.as_bytes()).ok())
+        .filter(move |v| v.get("bucket").and_then(Value::as_str) == Some(name))
+}
+
 fn rows_of(home: &Path, name: &str) -> Vec<Value> {
-    ledger(home, 2_000).iter().filter_map(|l| makepad_strict_json::parse(l.as_bytes()).ok())
-        .filter(|v| v.get("bucket").and_then(Value::as_str) == Some(name)).collect()
+    bucket_rows(home, name).collect()
 }
 
 /// The tests bucket's last look at `unit` (`test <pkg>[ --test T]`: a package's tests under the
 /// JIT, land_gate.sh testrun): whether it failed, when that run started, its wall in s. None: no
 /// run of the bucket's last ones looked at it.
 pub fn tests_last(home: &Path, unit: &str) -> Option<(bool, u64, Option<u64>)> {
-    rows_of(home, "tests").into_iter().find_map(|row| {
-        let has = |field: &str| row.get(field).and_then(Value::as_arr).is_some_and(|a| a.iter().any(|u| u.as_str() == Some(unit)));
-        let failed = has("failing");
-        (failed || has("passed") || has("ran_ok")).then(|| (failed, row.get("started_ms").and_then(Value::as_u64).unwrap_or(0), row.get("unit_s").and_then(|t| t.get(unit)).and_then(Value::as_u64)))
-    })
+    let suite = unit.split_once(" --test ");
+    let mut checked_package = false;
+    for row in bucket_rows(home, "tests") {
+        let has = |field: &str, name: &str| row.get(field).and_then(Value::as_arr).is_some_and(|a| a.iter().any(|u| u.as_str() == Some(name)));
+        let started = row.get("started_ms").and_then(Value::as_u64).unwrap_or(0);
+        let failed = has("failing", unit);
+        if failed || has("passed", unit) || has("ran_ok", unit) {
+            return Some((failed, started, row.get("unit_s").and_then(|t| t.get(unit)).and_then(Value::as_u64)));
+        }
+        let Some((package, target)) = suite else { continue };
+        if !has("failing", package) {
+            // A whole-package pass settles older reds. No suite duration is known.
+            if has("passed", package) || has("ran_ok", package) {
+                return (!checked_package).then_some((false, started, None));
+            }
+            continue;
+        }
+        // Only the newest package log can establish this suite's result. Older rows
+        // still tell us of explicit suite runs and of passes that settled them.
+        if checked_package { continue; }
+        checked_package = true;
+        let Some(path) = row.get("kept").and_then(|k| k.get(package)).and_then(Value::as_str) else { continue };
+        let Ok(log) = std::fs::File::open(path) else { continue };
+        if let Some(red) = crate::testlog::Tally::test_failed(BufReader::new(log), target) {
+            return Some((red, started, None));
+        }
+    }
+    None
 }
 
 /// The units whose last look ended in a failure, by package, with who broke them and the log of
@@ -13878,6 +13905,56 @@ ready_and_hold
         let stay = proven_tip(&home, &|t: &Pin| *t == base);
         assert!(matches!(&stay, Proven::Stay(why) if why.contains(&format!("tip {} has check repo-b-app failing", tip_short(&tip)))), "{stay:?}");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn package_red_routes_only_the_named_failing_suite_back_to_the_jit() {
+        let home = std::env::temp_dir().join(format!("devhub-tests-route-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let log = home.join("package.log");
+        std::fs::write(&log, "     Running tests/render/main.rs\ntest result: ok. 1 passed; 0 failed\n\
+            \x20    Running tests/load.rs\ntest result: FAILED. 1 passed; 1 failed\n").unwrap();
+        let earlier = obj(vec![("bucket", s("tests")), ("started_ms", Value::Int(7)),
+            ("failing", Value::Arr(vec![s("test x --test earlier"), s("test x --test render")]))]);
+        let row = obj(vec![("bucket", s("tests")), ("started_ms", Value::Int(9)),
+            ("failing", Value::Arr(vec![s("test x"), s("test y --test render")])),
+            ("unit_s", obj(vec![("test x", Value::Int(45))])),
+            ("kept", obj(vec![("test x", s(log.to_str().unwrap()))]))]);
+        std::fs::write(home.join("buckets.jsonl"), earlier.to_json() + "\n" + &row.to_json() + "\n").unwrap();
+        assert_eq!(tests_last(&home, "test x --test earlier"), Some((true, 7, None)), "the package run did not exercise this suite");
+        assert_eq!(tests_last(&home, "test x --test render"), Some((false, 9, None)));
+        assert_eq!(tests_last(&home, "test x --test load"), Some((true, 9, None)));
+        assert_eq!(tests_last(&home, "test x --test absent"), None);
+        assert_eq!(tests_last(&home, "test x"), Some((true, 9, Some(45))));
+        assert_eq!(tests_last(&home, "test y --test render"), Some((true, 9, None)));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn package_pass_settles_named_and_inferred_suite_failures() {
+        let home = std::env::temp_dir().join(format!("devhub-tests-pass-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let log = home.join("package.log");
+        std::fs::write(&log, "Running tests/b.rs\ntest result: FAILED. 0 passed; 1 failed\n").unwrap();
+        let ledger = home.join("buckets.jsonl");
+        let mut rows = std::fs::File::create(&ledger).unwrap();
+        writeln!(rows, "{}", obj(vec![("bucket", s("tests")), ("started_ms", Value::Int(1)),
+            ("failing", Value::Arr(vec![s("test x --test a"), s("test x")])),
+            ("kept", obj(vec![("test x", s(log.to_str().unwrap()))]))]).to_json()).unwrap();
+        assert_eq!(tests_last(&home, "test x --test b"), Some((true, 1, None)));
+        writeln!(rows, "{}", r#"{"bucket":"tests","started_ms":2,"failing":["test x"]}"#).unwrap();
+        assert_eq!(tests_last(&home, "test x --test b"), None, "do not infer from an older package log");
+        assert_eq!(tests_last(&home, "test x --test a"), Some((true, 1, None)), "a sibling failure cannot settle a direct red");
+        writeln!(rows, "{}", r#"{"bucket":"tests","started_ms":3,"passed":["test x"]}"#).unwrap();
+        for name in ["test x --test a", "test x --test b"] {
+            assert_eq!(tests_last(&home, name), Some((false, 3, None)), "a newer package pass settles {name}");
+        }
+        writeln!(rows, "{}", r#"{"bucket":"tests","started_ms":4,"failing":["test x --test b"]}"#).unwrap();
+        assert_eq!(tests_last(&home, "test x --test b"), Some((true, 4, None)));
+        writeln!(rows, "{}", r#"{"bucket":"tests","started_ms":5,"ran_ok":["test x"]}"#).unwrap();
+        assert_eq!(tests_last(&home, "test x --test b"), Some((false, 5, None)));
+        drop(rows);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     /// `devhub test` says how the tests bucket last looked at its unit: the newest tests run that

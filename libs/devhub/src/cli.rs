@@ -35,6 +35,10 @@ call $DH; a landing's CLI goes live when its rebuild finishes
   show <id>                               an event with its detail (master inbox)
   clear <id|all>                          remove from the inbox (seen <id|all> marks it read)
   hubs [--json]                           the node hubs this one links to (nodes.conf + the nodes they heard)
+  roll --os <node> [--release <store.img.lz4>] [--apply [--force] [--keep-overlay|--discard-overlay]] [--ota-key-file <file>]
+                                          a MakepadOS node's update over its authenticated Ethernet OTA (apple-img net):
+                                          its drift against the master, then status, the system refresh and the apply;
+                                          any other node is refused (its hub rolls itself through the self-update)
   cache [ls|clear] [--node <n>] [--app <package>] [--dir <run dir>] [--force]
                                           the JIT cache (makepad run's compiled code): what a clear frees, or
                                           clear it (the next start is cold; --dir: that one cache); refused
@@ -690,6 +694,10 @@ pub fn main(args: &[String]) -> i32 {
     #[cfg(feature = "checkout")]
     if let Some(code) = crate::orch::ci::cli(&a) {
         return code;
+    }
+    #[cfg(feature = "checkout")]
+    if a.first() == Some(&"roll") {
+        return crate::orch::roll::os_roll_cli(&a[1..]);
     }
     if let Some(code) = crate::sync::cli(&a) {
         return code;

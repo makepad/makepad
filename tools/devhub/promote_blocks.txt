@@ -7,6 +7,7 @@ libs/brotli/*
 libs/windows/*
 libs/vulkan/*
 libs/rapier/*
+libs/libm/*
 libs/rustybuzz/*
 libs/zune/*
 libs/crc32fast/*
@@ -31,6 +32,9 @@ libs/micro_serde/*
 libs/toml_parser/*
 libs/strict_json/*
 libs/regex/*
+libs/font-types/*
+libs/read-fonts/*
+libs/harfrust/*
 tools/winbind/*
 tools/windows_*
 tools/vulkan_codegen/*
@@ -81,6 +85,8 @@ block Relax JIT and makepad run
 libs/relax/*
 libs/relax_api/*
 tools/run/*
+tools/relax_wasm_aot/*
+apps/codedb/*
 libs/rmeta/*
 libs/ondevice_build/*
 tools/check_loader_removable.sh
@@ -173,6 +179,8 @@ libs/soundfont/*
 libs/beat/*
 libs/piano_model/*
 libs/piano_waveguide/*
+libs/phys_dsp/*
+libs/phys_instruments/*
 libs/synth_panel/*
 libs/video_flow/*
 
@@ -187,11 +195,11 @@ libs/model_install/*
 libs/diffusion/*
 libs/converse/*
 libs/teamtalk/*
-apps/translator/*
 examples/aichat/*
 examples/teamtalk/*
 
 block Browser
+libs/web/*
 libs/cef/*
 libs/browser_view/*
 libs/web_pack/*
@@ -201,8 +209,15 @@ apps/browser_host/*
 tools/cef_fetch/*
 examples/browser*
 
+block MakepadOS
+os/*
+apps/makepados_installer/*
+libs/boot_galaxy/*
+libs/device_pair/*
+docs/hw-specs/*
+docs/rigol/*
+
 block XR
-apps/xr_bridge/*
 tools/xr_proton/*
 tools/linux/build-xr-proton.sh
 tools/linux/with-xr-runtime.sh
@@ -213,8 +228,6 @@ tools/cargo_makepad/quest/*
 
 block WM and Desk Link
 apps/wm*
-apps/desklink/*
-apps/deskhost/*
 libs/wayland_server/*
 libs/wm_api/*
 libs/wm_theme/*
@@ -226,8 +239,7 @@ tools/arch_usb/*
 tools/service_host/*
 tools/a11y_rigs/*
 tools/macos/*
-apps/task/*
-apps/terminal/*
+libs/term/*
 libs/terminal_core/*
 
 block Apps and examples
@@ -236,6 +248,12 @@ examples/*
 libs/flow*/*
 libs/flowgraph/*
 libs/calendar/*
+libs/file_preview/*
+libs/file_trash/*
+libs/msh_core/*
+libs/msh_splash/*
+libs/print/*
+libs/print_ui/*
 
 block Workspace, cargo-makepad and docs
 *

@@ -307,6 +307,154 @@ fn rolls_text(text: &str, node: Option<&str>, n: usize, clock: &dyn Fn(u64) -> S
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
+const OS_ROLL_USAGE: &str = "usage: devhub roll --os <node> [--release <store.img.lz4>] [--apply [--force] [--keep-overlay|--discard-overlay]] [--ota-key-file <file>]";
+
+/// What `devhub roll --os` asks for.
+#[derive(Debug, Default, PartialEq)]
+struct OsRoll<'a> {
+    node: &'a str,
+    release: Option<&'a str>,
+    apply: bool,
+    force: bool,
+    /// `--keep-overlay` or `--discard-overlay`, as given.
+    overlay: Option<&'a str>,
+    key_file: Option<&'a str>,
+}
+
+fn os_roll_args<'a>(args: &[&'a str]) -> Result<OsRoll<'a>, String> {
+    let mut o = OsRoll::default();
+    let mut it = args.iter().copied();
+    while let Some(word) = it.next() {
+        let mut value = || it.next().filter(|v| !v.is_empty() && !v.starts_with('-')).ok_or_else(|| format!("{word} needs a value"));
+        match word {
+            "--os" if o.node.is_empty() => o.node = value()?,
+            "--release" if o.release.is_none() => o.release = Some(value()?),
+            "--ota-key-file" if o.key_file.is_none() => o.key_file = Some(value()?),
+            "--apply" => o.apply = true,
+            "--force" => o.force = true,
+            "--keep-overlay" | "--discard-overlay" if o.overlay.is_none_or(|w| w == word) => o.overlay = Some(word),
+            "--keep-overlay" | "--discard-overlay" => return Err("--keep-overlay and --discard-overlay exclude each other".into()),
+            _ => return Err(format!("unexpected {word}")),
+        }
+    }
+    if o.node.is_empty() { return Err("--os <node> names the MakepadOS node".into()); }
+    if !o.apply && (o.force || o.overlay.is_some()) { return Err("--force and the overlay flags go with --apply".into()); }
+    Ok(o)
+}
+
+/// A MakepadOS node as the master's `nodes master` answer shows it.
+#[derive(Debug, PartialEq)]
+struct OsNode {
+    name: String,
+    /// its address without the hub's port: apple-img picks the OTA port
+    host: String,
+    hub_rev: String,
+    deploy: String,
+}
+
+/// `node` and the master's own hub revision from a `nodes master` answer. Err: why `roll --os`
+/// leaves it alone. Only a node whose hub said it runs MakepadOS is one: any other's hub rolls itself.
+fn os_node(lines: &[String], node: &str) -> Result<(OsNode, String), String> {
+    let mut master = String::new();
+    let mut found = None;
+    for l in lines {
+        let Ok(v) = makepad_strict_json::parse_depth(l.as_bytes(), 16) else { continue };
+        let text = |v: &makepad_strict_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if v.get("master").is_some() { master = text(&v, "hub"); }
+        if v.get("node").and_then(|x| x.as_str()) == Some(node) { found = Some(v); }
+    }
+    let v = found.ok_or_else(|| format!("{node}: no such node at the master"))?;
+    let caps = v.get("caps").filter(|c| c.get("os").is_some()).ok_or_else(|| format!("{node}: not heard yet: its OS is unknown, so nothing is rolled"))?;
+    let field = |k: &str| caps.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let os = field("os");
+    if os != "makepados" {
+        return Err(format!("{node} is not a MakepadOS node (os={os}): its hub rolls itself through the self-update"));
+    }
+    let addr = v.get("addr").and_then(|x| x.as_str()).unwrap_or("");
+    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+    if host.is_empty() { return Err(format!("{node}: the master knows no address for it")); }
+    Ok((OsNode { name: node.into(), host: host.into(), hub_rev: field("hub_rev"), deploy: field("deploy") }, master))
+}
+
+/// The node's OS against the master's hub, in one line.
+fn os_drift(n: &OsNode, master: &str) -> String {
+    let rev = |r: &str| if r.is_empty() { "-".to_string() } else { super::short(r).to_string() };
+    let state = if n.hub_rev.is_empty() || master.is_empty() { "unknown" } else if n.hub_rev == master { "current" } else { "behind" };
+    format!("{}: MakepadOS hub {} (deploy {}), master {}: {state}", n.name, rev(&n.hub_rev), rev(&n.deploy), rev(master))
+}
+
+/// The `apple-img` argvs of the roll, in order: the node's status, its system refresh from
+/// `--release`, then the apply. Flags come before the host and its files. The key stays in its
+/// file (or apple-img's environment): never on a command line.
+fn os_roll_steps(n: &OsNode, o: &OsRoll) -> Vec<Vec<String>> {
+    let step = |verb: &str, flags: &[&str], files: &[&str]| {
+        let mut argv: Vec<String> = ["net", verb].iter().chain(flags).map(|s| s.to_string()).collect();
+        if let Some(key) = o.key_file { argv.extend(["--ota-key-file".to_string(), key.to_string()]); }
+        argv.push(n.host.clone());
+        argv.extend(files.iter().map(|s| s.to_string()));
+        argv
+    };
+    let mut steps = vec![step("status", &[], &[])];
+    if let Some(release) = o.release { steps.push(step("refresh-system", &[], &[release])); }
+    if o.apply {
+        let flags: Vec<&str> = o.force.then_some("--force").into_iter().chain(o.overlay).collect();
+        steps.push(step("apply", &flags, &[]));
+    }
+    steps
+}
+
+/// `$MAKEPAD_APPLE_IMG <argv>`, else apple-img through cargo from the checkout.
+fn apple_img(repo: &Path, argv: &[String]) -> std::process::Command {
+    if let Some(bin) = std::env::var_os("MAKEPAD_APPLE_IMG").filter(|b| !b.is_empty()) {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(argv);
+        return cmd;
+    }
+    let mut cmd = std::process::Command::new(cargo_bin());
+    cmd.current_dir(repo).env_remove(RUSTUP_DEPTH).env(AUTO_INSTALL.0, AUTO_INSTALL.1)
+        .args(["run", "-q", "--release", "--manifest-path"]).arg(repo.join("os/tools/apple_img/Cargo.toml")).arg("--").args(argv);
+    cmd
+}
+
+/// `devhub roll --os <node> ...`: a MakepadOS node's update over its authenticated Ethernet OTA
+/// (`apple-img net`), which the self-update's hub roll never does (its hub ships with its image).
+/// Exit 0: every step passed; 1: a step failed; 2: usage, no master, or a node it refuses.
+pub fn os_roll_cli(args: &[&str]) -> i32 {
+    let o = match os_roll_args(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("makepad devhub roll: {e}\n{OS_ROLL_USAGE}");
+            return 2;
+        }
+    };
+    let found = crate::cli::control().and_then(|c| crate::cli::ask(&c, None, "nodes", "nodes master")).and_then(|lines| os_node(&lines, o.node));
+    let (node, master) = match found {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("makepad devhub roll: {e}");
+            return 2;
+        }
+    };
+    println!("{}", os_drift(&node, &master));
+    let repo = super::repo();
+    for argv in os_roll_steps(&node, &o) {
+        println!("roll --os {}: apple-img {}", node.name, argv.join(" "));
+        let what = format!("apple-img {} {}", argv[0], argv[1]);
+        match apple_img(&repo, &argv).status() {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                eprintln!("makepad devhub roll: {} stopped at `{what}` ({s})", node.name);
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("makepad devhub roll: {}: cannot start `{what}`: {e}", node.name);
+                return 1;
+            }
+        }
+    }
+    0
+}
+
 /// The repo dirs of `pkg` and every crate it depends on by path (workspace deps resolved through
 /// the root Cargo.toml), relative to `repo`.
 pub fn crate_dirs(repo: &Path, pkg: &str) -> BTreeSet<String> {
@@ -450,6 +598,12 @@ fn service_due(started: u64, at: u64, rebuilt: bool, asked: bool, now: u64) -> b
 fn event(ctx: &Ctx, sev: Sev, line: String) {
     eprintln!("{line}");
     ctx.store.event("update", sev, line, None);
+}
+
+/// Embedded hubs ship with their host image, even when they offer pool leases.
+/// A reported build revision does not imply a checkout that can rebuild the hub.
+fn desktop_roll(c: &crate::lease::Caps) -> bool {
+    c.role() != crate::lease::Role::Device && c.apply != "store" && c.os != "makepados"
 }
 
 pub fn start(ctx: Arc<Ctx>) {
@@ -603,8 +757,8 @@ pub fn start(ctx: Arc<Ctx>) {
             push_back_behind(&ctx, &tips_at, &busy, &mut was_up);
             // never a tip that did not build (11-02: hubs rolled onto a landing that broke
             // makepad-devhub, which the master's build had refused minutes before)
-            for n in ctx.leases.nodes().into_iter().filter(|n| n.up && !matches!(n.role(), crate::lease::Role::Device)) {
-                let Some(c) = n.caps.clone() else { continue };
+            for n in ctx.leases.nodes().into_iter().filter(|n| n.up) {
+                let Some(c) = n.caps.filter(desktop_roll) else { continue };
                 if busy.lock().unwrap().contains(&n.name) {
                     continue;
                 }
@@ -934,7 +1088,7 @@ fn push_back_behind(ctx: &Arc<Ctx>, tips: &str, busy: &Arc<Mutex<BTreeSet<String
     let nodes = ctx.leases.nodes();
     let user_wm = |name: &str| nodes.iter().any(|n| n.name == name && n.role() == crate::lease::Role::UserWm);
     let up: Vec<(String, String)> = nodes.iter()
-        .filter(|n| n.up && !matches!(n.role(), crate::lease::Role::Device))
+        .filter(|n| n.up && n.caps.as_ref().is_some_and(desktop_roll))
         .filter_map(|n| n.caps.as_ref().map(|c| (n.name.clone(), c.deploy.clone())))
         .collect();
     let names: BTreeSet<String> = up.iter().map(|(n, _)| n.clone()).collect();
@@ -971,11 +1125,12 @@ fn push_back_behind(ctx: &Arc<Ctx>, tips: &str, busy: &Arc<Mutex<BTreeSet<String
 fn roll_node(ctx: &Ctx, node: &str, svc: &str, dirs: &BTreeSet<String>, work: &str, drains: Arc<AtomicUsize>, restarts: &dyn Fn()) -> RollEnd {
     let short = super::short(work);
     let ctl = makepad_remote::link::Client::new(makepad_remote::link::Target::Unix(crate::proto::control_socket()), "devhub-update");
-    let caps = || ctx.leases.nodes().into_iter().find(|n| n.name == node).and_then(|n| n.caps);
+    // A node may rejoin with a different host or role while a roll waits for room.
+    let caps = || ctx.leases.nodes().into_iter().find(|n| n.name == node).and_then(|n| n.caps).filter(desktop_roll);
     // Its hub has the target's code already (its WM's restart or a newer roll took it there): this
     // roll is done. Never a restart to where its hub was or behind it (a roll begun for an older
     // target kept a box "updating" to it while its hub ran a newer commit, 11-03).
-    let has_it = || svc == "devhub" && caps().is_some_and(|c| !c.hub_rev.is_empty() && !lacks(&ctx.repo, &c.hub_rev, work, dirs));
+    let has_it = |c: &crate::lease::Caps| svc == "devhub" && !c.hub_rev.is_empty() && !lacks(&ctx.repo, &c.hub_rev, work, dirs);
     let done = |c: &crate::lease::Caps| event(ctx, Sev::Info, format!("update: {node} runs devhub at {} already (the roll was for {short})", super::short(&c.hub_rev)));
     // Deployment moves beside leases. Nodes outside autosync get a push here, without a restart:
     // to the tips, or to the pin of the timed ask first in line there (None: not pushed yet)
@@ -999,14 +1154,9 @@ fn roll_node(ctx: &Ctx, node: &str, svc: &str, dirs: &BTreeSet<String>, work: &s
     // the deployment the hub builds at instead of the target, while that cannot move (None: the target)
     let mut builds_at: Option<String> = None;
     loop {
-        let c = caps().unwrap_or_default();
-        if has_it() {
+        let Some(c) = caps() else { return RollEnd::NoRestart };
+        if has_it(&c) {
             done(&c);
-            return RollEnd::NoRestart;
-        }
-        // made a device while its roll ran: its tree is the person's, never a deploy target
-        if c.role() == crate::lease::Role::Device {
-            event(ctx, Sev::Info, format!("update: {node} is a device now: its tree is its own, and the roll to {short} leaves it"));
             return RollEnd::NoRestart;
         }
         // Older hubs share the sync checkout with leases: wait for apply without draining them.
@@ -1107,8 +1257,9 @@ fn roll_node(ctx: &Ctx, node: &str, svc: &str, dirs: &BTreeSet<String>, work: &s
     let take_room = || -> Result<super::leg::Held, RollEnd> {
         let mut said = None;
         while let Some(why) = tree_busy(ctx, node) {
-            if has_it() {
-                done(&caps().unwrap_or_default());
+            let c = caps().ok_or(RollEnd::NoRestart)?;
+            if has_it(&c) {
+                done(&c);
                 return Err(RollEnd::NoRestart);
             }
             if said != Some(why) {
@@ -1117,10 +1268,14 @@ fn roll_node(ctx: &Ctx, node: &str, svc: &str, dirs: &BTreeSet<String>, work: &s
             }
             std::thread::sleep(Duration::from_secs(5));
         }
-        match hub_build_room(ctx, node, &has_it, &|line| updating(Some(&format!("its hub build waits for room ({line})")))) {
+        let gone = || caps().is_none_or(|c| has_it(&c));
+        if gone() { return Err(RollEnd::NoRestart); }
+        let room = hub_build_room(ctx, node, &gone, &|line| updating(Some(&format!("its hub build waits for room ({line})"))));
+        let c = caps().ok_or(RollEnd::NoRestart)?;
+        match room {
             Ok(held) => Ok(held),
-            Err(_) if has_it() => {
-                done(&caps().unwrap_or_default());
+            Err(_) if has_it(&c) => {
+                done(&c);
                 Err(RollEnd::NoRestart)
             }
             Err(e) => {
@@ -1139,7 +1294,8 @@ fn roll_node(ctx: &Ctx, node: &str, svc: &str, dirs: &BTreeSet<String>, work: &s
     if svc != "devhub" && !crate::sync::autosync_covers(&ctx.home, node) && caps().is_some_and(|c| c.has("deploy-builds")) {
         let mut waited = UpdateWaits { ctx, node, what: "build", on: false };
         loop {
-            let at = caps().map(|c| c.deploy).filter(|d| !d.is_empty());
+            let Some(c) = caps() else { return RollEnd::NoRestart };
+            let at = (!c.deploy.is_empty()).then_some(c.deploy);
             let (code, lines) = crate::sync::push_tree(&ctl, &ctx.repo, node, at.as_deref(), true);
             if code == 0 {
                 waited.set(None);
@@ -1187,28 +1343,29 @@ fn roll_node(ctx: &Ctx, node: &str, svc: &str, dirs: &BTreeSet<String>, work: &s
     let mut waits = UpdateWaits { ctx, node, what: "hub restart", on: false };
     let mut stall = String::new();
     loop {
-        let watched = svc != "devhub" && caps().is_some_and(|c| c.watched);
+        let Some(c) = caps() else { return RollEnd::NoRestart };
+        let watched = svc != "devhub" && c.watched;
         // A newer apply may have moved the deployment since the master read its caps.
-        let deploy = caps().map(|c| c.deploy).unwrap_or_default().split(',').next().unwrap_or("").to_string();
+        let deploy = c.deploy.split(',').next().unwrap_or("").to_string();
         // a hub that came back from a restart at the deployment already: never restarted twice
-        if svc == "devhub" && down.is_some() && caps().is_some_and(|c| !deploy.is_empty() && c.hub_rev == deploy) {
+        if svc == "devhub" && down.is_some() && !deploy.is_empty() && c.hub_rev == deploy {
             event(ctx, Sev::Info, format!("update: {node} runs devhub at {}", super::short(&deploy)));
             return RollEnd::NoRestart;
         }
-        if has_it() {
-            done(&caps().unwrap_or_default());
+        if has_it(&c) {
+            done(&c);
             return RollEnd::NoRestart;
         }
         if svc == "devhub" && room.is_none() {
             match take_room() {
-                Ok(held) => { room = Some(held); updating(None); stall.clear(); }
+                Ok(held) => { room = Some(held); updating(None); stall.clear(); continue; }
                 Err(end) => return end,
             }
         }
         // a hub build granted fewer cores than it measured (it started now on its box's free
         // ones) builds on that many jobs; an older hub compares the whole word with its
         // deployment, so it gets the sha alone
-        let jobs = room.as_ref().filter(|_| caps().is_some_and(|c| c.has("hub-jobs"))).and_then(|held| ctx.leases.hub_build_jobs(&held.id));
+        let jobs = room.as_ref().filter(|_| c.has("hub-jobs")).and_then(|held| ctx.leases.hub_build_jobs(&held.id));
         let line = if svc == "devhub" { format!("hub-restart {deploy}{}", jobs.map_or(String::new(), |j| format!(" jobs={j}"))) } else { format!("service-restart {svc}") };
         let answer = if watched { Ok(vec![format!("{{\"err\":\"waits: someone watches {node}'s screen\"}}")]) } else { crate::cli::ask(&ctl, Some(node), word, &line) };
         if answer.is_ok() { down = None; }
@@ -1366,14 +1523,16 @@ fn hub_build_room(ctx: &Ctx, node: &str, gone: &dyn Fn() -> bool, waits: &dyn Fn
 /// for it (the box holds its deployment for that ask, sync/autosync.rs), gives it up (None) and
 /// the apply waits for the gap after. A master restart does not wait for it: the apply goes on on
 /// its node, and the next master holds the room until that apply ends ([`follow_rooms`]).
-pub(crate) fn deploy_build_room(repo: &std::path::Path, node: &str, waits: &mut dyn FnMut(&str)) -> Result<Option<DeployRoom>, String> {
+/// A tree-only apply can also make the queued build obsolete by refusing the move.
+pub(crate) fn deploy_build_room(repo: &std::path::Path, node: &str, waits: &mut dyn FnMut(&str), obsolete: &dyn Fn() -> bool) -> Result<Option<DeployRoom>, String> {
     use crate::lease::sched::{DEFAULT_PRIO, DEPLOY_BUILD, HUB_BUILD};
     let timed = || super::leases().is_some_and(|lm| lm.update_pin(node).is_some() || lm.view().iter().any(|l| matches!(l.state, crate::lease::sched::State::Starting | crate::lease::sched::State::Granted) && l.req.kind == crate::lease::Kind::Timed && l.node.as_deref() == Some(node)));
-    if timed() || deploy_room_active(node) { return Ok(None); }
+    let stop = || obsolete() || timed();
+    if stop() || deploy_room_active(node) { return Ok(None); }
     let spec = super::leg::Spec { lane: format!("{DEPLOY_BUILD}-{node}"), agent: "devhub-sync".into(), kind: crate::lease::Kind::Build, needs: String::new(), prio: DEFAULT_PRIO, rev: String::new(), repo_dir: repo.to_string_lossy().into_owned(), node: Some(node.to_string()), since_ms: None };
-    match super::leg::Held::acquire_with(&spec, &|r| r.class = HUB_BUILD.into(), waits, &timed) {
+    match super::leg::Held::acquire_with(&spec, &|r| r.class = HUB_BUILD.into(), waits, &stop) {
         Ok(held) => Ok(Some(DeployRoom { held })),
-        Err(_) if timed() => Ok(None),
+        Err(_) if stop() => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -2249,6 +2408,22 @@ pub fn build_failure(o: &std::process::Output) -> String {
 mod tests {
     use crate::lease::sched::{Req, Sched, HUB_BUILD};
 
+    #[test]
+    fn an_older_embedded_pool_hub_never_enters_a_desktop_roll() {
+        use crate::lease::{Caps, Role};
+        let target = "b".repeat(40);
+        let candidate = |role, os: &str, apply: &str| {
+            let caps = Caps { role: Some(role), os: os.into(), apply: apply.into(), hub_rev: "a".repeat(40), deploy: target.clone(), ..Default::default() };
+            Some(caps).filter(super::desktop_roll).is_some_and(|c| !c.hub_rev.is_empty() && c.hub_rev != target)
+        };
+        assert!(!candidate(Role::Pool, "makepados", "store"));
+        assert!(!candidate(Role::Pool, "makepados", ""));
+        assert!(!candidate(Role::Pool, "linux", "store"));
+        assert!(!candidate(Role::Device, "linux", "checkout"));
+        assert!(candidate(Role::Pool, "linux", "checkout"));
+        assert!(candidate(Role::Pool, "macos", ""), "older desktop hubs still roll");
+    }
+
     fn deploy_request(node: &str) -> Req {
         let mut req = Req::new(&format!("deploy-build-{node}"), crate::lease::Kind::Build);
         req.class = HUB_BUILD.into();
@@ -2847,5 +3022,61 @@ mod tests {
         let dirs = |pkg: &str| super::crate_dirs_from(pkg, &read).into_iter().collect::<Vec<_>>();
         assert_eq!(dirs("a"), ["a", "features-path", "pathkit", "vp"]);
         assert_eq!(dirs("b"), ["b", "features-path", "pathkit"]);
+    }
+
+    /// A `nodes master` answer: the master's line, then a MakepadOS box, a Linux box and a box never heard.
+    fn os_nodes_answer() -> Vec<String> {
+        let caps = |os: &str| format!(r#"{{"os":"{os}","hub_rev":"{}","deploy":"{}"}}"#, "a".repeat(40), "c".repeat(40));
+        vec![
+            format!(r#"{{"master":"box-m","hub":"{}","up_ms":1,"network":"","unsupervised":""}}"#, "b".repeat(40)),
+            format!(r#"{{"node":"box-a","addr":"192.0.2.5:8797","up":true,"caps":{}}}"#, caps("makepados")),
+            format!(r#"{{"node":"box-b","addr":"192.0.2.6:8797","up":true,"caps":{}}}"#, caps("linux")),
+            r#"{"node":"box-c","addr":"192.0.2.7:8797","up":false,"caps":null}"#.to_string(),
+        ]
+    }
+
+    fn os_box() -> super::OsNode {
+        super::OsNode { name: "box-a".into(), host: "192.0.2.5".into(), hub_rev: "a".repeat(40), deploy: "c".repeat(40) }
+    }
+
+    #[test]
+    fn roll_os_takes_only_a_heard_makepados_node_by_its_host() {
+        let lines = os_nodes_answer();
+        let err = super::os_node(&lines, "box-b").unwrap_err();
+        assert!(err.contains("not a MakepadOS node (os=linux)") && err.contains("rolls itself"), "{err}");
+        assert!(super::os_node(&lines, "box-c").unwrap_err().contains("not heard yet"));
+        assert!(super::os_node(&lines, "box-z").unwrap_err().contains("no such node"));
+        assert_eq!(super::os_node(&lines, "box-a"), Ok((os_box(), "b".repeat(40))), "the hub's port is not the OTA's");
+    }
+
+    #[test]
+    fn roll_os_says_the_drift_against_the_master() {
+        let mut node = os_box();
+        assert_eq!(super::os_drift(&node, &"b".repeat(40)), "box-a: MakepadOS hub aaaaaaaaaa (deploy cccccccccc), master bbbbbbbbbb: behind");
+        assert_eq!(super::os_drift(&node, &"a".repeat(40)), "box-a: MakepadOS hub aaaaaaaaaa (deploy cccccccccc), master aaaaaaaaaa: current");
+        node.hub_rev.clear();
+        node.deploy.clear();
+        assert_eq!(super::os_drift(&node, ""), "box-a: MakepadOS hub - (deploy -), master -: unknown");
+    }
+
+    #[test]
+    fn roll_os_steps_go_through_apple_img_net_in_order() {
+        let node = os_box();
+        let steps = |args: &[&str]| super::os_roll_steps(&node, &super::os_roll_args(args).unwrap());
+        assert_eq!(steps(&["--os", "box-a"]), [vec!["net", "status", "192.0.2.5"]]);
+        assert_eq!(steps(&["--os", "box-a", "--ota-key-file", "ota.key", "--release", "store.img.lz4"]), [
+            vec!["net", "status", "--ota-key-file", "ota.key", "192.0.2.5"],
+            vec!["net", "refresh-system", "--ota-key-file", "ota.key", "192.0.2.5", "store.img.lz4"],
+        ]);
+        assert_eq!(steps(&["--os", "box-a", "--apply", "--force", "--discard-overlay"]), [
+            vec!["net", "status", "192.0.2.5"],
+            vec!["net", "apply", "--force", "--discard-overlay", "192.0.2.5"],
+        ]);
+        assert_eq!(steps(&["--apply", "--keep-overlay", "--os", "box-a", "--ota-key-file", "k"])[1], ["net", "apply", "--keep-overlay", "--ota-key-file", "k", "192.0.2.5"]);
+        let bad: [&[&str]; 7] = [
+            &[], &["--apply"], &["--os"], &["--os", "box-a", "--force"], &["--os", "box-a", "--release"],
+            &["--os", "box-a", "--apply", "--keep-overlay", "--discard-overlay"], &["--os", "box-a", "--bogus"],
+        ];
+        for args in bad { assert!(super::os_roll_args(args).is_err(), "{args:?}"); }
     }
 }

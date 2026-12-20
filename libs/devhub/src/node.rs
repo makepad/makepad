@@ -10,10 +10,11 @@
 //! DEVHUB2 adds `sync` to the master endpoint and `sync-peer` to the peer endpoint; leases add
 //! `lease-*`, `policy`, `caps`, `disk`, `recover-*` to the master endpoint ([`crate::lease::exec`]).
 //! `desk on|off|state` switches the Desk Link endpoint of a JIT host that embeds one
-//! ([`crate::embed`]; its state rides in `caps`).
+//! ([`crate::embed`]; its state rides in `caps`). `crashlog list|get|ack` serves the crash
+//! reports a host keeps until the fleet acks them ([`Node::serve_crashlog`]).
 
 use crate::local::Local;
-use crate::proto::{self, hub_record, Sev};
+use crate::proto::{self, hub_record, Record, Sev};
 use crate::trust::{PeerRole, Trust};
 use makepad_remote::json_str;
 use makepad_remote::{lines, relay, Endpoint};
@@ -119,6 +120,125 @@ pub struct Node {
     /// the LAN listener's address once it listens, else why not (yet): no LAN address, no fleet
     /// key, ...
     pub lan: Lan,
+    sink: makepad_remote::watch::WatchSink,
+    followers: Followers,
+}
+
+/// What runs each time the master starts following a node's records ([`Node::on_master_connected`]).
+type Followers = Arc<Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>>;
+
+/// Serves `watch` on `ep` and calls each of `followers` once a channel follows, its cursor set:
+/// what they emit then reaches it. A master's fresh watch starts from now, so what a node emits
+/// as the master connects, before its watch opens, never reaches it.
+fn watch_followed(ep: &Endpoint, followers: &Followers) {
+    let watch = makepad_remote::watch::service(ep.ring().clone());
+    let followers = followers.clone();
+    let followed: makepad_remote::endpoint::Factory = Arc::new(move |conn: &makepad_remote::Conn, open| {
+        watch(conn, open)?;
+        let hooks = followers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for hook in hooks {
+            hook();
+        }
+        Ok(())
+    });
+    ep.register("watch", 1, followed);
+}
+
+/// A crash report a machine keeps until the fleet acks it ([`Node::serve_crashlog`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrashReport {
+    /// its name on the machine, stable across uploads: the master's inbox takes each once
+    pub id: String,
+    /// the app its record names
+    pub app: String,
+    /// the whole report; its first line is its summary
+    pub text: String,
+}
+
+/// Where a machine keeps its crash reports until the fleet acks them.
+pub trait CrashLog: Send + Sync {
+    /// The reports not acked yet, oldest first.
+    fn pending(&self) -> Vec<String>;
+    /// A report, acked or not.
+    fn report(&self, id: &str) -> Option<CrashReport>;
+    /// Acks a report: it is never uploaded again.
+    fn ack(&self, id: &str) -> Result<(), String>;
+}
+
+/// A crash report's record: kind `crash`, sev err, its summary as the line, and as much of its
+/// text as a record holds (`crashlog get` has all of it). Its id is the report's, so each upload
+/// of it is the same record to the master's inbox.
+pub fn crash_record(machine: &str, report: &CrashReport) -> Record {
+    let summary = report.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("a crash report with no text");
+    let mut r = hub_record(machine, &report.app, 0, "crash", Sev::Err, summary.to_string(), String::new());
+    r.id = format!("{machine}.crash.{}", report.id);
+    let mut keep = report.text.len();
+    loop {
+        let text = cut_middle(&report.text, keep, &report.id);
+        r.detail = format!("{{\"crash\":{},\"bytes\":{},\"text\":{}}}", json_str(&report.id), report.text.len(), json_str(&text));
+        // (a record past this is one the master drops)
+        if keep == 0 || r.to_json().len() <= proto::MAX_RECORD {
+            return r;
+        }
+        keep = keep * 3 / 4;
+    }
+}
+
+/// `text` in `keep` bytes or fewer: its head (summary, registers) and its tail (the console's
+/// last lines), with what was cut between them said.
+fn cut_middle(text: &str, keep: usize, id: &str) -> String {
+    if text.len() <= keep {
+        return text.to_string();
+    }
+    let floor = |mut at: usize| { while !text.is_char_boundary(at) { at -= 1; } at };
+    let (head, tail) = (floor(keep / 4), floor(text.len() - (keep - keep / 4)));
+    format!("{}\n[{} bytes cut: `crashlog get {id}` has the whole report]\n{}", &text[..head], tail - head, &text[tail..])
+}
+
+/// Every pending report's record, oldest first.
+fn upload_crashes(machine: &str, log: &dyn CrashLog, emit: &dyn Fn(Record)) {
+    for id in log.pending() {
+        if let Some(report) = log.report(&id) {
+            emit(crash_record(machine, &report));
+        }
+    }
+}
+
+/// `crashlog [list] | get <id> | ack <id>`: the reports not acked yet, one whole report (a
+/// header, then its lines), an ack.
+fn crashlog(log: &dyn CrashLog, line: &str, out: &mut Vec<String>) {
+    let mut w = line.split_whitespace().skip_while(|x| *x == "crashlog");
+    match (w.next(), w.next(), w.next()) {
+        (None | Some("list"), None, None) => {
+            for id in log.pending() {
+                let Some(r) = log.report(&id) else { continue };
+                let summary = r.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                out.push(format!("{{\"id\":{},\"app\":{},\"bytes\":{},\"line\":{}}}", json_str(&r.id), json_str(&r.app), r.text.len(), json_str(summary)));
+            }
+        }
+        (Some("get"), Some(id), None) => match log.report(id) {
+            Some(r) => {
+                out.push(format!("{{\"id\":{},\"app\":{},\"bytes\":{}}}", json_str(&r.id), json_str(&r.app), r.text.len()));
+                out.extend(r.text.lines().map(|l| format!("{{\"line\":{}}}", json_str(l))));
+            }
+            None => out.push(format!("{{\"err\":{}}}", json_str(&format!("no crash report {id}")))),
+        },
+        (Some("ack"), Some(id), None) => match log.ack(id) {
+            Ok(()) => out.push(format!("{{\"acked\":{},\"pending\":{}}}", json_str(id), log.pending().len())),
+            Err(e) => out.push(format!("{{\"err\":{}}}", json_str(&e))),
+        },
+        _ => out.push(r#"{"err":"crashlog [list] | get <id> | ack <id>"}"#.into()),
+    }
+}
+
+/// [`Node::serve_crashlog`] on `ep`: the service, its reports uploaded now and to each follower.
+fn serve_crashlog(ep: &Endpoint, sink: &makepad_remote::watch::WatchSink, followers: &Followers, machine: &str, log: Arc<dyn CrashLog>) {
+    let l = log.clone();
+    ep.register("crashlog", 1, lines::service("crashlog", Arc::new(move |line, out| crashlog(&*l, line, out))));
+    let (machine, sink) = (machine.to_string(), sink.clone());
+    let upload = Arc::new(move || upload_crashes(&machine, &*log, &|r| { sink.emit(&r.to_json()); }));
+    upload();
+    followers.lock().unwrap_or_else(|e| e.into_inner()).push(upload);
 }
 
 /// Where a node listens on the LAN, or why it does not (yet).
@@ -539,7 +659,8 @@ pub fn listen_control(ep: &Endpoint) -> Result<PathBuf, String> {
 }
 
 impl Node {
-    /// Starts the node: local JITs, the control socket, and the LAN listener when `trust` allows it.
+    /// Starts the node: local JITs, the standalone hub's control socket, and the LAN listener
+    /// when `trust` allows it.
     pub fn start(conf: NodeConf, trust: Option<Arc<dyn Trust>>, log: crate::trust::Log) -> Result<Node, String> {
         // (its caller's own steps, its conf and trust, are timed when it began the start)
         if START.with(|s| s.borrow().is_none()) { start_timing(); }
@@ -554,7 +675,7 @@ impl Node {
         let _ = start_step("its commit", crate::lease::caps::hub_rev);
         // what holds its memory, by call site (`devhub heap <node>`)
         start_step("its heap sample", crate::heap::sample);
-        crate::os::raise_fd_limit();
+        if !conf.embedded { crate::os::raise_fd_limit(); }
         let peers = Arc::new(Mutex::new(Peers::default()));
         let sink_slot: Arc<Mutex<Option<makepad_remote::watch::WatchSink>>> = Arc::new(Mutex::new(None));
         let s = sink_slot.clone();
@@ -569,6 +690,8 @@ impl Node {
             }),
         ));
         let (master_ep, sink) = start_step("its master endpoint", || master_endpoint(&conf.name, conf.launch.clone(), &local, &peers));
+        let followers = Followers::default();
+        watch_followed(&master_ep, &followers);
         *sink_slot.lock().unwrap() = Some(sink.clone());
         local.ready();
         let s2 = sink.clone();
@@ -582,8 +705,10 @@ impl Node {
             1,
             lines::service("jitcache", Arc::new(move |line, out| crate::jitcache::service(&machine, line, out, &|r| { s3.emit(&r.to_json()); }))),
         );
-        start_step("its control socket", || listen_control(&master_ep))?;
-        let node = Node { conf, local, master_ep, peers, lan: Arc::new(Mutex::new(Err("local only".into()))) };
+        if !conf.embedded {
+            start_step("its control socket", || listen_control(&master_ep))?;
+        }
+        let node = Node { conf, local, master_ep, peers, lan: Arc::new(Mutex::new(Err("local only".into()))), sink: sink.clone(), followers };
         let Some(trust) = trust else {
             *node.lan.lock().unwrap() = Err("no fleet trust on this machine: local only".into());
             return Ok(node);
@@ -640,11 +765,12 @@ impl Node {
             }
         } else {
             let lan = node.lan.clone();
+            let embedded = node.conf.embedded;
             node.local.on_scan(Box::new(move || {
                 let done = listener.tick(&lan_ip);
                 if done {
                     log(&format!("devhub: {}", lan_said(&lan)));
-                    if let Some(why) = refused(&lan) {
+                    if let Some(why) = refused(&lan).filter(|_| !embedded) {
                         log(&format!("devhub: {why}: the master cannot dial this node, so its hub ends"));
                         std::process::exit(2);
                     }
@@ -653,6 +779,24 @@ impl Node {
             }));
         }
         Ok(node)
+    }
+
+    /// Publishes `r` among this node's records: the master's `watch` of it, and its inbox when
+    /// `r` is inbox material (err, warn, req).
+    pub fn emit_record(&self, r: Record) {
+        self.sink.emit(&r.to_json());
+    }
+
+    /// Calls `f` each time the master (re)connects, once it follows this node's records: what
+    /// `f` emits then reaches it.
+    pub fn on_master_connected(&self, f: impl Fn() + Send + Sync + 'static) {
+        self.followers.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(f));
+    }
+
+    /// Serves `log` as `crashlog` and uploads its pending reports ([`crash_record`]) now and
+    /// each time the master connects, until each is acked.
+    pub fn serve_crashlog(&self, log: Arc<dyn CrashLog>) {
+        serve_crashlog(&self.master_ep, &self.sink, &self.followers, &self.conf.name, log);
     }
 }
 
@@ -781,5 +925,136 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
         // SAFETY: F_GETFD on this test's own listener
         assert_eq!(unsafe { fcntl(fd, 1) } & 1, 1, "close-on-exec again");
+    }
+
+    /// Crash reports in memory, each with whether it is acked.
+    struct Reports(std::sync::Mutex<Vec<(super::CrashReport, bool)>>);
+
+    impl super::CrashLog for Reports {
+        fn pending(&self) -> Vec<String> {
+            self.0.lock().unwrap().iter().filter(|(_, acked)| !acked).map(|(r, _)| r.id.clone()).collect()
+        }
+
+        fn report(&self, id: &str) -> Option<super::CrashReport> {
+            self.0.lock().unwrap().iter().find(|(r, _)| r.id == id).map(|(r, _)| r.clone())
+        }
+
+        fn ack(&self, id: &str) -> Result<(), String> {
+            let mut all = self.0.lock().unwrap();
+            let (_, acked) = all.iter_mut().find(|(r, _)| r.id == id).ok_or_else(|| format!("no crash report {id}"))?;
+            *acked = true;
+            Ok(())
+        }
+    }
+
+    fn crash_text(id: &str) -> String {
+        format!("MakepadOS crash: panic in {id}\nrip 0xffffffff81000000\n")
+    }
+
+    fn reports(ids: &[&str]) -> std::sync::Arc<Reports> {
+        let report = |id: &str| super::CrashReport { id: id.into(), app: "makepados".into(), text: crash_text(id) };
+        std::sync::Arc::new(Reports(std::sync::Mutex::new(ids.iter().map(|id| (report(id), false)).collect())))
+    }
+
+    /// `crashlog` lists the reports not acked yet, gets any one whole (a header, then its lines),
+    /// acks one for good; an unknown report or a malformed line is an error.
+    #[test]
+    fn crashlog_lists_gets_and_acks_reports() {
+        let log = reports(&["00000000000000a1", "vm-17-1"]);
+        let ask = |line: &str| {
+            let mut out = Vec::new();
+            super::crashlog(&*log, line, &mut out);
+            out
+        };
+        let listed = |id: &str| format!(r#"{{"id":"{id}","app":"makepados","bytes":{},"line":"MakepadOS crash: panic in {id}"}}"#, crash_text(id).len());
+        assert_eq!(ask("crashlog list"), [listed("00000000000000a1"), listed("vm-17-1")]);
+        assert_eq!(ask("crashlog"), ask("crashlog list"));
+        let header = format!(r#"{{"id":"vm-17-1","app":"makepados","bytes":{}}}"#, crash_text("vm-17-1").len());
+        assert_eq!(ask("crashlog get vm-17-1"), [header.as_str(), r#"{"line":"MakepadOS crash: panic in vm-17-1"}"#, r#"{"line":"rip 0xffffffff81000000"}"#]);
+        assert_eq!(ask("crashlog ack 00000000000000a1"), [r#"{"acked":"00000000000000a1","pending":1}"#]);
+        assert_eq!(ask("crashlog list"), [listed("vm-17-1")]);
+        assert_eq!(ask("crashlog get 00000000000000a1").len(), 3, "an acked report is still there to read");
+        assert_eq!(ask("crashlog ack nope"), [r#"{"err":"no crash report nope"}"#]);
+        assert_eq!(ask("crashlog get nope"), [r#"{"err":"no crash report nope"}"#]);
+        for bad in ["crashlog get", "crashlog ack", "crashlog drop vm-17-1", "crashlog list all"] {
+            assert_eq!(ask(bad), [r#"{"err":"crashlog [list] | get <id> | ack <id>"}"#], "{bad}");
+        }
+    }
+
+    /// A crash record holds as much of its report as the master takes (a record past
+    /// MAX_RECORD it drops): the report's head and its console's last lines, and what was cut
+    /// between them; its id is the report's, the same at each upload.
+    #[test]
+    fn a_crash_record_fits_the_master_and_keeps_both_ends() {
+        use crate::proto::{Record, Sev, MAX_RECORD};
+        let console: String = (0..6000).map(|n| format!("console line {n}\u{1b}[0m\n")).collect();
+        let text = format!("MakepadOS VM crash: vCPU 0: guest shutdown (power-off or triple fault)\nregs\n{console}the last words\n");
+        let report = super::CrashReport { id: "vm-1700000000000-1".into(), app: "makepados-vm".into(), text: text.clone() };
+        let r = super::crash_record("box-a", &report);
+        let json = r.to_json();
+        assert!(json.len() <= MAX_RECORD, "{} bytes", json.len());
+        let back = Record::parse(&json).expect("the master parses it");
+        assert_eq!((back.id.as_str(), back.kind.as_str(), back.sev, back.app.as_str()), ("box-a.crash.vm-1700000000000-1", "crash", Sev::Err, "makepados-vm"));
+        assert_eq!(back.line, "MakepadOS VM crash: vCPU 0: guest shutdown (power-off or triple fault)");
+        let detail = makepad_strict_json::parse(back.detail.as_bytes()).unwrap();
+        assert_eq!(detail.get("bytes").and_then(|b| b.as_u64()), Some(text.len() as u64));
+        let kept = detail.get("text").and_then(|t| t.as_str()).unwrap().to_string();
+        assert!(kept.starts_with("MakepadOS VM crash: vCPU 0") && kept.ends_with("the last words\n"), "{}", &kept[..200]);
+        assert!(kept.contains(" bytes cut: `crashlog get vm-1700000000000-1` has the whole report]"));
+        assert!(kept.len() > MAX_RECORD / 2, "it keeps what fits: {}", kept.len());
+        assert_eq!(super::crash_record("box-a", &report).id, r.id, "the same record at each upload");
+        let small = super::CrashReport { text: "MakepadOS crash: panic\n".into(), ..report };
+        assert!(super::crash_record("box-a", &small).detail.contains(r#""text":"MakepadOS crash: panic\n""#));
+    }
+
+    /// Each pending crash report reaches every master that starts following this node, the same
+    /// record each time, until it is acked: a master's fresh watch starts from now, so the upload
+    /// at the node's start alone never reaches a master that connects after it.
+    #[cfg(unix)]
+    #[test]
+    fn pending_crash_reports_reach_each_master_that_connects_until_acked() {
+        use crate::proto::{Record, Sev};
+        use makepad_remote::link::{Client, Target};
+        use std::time::Duration;
+        let ep = makepad_remote::Endpoint::new("devhub crashlog-test");
+        let sink = ep.register_watch();
+        let followers = super::Followers::default();
+        super::watch_followed(&ep, &followers);
+        let log = reports(&["00000000000000a1", "vm-17-1"]);
+        super::serve_crashlog(&ep, &sink, &followers, "box-a", log.clone());
+        let sock = std::env::temp_dir().join(format!("devhub-crashlog-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        makepad_remote::carrier::unix::listen_at(&ep, &sock).unwrap();
+        // a master connects and follows: the crash records it gets before a mark sent after
+        let connect = || {
+            let c = Client::new(Target::Unix(sock.clone()), "crashlog-master");
+            let mut feed = c.watch();
+            let mut got = feed.next(Duration::from_millis(1), 1).unwrap();
+            sink.emit(&super::hub_record("box-a", "", 0, "hub", Sev::Info, "mark".into(), String::new()).to_json());
+            let mut ids = Vec::new();
+            loop {
+                let (_, line) = got.take().or_else(|| feed.next(Duration::from_secs(3), 1).unwrap()).expect("the mark");
+                let r = Record::parse(&String::from_utf8_lossy(&line)).expect("a record");
+                if r.kind == "hub" {
+                    break;
+                }
+                assert_eq!((r.kind.as_str(), r.sev, r.app.as_str()), ("crash", Sev::Err, "makepados"));
+                ids.push(r.id);
+            }
+            c.close();
+            ids
+        };
+        let both = ["box-a.crash.00000000000000a1", "box-a.crash.vm-17-1"];
+        assert_eq!(connect(), both, "the first master gets each pending report once");
+        assert_eq!(connect(), both, "a master that connects again gets them again: the same records");
+        let c = Client::new(Target::Unix(sock.clone()), "crashlog-cli");
+        assert_eq!(crate::cli::ask(&c, None, "crashlog", "crashlog ack 00000000000000a1").unwrap(), [r#"{"acked":"00000000000000a1","pending":1}"#]);
+        c.close();
+        assert_eq!(connect(), ["box-a.crash.vm-17-1"], "an acked report is never uploaded again");
+        let c = Client::new(Target::Unix(sock.clone()), "crashlog-cli");
+        assert_eq!(crate::cli::ask(&c, None, "crashlog", "crashlog ack vm-17-1").unwrap(), [r#"{"acked":"vm-17-1","pending":0}"#]);
+        c.close();
+        assert_eq!(connect(), Vec::<String>::new(), "nothing pending: a connect sends nothing");
+        let _ = std::fs::remove_file(&sock);
     }
 }

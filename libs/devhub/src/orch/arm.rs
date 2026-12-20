@@ -76,7 +76,7 @@ fn boot_changed(tree: &Tree, paths: &[String]) -> bool {
     let (_, scripts) = ci::discover(tree);
     let owns = |dir: &str| paths.iter().any(|p| under(p, dir) && p.rsplit('/').next() != Some("ci.toml"));
     scripts.iter().any(|sc| sc.dir != "." && !matches!(tree.read(&sc.path).as_deref().and_then(ci::pinned_os), Some(Os::Linux | Os::Windows)) && owns(&sc.dir))
-        || owns("examples/counter") || owns("apps/calculator")
+        || owns("examples/counter") || owns("apps/apps/calculator")
 }
 
 /// Compare the exact pair to its base in both repositories. Unknown history runs the Mac legs;

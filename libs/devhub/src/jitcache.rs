@@ -8,7 +8,7 @@
 //! run dir is: a real folder (not a link) named `relax` holding a `cache/` or `startup/`, or
 //! an 8-hex folder directly under the run home's `target/`.
 //!
-//! What goes, by explicit name inside a run dir, and nothing else: `cache/` (the compiled stores:
+//! What goes, by explicit name inside a run dir, and nothing else: v1 files in `cache/` (the compiled stores:
 //! code, front images, graph certificates, collected programs; the live locks of running processes
 //! stay) and `startup/` (startup manifests). What stays: `registry/` (downloaded packages),
 //! `git.lock` (dependency pins), `windows/` (the apps' window geometry), `build/` and
@@ -23,6 +23,8 @@
 //! go and the folders stay. A running JIT keeps what it mapped (unlinked files live on until
 //! unmapped; JIT code is in memory and only grows) and writes new stores into the kept folders.
 //!
+//! The desktop pool owns its selector, generations, leases and staging. Even a forced v1
+//! clear must leave that namespace in place for readers that open cold packs later.
 //! Removal walks the tree with explicit paths: no shell, no glob, links removed, never followed.
 //!
 //! The disk guard takes one Relax build's stores out of a run dir at a time ([`builds`],
@@ -55,6 +57,8 @@ pub struct CachePlan {
     pub bytes: u64,
     /// bytes that stay (downloads, window geometry, ...)
     pub kept_bytes: u64,
+    /// Allocated bytes inside protected pool directories, included in kept_bytes.
+    pub pool_bytes: Option<u64>,
     /// the announced JITs on it
     pub users: Vec<User>,
     /// live locks held (running processes of this cache, announced or not)
@@ -68,8 +72,9 @@ impl CachePlan {
 
     fn json(&self) -> String {
         let users: Vec<String> = self.users.iter().map(|(p, a)| format!("{{\"pid\":{p},\"app\":{}}}", json_str(a))).collect();
+        let pool = self.pool_bytes.map_or(String::new(), |n| format!(",\"pool_bytes\":{n}"));
         format!(
-            "{{\"dir\":{},\"kind\":\"{}\",\"files\":{},\"bytes\":{},\"kept_bytes\":{},\"held\":{},\"users\":[{}]}}",
+            "{{\"dir\":{},\"kind\":\"{}\",\"files\":{},\"bytes\":{},\"kept_bytes\":{}{pool},\"held\":{},\"users\":[{}]}}",
             json_str(&self.dir.display().to_string()),
             if self.kind == Kind::Workspace { "workspace" } else { "git" },
             self.files,
@@ -83,6 +88,16 @@ impl CachePlan {
 
 /// The entries of a run dir a clear removes; everything else stays.
 pub const CLEARED: &[&str] = &["cache", "startup"];
+
+/// Both DesktopPool::for_cache's migration layout and the partitioned layout.
+/// A missing selector is not evidence that the directory is disposable.
+pub(crate) fn pool_dir(path: &Path) -> bool {
+    if path.ends_with("cache/code") || path.ends_with("cache/pool") { return true; }
+    // MAKEPAD_JIT_CACHE_DIR may itself have any name.
+    path.ends_with("code") && std::fs::read_dir(path).is_ok_and(|mut entries| entries.any(|e| {
+        e.is_ok_and(|e| e.file_name().to_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+    }))
+}
 
 fn run_home() -> PathBuf {
     std::env::var_os("RELAX_HOME").filter(|h| !h.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
@@ -485,12 +500,13 @@ fn app_files(dir: &Path, app: &str) -> Vec<PathBuf> {
     out
 }
 
-/// Files and bytes below `p` (links counted as files of no size, never followed).
+/// Legacy files and logical bytes below `p`. The pool is accounted separately.
 fn tree_size(p: &Path) -> (u64, u64) {
     let Ok(m) = std::fs::symlink_metadata(p) else { return (0, 0) };
     if !m.file_type().is_dir() {
         return (1, if m.file_type().is_file() { m.len() } else { 0 });
     }
+    if pool_dir(p) { return (0, 0); }
     let mut t = (0, 0);
     for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
         let (f, b) = tree_size(&e.path());
@@ -509,7 +525,8 @@ fn plan_one(dir: &Path, kind: Kind, app: Option<&str>, jits: &[(u32, String, Opt
         .filter(|(_, a, _)| app.is_none_or(|want| app_names(want).iter().any(|n| n == a)))
         .map(|(p, a, _)| (*p, a.clone()))
         .collect();
-    let total = tree_size(dir).1;
+    let pool_bytes = crate::lease::disk::pool_bytes(dir);
+    let total = tree_size(dir).1 + pool_bytes.unwrap_or_default();
     let (files, bytes) = match app {
         Some(a) => app_files(dir, a).iter().fold((0, 0), |t, f| (t.0 + 1, t.1 + std::fs::metadata(f).map_or(0, |m| m.len()))),
         None => CLEARED.iter().fold((0, 0), |t, n| {
@@ -519,7 +536,7 @@ fn plan_one(dir: &Path, kind: Kind, app: Option<&str>, jits: &[(u32, String, Opt
     };
     // for one app, a held lock is another app's run as much as its own: only its announced runs count
     let held = if app.is_some() { 0 } else { held };
-    CachePlan { dir: dir.to_path_buf(), kind, files, bytes, kept_bytes: total.saturating_sub(bytes), users, held }
+    CachePlan { dir: dir.to_path_buf(), kind, files, bytes, kept_bytes: total.saturating_sub(bytes), pool_bytes, users, held }
 }
 
 /// What a clear would remove on this machine: one plan per run dir (`app`: only its files).
@@ -527,7 +544,7 @@ pub fn plan(app: Option<&str>) -> Vec<CachePlan> {
     let jits = announced();
     let mut out: Vec<CachePlan> = caches().into_iter().map(|(d, k)| plan_one(&d, k, app, &jits)).collect();
     if app.is_some() {
-        out.retain(|p| p.files > 0 || !p.users.is_empty());
+        out.retain(|p| p.files > 0 || p.pool_bytes.is_some() || !p.users.is_empty());
     }
     out
 }
@@ -566,6 +583,10 @@ impl Removal {
         for p in entries {
             match std::fs::symlink_metadata(&p) {
                 Ok(m) if m.file_type().is_dir() => {
+                    if pool_dir(&p) {
+                        self.skipped.push((p, "code pool requires retirement by its publisher".into()));
+                        continue;
+                    }
                     self.tree(&p, keep_dirs, keep);
                     if !keep_dirs {
                         if let Err(e) = std::fs::remove_dir(&p) {
@@ -598,6 +619,9 @@ fn clear_one(p: &CachePlan, app: Option<&str>) -> Cleared {
     let in_use = p.in_use() || !held_locks(&p.dir).is_empty();
     match app {
         Some(a) => {
+            if p.pool_bytes.is_some() {
+                r.skipped.push((p.dir.join("cache"), "code pool requires retirement by its publisher".into()));
+            }
             for f in app_files(&p.dir, a) {
                 r.file(&f);
             }
@@ -708,13 +732,16 @@ pub fn service(machine: &str, line: &str, out: &mut Vec<String>, publish: &dyn F
                     c.in_use
                 ));
             }
+            let result = if skipped > 0 {
+                format!(", {skipped} skipped (see log)")
+            } else {
+                format!("; the next start{} cold", if app.is_some() { " of that app is" } else { " of every app here is" })
+            };
             let summary = format!(
-                "jitcache: cleared {} cache{} ({scope}), freed {} in {files} files{}; the next start{} cold{}",
+                "jitcache: cleared {} cache{} ({scope}), freed {} in {files} files{result}{}",
                 plans.len(),
                 if plans.len() == 1 { "" } else { "s" },
                 human(freed),
-                if skipped > 0 { format!(", {skipped} skipped (in use)") } else { String::new() },
-                if app.is_some() { " of that app is" } else { " of every app here is" },
                 if busy.is_empty() { String::new() } else { format!("; {} kept running", who(&busy)) }
             );
             log(&format!("devhub {summary}"));
@@ -740,6 +767,49 @@ fn who(busy: &[&CachePlan]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_clear_preserves_pool_paths_under_readers_and_writers() {
+        use std::fs;
+        let tmp = std::env::temp_dir().join(format!("devhub-pool-clear-{}", std::process::id()));
+        fs::create_dir(&tmp).unwrap();
+        let dir = tmp.join("relax");
+        let pool = dir.join("cache/pool");
+        for sub in ["packs", "indices", "leases", "staging/1-1"] {
+            fs::create_dir_all(pool.join(sub)).unwrap();
+        }
+        let lease = fs::File::create(pool.join("leases/1-1.lease")).unwrap();
+        lease.lock_shared().unwrap();
+        let writer = fs::File::create(pool.join("selector.lock")).unwrap();
+        writer.lock().unwrap();
+        let pack = pool.join("packs/00000000000000000000000000000001.pack");
+        fs::write(&pack, b"cold").unwrap();
+        let index = pool.join("indices/00000000000000000000000000000002.idx");
+        fs::write(&index, b"root").unwrap();
+        let own = dir.join("cache/app-0000000000000001.rcs");
+        let other = dir.join("cache/other-0000000000000002.rcs");
+        fs::write(&own, b"app").unwrap();
+        fs::write(&other, b"other").unwrap();
+        let scoped = plan_one(&dir, Kind::Workspace, Some("app"), &[]);
+        assert_eq!((scoped.files, scoped.bytes), (1, 3));
+        assert_eq!(clear_one(&scoped, Some("app")).removal.files, 1);
+        assert!(!own.exists() && other.exists());
+        let all = plan_one(&dir, Kind::Workspace, None, &[]);
+        assert_eq!((all.files, all.bytes), (1, 5));
+        assert_eq!(all.pool_bytes, Some(crate::lease::disk::dir_size(&pool).0));
+        assert!(all.json().contains("\"pool_bytes\":"));
+        let removed = clear_one(&all, None).removal;
+        assert_eq!((removed.files, removed.skipped.len()), (1, 1));
+        assert!(!other.exists());
+        drop(writer);
+        fs::write(pool.join("selector.bin"), b"damaged").unwrap();
+        assert_eq!(clear_one(&all, None).removal.files, 0);
+        assert_eq!(fs::read(&pack).unwrap(), b"cold");
+        assert_eq!(fs::read(index).unwrap(), b"root");
+        assert!(pool.join("leases/1-1.lease").is_file());
+        drop(lease);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     /// A deployment's move keeps the current and the previous build, what a run used since the
     /// move before it, what a run holds and a named timed series' last build; every older build goes.

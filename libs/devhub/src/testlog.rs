@@ -117,6 +117,23 @@ impl Tally {
         if rest.starts_with("FAILED") { self.failed.push(done); }
     }
 
+    /// One integration target's result within a package run. An absent, truncated or
+    /// empty target gives no evidence about the runner needed to reproduce a failure.
+    pub fn test_failed(log: impl std::io::BufRead, name: &str) -> Option<bool> {
+        let paths = [format!("tests/{name}.rs"), format!("tests/{name}/main.rs")];
+        let mut tally = Self::default();
+        for line in log.lines() {
+            let line = line.ok()?;
+            let ran = tally.executed;
+            let failed = tally.failed.len();
+            tally.line(line.trim());
+            if tally.executed > ran && paths.contains(&tally.current.target) {
+                return Some(tally.failed.len() > failed);
+            }
+        }
+        None
+    }
+
     /// A panic's place and message, once per place in its target (the JIT's harness says each
     /// twice).
     fn panicked(&mut self, at: String, message: &str) {

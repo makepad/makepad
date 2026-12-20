@@ -137,8 +137,8 @@ pub const HELP: &str = "  job submit [--kind test] [--needs k=v,..] [--node N [-
   lane slot <lane> <n> [--job J]             a Codex slot of the lane (1-4): its path, made or reset at the lane's HEAD
   lane slots <lane>                          the lane's slots: base, job, changed files
   lane slot diff|take|drop <lane> <n>        review a slot's change, apply it to the lane (--commit \"<msg>\"), or drop it (diff kept)
-  lane offers [--check]                   the lanes offered for retirement, one row each; --check reads (here) what
-                                          retiring them frees on the Mac and the nodes and which refuse, by reason
+  lane offers [--quick|--check]           lanes offered for retirement. --quick groups candidates and refusals
+                                          without sizing directories. --check also counts local and remote bytes
   lane live <name> on|off                 the manager's mark: the user waits for this lane. Its landings take the
                                           fast path (clean merge + check of the changed app, ahead of the queue; the
                                           boot at `devhub show`, the tests after landing)
@@ -1636,6 +1636,33 @@ fn push_answer(v: &Value) -> String {
     out
 }
 
+/// Ask each online worker for the offered lanes only. An older worker
+/// returns all its sizes, which the report also accepts.
+fn offer_sizes(c: &Client, offers: &Value) -> Vec<(String, Result<Value, String>)> {
+    let names: Vec<_> = offers.get("lanes").and_then(|v| v.as_arr()).unwrap_or(&[]).iter()
+        .filter_map(|v| v.get("name")?.as_str()).filter(|s| super::lane::valid_name(s)).collect();
+    if names.is_empty() { return Vec::new(); }
+    let request = format!("lane-dirs {}", names.join(" "));
+    let nodes = match ask(c, None, "nodes", "nodes") {
+        Ok(lines) => lines,
+        Err(e) => return vec![("inventory".into(), Err(e))],
+    };
+    std::thread::scope(|scope| {
+        let mut pending = Vec::new();
+        for line in nodes {
+            let Ok(v) = makepad_strict_json::parse(line.as_bytes()) else { continue };
+            if v.get("up").and_then(|u| u.as_bool()) != Some(true) { continue; }
+            let Some(name) = v.get("node").and_then(|n| n.as_str()) else { continue };
+            let (node, request) = (name.to_string(), &request);
+            pending.push((node.clone(), scope.spawn(move || {
+                let lines = ask(c, Some(&node), "lane-dirs", request)?;
+                lines.first().and_then(|x| parse_depth(x.as_bytes(), 4).ok()).ok_or_else(|| "no answer".to_string())
+            })));
+        }
+        pending.into_iter().map(|(node, job)| (node, job.join().unwrap_or_else(|_| Err("inventory failed".into())))).collect()
+    })
+}
+
 /// Check each offer in this process, then let the master re-check it at retire (11-14).
 fn clean_offers(c: &Client, json: bool) -> i32 {
     let offers = match one(c, "lane", "lane offers") {
@@ -1788,13 +1815,15 @@ fn lane(c: &Client, words: &[&str], json: bool) -> i32 {
         }),
         // read here, in process: each worktree's status and size (the master's control thread never
         // walks 300 worktrees), and each node's lane dirs
-        ["offers", "--check"] => match one(c, "lane", "lane offers") {
+        ["offers", mode @ ("--quick" | "--check")] => match one(c, "lane", "lane offers") {
             Ok(v) => {
-                let nodes: Vec<(String, Result<Value, String>)> = ask(c, None, "nodes", "nodes").unwrap_or_default().iter().filter_map(|l| makepad_strict_json::parse(l.as_bytes()).ok()).filter(|n| n.get("up").and_then(|u| u.as_bool()) == Some(true)).filter_map(|n| n.get("node").and_then(|x| x.as_str()).map(str::to_string)).map(|node| {
-                    let r = ask(c, Some(&node), "lane-dirs", "lane-dirs").and_then(|l| l.first().and_then(|x| makepad_strict_json::parse_depth(x.as_bytes(), 4).ok()).ok_or_else(|| "no answer".to_string()));
-                    (node, r)
-                }).collect();
-                print!("{}", super::lane::check_offers(&v, &nodes));
+                let sizes = *mode == "--check";
+                let report = std::thread::scope(|scope| {
+                    if !sizes { return super::lane::check_offers(&v, false, Vec::new); }
+                    let inventory = scope.spawn(|| offer_sizes(c, &v));
+                    super::lane::check_offers(&v, true, || inventory.join().unwrap())
+                });
+                print!("{report}");
                 0
             }
             Err(e) => {

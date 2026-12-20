@@ -60,6 +60,7 @@ pub enum Cat {
     RetiredTree,
     RetiredRunDir,
     JitCache,
+    JitPool,
     Weights,
     DeskLink,
     Screencaps,
@@ -69,7 +70,7 @@ pub enum Cat {
     Inputs,
 }
 
-pub const CATS: [Cat; 15] = [Cat::Worktrees, Cat::Native, Cat::Targets, Cat::DeployTarget, Cat::WorkTarget, Cat::RetiredTree, Cat::RetiredRunDir, Cat::JitCache, Cat::Weights, Cat::DeskLink, Cat::Screencaps, Cat::Logs, Cat::HomesTmp, Cat::StrayTmp, Cat::Inputs];
+pub const CATS: [Cat; 16] = [Cat::Worktrees, Cat::Native, Cat::Targets, Cat::DeployTarget, Cat::WorkTarget, Cat::RetiredTree, Cat::RetiredRunDir, Cat::JitCache, Cat::JitPool, Cat::Weights, Cat::DeskLink, Cat::Screencaps, Cat::Logs, Cat::HomesTmp, Cat::StrayTmp, Cat::Inputs];
 
 impl Cat {
     pub fn as_str(self) -> &'static str {
@@ -82,6 +83,7 @@ impl Cat {
             Cat::RetiredTree => "retired tree",
             Cat::RetiredRunDir => "retired run dir",
             Cat::JitCache => "jit-cache",
+            Cat::JitPool => "jit-pool",
             Cat::Weights => "weights",
             Cat::DeskLink => "desk-link",
             Cat::Screencaps => "screencaps",
@@ -192,23 +194,71 @@ pub fn walk<'a>(order: impl IntoIterator<Item = &'a Item>, free: u64, goal: u64,
 
 /// Bytes on disk (allocated blocks) under `p` and its newest mtime; symlinks are not followed.
 pub fn dir_size(p: &Path) -> (u64, u64) {
-    let Ok(m) = std::fs::symlink_metadata(p) else { return (0, 0) };
-    let (mut bytes, mut newest) = crate::os::on_disk(&m);
-    if m.is_dir() {
-        let mut stack = vec![p.to_path_buf()];
-        while let Some(d) = stack.pop() {
+    let mut usage = Usage::default();
+    usage.add(p);
+    (usage.bytes, usage.mtime)
+}
+
+#[derive(Default)]
+struct Usage {
+    bytes: u64,
+    mtime: u64,
+    pool: Option<u64>,
+    #[cfg(unix)]
+    links: std::collections::HashSet<(u64, u64)>,
+}
+
+impl Usage {
+    fn count(&mut self, m: &std::fs::Metadata, pool: bool) {
+        let (bytes, mtime) = crate::os::on_disk(m);
+        self.mtime = self.mtime.max(mtime);
+        // A stage and the immutable namespace can both name the same pack.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if m.is_file() && m.nlink() > 1 && !self.links.insert((m.dev(), m.ino())) { return; }
+        }
+        self.bytes += bytes;
+        if pool { *self.pool.get_or_insert(0) += bytes; }
+    }
+
+    fn add(&mut self, p: &Path) {
+        let Ok(m) = std::fs::symlink_metadata(p) else { return };
+        let pool = m.is_dir() && crate::jitcache::pool_dir(p);
+        self.count(&m, pool);
+        if !m.is_dir() { return; }
+        let mut stack = vec![(p.to_path_buf(), pool)];
+        while let Some((d, pool)) = stack.pop() {
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
                 let Ok(m) = e.metadata() else { continue };
-                let (b, t) = crate::os::on_disk(&m);
-                bytes += b;
-                newest = newest.max(t);
+                let mut inside = pool;
                 if m.is_dir() {
-                    stack.push(e.path());
+                    let path = e.path();
+                    inside |= crate::jitcache::pool_dir(&path);
+                    stack.push((path, inside));
                 }
+                self.count(&m, inside);
             }
         }
     }
-    (bytes, newest)
+
+    /// A target containing a pool cannot be reclaimed wholesale. Its individual
+    /// cargo units and v1 builds still have their usual independent locks.
+    fn split_pool(&self, out: &mut Vec<Item>, path: &Path) -> u64 {
+        if let Some(bytes) = self.pool {
+            out.push(Item { cat: Cat::JitPool, path: path.into(), bytes, mtime: self.mtime, step: None, user_data: false,
+                note: "code pool: publisher owns generation retirement".into(), build: None, units: None });
+        }
+        self.bytes.saturating_sub(self.pool.unwrap_or_default())
+    }
+}
+
+pub(crate) fn pool_bytes(dir: &Path) -> Option<u64> {
+    let cache = dir.join("cache");
+    if !std::fs::symlink_metadata(&cache).is_ok_and(|m| m.is_dir()) { return None; }
+    let mut usage = Usage::default();
+    for sub in ["code", "pool"] { usage.add(&cache.join(sub)); }
+    usage.pool
 }
 
 /// Where a node keeps things: its home, lease work dir, JIT home, temp dir.
@@ -367,9 +417,13 @@ pub fn list(r: &Roots, live: &Live) -> Vec<Item> {
         if !path.exists() {
             return;
         }
-        let (bytes, mtime) = dir_size(&path);
+        let mut usage = Usage::default();
+        usage.add(&path);
+        let bytes = usage.split_pool(&mut out, &path);
+        let mtime = usage.mtime;
         let (step, note) = match (step, live.user_of(&path)) {
             (Some(_), Some(u)) => (None, format!("in use: {u}")),
+            (Some(_), _) if usage.pool.is_some() => (None, "contains a JIT pool".into()),
             (s, _) => (s, note.to_string()),
         };
         out.push(Item { cat, path, bytes, mtime, step, user_data, note, build: None, units: None });
@@ -457,8 +511,12 @@ pub fn list(r: &Roots, live: &Live) -> Vec<Item> {
         for (lane, mtime) in lanes {
             let path = super::tree::native_root(&r.work, &lane);
             let target = super::tree::native_target(&r.work, &lane);
-            let bytes = dir_size(&path).0 + dir_size(&target).0;
+            let mut usage = Usage::default();
+            usage.add(&path);
+            usage.add(&target);
+            let bytes = usage.split_pool(&mut out, &target);
             let used = live.user_of(&path).or_else(|| live.user_of(&target)).or_else(|| super::tree::held(&path).then(|| "tree hold".into()))
+                .or_else(|| usage.pool.map(|_| "contains a JIT pool".into()))
                 .or_else(|| kept.contains(&lane).then(|| "its lane is kept (`devhub lane keep`)".into()));
             out.push(Item { cat: Cat::Native, path, bytes, mtime: mtime / 1000, step: used.is_none().then_some(1), user_data: false, note: used.map_or_else(|| "native tree and target".into(), |u| format!("in use: {u}")), build: None, units: None });
         }
@@ -546,9 +604,12 @@ fn jit_items(out: &mut Vec<Item>, home: &Path, live: &Live) {
         if !p.is_dir() {
             continue;
         }
-        let (bytes, mtime) = dir_size(&p);
+        let mut usage = Usage::default();
+        usage.add(&p);
+        let bytes = usage.split_pool(out, &p);
+        let mtime = usage.mtime;
         let held = !crate::jitcache::held_locks(&p).is_empty();
-        if !held && current.as_ref() != Some(&p) && p != home.join("code") {
+        if usage.pool.is_none() && !held && current.as_ref() != Some(&p) && p != home.join("code") {
             let (step, note) = match live.user_of(&p) {
                 Some(u) => (None, format!("in use: {u}")),
                 None => (Some(2), "a JIT run dir no run uses".to_string()),
@@ -719,10 +780,13 @@ pub fn mac_items(repo: &Path) -> Vec<Item> {
     for i in super::wt::infos(repo).unwrap_or_default() {
         let t = i.entry.path.join("target");
         let (bytes, mtime) = dir_size(&i.entry.path);
-        out.push(Item { cat: Cat::Worktrees, path: i.entry.path.clone(), bytes, mtime, step: None, user_data: false, note: "lane worktree: wt prune owns it".into(), build: None, units: None });
+        let mut usage = Usage::default();
+        usage.add(&t);
+        out.push(Item { cat: Cat::Worktrees, path: i.entry.path.clone(), bytes: bytes.saturating_sub(usage.bytes), mtime, step: None, user_data: false, note: "lane worktree: wt prune owns it".into(), build: None, units: None });
         if t.is_dir() {
-            let (bytes, mtime) = dir_size(&t);
-            let step = (i.merged && i.live.is_empty()).then_some(1);
+            let bytes = usage.split_pool(&mut out, &t);
+            let mtime = usage.mtime;
+            let step = (usage.pool.is_none() && i.merged && i.live.is_empty()).then_some(1);
             let note = if step.is_some() { "landed lane" } else { "lane not landed or busy" };
             out.push(Item { cat: Cat::Targets, path: t, bytes, mtime, step, user_data: false, note: note.into(), build: None, units: None });
         }
@@ -741,11 +805,35 @@ fn trash(work: &Path) -> PathBuf {
     work.join("trash")
 }
 
+/// Plans age, and some callers bypass the planner entirely. Renaming a pool
+/// breaks unopened cold reads just as surely as unlinking it. Check before
+/// either operation, even when no v1 build lock or Devhub lease is held.
+fn check_disposable(path: &Path) -> std::io::Result<()> {
+    let protected = || std::io::Error::other("JIT pool requires retirement by its publisher");
+    if path.ancestors().any(crate::jitcache::pool_dir) { return Err(protected()); }
+    if !std::fs::symlink_metadata(path)?.is_dir() { return Ok(()); }
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(d)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                let child = entry.path();
+                if crate::jitcache::pool_dir(&child) { return Err(protected()); }
+                stack.push(child);
+            } else if entry.file_name() == "selector.lock" {
+                return Err(protected());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Moves `p` to the trash (a missing one is gone already).
 pub fn to_trash(work: &Path, p: &Path) -> std::io::Result<()> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if std::fs::symlink_metadata(p).is_err() {
-        return Ok(());
+    match check_disposable(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !p.try_exists()? => return Ok(()),
+        result => result?,
     }
     std::fs::create_dir_all(trash(work))?;
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -777,6 +865,7 @@ pub fn empty_trash_soon(work: &Path) {
 
 /// Deletes exactly `p` (a directory tree or one file); never follows a symlink out.
 pub fn remove(p: &Path) -> std::io::Result<()> {
+    check_disposable(p)?;
     let m = std::fs::symlink_metadata(p)?;
     if m.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }
 }
@@ -1070,6 +1159,41 @@ fn kept_said(kept: &[(String, u64)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn pool_counts_allocated_blocks_once_and_survives_target_reclaim() {
+        use std::fs;
+        let work = std::env::temp_dir().join(format!("devhub-pool-disk-{}", std::process::id()));
+        fs::create_dir(&work).unwrap();
+        let roots = Roots { home: work.join("home"), work: work.clone(), run_home: work.join("runs"),
+            tmp: work.join("tmp"), sys_tmp: work.join("sys"), deploy: None };
+        let target = work.join("ci-target");
+        let dir = target.join("relax");
+        let pool = dir.join("cache/code").join("a".repeat(64)).join("sandboxed");
+        let packs = pool.join("packs");
+        let stage = pool.join("staging/1-1");
+        fs::create_dir_all(&packs).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        let pack = packs.join("00000000000000000000000000000001.pack");
+        fs::write(&pack, b"cold").unwrap();
+        fs::File::options().write(true).open(&pack).unwrap().set_len(2 << 30).unwrap();
+        fs::hard_link(&pack, stage.join(pack.file_name().unwrap())).unwrap();
+        let bytes = |p: &Path| crate::os::on_disk(&fs::metadata(p).unwrap()).0;
+        let expected = bytes(&dir.join("cache/code")) + bytes(pool.parent().unwrap()) + bytes(&pool)
+            + bytes(&packs) + bytes(&pool.join("staging")) + bytes(&stage) + bytes(&pack);
+        assert!(expected < 1 << 30);
+        assert_eq!(pool_bytes(&dir), Some(expected));
+        let items = list(&roots, &Live::default());
+        let of = |cat| items.iter().find(|i| i.cat == cat).unwrap();
+        assert_eq!(of(Cat::JitPool).bytes, expected);
+        assert_eq!(of(Cat::WorkTarget).bytes + expected, dir_size(&target).0);
+        assert!(plan(&items, 0, 100 << 30, false).take.is_empty());
+        assert!(remove(&target).is_err());
+        assert!(to_trash(&work, &target).is_err());
+        assert_eq!(fs::metadata(pack).unwrap().len(), 2 << 30);
+        fs::remove_dir_all(work).unwrap();
+    }
 
     fn item(cat: Cat, path: &str, gbs: u64, mtime: u64, step: Option<u8>) -> Item {
         Item { cat, path: PathBuf::from(path), bytes: gbs << 30, mtime, step, user_data: false, note: String::new(), build: None, units: None }

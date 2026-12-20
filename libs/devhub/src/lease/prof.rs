@@ -515,17 +515,25 @@ fn quantile(sorted: &[u64], q: f64) -> u64 {
     sorted[((sorted.len() - 1) as f64 * q).round() as usize]
 }
 
+/// A job's lease may end a while before its waiter's answer.
+pub(super) fn agent_lookback(since: u64) -> u64 { since.saturating_sub(3_600_000) }
+
 /// How long agents sat blocked on devhub (`devhub run/test/lease` from a lane, `job wait`, a live
 /// save -> verdict), request to answer, in the last `hours`: the headline line, or the whole
 /// view (per lane, top causes).
 pub fn agent(home: &Path, leases: &[Lease], hours: u64, lane: Option<&str>, now: u64, full: bool) -> Result<String, String> {
-    let since = now.saturating_sub(hours * 3_600_000);
-    let mut records: HashMap<String, Value> = HashMap::new();
+    let from = agent_lookback(now.saturating_sub(hours * 3_600_000));
+    let mut records = HashMap::new();
     read(&home.join("leases.jsonl"), |v| {
-        let end = n(&v, "reported_ms").max(n(&v, "ended_ms"));
-        // a job's lease may end a while before its waiter's answer
-        if end + 3_600_000 >= since { records.insert(s(&v, "id").to_string(), v); }
+        if n(&v, "reported_ms").max(n(&v, "ended_ms")) >= from {
+            records.insert(s(&v, "id").to_string(), v);
+        }
     })?;
+    agent_waits(home, leases, hours, lane, now, full, records)
+}
+
+pub(super) fn agent_waits(home: &Path, leases: &[Lease], hours: u64, lane: Option<&str>, now: u64, full: bool, mut records: HashMap<String, Value>) -> Result<String, String> {
+    let since = now.saturating_sub(hours * 3_600_000);
     for l in leases {
         if records.contains_key(&l.id) { continue; }
         if let Ok(v) = makepad_strict_json::parse(l.ledger_line().as_bytes()) { records.insert(l.id.clone(), v); }

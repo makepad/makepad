@@ -18,7 +18,8 @@
 
 use makepad_remote::conn::Event;
 use makepad_remote::link::Client;
-use std::collections::VecDeque;
+use makepad_git::{ObjectId, ObjectKind, PackInputObject};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -127,6 +128,10 @@ pub fn source_id(pin: &str, files: &[(String, String)], deleted: &[String]) -> S
     makepad_network::digest::sha256_hash(text.as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+pub fn blob_hash(bytes: &[u8]) -> String {
+    makepad_network::digest::sha256_hash(bytes).iter().map(|x| format!("{x:02x}")).collect()
+}
+
 /// [`source_id`] of the files as they are under `dir` (one it cannot read says so in the id).
 pub fn source_in(dir: &Path, pin: &str, shipped: &[String], deleted: &[String]) -> String {
     let hash = |p: &String| {
@@ -135,7 +140,7 @@ pub fn source_in(dir: &Path, pin: &str, shipped: &[String], deleted: &[String]) 
             Ok(target) => Ok(target.to_string_lossy().into_owned().into_bytes()),
             Err(_) => std::fs::read(&file),
         };
-        bytes.map_or_else(|_| "unread".to_string(), |b| makepad_network::digest::sha256_hash(&b).iter().map(|x| format!("{x:02x}")).collect())
+        bytes.map_or_else(|_| "unread".to_string(), |b| blob_hash(&b))
     };
     source_id(pin, &shipped.iter().map(|p| (p.clone(), hash(p))).collect::<Vec<_>>(), deleted)
 }
@@ -199,7 +204,87 @@ fn manifest_line(e: &Entry) -> String {
 /// A relative path that stays inside its root.
 pub(crate) fn inside(rel: &str) -> bool {
     let p = Path::new(rel);
-    !rel.is_empty() && !p.is_absolute() && !rel.contains(['\\', '\t', '\n', '\r']) && rel.split('/').all(|c| !matches!(c, "" | "." | "..")) && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+    !rel.is_empty() && !p.is_absolute() && !rel.contains(['\\', '\0', '\t', '\n', '\r']) && rel.split('/').all(|c| !matches!(c, "" | "." | "..")) && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Per-lease transfer state. Only complete packs go to the sink. File bytes go
+/// directly to its staging area, with the manifest state discarded at publication.
+#[derive(Default)]
+pub(super) struct EmbeddedShip {
+    packs: BTreeMap<String, (u64, Vec<u8>)>,
+    files: BTreeMap<String, (u64, u64, bool)>,
+    closed: bool,
+}
+
+impl EmbeddedShip {
+    pub fn close(&mut self, sink: &dyn super::runner::LeaseSourceSink, id: &str) {
+        self.closed = true;
+        sink.lease_end(id);
+    }
+
+    pub fn receive(&mut self, sink: &dyn super::runner::LeaseSourceSink, id: &str, pin: &super::Pin, word: &str, rest: &str) -> Result<String, String> {
+        if self.closed { return Err(format!("lease {id} ended")); }
+        match word {
+            "git-have" | "git-pack-put" => {
+                let (repo, args) = rest.split_once(' ').ok_or("missing git repository or arguments")?;
+                if repo != "makepad" && !pin.nested.contains_key(repo) { return Err(format!("unrequested repository {repo}")); }
+                if word == "git-have" {
+                    let oids = args.trim().split(',').map(|s| ObjectId::from_hex(s).map(|oid| *oid.as_bytes()).map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
+                    let missing = sink.git_have(id, repo, &oids)?;
+                    let names = missing.into_iter().map(|oid| format!("\"{}\"", ObjectId::from_bytes(oid))).collect::<Vec<_>>();
+                    return Ok(format!("{{\"missing\":[{}]}}", names.join(",")));
+                }
+                let mut args = args.split_whitespace();
+                let off = args.next().and_then(|s| s.parse::<u64>().ok()).ok_or("git-pack-put: bad offset")?;
+                let size = args.next().and_then(|s| s.parse::<u64>().ok()).ok_or("git-pack-put: bad size")?;
+                let data = args.next().and_then(unb64).ok_or("git-pack-put: expected base64 chunk")?;
+                if args.next().is_some() || data.is_empty() || off > size || data.len() as u64 > size - off {
+                    return Err("git-pack-put: invalid chunk".into());
+                }
+                if off == 0 { self.packs.insert(repo.into(), (size, Vec::new())); }
+                let (expected, bytes) = self.packs.get_mut(repo).ok_or("git-pack-put: missing start")?;
+                if size != *expected || off != bytes.len() as u64 { return Err("git-pack-put: discontinuous pack".into()); }
+                bytes.extend_from_slice(&data);
+                if bytes.len() as u64 == size {
+                    let (_, pack) = self.packs.remove(repo).unwrap();
+                    sink.git_put_pack(id, repo, &pack)?;
+                }
+            }
+            "ship-have" => {
+                let raw = unb64(rest.trim()).ok_or("ship-have: manifest is not base64")?;
+                let mut need = Vec::new();
+                for (i, line) in std::str::from_utf8(&raw).map_err(|_| "ship-have: invalid manifest")?.lines().enumerate() {
+                    let mut fields = line.split('\t');
+                    let path = fields.next().filter(|p| inside(p)).ok_or("ship-have: bad path")?;
+                    let size = fields.next().and_then(|v| v.parse::<u64>().ok()).ok_or("ship-have: expected regular file")?;
+                    let mtime = fields.next().and_then(|v| v.parse::<u64>().ok()).ok_or("ship-have: bad mtime")?;
+                    let exec = fields.next() == Some("1");
+                    if self.files.get(path) != Some(&(size, mtime, exec)) { need.push(i.to_string()); }
+                }
+                return Ok(format!("{{\"need\":[{}]}}", need.join(",")));
+            }
+            "ship-put" => {
+                let Chunk { rel, off, size, mtime, exec, data } = decode_put(rest)?;
+                self.files.remove(&rel);
+                sink.ship_blob(id, &rel, off, &data, size, exec)?;
+                if off + data.len() as u64 == size { self.files.insert(rel, (size, mtime, exec)); }
+            }
+            _ => return Err(format!("{word} unsupported for embedded sources")),
+        }
+        Ok("{}".into())
+    }
+
+    pub fn commit(&mut self, sink: &dyn super::runner::LeaseSourceSink, id: &str, pin: &super::Pin, shipped: &[String], deleted: &[String], live: bool) -> Result<String, String> {
+        if self.closed { return Err(format!("lease {id} ended")); }
+        if !self.packs.is_empty() { return Err("ship-done: incomplete pack".into()); }
+        let mut paths = BTreeSet::new();
+        if shipped.iter().chain(deleted).any(|p| !inside(p) || !paths.insert(p)) {
+            return Err("ship-done: invalid or conflicting path".into());
+        }
+        let source = sink.ship_commit(id, pin, shipped, deleted, live)?;
+        self.files.clear();
+        Ok(source)
+    }
 }
 
 /// Clear cached staging paths whose file/directory shape changed since the previous save.
@@ -249,8 +334,16 @@ pub fn have(work: &Path, manifest_b64: &str) -> Result<String, String> {
     Ok(format!("{{\"need\":[{}]}}", need.join(",")))
 }
 
-/// `ship-put <off> <size> <mtime µs> <x> <path b64> <data b64>` (after the lease id): one chunk.
-pub fn put(work: &Path, rest: &str) -> Result<String, String> {
+struct Chunk {
+    rel: String,
+    off: u64,
+    size: u64,
+    mtime: u64,
+    exec: bool,
+    data: Vec<u8>,
+}
+
+fn decode_put(rest: &str) -> Result<Chunk, String> {
     let mut w: Vec<&str> = rest.splitn(6, ' ').collect();
     // an empty file's data is empty (the line's trailing space is trimmed off)
     if w.len() == 5 {
@@ -258,11 +351,17 @@ pub fn put(work: &Path, rest: &str) -> Result<String, String> {
     }
     let [off, size, mtime, x, path, data] = w[..] else { return Err("usage: ship-put <id> <off> <size> <mtime_us> <x> <path b64> <data b64>".into()) };
     let (Ok(off), Ok(size), Ok(mtime)) = (off.parse::<u64>(), size.parse::<u64>(), mtime.parse::<u64>()) else { return Err("ship-put: bad numbers".into()) };
-    let rel = unb64(path).map(|b| String::from_utf8_lossy(&b).into_owned()).filter(|r| inside(r)).ok_or("ship-put: bad path")?;
+    let rel = unb64(path).and_then(|b| String::from_utf8(b).ok()).filter(|r| inside(r)).ok_or("ship-put: bad path")?;
     let data = unb64(data.trim()).ok_or("ship-put: data is not base64")?;
-    if off + data.len() as u64 > size {
+    if off > size || data.len() as u64 > size - off {
         return Err(format!("ship-put {rel}: past its size"));
     }
+    Ok(Chunk { rel, off, size, mtime, exec: x == "1", data })
+}
+
+/// `ship-put <off> <size> <mtime µs> <x> <path b64> <data b64>` (after the lease id): one chunk.
+pub fn put(work: &Path, rest: &str) -> Result<String, String> {
+    let Chunk { rel, off, size, mtime, exec, data } = decode_put(rest)?;
     let dst = work.join(&rel);
     let part = PathBuf::from(format!("{}.devhub-part", dst.display()));
     if let Some(d) = dst.parent() {
@@ -283,14 +382,14 @@ pub fn put(work: &Path, rest: &str) -> Result<String, String> {
     if off + data.len() as u64 == size {
         // the node's own time stays the mtime (never the source's)
         drop(f);
-        set_exec(&part, x == "1");
+        set_exec(&part, exec);
         if std::fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir()) {
             let _ = std::fs::remove_file(&part);
             return Err(format!("ship-put {rel}: a directory is in the way"));
         }
         std::fs::rename(&part, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         if let Ok(m) = std::fs::symlink_metadata(&dst) {
-            WROTE.lock().unwrap().get_or_insert_with(Default::default).entry(work.to_path_buf()).or_default().insert(rel, (size, mtime, x == "1", m.len(), mtime_us(&m)));
+            WROTE.lock().unwrap().get_or_insert_with(Default::default).entry(work.to_path_buf()).or_default().insert(rel, (size, mtime, exec, m.len(), mtime_us(&m)));
         }
         return Ok("{\"done\":1}".into());
     }
@@ -545,6 +644,122 @@ impl Pipe {
     }
 }
 
+/// The in-process Git writer compresses complete objects against each other.
+/// Append external REF_DELTA entries afterwards, preserving every OFS_DELTA
+/// distance. The receiver builds the index after resolving those references.
+#[derive(Default)]
+struct GitPack {
+    objects: Vec<PackInputObject>,
+    deltas: Vec<u8>,
+    refs: u32,
+    bytes: usize,
+}
+
+impl GitPack {
+    #[cfg(feature = "checkout")]
+    fn ref_delta(&mut self, base: ObjectId, delta: &[u8]) {
+        let mut size = delta.len();
+        let mut byte = 0x70 | (size & 15) as u8; // type 7, low four size bits
+        size >>= 4;
+        while size != 0 {
+            self.deltas.push(byte | 0x80);
+            byte = (size & 127) as u8;
+            size >>= 7;
+        }
+        self.deltas.push(byte);
+        self.deltas.extend_from_slice(base.as_bytes());
+        self.deltas.extend(relax_base::inflate::zlib_compress(delta, 6));
+        self.refs += 1;
+    }
+
+    fn flush(&mut self, put: &mut impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+        if self.objects.is_empty() && self.refs == 0 { return Ok(()); }
+        let built = makepad_git::build_pack_and_index(&self.objects, Default::default()).map_err(|e| e.to_string())?;
+        let mut pack = built.pack;
+        if self.refs > 0 {
+            pack[8..12].copy_from_slice(&(built.object_count + self.refs).to_be_bytes());
+            pack.truncate(pack.len() - 20);
+            pack.append(&mut self.deltas);
+            let mut sha = makepad_git::Sha1::new();
+            sha.update(&pack);
+            pack.extend_from_slice(&sha.finalize());
+        }
+        *self = Self::default();
+        put(&pack)
+    }
+}
+
+/// Send the commit and its tree, omitting history, gitlinks (separate pins)
+/// and any subtree the peer already holds. An available first parent supplies
+/// optional delta bases by path. Never read arbitrary peer-provided OIDs.
+pub(super) fn send_git_tree(
+    tip: ObjectId,
+    mut read: impl FnMut(&ObjectId) -> Result<makepad_git::Object, String>,
+    mut missing: impl FnMut(&[ObjectId]) -> Result<Vec<ObjectId>, String>,
+    mut put: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut pack = GitPack::default();
+    let mut todo = vec![tip];
+    let mut seen = BTreeSet::from([tip]);
+    let mut bases = BTreeMap::new();
+    while !todo.is_empty() {
+        for batch in std::mem::take(&mut todo).chunks(HAVE_BATCH) {
+            let wants: BTreeSet<_> = missing(batch)?.into_iter().collect();
+            for oid in batch.iter().filter(|oid| wants.contains(*oid)) {
+                let object = read(oid)?;
+                // Bound the batch by decoded bytes, including external deltas.
+                // A larger object travels in its own pack, still sent in chunks.
+                if pack.bytes + object.data.len() > CHUNK * WINDOW / 2 { pack.flush(&mut put)?; }
+                pack.bytes += object.data.len();
+                let base = bases.remove(oid).and_then(|b| read(&b).ok().filter(|o| o.kind == object.kind).map(|o| (b, o)));
+                match object.kind {
+                    ObjectKind::Commit if *oid == tip => {
+                        let commit = makepad_git::commit::parse_commit(&object.data).map_err(|e| e.to_string())?;
+                        if seen.insert(commit.tree) { todo.push(commit.tree); }
+                        // A shallow source or target may have no parent at all.
+                        if let Some(parent) = commit.first_parent().filter(|_| cfg!(feature = "checkout")) {
+                            if missing(&[parent])?.is_empty() {
+                                if let Some(old) = read(&parent).ok().and_then(|o| makepad_git::commit::parse_commit(&o.data).ok()) {
+                                    bases.insert(commit.tree, old.tree);
+                                }
+                            }
+                        }
+                    }
+                    ObjectKind::Tree => {
+                        let tree = makepad_git::tree::parse_tree(&object.data).map_err(|e| e.to_string())?;
+                        let before: BTreeMap<_, _> = base.as_ref().and_then(|(_, o)| makepad_git::tree::parse_tree(&o.data).ok())
+                            .into_iter().flat_map(|t| t.entries).filter(|e| !e.is_gitlink()).map(|e| (e.name, e.oid)).collect();
+                        for entry in tree.entries.into_iter().filter(|e| !e.is_gitlink() && seen.insert(e.oid)) {
+                            if let Some(b) = before.get(&entry.name) { bases.insert(entry.oid, *b); }
+                            todo.push(entry.oid);
+                        }
+                    }
+                    ObjectKind::Blob => {}
+                    _ => return Err(format!("invalid source object {oid}")),
+                }
+                #[cfg(feature = "checkout")]
+                if let Some((id, base)) = base {
+                    if let Some(delta) = makepad_git::make_delta_bytes(&base.data, &object.data) {
+                        pack.ref_delta(id, &delta);
+                        continue;
+                    }
+                }
+                pack.objects.push(PackInputObject { kind: object.kind, data: object.data, path_hint: None });
+            }
+        }
+    }
+    pack.flush(&mut put)
+}
+
+pub(super) fn put_pack(c: &Client, node: &str, id: &str, repo: &str, pack: &[u8]) -> Result<(), String> {
+    let mut pipe = Pipe::open(c, node, "git-pack-put")?;
+    let mut ok = |_: &str, _: &[String]| Ok(());
+    for (i, chunk) in pack.chunks(CHUNK).enumerate() {
+        pipe.send(format!("git-pack-put {id} {repo} {} {} {}", i * CHUNK, pack.len(), b64(chunk)), &mut ok)?;
+    }
+    pipe.drain(&mut ok)
+}
+
 /// What a ship moved.
 #[derive(Debug, Default, PartialEq)]
 pub struct Shipped {
@@ -797,6 +1012,41 @@ mod read_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "checkout")]
+    #[test]
+    fn a_held_parent_supplies_external_pack_deltas_by_path() {
+        use makepad_git::{oid::hash_object, Object};
+        let mut objects = BTreeMap::new();
+        let mut put = |kind: ObjectKind, data: Vec<u8>| {
+            let id = hash_object(kind.as_str(), &data);
+            objects.insert(id, Object { kind, data });
+            id
+        };
+        let mut text = b"some unchanged source lines\n".repeat(256);
+        let before = put(ObjectKind::Blob, text.clone());
+        text.extend_from_slice(b"one edit\n");
+        let blob = put(ObjectKind::Blob, text);
+        let tree = |oid: ObjectId| [b"100644 source.rs\0".as_slice(), oid.as_bytes()].concat();
+        let old = put(ObjectKind::Tree, tree(before));
+        let root = put(ObjectKind::Tree, tree(blob));
+        let who = "Test <test@example.com> 0 +0000";
+        let parent = put(ObjectKind::Commit, format!("tree {old}\nauthor {who}\ncommitter {who}\n\nbase\n").into_bytes());
+        let tip = put(ObjectKind::Commit, format!("tree {root}\nparent {parent}\nauthor {who}\ncommitter {who}\n\nedit\n").into_bytes());
+        let held = [parent, old, before];
+        let mut sent = BTreeSet::new();
+        send_git_tree(tip, |oid| Ok(objects[oid].clone()),
+            |ids| Ok(ids.iter().copied().filter(|id| !held.contains(id)).collect()), |bytes| {
+                let pack = makepad_git::verify_and_index_thin_pack(bytes, |id| {
+                    assert!(held.contains(id));
+                    Some((objects[id].kind, objects[id].data.clone()))
+                }).unwrap();
+                assert!(pack.is_thin && makepad_git::verify_and_index_thin_pack(bytes, |_| None).is_err());
+                sent.extend(pack.objects.into_iter().map(|(oid, _)| oid));
+                Ok(())
+            }).unwrap();
+        assert_eq!(sent, BTreeSet::from([tip, root, blob]));
+    }
 
     #[test]
     fn an_atomic_writes_temp_file_never_ships() {

@@ -441,6 +441,7 @@ impl History {
 /// ([`TimeIndex::leases`], [`TimeIndex::buckets`], [`TimeIndex::landings`]).
 pub struct TimeIndex {
     path: PathBuf,
+    magic: [u8; 8],
     file: Option<File>,
     /// records on disk
     len: u64,
@@ -469,13 +470,15 @@ fn field_u64(line: &[u8], key: &[u8]) -> Option<u64> {
 
 impl TimeIndex {
     /// The lease ledger (`leases.jsonl`, appended at each lease's end, a minute out of order at
-    /// most): each lease from its ask to its end.
+    /// most): each lease through its final report, including teardown after the box was freed.
     pub fn leases(path: PathBuf) -> TimeIndex {
         fn times(l: &[u8]) -> Option<(u64, u64)> {
             let ended = field_u64(l, b"\"ended_ms\":")?;
-            Some((field_u64(l, b"\"asked_ms\":").unwrap_or(ended), ended))
+            let report = field_u64(l, b"\"reported_ms\":").unwrap_or(ended);
+            Some((field_u64(l, b"\"asked_ms\":").unwrap_or(ended), ended.max(report)))
         }
-        TimeIndex::new(path, times, 10 * 60_000)
+        // Older lease indexes ended at release, omitting late reports. Rebuild only this index.
+        TimeIndex { magic: *b"DHL3\0\0\0\0", ..TimeIndex::new(path, times, 10 * 60_000) }
     }
 
     /// The bucket ledger (`buckets.jsonl`, a row at each run's end): each run from its start to
@@ -502,7 +505,7 @@ impl TimeIndex {
     }
 
     fn new(path: PathBuf, times: fn(&[u8]) -> Option<(u64, u64)>, slack_ms: u64) -> TimeIndex {
-        TimeIndex { path, file: None, len: 0, scanned: 0, max_dur: 0, times, slack_ms }
+        TimeIndex { path, magic: IDX_MAGIC, file: None, len: 0, scanned: 0, max_dur: 0, times, slack_ms }
     }
 
     fn opened(&mut self) -> io::Result<&mut File> {
@@ -510,14 +513,14 @@ impl TimeIndex {
             let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&self.path)?;
             let size = f.metadata()?.len();
             let mut head = [0u8; 16];
-            let ok = size >= 16 && f.read_exact(&mut head).is_ok() && head[..8] == IDX_MAGIC;
+            let ok = size >= 16 && f.read_exact(&mut head).is_ok() && head[..8] == self.magic;
             let (len, scanned) = if ok { ((size - 16) / IDX_REC, le_u64(&head[8..])) } else { (0, 0) };
             // a record cut short, or no index yet (or one of another format): from what is whole
             f.set_len(16 + len * IDX_REC)?;
             if !ok {
                 f.seek(SeekFrom::Start(0))?;
                 let mut head = [0u8; 16];
-                head[..8].copy_from_slice(&IDX_MAGIC);
+                head[..8].copy_from_slice(&self.magic);
                 f.write_all(&head)?;
             }
             let (mut max_dur, mut last_end) = (0, 0);
@@ -611,7 +614,7 @@ impl TimeIndex {
         out.clear();
         f.seek(SeekFrom::Start(0))?;
         let mut head = [0u8; 16];
-        head[..8].copy_from_slice(&IDX_MAGIC);
+        head[..8].copy_from_slice(&self.magic);
         head[8..].copy_from_slice(&scanned.to_le_bytes());
         f.write_all(&head)?;
         self.scanned = scanned;
@@ -621,6 +624,11 @@ impl TimeIndex {
     /// The byte ranges of the log's lines whose times meet `[from, to]` (started by its end,
     /// ended at or after its start), in log order.
     pub fn lines(&mut self, log: &Path, from: u64, to: u64) -> io::Result<Vec<(u64, u64)>> {
+        self.matching(log, from, to, |_, _| true)
+    }
+
+    /// Filter on the indexed timestamps before fetching and parsing any log lines.
+    pub(super) fn matching(&mut self, log: &Path, from: u64, to: u64, include: impl Fn(u64, u64) -> bool) -> io::Result<Vec<(u64, u64)>> {
         self.catch_up(log)?;
         let start = from.saturating_sub(self.slack_ms);
         let (mut lo, mut hi) = (0, self.len);
@@ -642,7 +650,7 @@ impl TimeIndex {
                 if t1 > stop {
                     break 'scan;
                 }
-                if t1 >= from && t0 <= to {
+                if t1 >= from && t0 <= to && include(t0, t1) {
                     out.push((le_u64(r), le_u64(&r[8..])));
                 }
             }
@@ -654,6 +662,7 @@ impl TimeIndex {
 
 /// Reads the lines at `ranges` of `log` (each without its newline).
 pub fn read_lines(log: &Path, ranges: &[(u64, u64)]) -> io::Result<Vec<Vec<u8>>> {
+    if ranges.is_empty() { return Ok(Vec::new()); }
     let mut f = File::open(log)?;
     ranges
         .iter()

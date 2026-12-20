@@ -701,6 +701,8 @@ pub fn serve_rows(index: &Mutex<TimeIndex>, ledger: &Path, line: &str, out: &mut
     let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for line in &lines {
         let Some(r) = makepad_strict_json::parse(line).ok().as_ref().and_then(Row::of_ledger) else { continue };
+        // A late report extends the index entry, never the bar of the actual lease.
+        if r.ended_ms.is_some_and(|end| end < from) { continue; }
         match at.get(&r.id) {
             Some(&i) => rows[i] = r,
             None => {
@@ -836,6 +838,7 @@ mod tests {
         // a day of leases, one every 10 min for 5 min, then one asked at 3 h that ended at 30 h
         let mut text: String = (0..144).map(|i| line(&format!("L{i}"), t0 + i * 10 * min, t0 + (i * 10 + 5) * min)).collect();
         text += &line("LONG", t0 + 180 * min, t0 + 1800 * min);
+        text += &line("TEARDOWN", t0, t0 + min).replace("\"how\":", &format!("\"reported_ms\":{},\"how\":", t0 + 1810 * min));
         std::fs::write(&ledger, &text).unwrap();
         let ask = |index: &Mutex<TimeIndex>| {
             let mut out = Vec::new();
@@ -848,7 +851,7 @@ mod tests {
         want.sort();
         let index = Mutex::new(TimeIndex::leases(idx.clone()));
         assert_eq!(ask(&index), want, "the leases that ran in 2 h to 4 h, the long one among them");
-        assert_eq!(std::fs::metadata(&idx).unwrap().len(), 16 + 145 * 32, "a record a ledger line");
+        assert_eq!(std::fs::metadata(&idx).unwrap().len(), 16 + 146 * 32, "a record a ledger line");
         // a lease that ended after the last ask, asked in the range
         std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&ledger).unwrap(), line("LATE", t0 + 200 * min, t0 + 3000 * min).as_bytes()).unwrap();
         want.push("LATE".into());

@@ -15,7 +15,7 @@ pub struct Proc {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Machine {
-    pub os: &'static str,
+    pub os: String,
     pub load1: f64,
     pub mem_total_mb: u64,
     pub mem_avail_mb: u64,
@@ -35,7 +35,15 @@ pub fn set_battery_source(f: fn() -> Option<(u32, bool)>) {
 
 /// This machine's numbers, with the battery when a source is set.
 pub fn machine() -> Machine {
-    let mut m = os::machine();
+    let mut m = match crate::embed::hardware() {
+        Some(h) => Machine {
+            os: h.os, cpus: h.cores, load1: h.load1, uptime_s: h.uptime_s,
+            mem_total_mb: (h.ram_gb * 1024.0) as u64,
+            mem_avail_mb: (h.ram_avail_gb * 1024.0) as u64,
+            battery: None,
+        },
+        None => os::machine(),
+    };
     m.battery = BATTERY.get().and_then(|f| f());
     m
 }
@@ -45,6 +53,9 @@ pub fn machine() -> Machine {
 /// and reusable), wired and compressed (at its compressed size), as the file cache is not in use.
 /// None: not measured here.
 pub fn in_use() -> Option<u64> {
+    if let Some(h) = crate::embed::hardware() {
+        return Some((h.ram_resident_gb * crate::lease::caps::GB) as u64);
+    }
     os::in_use()
 }
 
@@ -55,6 +66,7 @@ pub fn in_use() -> Option<u64> {
 /// could know: it was taken for a clean exit, and a bucket gate the restarted master adopted,
 /// killed by the Mac's reboot (11-06), read as exit 0, and a failed run of the landings.
 pub fn exited(pid: u32) -> Option<Option<i32>> {
+    if crate::embed::has_hardware_source() { return None; }
     // (`waitpid(0)` would reap any child of the group)
     if pid == 0 {
         return None;
@@ -103,6 +115,7 @@ static REAPED: std::sync::LazyLock<std::sync::Mutex<HashMap<u32, (Option<i32>, I
 /// ran when the master restarted). Called first thing, before this image starts any child: only
 /// the pids listed now are ever waited for, so a `Child` of this image is never reaped here.
 pub fn reap_inherited() {
+    if crate::embed::has_hardware_source() { return; }
     #[cfg(unix)]
     {
         let me = std::process::id();
@@ -142,6 +155,7 @@ pub fn reap_inherited() {
 }
 
 pub fn alive(pid: u32) -> bool {
+    if crate::embed::has_hardware_source() { return false; }
     #[cfg(unix)]
     {
         extern "C" {
@@ -163,6 +177,7 @@ pub fn alive(pid: u32) -> bool {
 /// stages of other agents' runs waiting in the queue, and their ships failed with "No such file
 /// or directory" for files their lanes had (11-23).
 pub fn exists(pid: u32) -> bool {
+    if crate::embed::has_hardware_source() { return false; }
     #[cfg(unix)]
     {
         extern "C" {
@@ -206,7 +221,7 @@ mod os {
     }
 
     pub fn machine() -> Machine {
-        let mut m = Machine { os: if cfg!(target_os = "android") { "android" } else { "linux" }, ..Machine::default() };
+        let mut m = Machine { os: std::env::consts::OS.into(), ..Machine::default() };
         if let Ok(l) = std::fs::read_to_string("/proc/loadavg") {
             m.load1 = l.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
         }
@@ -372,7 +387,7 @@ mod os {
         // memory the kernel hands out without paging anything in use ([`available_pages`])
         let page = sysctl_u64("hw.pagesize").max(4096);
         let avail = (available_pages().unwrap_or(0) * page >> 20).min(total);
-        Machine { os: "macos", load1: load[0], mem_total_mb: total, mem_avail_mb: avail, uptime_s: 0, cpus: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1), battery: None }
+        Machine { os: "macos".into(), load1: load[0], mem_total_mb: total, mem_avail_mb: avail, uptime_s: 0, cpus: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1), battery: None }
     }
 }
 
@@ -386,7 +401,7 @@ mod os {
     }
     pub fn machine() -> Machine {
         let (total, avail) = crate::os::memory();
-        Machine { os: "windows", load1: 0.0, mem_total_mb: total >> 20, mem_avail_mb: avail >> 20, uptime_s: crate::os::uptime_s(), cpus: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1), battery: None }
+        Machine { os: "windows".into(), load1: 0.0, mem_total_mb: total >> 20, mem_avail_mb: avail >> 20, uptime_s: crate::os::uptime_s(), cpus: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1), battery: None }
     }
     pub fn in_use() -> Option<u64> {
         let (total, avail) = crate::os::memory();
@@ -401,14 +416,17 @@ mod os {
         None
     }
     pub fn machine() -> Machine {
-        Machine { os: std::env::consts::OS, ..Machine::default() }
+        Machine { os: std::env::consts::OS.into(), ..Machine::default() }
     }
     pub fn in_use() -> Option<u64> {
         None
     }
 }
 
-pub use os::proc;
+pub fn proc(pid: u32) -> Option<Proc> {
+    if crate::embed::has_hardware_source() { return None; }
+    os::proc(pid)
+}
 
 /// CPU % per pid between samples (the hub samples every couple of seconds; readers take the
 /// last rate).
@@ -447,6 +465,20 @@ impl CpuMeter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn embedded_memory_units_and_cpu_come_from_the_host() {
+        crate::embed::with_hardware(crate::embed::Hardware {
+            os: "makepados".into(), cores: 3, load1: 1.25, uptime_s: 73,
+            ram_gb: 5.5, ram_avail_gb: 2.25, ram_resident_gb: 3.125,
+            ..Default::default()
+        }, || {
+            let m = super::machine();
+            assert_eq!((m.os.as_str(), m.cpus, m.load1, m.uptime_s), ("makepados", 3, 1.25, 73));
+            assert_eq!((m.mem_total_mb, m.mem_avail_mb), (5632, 2304));
+            assert_eq!(super::in_use(), Some(3200 << 20));
+        });
+    }
+
     #[test]
     fn this_process_is_measured() {
         let p = super::proc(std::process::id());

@@ -816,7 +816,7 @@ fn write_dev(path: &Path, node: &str, on: bool) -> std::io::Result<()> {
 /// The user's block list (`blocked`: one lane or agent per line).
 /// `~/.makepad/devhub/desk-links`: the Desk Link endpoints the nodes report in their caps (JIT
 /// hosts that serve their own render), one `<node> <ip>:<port>` line each, for the viewer
-/// (apps/desklink lists them as desktops). Rewritten when it changes; empty when none listens.
+/// (apps/apps/desklink lists them as desktops). Rewritten when it changes; empty when none listens.
 pub fn desk_links_path(home: &Path) -> PathBuf {
     home.join("desk-links")
 }
@@ -1138,7 +1138,7 @@ fn queue_ledger_owed_ci(row: &makepad_strict_json::Value) -> bool {
 }
 
 /// Waits completed by grants in the last hour; live grants supplement the ended ledger.
-fn queue_stats(path: &Path, leases: &[Lease], now: u64) -> Result<String, String> {
+fn queue_stats(home: &Path, index: &Mutex<super::history::TimeIndex>, leases: &[Lease], now: u64) -> Result<String, String> {
     #[derive(Default)]
     struct Counts { granted: usize, queued: usize, waits: usize, sum: u128, max: u64 }
     impl Counts {
@@ -1157,37 +1157,36 @@ fn queue_stats(path: &Path, leases: &[Lease], now: u64) -> Result<String, String
             by_lane.entry(lane.to_owned()).or_default().ends.push((asked, ended, id.into()));
         }
     };
-    let file = match std::fs::File::open(path) {
-        Ok(f) => Some(f),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+    let path = home.join("leases.jsonl");
+    let read = |ranges: io::Result<Vec<(u64, u64)>>| {
+        let lines = ranges.and_then(|r| super::history::read_lines(&path, &r)).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok::<_, String>(lines.into_iter().filter_map(|line| makepad_strict_json::parse(&line).ok()))
     };
-    if let Some(file) = file {
-        for line in std::io::BufReader::new(file).lines() {
-            let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
-            let Ok(v) = makepad_strict_json::parse(line.as_bytes()) else { continue };
-            let n = |k| v.get(k).and_then(|v| v.as_u64());
-            let (Some(id), Some(asked), Some(granted)) = (v.get("id").and_then(|v| v.as_str()), n("asked_ms"), n("granted_ms")) else { continue };
-            let lane = v.get("lane").and_then(|v| v.as_str());
-            if let (Some(lane), Some(ended)) = (lane, n("ended_ms")) {
-                record_end(lane, id, asked, granted, ended);
-            }
-            if granted < since || granted > now || asked > granted { continue; }
-            let req = v.get("req").and_then(|r| Req::parse(&r.to_json()).ok());
-            let class = v.get("cost").and_then(|v| v.as_str()).and_then(CostClass::parse)
-                .or_else(|| req.as_ref().map(|r| r.asked_cost()))
-                .or_else(|| v.get("kind").and_then(|v| v.as_str()).and_then(Kind::parse).map(CostClass::default_for));
-            let Some(class) = class else { continue };
-            let runs_place = req.as_ref().is_some_and(super::sched::runs_place);
-            let wait = if runs_place { n("queued_ms").unwrap_or(granted - asked) } else { granted - asked };
-            let chain = if runs_place || queue_ledger_owed_ci(&v) { None } else {
-                let queued = v.get("phases").and_then(|p| p.as_arr()).and_then(|p| p.iter()
-                    .find(|s| s.get("phase").and_then(|s| s.as_str()) == Some("queued")))
-                    .and_then(|s| s.get("start_ms")).and_then(|t| t.as_u64());
-                lane.zip(queued.filter(|q| asked < *q && *q <= granted)).map(|(lane, q)| (lane.to_owned(), asked, q))
-            };
-            waits.insert(id.to_owned(), (class, wait, chain));
+    let from = super::prof::agent_lookback(since);
+    let recent = index.lock().unwrap().lines(&path, from, now);
+    let rows: Vec<_> = read(recent)?.collect();
+    for v in &rows {
+        let n = |k| v.get(k).and_then(|v| v.as_u64());
+        let (Some(id), Some(asked), Some(granted)) = (v.get("id").and_then(|v| v.as_str()), n("asked_ms"), n("granted_ms")) else { continue };
+        let lane = v.get("lane").and_then(|v| v.as_str());
+        if let (Some(lane), Some(ended)) = (lane, n("ended_ms")) {
+            record_end(lane, id, asked, granted, ended);
         }
+        if granted < since || granted > now || asked > granted { continue; }
+        let req = v.get("req").and_then(|r| Req::parse(&r.to_json()).ok());
+        let class = v.get("cost").and_then(|v| v.as_str()).and_then(CostClass::parse)
+            .or_else(|| req.as_ref().map(|r| r.asked_cost()))
+            .or_else(|| v.get("kind").and_then(|v| v.as_str()).and_then(Kind::parse).map(CostClass::default_for));
+        let Some(class) = class else { continue };
+        let runs_place = req.as_ref().is_some_and(super::sched::runs_place);
+        let wait = if runs_place { n("queued_ms").unwrap_or(granted - asked) } else { granted - asked };
+        let chain = if runs_place || queue_ledger_owed_ci(v) { None } else {
+            let queued = v.get("phases").and_then(|p| p.as_arr()).and_then(|p| p.iter()
+                .find(|s| s.get("phase").and_then(|s| s.as_str()) == Some("queued")))
+                .and_then(|s| s.get("start_ms")).and_then(|t| t.as_u64());
+            lane.zip(queued.filter(|q| asked < *q && *q <= granted)).map(|(lane, q)| (lane.to_owned(), asked, q))
+        };
+        waits.insert(id.to_owned(), (class, wait, chain));
     }
     let mut counts: BTreeMap<_, Counts> = [CostClass::Small, CostClass::Medium, CostClass::Large].into_iter().map(|c| (c, Counts::default())).collect();
     for l in leases {
@@ -1207,6 +1206,19 @@ fn queue_stats(path: &Path, leases: &[Lease], now: u64) -> Result<String, String
             };
             let wait = if super::sched::owed_ci(l) { granted - l.asked_ms } else { l.waited_ms(granted) };
             waits.insert(l.id.clone(), (l.cost_class, wait, chain));
+        }
+    }
+    // A chain can predate the report. Fetch only earlier steps sharing the original
+    // request time, including those of a grant still held by the scheduler.
+    let earlier: HashSet<_> = waits.values().filter_map(|(_, _, chain)| chain.as_ref().map(|(_, start, _)| *start)).filter(|&t| t < from).collect();
+    if let Some(&first) = earlier.iter().min() {
+        let prior = index.lock().unwrap().matching(&path, first, from, |start, end| end < from && earlier.contains(&start));
+        for v in read(prior)? {
+            let n = |k| v.get(k).and_then(|v| v.as_u64());
+            let name = |k| v.get(k).and_then(|v| v.as_str());
+            if let (Some(lane), Some(id), Some(asked), Some(granted), Some(ended)) = (name("lane"), name("id"), n("asked_ms"), n("granted_ms"), n("ended_ms")) {
+                record_end(lane, id, asked, granted, ended);
+            }
         }
     }
     for (id, (class, mut wait, chain)) in waits {
@@ -1232,7 +1244,8 @@ fn queue_stats(path: &Path, leases: &[Lease], now: u64) -> Result<String, String
         total.max = total.max.max(c.max);
     }
     text += &total.line("total");
-    Ok(text)
+    let records = rows.into_iter().filter_map(|v| Some((v.get("id")?.as_str()?.to_owned(), v))).collect();
+    Ok(super::prof::agent_waits(home, leases, 1, None, now, false, records)? + &text)
 }
 
 fn abs_keep(p: &Path) -> PathBuf {
@@ -3952,7 +3965,7 @@ impl LeaseMaster {
                         leases.extend(s.recent_ended(usize::MAX));
                         leases
                     };
-                    match queue_stats(&self.home.join("leases.jsonl"), &leases, now).and_then(|t| Ok(super::prof::agent(&self.home, &leases, 1, None, now, false)? + &t)) {
+                    match queue_stats(&self.home, &self.past.leases, &leases, now) {
                         Ok(text) => out.push(format!("{{\"text\":{}}}", json_str(&text))),
                         Err(e) => out.push(err(&e)),
                     }
@@ -4245,6 +4258,37 @@ mod tests {
     }
 
     #[test]
+    fn queue_stats_keep_late_reports_and_predecessors_outside_the_index_window() {
+        let home = std::env::temp_dir().join(format!("devhub-queue-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let log = home.join("leases.jsonl");
+        let index = super::super::panel::PastIndex::new(&home);
+        let now = 15_000_000;
+        let stats = || queue_stats(&home, &index.leases, &[], now).unwrap();
+        assert!(stats().starts_with("agent wait (1h): none"), "a fresh hub has no ledger yet");
+        std::fs::write(&log, concat!(
+            r#"{"id":"a","lane":"chain","cost":"small","asked_ms":1000,"granted_ms":2000,"ended_ms":3000000}"#, "\n",
+            r#"{"id":"b","lane":"chain","cost":"medium","asked_ms":1000,"granted_ms":12000000,"ended_ms":12400000,"phases":[{"phase":"queued","start_ms":3000000,"end_ms":12000000}]}"#, "\n",
+        )).unwrap();
+        let before = stats();
+        assert_eq!(before.lines().find(|l| l.starts_with("medium")).unwrap().split_whitespace().collect::<Vec<_>>(),
+            ["medium", "0", "0", "9000.0s", "9000.0s", "1"], "subtract the predecessor, even before the agent wait lookback");
+        let late = r#"{"id":"c","lane":"late","kind":"test","req":{"holder":"client"},"asked_ms":10000,"granted_ms":20000,"ended_ms":30000,"reported_ms":14000000,"phases":[{"phase":"run","start_ms":20000,"end_ms":30000}]}"#;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(file, "{late}").unwrap();
+        let warm = stats();
+        assert!(warm.starts_with("agent wait (1h): 1 waits"), "{warm}");
+        assert!(warm.starts_with(&super::super::prof::agent(&home, &[], 1, None, now, false).unwrap()), "same headline as the full ledger");
+        assert_eq!(warm, queue_stats(&home, &super::super::panel::PastIndex::new(&home).leases, &[], now).unwrap(), "a reopened index");
+        drop(file);
+        drop(index);
+        std::fs::remove_file(home.join("leases.idx")).unwrap();
+        assert_eq!(warm, queue_stats(&home, &super::super::panel::PastIndex::new(&home).leases, &[], now).unwrap(), "a rebuilt index");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn queue_stats_counts_each_chain_steps_own_wait() {
         let dir = std::env::temp_dir().join(format!("devhub-queue-stats-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4277,8 +4321,9 @@ mod tests {
         ];
         let stats = |ledger: &[Lease], live: &[Lease]| {
             let lines: Vec<_> = ledger.iter().map(Lease::ledger_line).collect();
-            std::fs::write(&path, lines.join("\n")).unwrap();
-            queue_stats(&path, live, now).unwrap()
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            let _ = std::fs::remove_file(dir.join("leases.idx"));
+            queue_stats(&dir, &super::super::panel::PastIndex::new(&dir).leases, live, now).unwrap()
         };
         fn row<'a>(text: &'a str, class: &str) -> Vec<&'a str> {
             text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|r| r.first() == Some(&class)).unwrap()
@@ -4287,7 +4332,7 @@ mod tests {
         assert_eq!(row(&text, "small")[4], "922.0s", "the first grant waited through both restarts");
         assert_eq!(row(&text, "small"), ["small", "0", "0", "309.9s", "922.0s", "3"], "waits of 922, 7 and 0.7 seconds");
         assert_eq!(row(&text, "medium")[4], "400.0s", "the batch sibling was already queued when the first lease ended");
-        let later = queue_stats(&path, &[], asked + 1_137_000 + 3_600_000).unwrap();
+        let later = queue_stats(&dir, &super::super::panel::PastIndex::new(&dir).leases, &[], asked + 1_137_000 + 3_600_000).unwrap();
         assert_eq!(row(&later, "small")[4], "0.7s", "the predecessor ended before the reporting hour");
 
         let mut live = ledger.pop().unwrap();

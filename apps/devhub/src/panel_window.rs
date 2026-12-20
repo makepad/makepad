@@ -1,5 +1,6 @@
 //! The devhub panel's window (apps/devhub_panel's `DevhubPanel`: every box's leases and load on
-//! one time axis, what needs a look, the queue, the landing strip), the menu-bar item's Open panel.
+//! one time axis, what needs a look, the queue, the landing strip): Open in window, in the menu-bar
+//! item's menu or its dropdown's header.
 //! It is devhub's own window, in devhub's own process: on the Mac the menu-bar item's helper
 //! ([`crate::menu_item`]), which never execs, so the master's self-updates never close it;
 //! elsewhere the master. 11-24: the panel was an app of its own with a second menu-bar item.

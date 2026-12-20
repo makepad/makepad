@@ -57,8 +57,8 @@ impl LeaseConf {
         let mut c = LeaseConf {
             role: Role::Pool,
             slots: Vec::new(),
-            disk_floor_gb: 25.0,
-            timed: true,
+            disk_floor_gb: crate::embed::hardware().map_or(25.0, |h| h.disk_floor_gb),
+            timed: !crate::embed::has_hardware_source(),
             timed_spare: false,
             spec: String::new(),
             work: home.join(WORK_DIR),
@@ -323,6 +323,7 @@ pub(super) fn retry_rustc(mut attempt: impl FnMut() -> Result<Rustc, String>, mu
 
 /// A lease compares only freshly answered reads. Every answer also updates the report and JIT key.
 pub(super) fn probe_rustc() -> Result<Rustc, String> {
+    if crate::embed::has_hardware_source() { return Ok(Rustc::default()); }
     let read = retry_rustc(|| rustc_answer(rust_command("rustc").arg("-vV").output()), std::thread::sleep);
     RUSTC.lock().unwrap().record(std::time::Instant::now(), &read, super::loaders::rekey);
     read
@@ -346,6 +347,7 @@ static TARGETS: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> = st
 /// what `rustup target add` installed. A probe only: installing one is the user's call. Read
 /// again when 5 min old, so an added target reaches the box's report without a hub restart.
 pub fn rust_targets() -> Vec<String> {
+    if crate::embed::has_hardware_source() { return Vec::new(); }
     let mut t = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, v)) = t.as_ref().filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(300)) {
         return v.clone();
@@ -371,6 +373,7 @@ fn installed_targets(sysroot: &Path) -> Vec<String> {
 /// The same live WM display reported in caps, without reprobing the hardware/toolchain.
 #[cfg(target_os = "linux")]
 pub(crate) fn display() -> Option<String> {
+    if let Some(h) = crate::embed::hardware() { return h.display; }
     os::display()
 }
 
@@ -410,28 +413,48 @@ pub fn other_wire() -> Option<String> {
 }
 
 pub fn measure(node: &str, conf: &LeaseConf, apply: &str) -> Caps {
-    let mut c = os::hardware();
-    c.exec_limits = crate::os::exec_limits().ok().flatten();
+    measure_with(node, conf, apply, crate::embed::hardware())
+}
+
+fn measure_with(node: &str, conf: &LeaseConf, apply: &str, hardware: Option<crate::embed::Hardware>) -> Caps {
+    let embedded = hardware.is_some();
+    let mut c = hardware.map_or_else(os::hardware, crate::os::makepados::hardware);
     c.node = node.to_string();
-    let (free, total) = disk_space(&conf.work).unwrap_or((0, 0));
-    c.disk_free_gb = free as f64 / GB;
-    c.disk_total_gb = total as f64 / GB;
+    if !embedded {
+        let (free, total) = disk_space(&conf.work).unwrap_or((0, 0));
+        c.disk_free_gb = free as f64 / GB;
+        c.disk_total_gb = total as f64 / GB;
+    }
     c.role = Some(conf.role);
     c.spec = conf.spec.clone();
-    c.slots = conf.slots(c.gpus.len() as u32);
-    c.disk_floor_gb = conf.disk_floor_gb;
-    c.disk_warn_gb = super::disk::warn_gb(c.disk_total_gb, conf.disk_floor_gb);
+    if embedded && c.spec.is_empty() {
+        // The nodes summary lists discrete GPUs directly, shared devices via spec.
+        let mut parts = Vec::new();
+        if !c.cpu.is_empty() { parts.push(c.cpu.clone()); }
+        if !c.shared_gpu.is_empty() {
+            let busy = c.mac_gpu.as_ref().map_or(String::new(), |(pct, _)| format!(" {pct:.0}%"));
+            parts.push(format!("gpu {}{busy}", c.shared_gpu));
+        }
+        if let Some(display) = &c.display { parts.push(format!("display {display}")); }
+        c.spec = parts.join(" · ");
+    }
+    c.slots = conf.slots(c.gpus.len() as u32 + u32::from(embedded && !c.shared_gpu.is_empty()));
+    c.disk_floor_gb = c.disk_floor_gb.max(conf.disk_floor_gb);
+    c.disk_warn_gb = super::disk::warn_gb(c.disk_total_gb, c.disk_floor_gb);
     c.timed = conf.timed;
     c.timed_spare = conf.timed_spare;
     c.apply = apply.to_string();
-    c.hub_rev = hub_rev().to_string();
-    c.hub_rss_mb = crate::procinfo::proc(std::process::id()).map_or(0, |p| p.rss_bytes >> 20);
+    if c.hub_rev.is_empty() { c.hub_rev = hub_rev().to_string(); }
     c.hub_heap_mb = (crate::heap::live() >> 20) as u64;
+    // The shim has statvfs, but no processes, desktop services, native toolchain or JIT binaries.
+    if embedded { return c; }
+    c.exec_limits = crate::os::exec_limits().ok().flatten();
+    c.hub_rss_mb = crate::procinfo::proc(std::process::id()).map_or(0, |p| p.rss_bytes >> 20);
     c.sick = sick();
     c.clocksource = clocksource();
     c.rustc = rustc_version();
     c.rust_targets = rust_targets();
-    c.features = super::FEATURES.iter().map(|f| f.to_string()).collect();
+    c.features = super::FEATURES.iter().copied().filter(|f| !f.starts_with("domain-") && !f.starts_with("vm-")).map(str::to_string).collect();
     c.services = services();
     c.hub_building = super::exec::hub_building();
     c.background_qos = crate::os::clamps_background();
@@ -697,6 +720,7 @@ pub fn probe_git() -> (Option<String>, bool) {
 /// `dir`, and two rustc runs on them at once could fail one falsely and take the box out of
 /// rotation (a second waits for the first, seconds).
 pub fn probe_toolchain(dir: &std::path::Path) -> (Option<String>, bool) {
+    if crate::embed::has_hardware_source() { return (Some("no native toolchain on the JIT host".into()), false); }
     static PROBING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = PROBING.lock().unwrap_or_else(|e| e.into_inner());
     let src = dir.join("toolchain-probe.rs");
@@ -740,7 +764,7 @@ pub fn audio_out() -> Option<bool> {
 /// work queued for them alone while every Linux box's output ran (11-26). No Windows hub
 /// measures it yet, and no unit test: an exec test's probe loop played to its box's real output.
 pub fn measures_audio() -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux")) && !cfg!(test) && !crate::master::runs_here() && !LeaseConf::load().role.users()
+    cfg!(any(target_os = "macos", target_os = "linux")) && !cfg!(test) && !crate::embed::has_hardware_source() && !crate::master::runs_here() && !LeaseConf::load().role.users()
 }
 
 /// How the probe plays, for what it says ([`probe_audio`]).
@@ -800,6 +824,9 @@ pub fn probe_audio() -> (Option<bool>, Option<bool>) {
 pub fn hub_rev() -> &'static str {
     static REV: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     REV.get_or_init(|| {
+        if let Some(h) = crate::embed::hardware().filter(|h| !h.hub_rev.is_empty()) {
+            return h.hub_rev;
+        }
         if let Ok(rev) = std::env::var(BUILT_AT) {
             return rev;
         }
@@ -1048,6 +1075,9 @@ pub const LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// (a medium lease waited 23 s, two caps rounds, after two small tests that pegged its box had
 /// ended, 11-04).
 pub fn load_now() -> Option<(f64, f64)> {
+    if let Some(h) = crate::embed::hardware() {
+        return (h.cores != 0).then(|| (100.0 * h.load1 / f64::from(h.cores), h.ram_avail_gb));
+    }
     os::load_now()
 }
 
@@ -1065,6 +1095,9 @@ pub fn swap_on_disk() -> Option<(u64, u64)> {
 
 /// (free, total) bytes of the volume holding `path` (its nearest existing ancestor).
 pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    if let Some(h) = crate::embed::hardware() {
+        return (h.disk_total_gb > 0.0).then(|| ((h.disk_free_gb * GB) as u64, (h.disk_total_gb * GB) as u64));
+    }
     let mut p = path.to_path_buf();
     while !p.is_dir() {
         p = p.parent()?.to_path_buf();
@@ -1497,6 +1530,56 @@ mod os {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_domain_host_supplies_its_hardware_and_keeps_its_lease_policy() {
+        let conf = super::LeaseConf::parse("timed = off\nslots.test = 2", &std::env::temp_dir());
+        let mut h = crate::embed::Hardware {
+            os: "makepados".into(), arch: "x86_64".into(), cores: 4, ram_gb: 8.0, ram_avail_gb: 6.0,
+            ..Default::default()
+        };
+        let c = super::measure_with("host", &conf, "store", Some(h.clone()));
+        assert_eq!((c.os.as_str(), c.apply.as_str(), c.cores, c.ram_avail_gb), ("makepados", "store", 4, 6.0));
+        assert!(!c.timed && c.slots(super::Kind::Test) == 2);
+        assert!(c.exec_limits.is_none() && c.jit_store.is_none() && c.rustc.is_empty());
+        assert!(c.has("domain-runs") && !c.has("vm-linux") && !c.has("vm-vulkan"));
+        h.vm = vec!["linux-x86_64".into()];
+        h.vulkan = "venus".into();
+        let c = super::measure_with("host", &conf, "store", Some(h));
+        assert!(c.has("vm-linux") && c.has("vm-vulkan") && !c.has("vm-snapshot"));
+    }
+
+    #[test]
+    fn native_caps_survive_the_wire_without_desktop_probes() {
+        let h = crate::embed::Hardware {
+            os: "makepados".into(), arch: "aarch64".into(), cpu: "Apple M4".into(),
+            cores: 4, load1: 1.5, ram_avail_gb: 3.5, ram_resident_gb: 2.5,
+            disk_free_gb: 2.5, disk_total_gb: 6.0, disk_floor_gb: 1.0,
+            cpu_temp_c: Some(53.75), shared_gpu: "integrated".into(), gpu_busy_pct: Some(42.0),
+            display: Some("800x600".into()), hub_rev: "a".repeat(40), deploy_rev: "b".repeat(40),
+            input_idle_ms: Some(123), watched: true, ..Default::default()
+        };
+        crate::embed::with_hardware(h, || {
+            let conf = LeaseConf::parse("", Path::new("."));
+            let c = Caps::parse(&measure("host", &conf, "store").to_json()).unwrap();
+            assert_eq!((c.load1, c.cpu_pct, c.ram_resident_gb), (1.5, Some(37.5), 2.5));
+            assert_eq!(load_now(), Some((37.5, 3.5)));
+            assert_eq!((c.disk_free_gb, c.disk_total_gb, c.disk_floor_gb), (2.5, 6.0, 1.0));
+            assert_eq!((c.input_idle_ms, c.watched), (Some(123), true));
+            assert_eq!(c.slots(Kind::Gpu), 1);
+            assert_eq!(c.cpu_target, "apple-m4");
+            assert_eq!(c.display.as_deref(), Some("800x600"));
+            assert_eq!(c.spec, "Apple M4 · gpu integrated 42% · display 800x600");
+            assert_eq!(c.shared_gpu, "integrated");
+            assert!(c.gpus.is_empty());
+            assert_eq!(c.mac_gpu, Some((42.0, Vec::new())));
+            assert_eq!(c.temps, [Temp { sensor: "cpu:package".into(), c: 53.75, limit: None }]);
+            assert_eq!((c.hub_rev, c.deploy), ("a".repeat(40), "b".repeat(40)));
+            let conf = LeaseConf::parse("slots.gpu = 0\ndisk_floor_gb = 3", Path::new("."));
+            let c = measure("host", &conf, "store");
+            assert_eq!((c.slots(Kind::Gpu), c.disk_floor_gb), (0, 3.0));
+        });
+    }
+
     /// A run that names a toolchain the box lacks is refused in plain words, in its command's
     /// words or a shell script's, by a proxy's `+`, `rustup run` or `RUSTUP_TOOLCHAIN`; one it
     /// holds runs, by its whole name or its channel's on this host (11-26: a job's `rustc
